@@ -1,0 +1,108 @@
+# NetKraft: Formally Grounded, High-Performance TCP/IP Stack for Unikraft
+
+NetKraft is a clean-slate, deterministic TCP/IP network stack engineered for the [Unikraft](https://unikraft.org/) unikernel ecosystem. It is implemented in **D (`-betterC`)**, utilizing compile-time metaprogramming to project formal relational models from the **Cambridge Netsem HOL4/Lem specification** directly into zero-allocation, POSIX-compatible systems code.
+
+The project aims for architectural simplicity, provable operational correctness, and eventual **feature and performance parity with BSD-derived user-space network engines (such as F-Stack)**.
+
+---
+
+## 1. Architectural Highlights
+
+* **Host Platform:** Unikraft OS (POSIX-compliant interface layers: `posix-socket`, `posix-time`, `uknetdev`).
+* **Implementation Language:** D language compiled strictly with `-betterC`, enforcing `@nogc`, `nothrow`, and targeting `@safe` modules across protocol logic.
+* **Formal Core:** Formal protocol transition rules, sequence-space invariants, and socket semantics are modeled after the Cambridge Netsem HOL4/Lem specification and synthesized via compile-time function evaluation (CTFE).
+* **Memory & Concurrency Model:** Run-to-completion, zero-copy packet slicing, ring-buffer packet staging, and compile-time determinized jump tables with zero reliance on garbage collection or Druntime.
+* **Target Objective:** Full BSD Sockets compatibility with throughput and feature parity comparable to FreeBSD/F-Stack architectures.
+
+---
+
+## 2. Project Architecture
+
+The repository is structured to isolate compile-time meta-synthesis from low-level Unikraft hardware and driver shims:
+
+```
+├── spec/                 # Formal model artifacts & intermediate ASTs (HOL4/Lem)
+│   ├── ast/              # Extracted JSON/DSL rule definitions
+│   └── scripts/          # Extraction scripts from Lem sources
+├── src/
+│   ├── meta/             # CTFE synthesis engine, rule verifiers, AST parsers
+│   ├── net/
+│   │   ├── wire/         # Low-level headers, bitfields, endianness, zero-copy slices
+│   │   ├── ipv4/         # IPv4, ICMP, and ARP engines
+│   │   ├── tcp/          # Synthesized TCP state machine, timers, reassembly
+│   │   └── udp/          # UDP endpoint handling
+│   ├── posix/            # POSIX socket shims (socket, bind, listen, accept, etc.)
+│   └── plat/
+│       └── unikraft/     # uknetdev shims, ukalloc wrappers, platform clock
+├── tests/                # Deterministic trace replay and unit tests
+├── Makefile              # Unikraft build system integration
+└── README.md
+```
+
+---
+
+## 3. Technology Stack & Key Concepts
+
+### D (`-betterC`) & `@safe` Systems Discipline
+NetKraft links directly against Unikraft's `nolibc` / Musl layers without bundling the D runtime library (`Druntime`):
+* **CTFE Allocation vs. Runtime Zero-Allocation:** Dynamic memory allocation, string generation, and associative arrays are utilized strictly at *compile time* to process protocol ASTs. The generated binary contains only flat branch cascades, static lookup structures, and linear struct transformations.
+* **Memory Safety:** Modules prioritize `@safe` constructs by bounding raw pointer usage to the `plat/unikraft` driver edge. Packet bodies are passed through memory-safe `ubyte[]` slices.
+
+### Formal HOL4 Metaprogramming Pipeline
+Rather than hand-writing intricate and error-prone RFC state machines:
+1. Behavioral transition rules ($h \xrightarrow{\ell} h'$) and TCP Control Block fields are mapped from the Netsem HOL4/Lem formalization into an intermediate declarative DSL.
+2. CTFE engine parses these definitions at compile time, resolving non-determinism via explicit configuration parameters (e.g., target architecture heuristics, deterministic Initial Sequence Number hooks, and explicit ACK scheduling policies).
+3. Metaprogramming generates exhaustive, jump-table-optimized state transitions, verifying that state-event combinations are fully resolved at build time.
+
+### Roadmap to F-Stack Parity
+F-Stack achieves high throughput by pairing DPDK with the FreeBSD network subsystem. NetKraft targets equivalent feature completeness and execution speed directly within a micro-unikernel envelope:
+* Layer 2/3: ARP resolution, ICMP diagnostics, IPv4 routing tables, MTU path discovery.
+* Layer 4: Full RFC 793 / 1323 / 2018 TCP semantics (Window Scaling, SACK, Fast Retransmit, Retransmission Timeouts).
+* Congestion Control: Pluggable NewReno, CUBIC, and BBR algorithms.
+* Sockets API: Fully compliant non-blocking and epoll-ready POSIX interfaces for Unikraft web servers, databases, and microservices.
+
+---
+
+## 4. Repository & Collaboration (Fossil SCM)
+
+This project uses **Fossil SCM** for unified version control, bug ticketing, design documentation, and internal wikis.
+
+### Cloning & Opening the Repository
+```bash
+# Clone the repository
+fossil clone https://<your-fossil-server>/netkraft netkraft.fossil
+
+# Open the working directory
+mkdir netkraft && cd netkraft
+fossil open ../netkraft.fossil
+```
+
+### Essential Fossil Commands
+* Check repository status: `fossil status`
+* Synchronize changes: `fossil sync`
+* Commit changes: `fossil commit -m "feat(tcp): synthesize deliver_in_1 ingress rule"`
+* Launch embedded web interface (tickets, timeline, wiki): `fossil ui`
+
+---
+
+## 5. Development & Toolchain Prerequisites
+
+* **D Compiler:** LDC (`ldc2`) >= 1.35.0 (recommended for optimized LLVM code generation and complete BetterC support).
+* **Unikraft Toolchain:** `kraft` CLI or manual Unikraft build architecture with GNU Make.
+* **Version Control:** Fossil SCM (`fossil` >= 2.20).
+* **Host Tooling:** QEMU/KVM for local guest execution; standard POSIX build utilities.
+
+### Building Initial Targets
+```bash
+# Verify CTFE state generation and run host unit tests
+ldc2 -betterC -unittest -main -run src/meta/compiler.d
+
+# Build Unikraft unikernel image
+make
+```
+
+---
+
+## 6. License
+
+This project is licensed under the terms of the BSD 3-Clause License. See `LICENSE` for details.

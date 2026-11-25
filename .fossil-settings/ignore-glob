@@ -1,0 +1,8 @@
+*.fossil
+*.fossil-shm
+*.fossil-wal
+.fslckout
+_FOSSIL_
+*.o
+*.a
+build/*
