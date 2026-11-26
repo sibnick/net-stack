@@ -15,7 +15,7 @@ TESTS := $(shell find tests -name '*.d' | sort)
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
 
-.PHONY: all test test-meta unikraft clean
+.PHONY: all test test-meta test-spec unikraft clean
 
 all: $(LIB_TARGET)
 
@@ -30,7 +30,10 @@ $(LIB_TARGET): $(OBJS)
 test-meta:
 	$(LDC2) $(TEST_DFLAGS) -main -run src/meta/compiler.d
 
-test: test-meta $(SRCS) $(TESTS)
+test-spec:
+	$(LDC2) $(TEST_DFLAGS) -main -run spec/ast/types.d
+
+test: test-meta test-spec $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	./$(TEST_BIN)
