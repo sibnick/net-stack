@@ -1,0 +1,519 @@
+{
+  "source_commit": "0b02450eee334fc42f74ad3da09d3ce1a0698a48",
+  "sequence_types": {
+    "tcp_seq_local": {
+      "lem_def": "seq32 tcpLocal",
+      "modulus": "2^32",
+      "d_type": "SeqLocal",
+      "underlying": "uint"
+    },
+    "tcp_seq_foreign": {
+      "lem_def": "seq32 tcpForeign",
+      "modulus": "2^32",
+      "d_type": "SeqForeign",
+      "underlying": "uint"
+    }
+  },
+  "tcp_states": [
+    "CLOSED",
+    "LISTEN",
+    "SYN_SENT",
+    "SYN_RECEIVED",
+    "ESTABLISHED",
+    "CLOSE_WAIT",
+    "FIN_WAIT_1",
+    "CLOSING",
+    "LAST_ACK",
+    "FIN_WAIT_2",
+    "TIME_WAIT"
+  ],
+  "rexmt_modes": [
+    "RexmtSyn",
+    "Rexmt",
+    "Persist"
+  ],
+  "timers": [
+    {
+      "name": "tt_rexmt",
+      "lem_type": "maybe (timed (rexmtmode * nat))"
+    },
+    {
+      "name": "tt_keep",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "tt_2msl",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "tt_delack",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "tt_conn_est",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "tt_fin_wait_2",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "t_idletime",
+      "lem_type": "stopwatch"
+    }
+  ],
+  "tcp_segment": {
+    "lem_record": "tcpSegment",
+    "wire_struct": "TcpHeader",
+    "wire_module": "net.wire.headers",
+    "fields": [
+      {
+        "name": "is1",
+        "lem_type": "maybe ip"
+      },
+      {
+        "name": "is2",
+        "lem_type": "maybe ip"
+      },
+      {
+        "name": "ps1",
+        "lem_type": "maybe port"
+      },
+      {
+        "name": "ps2",
+        "lem_type": "maybe port"
+      },
+      {
+        "name": "seq",
+        "lem_type": "tcp_seq_local"
+      },
+      {
+        "name": "ack",
+        "lem_type": "tcp_seq_foreign"
+      },
+      {
+        "name": "URG",
+        "lem_type": "bool"
+      },
+      {
+        "name": "ACK",
+        "lem_type": "bool"
+      },
+      {
+        "name": "PSH",
+        "lem_type": "bool"
+      },
+      {
+        "name": "RST",
+        "lem_type": "bool"
+      },
+      {
+        "name": "SYN",
+        "lem_type": "bool"
+      },
+      {
+        "name": "FIN",
+        "lem_type": "bool"
+      },
+      {
+        "name": "win",
+        "lem_type": "word16"
+      },
+      {
+        "name": "ws",
+        "lem_type": "maybe byte"
+      },
+      {
+        "name": "urp",
+        "lem_type": "word16"
+      },
+      {
+        "name": "mss",
+        "lem_type": "maybe word16"
+      },
+      {
+        "name": "tcpSegment_ts",
+        "lem_type": "maybe (ts_seq * ts_seq)"
+      },
+      {
+        "name": "data",
+        "lem_type": "list byte"
+      }
+    ]
+  },
+  "tcpcb_fields": [
+    {
+      "name": "tt_rexmt",
+      "lem_type": "maybe (timed (rexmtmode * nat))"
+    },
+    {
+      "name": "tt_keep",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "tt_2msl",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "tt_delack",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "tt_conn_est",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "tt_fin_wait_2",
+      "lem_type": "maybe (timed one)"
+    },
+    {
+      "name": "t_idletime",
+      "lem_type": "stopwatch"
+    },
+    {
+      "name": "tf_needfin",
+      "lem_type": "bool"
+    },
+    {
+      "name": "tf_shouldacknow",
+      "lem_type": "bool"
+    },
+    {
+      "name": "bsd_cantconnect",
+      "lem_type": "bool"
+    },
+    {
+      "name": "snd_una",
+      "lem_type": "tcp_seq_local"
+    },
+    {
+      "name": "snd_max",
+      "lem_type": "tcp_seq_local"
+    },
+    {
+      "name": "snd_nxt",
+      "lem_type": "tcp_seq_local"
+    },
+    {
+      "name": "snd_wl1",
+      "lem_type": "tcp_seq_foreign"
+    },
+    {
+      "name": "snd_wl2",
+      "lem_type": "tcp_seq_local"
+    },
+    {
+      "name": "iss",
+      "lem_type": "tcp_seq_local"
+    },
+    {
+      "name": "snd_wnd",
+      "lem_type": "nat"
+    },
+    {
+      "name": "snd_cwnd",
+      "lem_type": "nat"
+    },
+    {
+      "name": "snd_ssthresh",
+      "lem_type": "nat"
+    },
+    {
+      "name": "rcv_wnd",
+      "lem_type": "nat"
+    },
+    {
+      "name": "tf_rxwin0sent",
+      "lem_type": "bool"
+    },
+    {
+      "name": "rcv_nxt",
+      "lem_type": "tcp_seq_foreign"
+    },
+    {
+      "name": "rcv_up",
+      "lem_type": "tcp_seq_foreign"
+    },
+    {
+      "name": "irs",
+      "lem_type": "tcp_seq_foreign"
+    },
+    {
+      "name": "rcv_adv",
+      "lem_type": "tcp_seq_foreign"
+    },
+    {
+      "name": "last_ack_sent",
+      "lem_type": "tcp_seq_foreign"
+    },
+    {
+      "name": "t_maxseg",
+      "lem_type": "nat"
+    },
+    {
+      "name": "t_advmss",
+      "lem_type": "maybe nat"
+    },
+    {
+      "name": "tf_doing_ws",
+      "lem_type": "bool"
+    },
+    {
+      "name": "request_r_scale",
+      "lem_type": "maybe nat"
+    },
+    {
+      "name": "snd_scale",
+      "lem_type": "nat"
+    },
+    {
+      "name": "rcv_scale",
+      "lem_type": "nat"
+    },
+    {
+      "name": "tf_doing_tstmp",
+      "lem_type": "bool"
+    },
+    {
+      "name": "tf_req_tstmp",
+      "lem_type": "bool"
+    },
+    {
+      "name": "ts_recent",
+      "lem_type": "timewindow ts_seq"
+    },
+    {
+      "name": "t_rttseg",
+      "lem_type": "maybe (ts_seq * tcp_seq_local)"
+    },
+    {
+      "name": "t_rttinf",
+      "lem_type": "rttinf"
+    },
+    {
+      "name": "t_dupacks",
+      "lem_type": "nat"
+    },
+    {
+      "name": "t_badrxtwin",
+      "lem_type": "timewindow one"
+    },
+    {
+      "name": "snd_cwnd_prev",
+      "lem_type": "nat"
+    },
+    {
+      "name": "snd_ssthresh_prev",
+      "lem_type": "nat"
+    },
+    {
+      "name": "snd_recover",
+      "lem_type": "tcp_seq_local"
+    },
+    {
+      "name": "t_segq",
+      "lem_type": "list tcpReassSegment"
+    },
+    {
+      "name": "t_softerror",
+      "lem_type": "maybe error"
+    }
+  ],
+  "rule_ids": [
+    "return_1",
+    "socket_1",
+    "socket_2",
+    "accept_1",
+    "accept_2",
+    "accept_3",
+    "accept_4",
+    "accept_5",
+    "accept_6",
+    "accept_7",
+    "bind_1",
+    "bind_2",
+    "bind_3",
+    "bind_5",
+    "bind_7",
+    "bind_9",
+    "close_1",
+    "close_2",
+    "close_3",
+    "close_4",
+    "close_5",
+    "close_6",
+    "close_7",
+    "close_8",
+    "close_10",
+    "connect_1",
+    "connect_1a",
+    "connect_2",
+    "connect_3",
+    "connect_4",
+    "connect_4a",
+    "connect_5",
+    "connect_5a",
+    "connect_5b",
+    "connect_5c",
+    "connect_5d",
+    "connect_6",
+    "connect_7",
+    "connect_8",
+    "connect_9",
+    "connect_10",
+    "disconnect_1",
+    "disconnect_2",
+    "disconnect_3",
+    "disconnect_4",
+    "disconnect_5",
+    "dup_1",
+    "dup_2",
+    "dupfd_1",
+    "dupfd_3",
+    "dupfd_4",
+    "listen_1",
+    "listen_1b",
+    "listen_1c",
+    "listen_2",
+    "listen_3",
+    "listen_4",
+    "listen_5",
+    "listen_7",
+    "getfileflags_1",
+    "setfileflags_1",
+    "getifaddrs_1",
+    "getsockbopt_1",
+    "getsockbopt_2",
+    "setsockbopt_1",
+    "setsockbopt_2",
+    "getsocknopt_1",
+    "getsocknopt_4",
+    "setsocknopt_1",
+    "setsocknopt_4",
+    "setsocknopt_2",
+    "getsocktopt_1",
+    "getsocktopt_4",
+    "setsocktopt_1",
+    "setsocktopt_4",
+    "setsocktopt_5",
+    "getsockerr_1",
+    "getsockerr_2",
+    "getsocklistening_1",
+    "getsocklistening_2",
+    "getsocklistening_3",
+    "shutdown_1",
+    "shutdown_2",
+    "shutdown_3",
+    "shutdown_4",
+    "recv_1",
+    "recv_2",
+    "recv_3",
+    "recv_4",
+    "recv_5",
+    "recv_6",
+    "recv_7",
+    "recv_8",
+    "recv_8a",
+    "recv_9",
+    "recv_11",
+    "recv_12",
+    "recv_13",
+    "recv_14",
+    "recv_15",
+    "recv_16",
+    "recv_17",
+    "recv_20",
+    "recv_21",
+    "recv_22",
+    "recv_23",
+    "recv_24",
+    "send_1",
+    "send_2",
+    "send_3",
+    "send_3a",
+    "send_4",
+    "send_5",
+    "send_5a",
+    "send_6",
+    "send_7",
+    "send_8",
+    "send_9",
+    "send_10",
+    "send_11",
+    "send_12",
+    "send_13",
+    "send_14",
+    "send_15",
+    "send_16",
+    "send_17",
+    "send_18",
+    "send_19",
+    "send_21",
+    "send_22",
+    "send_23",
+    "sockatmark_1",
+    "sockatmark_2",
+    "pselect_1",
+    "pselect_2",
+    "pselect_3",
+    "pselect_4",
+    "pselect_5",
+    "pselect_6",
+    "getsockname_1",
+    "getsockname_2",
+    "getsockname_3",
+    "getpeername_1",
+    "getpeername_2",
+    "badf_1",
+    "notsock_1",
+    "intr_1",
+    "resourcefail_1",
+    "resourcefail_2",
+    "deliver_in_1",
+    "deliver_in_1b",
+    "deliver_in_2",
+    "deliver_in_2a",
+    "deliver_in_3",
+    "deliver_in_3a",
+    "deliver_in_3b",
+    "deliver_in_3c",
+    "deliver_in_4",
+    "deliver_in_5",
+    "deliver_in_6",
+    "deliver_in_7",
+    "deliver_in_7a",
+    "deliver_in_7b",
+    "deliver_in_7c",
+    "deliver_in_7d",
+    "deliver_in_8",
+    "deliver_in_9",
+    "deliver_in_icmp_1",
+    "deliver_in_icmp_2",
+    "deliver_in_icmp_3",
+    "deliver_in_icmp_4",
+    "deliver_in_icmp_5",
+    "deliver_in_icmp_6",
+    "deliver_in_icmp_7",
+    "deliver_in_udp_1",
+    "deliver_in_udp_2",
+    "deliver_in_udp_3",
+    "deliver_in_99",
+    "deliver_in_99a",
+    "timer_tt_rexmt_1",
+    "timer_tt_rexmtsyn_1",
+    "timer_tt_persist_1",
+    "timer_tt_2msl_1",
+    "timer_tt_delack_1",
+    "timer_tt_conn_est_1",
+    "timer_tt_keep_1",
+    "timer_tt_fin_wait_2_1",
+    "deliver_out_1",
+    "deliver_out_99",
+    "deliver_loop_99",
+    "trace_1",
+    "trace_2",
+    "interface_1",
+    "epsilon_1",
+    "epsilon_2"
+  ]
+}
