@@ -1,0 +1,11 @@
+# Unikraft external library registration for NetKraft.
+
+$(eval $(call addlib_s,libnetkraft,$(CONFIG_LIBNETKRAFT)))
+
+LIBNETKRAFT_DFLAGS-y += -betterC -O2 -w -I$(LIBNETKRAFT_BASE)/src
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/package.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/ipv4/package.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/tcp/package.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/udp/package.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/posix/package.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/package.d
