@@ -13,3 +13,7 @@ LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/tcp/package.d
 LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/udp/package.d
 LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/posix/package.d
 LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/package.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/clock.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/alloc.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/ring.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/netdev.d
