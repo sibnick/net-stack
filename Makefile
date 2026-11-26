@@ -5,8 +5,8 @@ LDC2        ?= ldc2
 AR          ?= ar
 BUILD_DIR   ?= build
 
-DFLAGS      ?= -betterC -O2 -w -Isrc
-TEST_DFLAGS ?= -betterC -g -unittest -w -Isrc
+DFLAGS      ?= -betterC -O2 -w -Isrc -Jspec/ast
+TEST_DFLAGS ?= -betterC -g -unittest -w -Isrc -Jspec/ast
 
 SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
