@@ -15,7 +15,11 @@ TESTS := $(shell find tests -name '*.d' | sort)
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
 
-.PHONY: all test test-meta test-spec unikraft clean
+PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
+LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
+LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
+
+.PHONY: all test test-meta test-spec test-lem lem-parser unikraft clean
 
 all: $(LIB_TARGET)
 
@@ -27,10 +31,22 @@ $(LIB_TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
+$(LEM_PARSER_BIN): $(PARSER_SRCS)
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) -O2 -w -I. $(PARSER_SRCS) -of=$@
+
+lem-parser: $(LEM_PARSER_BIN)
+
+test-lem: $(LEM_PARSER_BIN)
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) -g -unittest -main -w -I. $(PARSER_SRCS) -of=$(LEM_TEST_BIN)
+	./$(LEM_TEST_BIN)
+	$(LEM_PARSER_BIN) --verify
+
 test-meta:
 	$(LDC2) $(TEST_DFLAGS) -main -run src/meta/compiler.d
 
-test-spec:
+test-spec: test-lem
 	$(LDC2) $(TEST_DFLAGS) -main -run spec/ast/types.d
 
 test: test-meta test-spec $(SRCS) $(TESTS)
