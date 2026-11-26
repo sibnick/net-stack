@@ -1,0 +1,175 @@
+/// RFC 1071 Internet checksum and IPv4 transport pseudo-header checksums.
+module net.wire.checksum;
+
+@safe @nogc nothrow pure:
+
+/// Accumulates big-endian 16-bit words from a byte slice into a 32-bit sum.
+/// Pads a trailing odd byte with a zero byte on the right.
+uint checksumAdd(uint sum, const(ubyte)[] data)
+{
+    size_t i = 0;
+    while (i + 1 < data.length)
+    {
+        sum += (cast(uint)data[i] << 8) | cast(uint)data[i + 1];
+        i += 2;
+    }
+    if (i < data.length)
+    {
+        sum += cast(uint)data[i] << 8;
+    }
+    while (sum >> 16)
+    {
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+    }
+    return sum;
+}
+
+/// Folds 32-bit carries and returns the 16-bit one's-complement checksum.
+ushort checksumFold(uint sum)
+{
+    while (sum >> 16)
+    {
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+    }
+    return cast(ushort)(~sum & 0xFFFFU);
+}
+
+/// Computes the RFC 1071 Internet checksum over a byte slice.
+ushort internetChecksum(const(ubyte)[] data)
+{
+    return checksumFold(checksumAdd(0, data));
+}
+
+/// Returns true when the Internet checksum over a slice equals zero.
+bool verifyChecksum(const(ubyte)[] data)
+{
+    return internetChecksum(data) == 0;
+}
+
+/// Computes the 32-bit partial sum for an IPv4 pseudo-header using 4-byte addresses.
+uint pseudoHeaderSum(
+    const ref ubyte[4] srcIp,
+    const ref ubyte[4] dstIp,
+    ubyte protocol,
+    ushort length)
+{
+    uint sum = 0;
+    sum += (cast(uint)srcIp[0] << 8) | cast(uint)srcIp[1];
+    sum += (cast(uint)srcIp[2] << 8) | cast(uint)srcIp[3];
+    sum += (cast(uint)dstIp[0] << 8) | cast(uint)dstIp[1];
+    sum += (cast(uint)dstIp[2] << 8) | cast(uint)dstIp[3];
+    sum += cast(uint)protocol;
+    sum += cast(uint)length;
+    return sum;
+}
+
+/// Computes the 32-bit partial sum for an IPv4 pseudo-header using host-order addresses.
+uint pseudoHeaderSum(uint srcIpHost, uint dstIpHost, ubyte protocol, ushort length)
+{
+    uint sum = 0;
+    sum += (srcIpHost >> 16) & 0xFFFFU;
+    sum += srcIpHost & 0xFFFFU;
+    sum += (dstIpHost >> 16) & 0xFFFFU;
+    sum += dstIpHost & 0xFFFFU;
+    sum += cast(uint)protocol;
+    sum += cast(uint)length;
+    return sum;
+}
+
+/// Computes an IPv4 transport checksum over a pseudo-header and segment bytes.
+ushort transportChecksum(
+    const ref ubyte[4] srcIp,
+    const ref ubyte[4] dstIp,
+    ubyte protocol,
+    const(ubyte)[] segment)
+{
+    uint sum = pseudoHeaderSum(srcIp, dstIp, protocol, cast(ushort)segment.length);
+    sum = checksumAdd(sum, segment);
+    return checksumFold(sum);
+}
+
+/// Computes a TCP checksum over an IPv4 pseudo-header and TCP segment bytes.
+ushort tcpChecksum(
+    const ref ubyte[4] srcIp,
+    const ref ubyte[4] dstIp,
+    const(ubyte)[] segment)
+{
+    return transportChecksum(srcIp, dstIp, 6, segment);
+}
+
+/// Computes a UDP checksum over an IPv4 pseudo-header and UDP datagram bytes.
+/// Maps a zero result to 0xFFFF as required by RFC 768.
+ushort udpChecksum(
+    const ref ubyte[4] srcIp,
+    const ref ubyte[4] dstIp,
+    const(ubyte)[] segment)
+{
+    ushort csum = transportChecksum(srcIp, dstIp, 17, segment);
+    return csum == 0 ? 0xFFFF : csum;
+}
+
+unittest
+{
+    // RFC 1071 Section 3 test vector: sum = 0xddf2, complement = 0x220d.
+    static immutable ubyte[8] rfc1071Vec = [
+        0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7
+    ];
+    assert(internetChecksum(rfc1071Vec[]) == 0x220D);
+
+    // Valid IPv4 header with checksum 0xb861.
+    static immutable ubyte[20] ipv4Valid = [
+        0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00,
+        0x40, 0x11, 0xb8, 0x61, 0xc0, 0xa8, 0x00, 0x01,
+        0xc0, 0xa8, 0x00, 0xc7
+    ];
+    assert(verifyChecksum(ipv4Valid[]));
+
+    // Same IPv4 header with checksum zeroed must compute 0xb861.
+    ubyte[20] ipv4Zeroed = ipv4Valid;
+    ipv4Zeroed[10] = 0;
+    ipv4Zeroed[11] = 0;
+    assert(internetChecksum(ipv4Zeroed[]) == 0xB861);
+
+    // Odd-length buffer test.
+    static immutable ubyte[3] oddVec = [0x12, 0x34, 0x56];
+    // Words: 0x1234 + 0x5600 = 0x6834, ~0x6834 = 0x97cb.
+    assert(internetChecksum(oddVec[]) == 0x97CB);
+
+    // UDP pseudo-header checksum test.
+    static immutable ubyte[4] srcIp = [192, 168, 0, 1];
+    static immutable ubyte[4] dstIp = [192, 168, 0, 199];
+    ubyte[10] udpSeg = [
+        0x04, 0x00, // src port 1024
+        0x00, 0x35, // dst port 53
+        0x00, 0x0A, // length 10
+        0x00, 0x00, // checksum placeholder
+        0xAA, 0xBB  // payload
+    ];
+    ushort ucsum = udpChecksum(srcIp, dstIp, udpSeg[]);
+    assert(ucsum != 0);
+    udpSeg[6] = cast(ubyte)(ucsum >> 8);
+    udpSeg[7] = cast(ubyte)(ucsum & 0xFF);
+    assert(transportChecksum(srcIp, dstIp, 17, udpSeg[]) == 0);
+
+    // Host-order pseudoHeaderSum matches byte-array pseudoHeaderSum.
+    assert(
+        pseudoHeaderSum(srcIp, dstIp, 6, 20) ==
+        pseudoHeaderSum(0xC0A80001U, 0xC0A800C7U, 6, 20)
+    );
+
+    // TCP pseudo-header checksum test (20-byte SYN header).
+    ubyte[20] tcpSeg = [
+        0x30, 0x39, // src port 12345
+        0x00, 0x50, // dst port 80
+        0x00, 0x00, 0x00, 0x01, // seq = 1
+        0x00, 0x00, 0x00, 0x00, // ack = 0
+        0x50, 0x02, // data offset 5, SYN
+        0x40, 0x00, // window 16384
+        0x00, 0x00, // checksum placeholder
+        0x00, 0x00  // urgent pointer
+    ];
+    ushort tcsum = tcpChecksum(srcIp, dstIp, tcpSeg[]);
+    tcpSeg[16] = cast(ubyte)(tcsum >> 8);
+    tcpSeg[17] = cast(ubyte)(tcsum & 0xFF);
+    assert(tcpChecksum(srcIp, dstIp, tcpSeg[]) == 0);
+}
