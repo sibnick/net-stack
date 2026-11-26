@@ -155,9 +155,9 @@ Fossil integrates bug tracking inside the repository database.
 
 ## 5. End-to-End Task Lifecycle for Subagents
 
-Subagents working on feature milestones or bug fixes must complete the full cycle:
+Subagents working on a ticket only need the ticket UUID. They must complete the full cycle:
 
-1. **Triage**: Check current state: `fossil status && fossil branch current && fossil timeline -n 5`.
+1. **Triage**: Read the ticket and linked wiki pages (`fossil ticket show 0 "tkt_uuid LIKE '<UUID>%'"`, `fossil wiki export "Project-Plan" -`). Check repository state (`fossil status && fossil branch current && fossil timeline -n 5`).
 2. **Branch**: `fossil branch new feature/<name> trunk && fossil update feature/<name>`.
 3. **Develop & Test**: Implement code and run test harness (`make clean && make test`).
 4. **Track & Review**: Run `fossil add <new_files>` or `fossil addremove`, then inspect with `fossil status` and `fossil diff`.
@@ -165,6 +165,9 @@ Subagents working on feature milestones or bug fixes must complete the full cycl
 6. **Close Ticket**: `fossil ticket change <UUID> status "Closed" resolution "Fixed" +comment "..."`.
 7. **Merge to Trunk**: `fossil update trunk && fossil merge feature/<name> && fossil commit -m "Merge feature/<name> into trunk [Ticket <UUID>]"`.
 8. **Verify Trunk**: Run `make clean && make test` and verify `fossil status` is clean.
+
+> [!NOTE]
+> In a read-only sandbox where `~/.config` is not writeable, set `HOME` to `/tmp` or your `scratch/` directory when running `fossil` commands. Pass `--nosync` if the remote server is unreachable.
 
 ---
 
