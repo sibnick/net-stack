@@ -4,6 +4,10 @@ $(eval $(call addlib_s,libnetkraft,$(CONFIG_LIBNETKRAFT)))
 
 LIBNETKRAFT_DFLAGS-y += -betterC -O2 -w -I$(LIBNETKRAFT_BASE)/src
 LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/package.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/endian.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/checksum.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/slice.d
+LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/headers.d
 LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/ipv4/package.d
 LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/tcp/package.d
 LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/udp/package.d
