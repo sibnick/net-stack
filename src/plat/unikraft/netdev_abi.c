@@ -1,10 +1,46 @@
 /* Header-backed adapters for the Unikraft uknetdev and uk_netbuf APIs. */
+#include <errno.h>
+#include <uk/alloc.h>
 #include <uk/netdev.h>
 #include <uk/netbuf.h>
+
+struct netkraft_rx_context {
+	struct uk_alloc *allocator;
+	uint16_t headroom;
+	uint16_t alignment;
+	uint16_t length;
+};
+
+static uint16_t netkraft_alloc_rxpkts(void *arg, struct uk_netbuf *pkts[],
+				      uint16_t count)
+{
+	struct netkraft_rx_context *ctx = arg;
+	uint16_t i;
+
+	for (i = 0; i < count; i++) {
+		pkts[i] = uk_netbuf_alloc_buf(ctx->allocator,
+					       ctx->length + ctx->headroom,
+					       ctx->alignment, ctx->headroom,
+					       0, NULL);
+		if (!pkts[i])
+			break;
+		pkts[i]->len = ctx->length;
+	}
+	return i;
+}
 
 void *netkraft_uk_netdev_get(unsigned int id)
 {
 	return uk_netdev_get(id);
+}
+
+int netkraft_uk_netdev_probe(void *dev)
+{
+	if (uk_netdev_state_get(dev) == UK_NETDEV_UNCONFIGURED)
+		return 0;
+	if (uk_netdev_state_get(dev) != UK_NETDEV_UNPROBED)
+		return -EINVAL;
+	return uk_netdev_probe(dev);
 }
 
 void netkraft_uk_netdev_info_get(void *dev, uint16_t *max_rx_queues,
@@ -39,11 +75,33 @@ int netkraft_uk_netdev_configure(void *dev, uint16_t rx_queues,
 int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid,
 				     uint16_t nb_desc, void *allocator)
 {
-	struct uk_netdev_rxqueue_conf conf = {
-		.a = allocator,
-	};
+	struct uk_netdev_info info = { 0 };
+	struct netkraft_rx_context *ctx;
+	struct uk_netdev_rxqueue_conf conf = { 0 };
+	int rc;
 
-	return uk_netdev_rxq_configure(dev, qid, nb_desc, &conf);
+	if (!allocator)
+		return -EINVAL;
+	uk_netdev_info_get(dev, &info);
+	ctx = uk_malloc(allocator, sizeof(*ctx));
+	if (!ctx)
+		return -ENOMEM;
+	ctx->allocator = allocator;
+	ctx->headroom = info.nb_encap_rx;
+	ctx->alignment = info.ioalign ? info.ioalign : sizeof(void *);
+	if (uk_netdev_mtu_get(dev) > UINT16_MAX - 18) {
+		uk_free(allocator, ctx);
+		return -EINVAL;
+	}
+	ctx->length = uk_netdev_mtu_get(dev) + 18;
+	conf.a = allocator;
+	conf.alloc_rxpkts = netkraft_alloc_rxpkts;
+	conf.alloc_rxpkts_argp = ctx;
+	rc = uk_netdev_rxq_configure(dev, qid, nb_desc, &conf);
+	if (rc < 0)
+		uk_free(allocator, ctx);
+	/* The queue keeps ctx for its lifetime. */
+	return rc;
 }
 
 int netkraft_uk_netdev_txq_configure(void *dev, uint16_t qid,
@@ -98,7 +156,7 @@ void *netkraft_uk_netbuf_alloc(void *allocator, size_t len,
 {
 	size_t bufalign = alignment ? alignment : sizeof(void *);
 
-	return uk_netbuf_alloc_buf(allocator, len, bufalign, headroom, 0, NULL);
+	return uk_netbuf_alloc_buf(allocator, len + headroom, bufalign, headroom, 0, NULL);
 }
 
 void *netkraft_uk_netbuf_data(void *pkt)

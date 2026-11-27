@@ -3,3 +3,6 @@ menuconfig LIBNETKRAFT
 	default n
 	select LIBUKALLOC
 	select LIBUKNETDEV
+	help
+	  Enable the NetKraft stack and its Unikraft netdev adapters.
+	  Select a network driver in the guest configuration.
