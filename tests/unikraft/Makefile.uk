@@ -1,3 +1,8 @@
 $(eval $(call addlib,appnetkraft_test))
 
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/main.c
+APPNETKRAFT_TEST_OBJS-y += $(APPNETKRAFT_TEST_BUILD)/guest.o
+
+$(APPNETKRAFT_TEST_BUILD)/guest.o: $(APPNETKRAFT_TEST_BASE)/guest.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')
+	@mkdir -p $(@D)
+	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@

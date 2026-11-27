@@ -1,7 +1,22 @@
-extern void *netkraft_uk_netdev_get(unsigned int id);
+#include <stdio.h>
+
+extern int netkraft_guest_init(void);
+extern int netkraft_guest_poll(void);
 
 int main(void)
 {
-	(void)netkraft_uk_netdev_get(0);
-	return 0;
+	int rc = netkraft_guest_init();
+
+	if (rc) {
+		printf("NETKRAFT FAIL init %d\n", rc);
+		return 1;
+	}
+	printf("NETKRAFT READY\n");
+	for (;;) {
+		rc = netkraft_guest_poll();
+		if (rc) {
+			printf("NETKRAFT FAIL poll %d\n", rc);
+			return 1;
+		}
+	}
 }

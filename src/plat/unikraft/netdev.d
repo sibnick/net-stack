@@ -21,6 +21,7 @@ enum NetdevStatus : int
 /// Status flags from uk_netdev_rx_one and uk_netdev_tx_one.
 enum uint UK_NETDEV_STATUS_SUCCESS = 1 << 0;
 enum uint UK_NETDEV_STATUS_MORE = 1 << 1;
+enum uint UK_NETDEV_STATUS_UNDERRUN = 1 << 2;
 
 /// Opaque pointer to a Unikraft network buffer.
 struct UkNetbuf;
@@ -78,6 +79,7 @@ version (Unikraft)
     private extern (C) @nogc nothrow
     {
         void* netkraft_uk_netdev_get(uint id);
+        int netkraft_uk_netdev_probe(void* dev);
         void netkraft_uk_netdev_info_get(void* dev, ushort* maxRxQueues, ushort* maxTxQueues, ushort* maxMtu,
                 ushort* nbEncapTx, ushort* nbEncapRx, ushort* ioAlign, uint* features);
         int netkraft_uk_netdev_configure(void* dev, ushort rxQueues, ushort txQueues, ubyte lro);
@@ -162,7 +164,7 @@ version (Unikraft)
     bool bindUnikraftNetdev(uint devId, out UkNetdevOps ops) @trusted
     {
         void* raw = netkraft_uk_netdev_get(devId);
-        if (raw is null)
+        if (raw is null || netkraft_uk_netdev_probe(raw) < 0)
             return false;
         ops.devHandle = raw;
         ops.infoGetFn = &ukInfoGet;
@@ -213,6 +215,7 @@ struct NetdevShim
     private ushort cachedMtu = 1500;
     private bool initialized;
     private bool started;
+    private bool ioError;
 
     /// Creates a shim from driver ops, allocator, and platform clock.
     static NetdevShim create(UkNetdevOps driverOps, UkAllocator allocator, PlatformClock clk) @trusted
@@ -222,6 +225,14 @@ struct NetdevShim
         shim.alloc = allocator;
         shim.clock = clk;
         return shim;
+    }
+
+    /// Sets driver operations without a temporary ring buffer on the stack.
+    void setDriver(UkNetdevOps driverOps, UkAllocator allocator, PlatformClock clk) @trusted
+    {
+        ops = driverOps;
+        alloc = allocator;
+        clock = clk;
     }
 
     /// Configures device queues and caches MAC address and MTU.
@@ -318,6 +329,12 @@ struct NetdevShim
         return cachedMtu;
     }
 
+    /// Returns true if the driver reported an RX error.
+    bool hasIoError() const
+    {
+        return ioError;
+    }
+
     /// Returns the number of received packets waiting in the RX ring.
     size_t rxPending() const
     {
@@ -341,12 +358,13 @@ struct NetdevShim
         {
             UkNetbuf* pkt = null;
             int rc = ops.rxOneFn(ops.devHandle, 0, &pkt);
-            if (rc < 0 || pkt is null)
-                break;
-
-            if ((rc & UK_NETDEV_STATUS_SUCCESS) == 0)
+            if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
+                ioError = true;
+            if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
             {
-                if (ops.freeNetbufFn !is null)
+                if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
+                    ioError = true;
+                if (pkt !is null && ops.freeNetbufFn !is null)
                     ops.freeNetbufFn(ops.devHandle, pkt);
                 break;
             }
@@ -360,6 +378,8 @@ struct NetdevShim
                 rxRing.push(view, ts, 0);
                 received++;
             }
+            else
+                ioError = true;
 
             if (ops.freeNetbufFn !is null)
                 ops.freeNetbufFn(ops.devHandle, pkt);
@@ -582,6 +602,11 @@ unittest
             : (UK_NETDEV_STATUS_SUCCESS | UK_NETDEV_STATUS_MORE);
     }
 
+    static int mockRxError(void* dev, ushort qid, UkNetbuf** pkt) @system @nogc nothrow
+    {
+        return NetdevStatus.errIo;
+    }
+
     MockLoopbackDev mockDev;
     mockDev.mac.addrBytes = [0x02, 0x00, 0x00, 0x11, 0x22, 0x33];
 
@@ -635,6 +660,12 @@ unittest
     assert(rxTs > 0);
     assert(rxBuf[0 .. 14] == frame[]);
     assert(shim.rxPending() == 0);
+    assert(!shim.hasIoError());
+
+    ops.rxOneFn = &mockRxError;
+    shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert(shim.pollRx() == 0);
+    assert(shim.hasIoError());
 
     shim.stop();
     assert(!shim.isStarted());

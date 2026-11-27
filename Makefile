@@ -21,7 +21,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-meta test-spec test-lem lem-parser unikraft test-unikraft clean
+.PHONY: all test test-meta test-spec test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu clean
 
 all: $(LIB_TARGET)
 
@@ -51,7 +51,10 @@ test-meta:
 test-spec: test-lem
 	$(LDC2) $(TEST_DFLAGS) -main -run spec/ast/types.d
 
-test: test-meta test-spec $(SRCS) $(TESTS)
+test-qemu-host:
+	python3 -B tests/unikraft/test_qemu_gate.py
+
+test: test-meta test-spec test-qemu-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	./$(TEST_BIN)
@@ -60,6 +63,9 @@ unikraft: test-unikraft
 
 test-unikraft:
 	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) UK_BUILD=$(UK_BUILD) all
+
+test-qemu: test-unikraft
+	python3 tests/unikraft/qemu_gate.py --kernel $(UK_BUILD)/unikraft_qemu-x86_64 --log-dir $(BUILD_DIR)/qemu
 
 clean:
 	rm -rf $(BUILD_DIR)
