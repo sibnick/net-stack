@@ -1,0 +1,3 @@
+$(eval $(call addlib,appnetkraft_test))
+
+APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/main.c

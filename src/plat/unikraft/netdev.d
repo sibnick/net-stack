@@ -18,159 +18,153 @@ enum NetdevStatus : int
     errInvalid = -22,
 }
 
-/// Bitmask flags for uk_netdev_rx_one / uk_netdev_tx_one status.
+/// Status flags from uk_netdev_rx_one and uk_netdev_tx_one.
 enum uint UK_NETDEV_STATUS_SUCCESS = 1 << 0;
 enum uint UK_NETDEV_STATUS_MORE = 1 << 1;
 
-/// C-ABI Ethernet hardware address.
+/// Opaque pointer to a Unikraft network buffer.
+struct UkNetbuf;
+
+/// Logical Ethernet address copied from the Unikraft header type.
 struct UkHwAddr
 {
     ubyte[6] addrBytes;
 }
 
-/// C-ABI Unikraft network buffer descriptor.
-struct UkNetbuf
-{
-    void* data;
-    size_t len;
-    void* buf;
-    size_t buflen;
-    ushort flags;
-}
-
-/// C-ABI device capability information.
+/// Device capability values copied from the Unikraft header type.
 struct UkNetdevInfo
 {
     ushort maxRxQueues;
     ushort maxTxQueues;
-    uint maxMtu;
+    ushort maxMtu;
     ushort nbEncapTx;
     ushort nbEncapRx;
+    ushort ioAlign;
     uint features;
 }
 
-/// C-ABI device configuration.
+/// Device settings passed through the header-backed adapter.
 struct UkNetdevConf
 {
     ushort nbRxQueues;
     ushort nbTxQueues;
-    ushort lro;
+    ubyte lro;
 }
 
-/// C-ABI RX queue configuration.
-struct UkNetdevRxqConf
-{
-    void* a;
-    ushort nbDesc;
-    void* callback;
-    void* callbackCookie;
-}
-
-/// C-ABI TX queue configuration.
-struct UkNetdevTxqConf
-{
-    void* a;
-    ushort nbDesc;
-}
-
-/// Function pointer table for uknetdev driver operations.
+/// Function pointer table for the safe driver boundary.
 struct UkNetdevOps
 {
 @system @nogc nothrow:
     void* devHandle;
     int function(void* dev, UkNetdevInfo* info) infoGetFn;
     int function(void* dev, const(UkNetdevConf)* conf) configureFn;
-    int function(void* dev, ushort qid, ushort nbDesc, UkNetdevRxqConf* conf) rxqConfigureFn;
-    int function(void* dev, ushort qid, ushort nbDesc, UkNetdevTxqConf* conf) txqConfigureFn;
+    int function(void* dev, ushort qid, ushort nbDesc, void* allocator) rxqConfigureFn;
+    int function(void* dev, ushort qid, ushort nbDesc, void* allocator) txqConfigureFn;
     int function(void* dev) startFn;
     int function(void* dev) stopFn;
-    const(UkHwAddr)* function(void* dev) hwaddrGetFn;
+    int function(void* dev, UkHwAddr* address) hwaddrGetFn;
     ushort function(void* dev) mtuGetFn;
     int function(void* dev, ushort qid, UkNetbuf** pkt) rxOneFn;
     int function(void* dev, ushort qid, UkNetbuf* pkt) txOneFn;
-    UkNetbuf* function(void* dev, size_t len, ushort headroom) allocNetbufFn;
+    UkNetbuf* function(void* dev, void* allocator, size_t len, ushort headroom, ushort alignment) allocNetbufFn;
+    void* function(UkNetbuf* pkt) netbufDataFn;
+    ushort function(UkNetbuf* pkt) netbufLengthFn;
+    void function(UkNetbuf* pkt, ushort len) netbufSetLengthFn;
     void function(void* dev, UkNetbuf* pkt) freeNetbufFn;
 }
 
 version (Unikraft)
 {
-    struct UkNetdevRaw;
-
-    extern (C) @nogc nothrow
+    private extern (C) @nogc nothrow
     {
-        UkNetdevRaw* uk_netdev_get(uint id);
-        void uk_netdev_info_get(UkNetdevRaw* dev, UkNetdevInfo* info);
-        int uk_netdev_configure(UkNetdevRaw* dev, const(UkNetdevConf)* conf);
-        int uk_netdev_rxq_configure(UkNetdevRaw* dev, ushort qid, ushort nbDesc, UkNetdevRxqConf* conf);
-        int uk_netdev_txq_configure(UkNetdevRaw* dev, ushort qid, ushort nbDesc, UkNetdevTxqConf* conf);
-        int uk_netdev_start(UkNetdevRaw* dev);
-        const(UkHwAddr)* uk_netdev_hwaddr_get(UkNetdevRaw* dev);
-        ushort uk_netdev_mtu_get(UkNetdevRaw* dev);
-        int uk_netdev_rx_one(UkNetdevRaw* dev, ushort qid, UkNetbuf** pkt);
-        int uk_netdev_tx_one(UkNetdevRaw* dev, ushort qid, UkNetbuf* pkt);
-        UkNetbuf* uk_netbuf_alloc_buf(void* a, size_t buflen, size_t headroom, size_t privsize, void* dtor);
-        void uk_netbuf_free_single(UkNetbuf* m);
+        void* netkraft_uk_netdev_get(uint id);
+        void netkraft_uk_netdev_info_get(void* dev, ushort* maxRxQueues, ushort* maxTxQueues, ushort* maxMtu,
+                ushort* nbEncapTx, ushort* nbEncapRx, ushort* ioAlign, uint* features);
+        int netkraft_uk_netdev_configure(void* dev, ushort rxQueues, ushort txQueues, ubyte lro);
+        int netkraft_uk_netdev_rxq_configure(void* dev, ushort qid, ushort nbDesc, void* allocator);
+        int netkraft_uk_netdev_txq_configure(void* dev, ushort qid, ushort nbDesc, void* allocator);
+        int netkraft_uk_netdev_start(void* dev);
+        int netkraft_uk_netdev_hwaddr_get(void* dev, ubyte* address);
+        ushort netkraft_uk_netdev_mtu_get(void* dev);
+        int netkraft_uk_netdev_rx_one(void* dev, ushort qid, void** pkt);
+        int netkraft_uk_netdev_tx_one(void* dev, ushort qid, void* pkt);
+        void* netkraft_uk_netbuf_alloc(void* allocator, size_t len,
+                ushort headroom, ushort alignment);
+        void* netkraft_uk_netbuf_data(void* pkt);
+        ushort netkraft_uk_netbuf_len(void* pkt);
+        void netkraft_uk_netbuf_set_len(void* pkt, ushort len);
+        void netkraft_uk_netbuf_free(void* pkt);
     }
 
     private int ukInfoGet(void* dev, UkNetdevInfo* info) @system @nogc nothrow
     {
-        uk_netdev_info_get(cast(UkNetdevRaw*) dev, info);
+        netkraft_uk_netdev_info_get(dev, &info.maxRxQueues, &info.maxTxQueues,
+                &info.maxMtu, &info.nbEncapTx, &info.nbEncapRx, &info.ioAlign, &info.features);
         return 0;
     }
 
     private int ukConfigure(void* dev, const(UkNetdevConf)* conf) @system @nogc nothrow
     {
-        return uk_netdev_configure(cast(UkNetdevRaw*) dev, conf);
+        return netkraft_uk_netdev_configure(dev, conf.nbRxQueues, conf.nbTxQueues, conf.lro);
     }
 
-    private int ukRxqConfigure(void* dev, ushort qid, ushort nbDesc, UkNetdevRxqConf* conf) @system @nogc nothrow
+    private int ukRxqConfigure(void* dev, ushort qid, ushort nbDesc, void* allocator) @system @nogc nothrow
     {
-        return uk_netdev_rxq_configure(cast(UkNetdevRaw*) dev, qid, nbDesc, conf);
+        return netkraft_uk_netdev_rxq_configure(dev, qid, nbDesc, allocator);
     }
 
-    private int ukTxqConfigure(void* dev, ushort qid, ushort nbDesc, UkNetdevTxqConf* conf) @system @nogc nothrow
+    private int ukTxqConfigure(void* dev, ushort qid, ushort nbDesc, void* allocator) @system @nogc nothrow
     {
-        return uk_netdev_txq_configure(cast(UkNetdevRaw*) dev, qid, nbDesc, conf);
+        return netkraft_uk_netdev_txq_configure(dev, qid, nbDesc, allocator);
     }
 
     private int ukStart(void* dev) @system @nogc nothrow
     {
-        return uk_netdev_start(cast(UkNetdevRaw*) dev);
+        return netkraft_uk_netdev_start(dev);
     }
 
-    private const(UkHwAddr)* ukHwaddrGet(void* dev) @system @nogc nothrow
+    private int ukHwaddrGet(void* dev, UkHwAddr* address) @system @nogc nothrow
     {
-        return uk_netdev_hwaddr_get(cast(UkNetdevRaw*) dev);
+        return netkraft_uk_netdev_hwaddr_get(dev, address.addrBytes.ptr);
     }
 
     private ushort ukMtuGet(void* dev) @system @nogc nothrow
     {
-        return uk_netdev_mtu_get(cast(UkNetdevRaw*) dev);
+        return netkraft_uk_netdev_mtu_get(dev);
     }
 
     private int ukRxOne(void* dev, ushort qid, UkNetbuf** pkt) @system @nogc nothrow
     {
-        return uk_netdev_rx_one(cast(UkNetdevRaw*) dev, qid, pkt);
+        void* rawPkt;
+        int rc = netkraft_uk_netdev_rx_one(dev, qid, &rawPkt);
+        *pkt = cast(UkNetbuf*) rawPkt;
+        return rc;
     }
 
     private int ukTxOne(void* dev, ushort qid, UkNetbuf* pkt) @system @nogc nothrow
     {
-        return uk_netdev_tx_one(cast(UkNetdevRaw*) dev, qid, pkt);
+        return netkraft_uk_netdev_tx_one(dev, qid, cast(void*) pkt);
+    }
+
+    private UkNetbuf* ukAllocNetbuf(void* dev, void* allocator, size_t len,
+            ushort headroom, ushort alignment) @system @nogc nothrow
+    {
+        return cast(UkNetbuf*) netkraft_uk_netbuf_alloc(allocator, len, headroom, alignment);
     }
 
     private void ukFreeNetbuf(void* dev, UkNetbuf* pkt) @system @nogc nothrow
     {
         if (pkt !is null)
-            uk_netbuf_free_single(pkt);
+            netkraft_uk_netbuf_free(cast(void*) pkt);
     }
 
     /// Binds a Unikraft uk_netdev device by index.
     bool bindUnikraftNetdev(uint devId, out UkNetdevOps ops) @trusted
     {
-        UkNetdevRaw* raw = uk_netdev_get(devId);
+        void* raw = netkraft_uk_netdev_get(devId);
         if (raw is null)
             return false;
-        ops.devHandle = cast(void*) raw;
+        ops.devHandle = raw;
         ops.infoGetFn = &ukInfoGet;
         ops.configureFn = &ukConfigure;
         ops.rxqConfigureFn = &ukRxqConfigure;
@@ -181,9 +175,27 @@ version (Unikraft)
         ops.mtuGetFn = &ukMtuGet;
         ops.rxOneFn = &ukRxOne;
         ops.txOneFn = &ukTxOne;
-        ops.allocNetbufFn = null;
+        ops.allocNetbufFn = &ukAllocNetbuf;
+        ops.netbufDataFn = &ukNetbufData;
+        ops.netbufLengthFn = &ukNetbufLength;
+        ops.netbufSetLengthFn = &ukSetNetbufLength;
         ops.freeNetbufFn = &ukFreeNetbuf;
         return true;
+    }
+
+    private void* ukNetbufData(UkNetbuf* pkt) @system @nogc nothrow
+    {
+        return netkraft_uk_netbuf_data(cast(void*) pkt);
+    }
+
+    private ushort ukNetbufLength(UkNetbuf* pkt) @system @nogc nothrow
+    {
+        return netkraft_uk_netbuf_len(cast(void*) pkt);
+    }
+
+    private void ukSetNetbufLength(UkNetbuf* pkt, ushort len) @system @nogc nothrow
+    {
+        netkraft_uk_netbuf_set_len(cast(void*) pkt, len);
     }
 }
 
@@ -233,27 +245,24 @@ struct NetdevShim
 
         if (ops.rxqConfigureFn !is null)
         {
-            UkNetdevRxqConf rxConf;
-            rxConf.a = alloc.rawHandle();
-            rxConf.nbDesc = rxDesc;
-            if (ops.rxqConfigureFn(ops.devHandle, 0, rxDesc, &rxConf) < 0)
+            if (ops.rxqConfigureFn(ops.devHandle, 0, rxDesc, alloc.rawHandle()) < 0)
                 return false;
         }
 
         if (ops.txqConfigureFn !is null)
         {
-            UkNetdevTxqConf txConf;
-            txConf.a = alloc.rawHandle();
-            txConf.nbDesc = txDesc;
-            if (ops.txqConfigureFn(ops.devHandle, 0, txDesc, &txConf) < 0)
+            if (ops.txqConfigureFn(ops.devHandle, 0, txDesc, alloc.rawHandle()) < 0)
                 return false;
         }
 
         if (ops.hwaddrGetFn !is null)
         {
-            const(UkHwAddr)* hw = ops.hwaddrGetFn(ops.devHandle);
-            if (hw !is null)
-                cachedMac[] = hw.addrBytes[];
+            UkHwAddr hw;
+            if (ops.hwaddrGetFn(ops.devHandle, &hw) > 0)
+            {
+                foreach (i; 0 .. cachedMac.length)
+                    cachedMac[i] = hw.addrBytes[i];
+            }
         }
 
         if (ops.mtuGetFn !is null)
@@ -342,9 +351,11 @@ struct NetdevShim
                 break;
             }
 
-            if (pkt.data !is null && pkt.len > 0 && pkt.len <= MAX_PACKET_LEN)
+            void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
+            ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
+            if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
             {
-                const(ubyte)[] view = (cast(const(ubyte)*) pkt.data)[0 .. pkt.len];
+                const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
                 ulong ts = clock.monotonicNs();
                 rxRing.push(view, ts, 0);
                 received++;
@@ -387,16 +398,22 @@ struct NetdevShim
                 break;
 
             const pktSlice = txRing.constSlotAt(slotIdx).constSlice();
-            UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, pktSlice.length, devInfo.nbEncapTx);
+            UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, alloc.rawHandle(),
+                    pktSlice.length, devInfo.nbEncapTx, devInfo.ioAlign);
             if (nb is null)
                 break;
 
-            if (nb.data !is null && pktSlice.length > 0)
+            void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(nb);
+            if (data is null || ops.netbufSetLengthFn is null)
             {
-                ubyte* dst = cast(ubyte*) nb.data;
-                dst[0 .. pktSlice.length] = pktSlice[];
-                nb.len = pktSlice.length;
+                if (ops.freeNetbufFn !is null)
+                    ops.freeNetbufFn(ops.devHandle, nb);
+                break;
             }
+            ubyte* dst = cast(ubyte*) data;
+            foreach (i; 0 .. pktSlice.length)
+                dst[i] = pktSlice[i];
+            ops.netbufSetLengthFn(nb, cast(ushort) pktSlice.length);
 
             int rc = ops.txOneFn(ops.devHandle, 0, nb);
             if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0)
@@ -417,6 +434,13 @@ unittest
 {
     import core.stdc.stdlib : malloc, free;
 
+    struct MockNetbuf
+    {
+        void* data;
+        void* allocation;
+        ushort len;
+    }
+
     struct MockLoopbackDev
     {
         UkHwAddr mac;
@@ -433,6 +457,7 @@ unittest
         info.maxMtu = 1500;
         info.nbEncapTx = 0;
         info.nbEncapRx = 0;
+        info.ioAlign = 8;
         return 0;
     }
 
@@ -445,12 +470,12 @@ unittest
         return 0;
     }
 
-    static int mockRxqConf(void* dev, ushort qid, ushort nbDesc, UkNetdevRxqConf* conf) @system @nogc nothrow
+    static int mockRxqConf(void* dev, ushort qid, ushort nbDesc, void* allocator) @system @nogc nothrow
     {
         return qid == 0 ? 0 : NetdevStatus.errInvalid;
     }
 
-    static int mockTxqConf(void* dev, ushort qid, ushort nbDesc, UkNetdevTxqConf* conf) @system @nogc nothrow
+    static int mockTxqConf(void* dev, ushort qid, ushort nbDesc, void* allocator) @system @nogc nothrow
     {
         return qid == 0 ? 0 : NetdevStatus.errInvalid;
     }
@@ -469,10 +494,11 @@ unittest
         return 0;
     }
 
-    static const(UkHwAddr)* mockHwaddrGet(void* dev) @system @nogc nothrow
+    static int mockHwaddrGet(void* dev, UkHwAddr* address) @system @nogc nothrow
     {
         auto m = cast(MockLoopbackDev*) dev;
-        return &m.mac;
+        *address = m.mac;
+        return 1;
     }
 
     static ushort mockMtuGet(void* dev) @system @nogc nothrow
@@ -481,42 +507,55 @@ unittest
         return m.mtu;
     }
 
-    static UkNetbuf* mockAllocNetbuf(void* dev, size_t len, ushort headroom) @system @nogc nothrow
+    static UkNetbuf* mockAllocNetbuf(void* dev, void* allocator, size_t len,
+            ushort headroom, ushort alignment) @system @nogc nothrow
     {
-        auto nb = cast(UkNetbuf*) malloc(UkNetbuf.sizeof);
+        auto nb = cast(MockNetbuf*) malloc(MockNetbuf.sizeof);
         if (nb is null)
             return null;
-        size_t total = len + headroom;
-        void* raw = malloc(total);
+        void* raw = malloc(len + headroom);
         if (raw is null)
         {
             free(nb);
             return null;
         }
-        nb.buf = raw;
-        nb.buflen = total;
         nb.data = (cast(ubyte*) raw) + headroom;
-        nb.len = len;
-        nb.flags = 0;
-        return nb;
+        nb.allocation = raw;
+        nb.len = 0;
+        return cast(UkNetbuf*) nb;
+    }
+
+    static void* mockNetbufData(UkNetbuf* pkt) @system @nogc nothrow
+    {
+        return (cast(MockNetbuf*) pkt).data;
+    }
+
+    static ushort mockNetbufLength(UkNetbuf* pkt) @system @nogc nothrow
+    {
+        return (cast(MockNetbuf*) pkt).len;
+    }
+
+    static void mockSetNetbufLength(UkNetbuf* pkt, ushort len) @system @nogc nothrow
+    {
+        (cast(MockNetbuf*) pkt).len = len;
     }
 
     static void mockFreeNetbuf(void* dev, UkNetbuf* pkt) @system @nogc nothrow
     {
         if (pkt !is null)
         {
-            if (pkt.buf !is null)
-                free(pkt.buf);
-            free(pkt);
+            free((cast(MockNetbuf*) pkt).allocation);
+            free(cast(MockNetbuf*) pkt);
         }
     }
 
     static int mockTxOne(void* dev, ushort qid, UkNetbuf* pkt) @system @nogc nothrow
     {
         auto m = cast(MockLoopbackDev*) dev;
-        if (!m.started || pkt is null || pkt.data is null)
+        void* data = pkt is null ? null : mockNetbufData(pkt);
+        if (!m.started || data is null)
             return NetdevStatus.errInvalid;
-        const(ubyte)[] view = (cast(const(ubyte)*) pkt.data)[0 .. pkt.len];
+        const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. mockNetbufLength(pkt)];
         if (!m.wire.push(view, 0, 0))
             return NetdevStatus.errAgain;
         mockFreeNetbuf(dev, pkt);
@@ -532,13 +571,15 @@ unittest
         if (!m.wire.acquireRead(idx))
             return 0;
         const view = m.wire.constSlotAt(idx).constSlice();
-        UkNetbuf* nb = mockAllocNetbuf(dev, view.length, 0);
+        UkNetbuf* nb = mockAllocNetbuf(dev, null, view.length, 0, 0);
         if (nb is null)
             return NetdevStatus.errNomem;
-        (cast(ubyte*) nb.data)[0 .. view.length] = view[];
+        (cast(ubyte*) mockNetbufData(nb))[0 .. view.length] = view[];
+        mockSetNetbufLength(nb, cast(ushort) view.length);
         m.wire.releaseRead();
         *pkt = nb;
-        return m.wire.empty() ? UK_NETDEV_STATUS_SUCCESS : (UK_NETDEV_STATUS_SUCCESS | UK_NETDEV_STATUS_MORE);
+        return m.wire.empty() ? UK_NETDEV_STATUS_SUCCESS
+            : (UK_NETDEV_STATUS_SUCCESS | UK_NETDEV_STATUS_MORE);
     }
 
     MockLoopbackDev mockDev;
@@ -557,6 +598,9 @@ unittest
     ops.rxOneFn = &mockRxOne;
     ops.txOneFn = &mockTxOne;
     ops.allocNetbufFn = &mockAllocNetbuf;
+    ops.netbufDataFn = &mockNetbufData;
+    ops.netbufLengthFn = &mockNetbufLength;
+    ops.netbufSetLengthFn = &mockSetNetbufLength;
     ops.freeNetbufFn = &mockFreeNetbuf;
 
     auto shim = NetdevShim.create(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
@@ -567,8 +611,7 @@ unittest
 
     // Staging before start must fail.
     static immutable ubyte[14] frame = [
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0x02, 0x00, 0x00, 0x11, 0x22, 0x33,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x11, 0x22, 0x33,
         0x08, 0x06
     ];
     assert(!shim.stageTx(frame[]));

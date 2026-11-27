@@ -167,7 +167,8 @@ struct MutPacketSlice
     {
         if (src.length > buf.length)
             return false;
-        buf[0 .. src.length] = src[];
+        foreach (i; 0 .. src.length)
+            buf[i] = src[i];
         buf = buf[src.length .. $];
         return true;
     }
@@ -203,7 +204,9 @@ struct MutPacketSlice
 
 unittest
 {
-    static immutable ubyte[8] raw = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    static immutable ubyte[8] raw = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
+    ];
     auto s = PacketSlice(raw[]);
 
     assert(s.remaining() == 8);

@@ -4,6 +4,8 @@
 LDC2        ?= ldc2
 AR          ?= ar
 BUILD_DIR   ?= build
+UK_ROOT     ?= $(CURDIR)/.unikraft/unikraft
+UK_BUILD    ?= $(abspath $(BUILD_DIR)/unikraft)
 
 DFLAGS      ?= -betterC -O2 -w -Isrc -Jspec/ast
 TEST_DFLAGS ?= -betterC -g -unittest -w -Isrc -Jspec/ast
@@ -19,7 +21,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-meta test-spec test-lem lem-parser unikraft clean
+.PHONY: all test test-meta test-spec test-lem lem-parser unikraft test-unikraft clean
 
 all: $(LIB_TARGET)
 
@@ -54,8 +56,10 @@ test: test-meta test-spec $(SRCS) $(TESTS)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	./$(TEST_BIN)
 
-unikraft: $(LIB_TARGET)
-	@echo "Built $(LIB_TARGET) for Unikraft integration (see Makefile.uk)."
+unikraft: test-unikraft
+
+test-unikraft:
+	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) UK_BUILD=$(UK_BUILD) all
 
 clean:
 	rm -rf $(BUILD_DIR)

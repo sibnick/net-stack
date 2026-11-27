@@ -2,23 +2,24 @@
 
 $(eval $(call addlib_s,libnetkraft,$(CONFIG_LIBNETKRAFT)))
 
-LIBNETKRAFT_DFLAGS-y += -betterC -O2 -w -I$(LIBNETKRAFT_BASE)/src
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/package.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/endian.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/checksum.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/slice.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/wire/headers.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/ipv4/package.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/ipv4/arp.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/ipv4/route.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/ipv4/pmtu.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/ipv4/icmp.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/ipv4/dispatch.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/tcp/package.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/net/udp/package.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/posix/package.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/package.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/clock.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/alloc.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/ring.d
-LIBNETKRAFT_SRCS-y   += $(LIBNETKRAFT_BASE)/src/plat/unikraft/netdev.d
+LDC2 ?= ldc2
+
+ifeq ($(CONFIG_LIBNETKRAFT),y)
+LIBNETKRAFT_DSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d' | sort)
+LIBNETKRAFT_DOBJS-y := $(patsubst $(LIBNETKRAFT_BASE)/src/%.d,$(LIBNETKRAFT_BUILD)/d/%.o,$(LIBNETKRAFT_DSRCS-y))
+
+LIBNETKRAFT_DFLAGS-y += -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft
+LIBNETKRAFT_DFLAGS-y += -I$(LIBNETKRAFT_BASE)/src
+LIBNETKRAFT_DFLAGS-y += -J$(LIBNETKRAFT_BASE)/spec/ast
+
+LIBNETKRAFT_OBJS-y += $(LIBNETKRAFT_DOBJS-y)
+LIBNETKRAFT_CLEAN-y += $(LIBNETKRAFT_DOBJS-y)
+
+$(LIBNETKRAFT_BUILD)/d/%.o: $(LIBNETKRAFT_BASE)/src/%.d $(LIBNETKRAFT_BASE)/spec/ast/synth_data.d
+	@mkdir -p $(@D)
+	$(LDC2) $(LIBNETKRAFT_DFLAGS-y) -c $< -of=$@
+
+LIBNETKRAFT_CSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.c' | sort)
+LIBNETKRAFT_SRCS-y += $(LIBNETKRAFT_CSRCS-y)
+CINCLUDES-$(CONFIG_LIBNETKRAFT) += -I$(LIBUKNETDEV_BASE)/include
+endif

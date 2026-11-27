@@ -1,0 +1,4 @@
+config APPNETKRAFT_TEST
+	bool "NetKraft Unikraft link test"
+	default y
+	select LIBNETKRAFT
