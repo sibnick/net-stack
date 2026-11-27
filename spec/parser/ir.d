@@ -12,18 +12,13 @@ import spec.parser.ast;
 import spec.parser.errors;
 import spec.parser.typecheck;
 
-enum string IR_VERSION = "1.0.0";
+enum string IR_VERSION = "1.1.0";
 enum string UPSTREAM_REPO = "https://github.com/rems-project/netsem";
 enum string UPSTREAM_COMMIT = "0b02450eee334fc42f74ad3da09d3ce1a0698a48";
 enum string UPSTREAM_SUBDIR = "unmaintained/TCP-LEM/Spec1/";
 
 private immutable string[] TIMER_FIELDS = [
-    "tt_rexmt",
-    "tt_2msl",
-    "tt_delack",
-    "tt_keep",
-    "tt_conn_est",
-    "tt_fin_wait_2",
+    "tt_rexmt", "tt_2msl", "tt_delack", "tt_keep", "tt_conn_est", "tt_fin_wait_2",
     "t_idletime",
 ];
 
@@ -43,67 +38,69 @@ private void writeCanonical(ref Appender!string buf, const JSONValue val, size_t
 {
     final switch (val.type)
     {
-        case JSONType.null_:
-            buf.put("null");
+    case JSONType.null_:
+        buf.put("null");
+        break;
+    case JSONType.true_:
+        buf.put("true");
+        break;
+    case JSONType.false_:
+        buf.put("false");
+        break;
+    case JSONType.integer:
+        buf.put(to!string(val.integer));
+        break;
+    case JSONType.uinteger:
+        buf.put(to!string(val.uinteger));
+        break;
+    case JSONType.float_:
+        buf.put(to!string(val.floating));
+        break;
+    case JSONType.string:
+        writeJsonString(buf, val.str);
+        break;
+    case JSONType.array:
+        auto arr = val.array;
+        if (arr.length == 0)
+        {
+            buf.put("[]");
             break;
-        case JSONType.true_:
-            buf.put("true");
+        }
+        buf.put("[\n");
+        foreach (i, ref item; arr)
+        {
+            writeIndent(buf, indent + 2);
+            writeCanonical(buf, item, indent + 2);
+            if (i + 1 < arr.length)
+                buf.put(',');
+            buf.put('\n');
+        }
+        writeIndent(buf, indent);
+        buf.put(']');
+        break;
+    case JSONType.object:
+        auto obj = val.object;
+        if (obj.length == 0)
+        {
+            buf.put("{}");
             break;
-        case JSONType.false_:
-            buf.put("false");
-            break;
-        case JSONType.integer:
-            buf.put(to!string(val.integer));
-            break;
-        case JSONType.uinteger:
-            buf.put(to!string(val.uinteger));
-            break;
-        case JSONType.float_:
-            buf.put(to!string(val.floating));
-            break;
-        case JSONType.string:
-            writeJsonString(buf, val.str);
-            break;
-        case JSONType.array:
-            auto arr = val.array;
-            if (arr.length == 0)
-            {
-                buf.put("[]");
-                break;
-            }
-            buf.put("[\n");
-            foreach (i, ref item; arr)
-            {
-                writeIndent(buf, indent + 2);
-                writeCanonical(buf, item, indent + 2);
-                if (i + 1 < arr.length) buf.put(',');
-                buf.put('\n');
-            }
-            writeIndent(buf, indent);
-            buf.put(']');
-            break;
-        case JSONType.object:
-            auto obj = val.object;
-            if (obj.length == 0)
-            {
-                buf.put("{}");
-                break;
-            }
-            string[] keys = obj.keys;
-            keys.sort();
-            buf.put("{\n");
-            foreach (i, k; keys)
-            {
-                writeIndent(buf, indent + 2);
-                writeJsonString(buf, k);
-                buf.put(": ");
-                writeCanonical(buf, obj[k], indent + 2);
-                if (i + 1 < keys.length) buf.put(',');
-                buf.put('\n');
-            }
-            writeIndent(buf, indent);
-            buf.put('}');
-            break;
+        }
+        string[] keys = obj.keys;
+        keys.sort();
+        buf.put("{\n");
+        foreach (i, k; keys)
+        {
+            writeIndent(buf, indent + 2);
+            writeJsonString(buf, k);
+            buf.put(": ");
+            writeCanonical(buf, obj[k], indent + 2);
+            if (i + 1 < keys.length)
+                buf.put(',');
+            buf.put('\n');
+        }
+        writeIndent(buf, indent);
+        buf.put('}');
+        break;
     }
 }
 
@@ -120,25 +117,39 @@ private void writeJsonString(ref Appender!string buf, string s) pure nothrow @sa
     {
         switch (c)
         {
-            case '"':  buf.put("\\\""); break;
-            case '\\': buf.put("\\\\"); break;
-            case '\b': buf.put("\\b");  break;
-            case '\f': buf.put("\\f");  break;
-            case '\n': buf.put("\\n");  break;
-            case '\r': buf.put("\\r");  break;
-            case '\t': buf.put("\\t");  break;
-            default:
-                if (cast(ubyte) c < 0x20)
-                {
-                    enum hex = "0123456789abcdef";
-                    ubyte b = cast(ubyte) c;
-                    buf.put("\\u00");
-                    buf.put(hex[(b >> 4) & 0xf]);
-                    buf.put(hex[b & 0xf]);
-                }
-                else
-                    buf.put(c);
-                break;
+        case '"':
+            buf.put("\\\"");
+            break;
+        case '\\':
+            buf.put("\\\\");
+            break;
+        case '\b':
+            buf.put("\\b");
+            break;
+        case '\f':
+            buf.put("\\f");
+            break;
+        case '\n':
+            buf.put("\\n");
+            break;
+        case '\r':
+            buf.put("\\r");
+            break;
+        case '\t':
+            buf.put("\\t");
+            break;
+        default:
+            if (cast(ubyte) c < 0x20)
+            {
+                enum hex = "0123456789abcdef";
+                ubyte b = cast(ubyte) c;
+                buf.put("\\u00");
+                buf.put(hex[(b >> 4) & 0xf]);
+                buf.put(hex[b & 0xf]);
+            }
+            else
+                buf.put(c);
+            break;
         }
     }
     buf.put('"');
@@ -176,7 +187,8 @@ JSONValue patToIr(const Pat p)
         j["kind"] = "pat_con";
         j["name"] = pc.name;
         JSONValue[] args;
-        foreach (a; pc.args) args ~= patToIr(a);
+        foreach (a; pc.args)
+            args ~= patToIr(a);
         j["args"] = JSONValue(args);
         return j;
     }
@@ -184,7 +196,8 @@ JSONValue patToIr(const Pat p)
     {
         j["kind"] = "pat_tuple";
         JSONValue[] elems;
-        foreach (el; pt.elems) elems ~= patToIr(el);
+        foreach (el; pt.elems)
+            elems ~= patToIr(el);
         j["elems"] = JSONValue(elems);
         return j;
     }
@@ -192,7 +205,8 @@ JSONValue patToIr(const Pat p)
     {
         j["kind"] = "pat_list";
         JSONValue[] elems;
-        foreach (el; plist.elems) elems ~= patToIr(el);
+        foreach (el; plist.elems)
+            elems ~= patToIr(el);
         j["elems"] = JSONValue(elems);
         return j;
     }
@@ -290,7 +304,8 @@ JSONValue exprToIr(const Expr e)
     {
         j["kind"] = "tuple";
         JSONValue[] elems;
-        foreach (item; et.elems) elems ~= exprToIr(item);
+        foreach (item; et.elems)
+            elems ~= exprToIr(item);
         j["elems"] = JSONValue(elems);
         return j;
     }
@@ -298,7 +313,8 @@ JSONValue exprToIr(const Expr e)
     {
         j["kind"] = "list";
         JSONValue[] elems;
-        foreach (item; elist.elems) elems ~= exprToIr(item);
+        foreach (item; elist.elems)
+            elems ~= exprToIr(item);
         j["elems"] = JSONValue(elems);
         return j;
     }
@@ -306,7 +322,8 @@ JSONValue exprToIr(const Expr e)
     {
         j["kind"] = eset.comprehensionPred !is null ? "set_comp" : "set";
         JSONValue[] elems;
-        foreach (item; eset.elems) elems ~= exprToIr(item);
+        foreach (item; eset.elems)
+            elems ~= exprToIr(item);
         j["elems"] = JSONValue(elems);
         if (eset.comprehensionVar !is null)
             j["comp_var"] = eset.comprehensionVar;
@@ -328,7 +345,8 @@ JSONValue exprToIr(const Expr e)
         j["is_rec"] = elet.isRec;
         j["pat"] = patToIr(elet.pat);
         JSONValue[] ps;
-        foreach (p; elet.params) ps ~= patToIr(p);
+        foreach (p; elet.params)
+            ps ~= patToIr(p);
         j["params"] = JSONValue(ps);
         j["value"] = exprToIr(elet.value);
         j["body"] = exprToIr(elet.body);
@@ -354,7 +372,8 @@ JSONValue exprToIr(const Expr e)
     {
         j["kind"] = "fun";
         JSONValue[] ps;
-        foreach (p; efun.params) ps ~= patToIr(p);
+        foreach (p; efun.params)
+            ps ~= patToIr(p);
         j["params"] = JSONValue(ps);
         j["body"] = exprToIr(efun.body);
         return j;
@@ -363,7 +382,8 @@ JSONValue exprToIr(const Expr e)
     {
         j["kind"] = eq.kind;
         JSONValue[] vs;
-        foreach (v; eq.vars) vs ~= JSONValue(v);
+        foreach (v; eq.vars)
+            vs ~= JSONValue(v);
         j["vars"] = JSONValue(vs);
         j["body"] = exprToIr(eq.body);
         return j;
@@ -384,7 +404,8 @@ JSONValue exprToIr(const Expr e)
 
 private void splitAndGuards(const Expr e, ref const(Expr)[] outGuards)
 {
-    if (e is null) return;
+    if (e is null)
+        return;
     if (auto bo = cast(const ExprBinOp) e)
     {
         if (bo.op == "&&")
@@ -399,7 +420,8 @@ private void splitAndGuards(const Expr e, ref const(Expr)[] outGuards)
 
 private void collectTcpStates(const Expr e, const TypeChecker tc, ref string[] states)
 {
-    if (e is null) return;
+    if (e is null)
+        return;
     if (auto ev = cast(const ExprVar) e)
     {
         if (ev.name in tc.tcpStates && !states.canFind(ev.name))
@@ -427,15 +449,18 @@ private void collectTcpStates(const Expr e, const TypeChecker tc, ref string[] s
     else if (auto er = cast(const ExprRecord) e)
     {
         collectTcpStates(er.base, tc, states);
-        foreach (ref f; er.fields) collectTcpStates(f.value, tc, states);
+        foreach (ref f; er.fields)
+            collectTcpStates(f.value, tc, states);
     }
     else if (auto et = cast(const ExprTuple) e)
     {
-        foreach (el; et.elems) collectTcpStates(el, tc, states);
+        foreach (el; et.elems)
+            collectTcpStates(el, tc, states);
     }
     else if (auto el = cast(const ExprList) e)
     {
-        foreach (item; el.elems) collectTcpStates(item, tc, states);
+        foreach (item; el.elems)
+            collectTcpStates(item, tc, states);
     }
     else if (auto ei = cast(const ExprIf) e)
     {
@@ -450,7 +475,8 @@ private void collectTcpStates(const Expr e, const TypeChecker tc, ref string[] s
     else if (auto em = cast(const ExprMatch) e)
     {
         collectTcpStates(em.scrutinee, tc, states);
-        foreach (ref arm; em.arms) collectTcpStates(arm.body, tc, states);
+        foreach (ref arm; em.arms)
+            collectTcpStates(arm.body, tc, states);
     }
     else if (auto ety = cast(const ExprTyped) e)
     {
@@ -458,14 +484,11 @@ private void collectTcpStates(const Expr e, const TypeChecker tc, ref string[] s
     }
 }
 
-private void collectTcpcbMutations(
-    const Expr e,
-    const TypeChecker tc,
-    ref JSONValue[] mutations,
-    string context
-)
+private void collectTcpcbMutations(const Expr e, const TypeChecker tc,
+        ref JSONValue[] mutations, string context)
 {
-    if (e is null) return;
+    if (e is null)
+        return;
     if (auto er = cast(const ExprRecord) e)
     {
         bool isTcpcb = (er.inferredTy == "tcpcb");
@@ -477,10 +500,16 @@ private void collectTcpcbMutations(
             {
                 string bare = f.name;
                 auto dotIdx = bare.indexOf('.');
-                if (dotIdx >= 0) bare = bare[dotIdx + 1 .. $];
-                if (bare !in cbFields) { allMatch = false; break; }
+                if (dotIdx >= 0)
+                    bare = bare[dotIdx + 1 .. $];
+                if (bare !in cbFields)
+                {
+                    allMatch = false;
+                    break;
+                }
             }
-            if (allMatch) isTcpcb = true;
+            if (allMatch)
+                isTcpcb = true;
         }
         if (isTcpcb)
         {
@@ -524,11 +553,13 @@ private void collectTcpcbMutations(
     }
     else if (auto et = cast(const ExprTuple) e)
     {
-        foreach (el; et.elems) collectTcpcbMutations(el, tc, mutations, context);
+        foreach (el; et.elems)
+            collectTcpcbMutations(el, tc, mutations, context);
     }
     else if (auto el = cast(const ExprList) e)
     {
-        foreach (item; el.elems) collectTcpcbMutations(item, tc, mutations, context);
+        foreach (item; el.elems)
+            collectTcpcbMutations(item, tc, mutations, context);
     }
     else if (auto ei = cast(const ExprIf) e)
     {
@@ -548,7 +579,8 @@ private void collectTcpcbMutations(
     else if (auto em = cast(const ExprMatch) e)
     {
         collectTcpcbMutations(em.scrutinee, tc, mutations, context);
-        foreach (ref arm; em.arms) collectTcpcbMutations(arm.body, tc, mutations, context);
+        foreach (ref arm; em.arms)
+            collectTcpcbMutations(arm.body, tc, mutations, context);
     }
 }
 
@@ -565,13 +597,14 @@ private void collectActions(const Expr h2, const Expr premise, ref JSONValue[] a
 
     void walk(const Expr e)
     {
-        if (e is null) return;
+        if (e is null)
+            return;
         if (auto ea = cast(const ExprApp) e)
         {
             if (auto hv = cast(const ExprVar) ea.fn)
             {
-                if (hv.name == "enqueue_oq" || hv.name == "enqueue_iq" ||
-                    hv.name == "dequeue_iq" || hv.name == "enqueue_oq_list")
+                if (hv.name == "enqueue_oq" || hv.name == "enqueue_iq"
+                        || hv.name == "dequeue_iq" || hv.name == "enqueue_oq_list")
                 {
                     addAction(hv.name, ea);
                 }
@@ -591,9 +624,9 @@ private void collectActions(const Expr h2, const Expr premise, ref JSONValue[] a
         {
             foreach (ref f; er.fields)
             {
-                if (f.name == "oq" || f.name == "iq" || f.name == "ts" ||
-                    f.name == "fds" || f.name == "files" || f.name == "socks" ||
-                    TIMER_FIELDS.canFind(f.name))
+                if (f.name == "oq" || f.name == "iq" || f.name == "ts"
+                        || f.name == "fds" || f.name == "files"
+                        || f.name == "socks" || TIMER_FIELDS.canFind(f.name))
                 {
                     JSONValue a = JSONValue.emptyObject;
                     a["kind"] = TIMER_FIELDS.canFind(f.name) ? "timer_update" : "host_field_update";
@@ -613,11 +646,13 @@ private void collectActions(const Expr h2, const Expr premise, ref JSONValue[] a
         }
         else if (auto et = cast(const ExprTuple) e)
         {
-            foreach (el; et.elems) walk(el);
+            foreach (el; et.elems)
+                walk(el);
         }
         else if (auto el = cast(const ExprList) e)
         {
-            foreach (item; el.elems) walk(item);
+            foreach (item; el.elems)
+                walk(item);
         }
         else if (auto ei = cast(const ExprIf) e)
         {
@@ -655,9 +690,12 @@ private JSONValue extractLabelIr(Expr lblExpr, string ruleId)
         if (hv.name.startsWith("Lh_"))
         {
             kind = hv.name;
-            if (hv.name == "Lh_tau") event = "tau";
-            else if (hv.name == "Lh_epsilon") event = "epsilon";
-            else if (hv.name == "Lh_return") event = "return";
+            if (hv.name == "Lh_tau")
+                event = "tau";
+            else if (hv.name == "Lh_epsilon")
+                event = "epsilon";
+            else if (hv.name == "Lh_return")
+                event = "return";
             else if (hv.name == "Lh_call" && args.length > 0)
             {
                 if (auto tup = cast(ExprTuple) args[0])
@@ -672,8 +710,10 @@ private JSONValue extractLabelIr(Expr lblExpr, string ruleId)
                     }
                 }
             }
-            else if (hv.name == "Lh_recvdatagram") event = "deliver_in";
-            else if (hv.name == "Lh_senddatagram") event = "deliver_out";
+            else if (hv.name == "Lh_recvdatagram")
+                event = "deliver_in";
+            else if (hv.name == "Lh_senddatagram")
+                event = "deliver_out";
         }
     }
 
@@ -700,8 +740,201 @@ private JSONValue extractLabelIr(Expr lblExpr, string ruleId)
 private size_t lastIndexOf(string s, char ch) pure nothrow @safe @nogc
 {
     for (size_t i = s.length; i > 0; i--)
-        if (s[i - 1] == ch) return i - 1;
+        if (s[i - 1] == ch)
+            return i - 1;
     return s.length;
+}
+
+
+/// Serializes a JSON tree as compact canonical JSON (sorted keys, no
+/// whitespace). Used only for the synthesis slice, which is embedded into
+/// the CTFE compiler with `import()`; minification keeps the compile-time
+/// parse inside the ldc memory budget.
+string toCompactJson(const JSONValue val)
+{
+    Appender!string buf;
+    writeCompact(buf, val);
+    buf.put('\n');
+    return buf.data;
+}
+
+private void writeCompact(ref Appender!string buf, const JSONValue val)
+{
+    final switch (val.type)
+    {
+        case JSONType.null_:
+            buf.put("null");
+            break;
+        case JSONType.true_:
+            buf.put("true");
+            break;
+        case JSONType.false_:
+            buf.put("false");
+            break;
+        case JSONType.integer:
+            buf.put(to!string(val.integer));
+            break;
+        case JSONType.uinteger:
+            buf.put(to!string(val.uinteger));
+            break;
+        case JSONType.float_:
+            buf.put(to!string(val.floating));
+            break;
+        case JSONType.string:
+            writeJsonString(buf, val.str);
+            break;
+        case JSONType.array:
+            auto arr = val.array;
+            buf.put('[');
+            foreach (i, ref item; arr)
+            {
+                if (i != 0) buf.put(',');
+                writeCompact(buf, item);
+            }
+            buf.put(']');
+            break;
+        case JSONType.object:
+            auto obj = val.object;
+            string[] keys = obj.keys;
+            keys.sort();
+            buf.put('{');
+            foreach (i, k; keys)
+            {
+                if (i != 0) buf.put(',');
+                writeJsonString(buf, k);
+                buf.put(':');
+                writeCompact(buf, obj[k]);
+            }
+            buf.put('}');
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Span-free lowering for the CTFE synthesis slice
+// ---------------------------------------------------------------------------
+
+/// Deep-copies a JSON tree, dropping every `span` key.
+/// The synthesis slice consumed by `src/meta` carries no source spans, so its
+/// byte size stays inside the CTFE budget.
+JSONValue stripSpans(const JSONValue val)
+{
+    final switch (val.type)
+    {
+    case JSONType.object:
+        JSONValue copied = JSONValue.emptyObject;
+        foreach (k, ref item; val.object)
+        {
+            if (k == "span")
+                continue;
+            copied[k] = stripSpans(item);
+        }
+        return copied;
+    case JSONType.array:
+        JSONValue[] arr;
+        foreach (ref item; val.array)
+            arr ~= stripSpans(item);
+        return JSONValue(arr);
+    case JSONType.null_:
+    case JSONType.true_:
+    case JSONType.false_:
+    case JSONType.integer:
+    case JSONType.uinteger:
+    case JSONType.float_:
+    case JSONType.string:
+        return val;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closed-world symbol vocabulary
+// ---------------------------------------------------------------------------
+
+/// Lem prelude and unvendored-support symbols that resolve to named runtime
+/// primitives in CTFE synthesis. This table is the only hand-maintained part
+/// of the synthesis vocabulary; everything else is extracted from the pinned
+/// modules.
+private immutable string[][string] LEM_BASIS_VOCAB = [
+    // Option and list basis
+    "Some": ["1"], "None": ["0"], "some": ["1"], "none": ["0"], "NIL": ["0"],
+    "CONS": ["2"], "APPEND": ["2"],
+    // Set and map basis
+    "SET_EMPTY": ["0"], "SET_UNION": ["2"], "SET_INTER": ["2"],
+    "SET_DIFFERENCE": ["2"], "SET_INSERT": ["2"], "SET_DELETE": ["2"],
+    "SET_MEM": ["2"], "MAP_EMPTY": ["0"], "MAP_UPDATE": ["3"],
+    "FD_EMPTY": ["0"], "DOMAIN_EMPTY": ["0"], "EMPTY": ["0"], "UNIV": ["0"],
+    "UNION": ["1"], "INTER": ["1"], "DIFFERENCE": ["1"],
+    "EMPTY_TO_UNIV": ["0"],
+    // Combinators and quotum operator
+    "I": ["1"], "K": ["2"], "o": ["2"], "CURRY": ["1"], "UNCURRY": ["1"],
+    "FST": ["1"], "SND": ["1"], "THE": ["1"],
+    // Numeric and time basis
+    "num_MAX": ["0"], "num_MIN": ["0"], "word_zero": ["0"], "word_one": ["0"],
+    "word16_zero": ["0"], "word32_zero": ["0"], "time_zero": ["0"],
+    "time_infty": ["0"], "stopwatch_zero": ["0"],
+    // Lem sort coercions
+    "ORD": ["1"], "CARD": ["1"],
+    // Host labelled-transition-system labels (TCP1_hostTypes port)
+    "Lh_tau": ["0"], "Lh_epsilon": ["0"], "Lh_return": ["1"],
+    "Lh_trace": ["1"], "Lh_interface": ["1"], "Lh_call": ["2"],
+    "Lh_recvdatagram": ["1"], "Lh_senddatagram": ["1"], "Lh_appdatagram": ["1"],
+];
+
+/// Collects the closed-world symbol vocabulary from the pinned modules:
+/// variant constructors, top-level value bindings, the labelled-transition
+/// label constructors, and the documented Lem basis table.
+JSONValue buildVocabulary(ModuleAst[] modules, const TypeChecker tc)
+{
+    string[][string] ctors;
+    string[][string] valueDefs;
+
+    foreach (ref m; modules)
+    {
+        foreach (d; m.decls)
+        {
+            if (auto td = cast(TypeDecl) d)
+            {
+                if (td.body.kind == TypeBodyKind.variant)
+                {
+                    foreach (ref c; td.body.ctors)
+                        ctors[c.name] = [c.argTy is null ? "0": "1"];
+                }
+            }
+            else if (auto ld = cast(LetDecl) d)
+            {
+                foreach (ref b; ld.bindings)
+                {
+                    string arity = to!string(b.params.length);
+                    // Keep the first (curried outermost) arity seen upstream.
+                    if (b.name !in valueDefs)
+                        valueDefs[b.name] = [arity];
+                }
+            }
+        }
+    }
+
+    JSONValue ctorObj = JSONValue.emptyObject;
+    foreach (k, v; ctors)
+        ctorObj[k] = JSONValue(v);
+    JSONValue paramObj = JSONValue.emptyObject;
+    foreach (k, v; valueDefs)
+        paramObj[k] = JSONValue(v);
+    JSONValue basisObj = JSONValue.emptyObject;
+    foreach (k, v; LEM_BASIS_VOCAB)
+        basisObj[k] = JSONValue(v.dup);
+
+    JSONValue vocab = JSONValue.emptyObject;
+    vocab["ctors"] = ctorObj;
+    vocab["params"] = paramObj;
+    vocab["basis"] = basisObj;
+    JSONValue[] labelList;
+    foreach (k; [
+        "Lh_tau", "Lh_call", "Lh_return", "Lh_epsilon", "Lh_trace",
+        "Lh_interface", "Lh_recvdatagram", "Lh_senddatagram"
+    ])
+    labelList ~= JSONValue(k);
+    vocab["labels"] = JSONValue(labelList);
+    return vocab;
 }
 
 // ---------------------------------------------------------------------------
@@ -753,52 +986,60 @@ JSONValue buildProtocolIr(ModuleAst[] modules, const TypeChecker tc)
                 tj["module"] = m.name;
                 tj["span"] = td.span.toJson();
                 JSONValue[] pArr;
-                foreach (p; td.params) pArr ~= JSONValue(p);
+                foreach (p; td.params)
+                    pArr ~= JSONValue(p);
                 tj["params"] = JSONValue(pArr);
 
                 final switch (td.body.kind)
                 {
-                    case TypeBodyKind.variant:
-                        tj["kind"] = "variant";
-                        JSONValue[] ctors;
-                        foreach (ref c; td.body.ctors)
-                        {
-                            JSONValue cj = JSONValue.emptyObject;
-                            cj["name"] = c.name;
-                            cj["span"] = c.span.toJson();
-                            if (c.argTy !is null) cj["arg_ty"] = c.argTy.describe();
-                            ctors ~= cj;
+                case TypeBodyKind.variant:
+                    tj["kind"] = "variant";
+                    JSONValue[] ctors;
+                    foreach (ref c; td.body.ctors)
+                    {
+                        JSONValue cj = JSONValue.emptyObject;
+                        cj["name"] = c.name;
+                        cj["span"] = c.span.toJson();
+                        if (c.argTy !is null)
+                            cj["arg_ty"] = c.argTy.describe();
+                        ctors ~= cj;
 
-                            if (td.name == "tcpstate") tcpStates ~= JSONValue(c.name);
-                            else if (td.name == "error") errorCodes ~= JSONValue(c.name);
-                            else if (td.name == "rule_ids") ruleIdsJson ~= JSONValue(c.name);
-                            else if (td.name == "rexmtmode") rexmtModes ~= JSONValue(c.name);
-                        }
-                        tj["ctors"] = JSONValue(ctors);
-                        break;
-                    case TypeBodyKind.record:
-                        tj["kind"] = "record";
-                        JSONValue[] flds;
-                        foreach (ref f; td.body.fields)
-                        {
-                            JSONValue fj = JSONValue.emptyObject;
-                            fj["name"] = f.name;
-                            fj["ty"] = f.ty.describe();
-                            fj["span"] = f.span.toJson();
-                            flds ~= fj;
+                        if (td.name == "tcpstate")
+                            tcpStates ~= JSONValue(c.name);
+                        else if (td.name == "error")
+                            errorCodes ~= JSONValue(c.name);
+                        else if (td.name == "rule_ids")
+                            ruleIdsJson ~= JSONValue(c.name);
+                        else if (td.name == "rexmtmode")
+                            rexmtModes ~= JSONValue(c.name);
+                    }
+                    tj["ctors"] = JSONValue(ctors);
+                    break;
+                case TypeBodyKind.record:
+                    tj["kind"] = "record";
+                    JSONValue[] flds;
+                    foreach (ref f; td.body.fields)
+                    {
+                        JSONValue fj = JSONValue.emptyObject;
+                        fj["name"] = f.name;
+                        fj["ty"] = f.ty.describe();
+                        fj["span"] = f.span.toJson();
+                        flds ~= fj;
 
-                            if (td.name == "tcpcb") tcpcbFields ~= fj;
-                            else if (td.name == "tcpSegment") tcpSegFields ~= fj;
-                        }
-                        tj["fields"] = JSONValue(flds);
-                        break;
-                    case TypeBodyKind.alias_:
-                        tj["kind"] = "alias";
-                        tj["target"] = td.body.aliasTarget.describe();
-                        break;
-                    case TypeBodyKind.abstract_:
-                        tj["kind"] = "abstract";
-                        break;
+                        if (td.name == "tcpcb")
+                            tcpcbFields ~= fj;
+                        else if (td.name == "tcpSegment")
+                            tcpSegFields ~= fj;
+                    }
+                    tj["fields"] = JSONValue(flds);
+                    break;
+                case TypeBodyKind.alias_:
+                    tj["kind"] = "alias";
+                    tj["target"] = td.body.aliasTarget.describe();
+                    break;
+                case TypeBodyKind.abstract_:
+                    tj["kind"] = "abstract";
+                    break;
                 }
                 typeDeclsJson ~= tj;
             }
@@ -806,7 +1047,8 @@ JSONValue buildProtocolIr(ModuleAst[] modules, const TypeChecker tc)
     }
 
     JSONValue[] timerList;
-    foreach (tf; TIMER_FIELDS) timerList ~= JSONValue(tf);
+    foreach (tf; TIMER_FIELDS)
+        timerList ~= JSONValue(tf);
 
     dm["tcp_states"] = JSONValue(tcpStates);
     dm["error_codes"] = JSONValue(errorCodes);
@@ -828,7 +1070,8 @@ JSONValue buildProtocolIr(ModuleAst[] modules, const TypeChecker tc)
             {
                 foreach (ref cl; id.clauses)
                 {
-                    if (cl.relation != "host_redn0" || cl.name == "r1") continue;
+                    if (cl.relation != "host_redn0" || cl.name == "r1")
+                        continue;
 
                     JSONValue rj = JSONValue.emptyObject;
                     rj["rule_id"] = cl.name;
@@ -838,7 +1081,8 @@ JSONValue buildProtocolIr(ModuleAst[] modules, const TypeChecker tc)
                     rj["rc"] = exprToIr(cl.args[2]);
 
                     JSONValue[] fv;
-                    foreach (v; cl.forallVars) fv ~= JSONValue(v);
+                    foreach (v; cl.forallVars)
+                        fv ~= JSONValue(v);
                     rj["forall_vars"] = JSONValue(fv);
 
                     rj["label"] = extractLabelIr(cl.args[4], cl.name);
@@ -860,9 +1104,11 @@ JSONValue buildProtocolIr(ModuleAst[] modules, const TypeChecker tc)
                     collectTcpStates(cl.args[5], tc, statesOut);
                     JSONValue patterns = JSONValue.emptyObject;
                     JSONValue[] sInJson;
-                    foreach (s; statesIn) sInJson ~= JSONValue(s);
+                    foreach (s; statesIn)
+                        sInJson ~= JSONValue(s);
                     JSONValue[] sOutJson;
-                    foreach (s; statesOut) sOutJson ~= JSONValue(s);
+                    foreach (s; statesOut)
+                        sOutJson ~= JSONValue(s);
                     patterns["tcp_states_in"] = JSONValue(sInJson);
                     patterns["tcp_states_out"] = JSONValue(sOutJson);
                     rj["patterns"] = patterns;
@@ -895,17 +1141,81 @@ JSONValue buildProtocolIr(ModuleAst[] modules, const TypeChecker tc)
         g["description"] = desc;
         gaps ~= g;
     }
-    addGap("external_lem_support", "unvendored_modules",
-        "External Lem support modules (Pervasives_extra, TCP1_lemSupport, TCP1_utils, TCP1_signals, TCP1_evalSupport) are not vendored; their helper symbols are typed as external/any.");
-    addGap("hol_remnants_in_comments", "upstream_port_status",
-        "HOL4/HOL98 tactic and overload blocks in the unmaintained Spec1 Lem port are commented out in upstream sources and excluded from AST.");
-    addGap("nondeterministic_choice", "relational_semantics",
-        "Universal/existential quantifiers, ARB, and relational set/map constraints in rule guards require determinisation or symbolic evaluation in CTFE synthesis (Ticket 2f97899685).");
-    addGap("monadic_helper_functions", "inlining",
-        "Helper functions in TCP1_hostLTS.lem (e.g. di3_stuff, deliver_in_3_helper) are parsed as LetDecl ASTs; full inlining into rule bodies is deferred to CTFE lowering.");
-    addGap("upstream_wip_block", "upstream_port_status",
-        "TCP1_hostLTS.lem lines 14873-18451 (43 rules from deliver_in_1b to epsilon_2) are wrapped in a (** ... **) WIP block upstream, with one unmatched ')' at line 17179 and a HOL4 export_theory() footer at line 18446. The parser unwraps this block to emit all 192 rules.");
+
+    addGap("external_lem_support", "unvendored_modules", "External Lem support modules (Pervasives_extra, TCP1_lemSupport, TCP1_utils, TCP1_signals, TCP1_evalSupport) are not vendored; their helper symbols are typed as external/any.");
+    addGap("hol_remnants_in_comments", "upstream_port_status", "HOL4/HOL98 tactic and overload blocks in the unmaintained Spec1 Lem port are commented out in upstream sources and excluded from AST.");
+    addGap("nondeterministic_choice", "relational_semantics", "Universal/existential quantifiers, ARB, and relational set/map constraints in rule guards require determinisation or symbolic evaluation in CTFE synthesis (Ticket 2f97899685).");
+    addGap("monadic_helper_functions", "inlining", "Helper functions in TCP1_hostLTS.lem (e.g. di3_stuff, deliver_in_3_helper) are parsed as LetDecl ASTs; full inlining into rule bodies is deferred to CTFE lowering.");
+    addGap("upstream_wip_block", "upstream_port_status", "TCP1_hostLTS.lem lines 14873-18451 (43 rules from deliver_in_1b to epsilon_2) are wrapped in a (** ... **) WIP block upstream, with one unmatched ')' at line 17179 and a HOL4 export_theory() footer at line 18446. The parser unwraps this block to emit all 192 rules.");
     root["semantic_gaps"] = JSONValue(gaps);
 
+    return root;
+}
+
+/// Builds the span-free synthesis slice consumed by the CTFE compiler in
+/// `src/meta`. It carries the rule bodies, the closed-world symbol
+/// vocabulary, and the data-model subsets the compiler resolves names
+/// against. Rule ordering matches `buildProtocolIr` (source order).
+JSONValue buildSynthesisIr(ModuleAst[] modules, const TypeChecker tc)
+{
+    JSONValue ir = buildProtocolIr(modules, tc);
+
+    JSONValue[] ruleIds;
+    foreach (ref m; modules)
+    {
+        foreach (d; m.decls)
+        {
+            if (auto td = cast(TypeDecl) d)
+            {
+                if (td.name == "rule_ids" && td.body.kind == TypeBodyKind.variant)
+                {
+                    foreach (ref c; td.body.ctors)
+                        ruleIds ~= JSONValue(c.name);
+                }
+            }
+        }
+    }
+
+    JSONValue dm = ir["data_model"];
+    JSONValue smallDm = JSONValue.emptyObject;
+    smallDm["tcp_states"] = dm["tcp_states"];
+    smallDm["error_codes"] = dm["error_codes"];
+    smallDm["timers"] = dm["timers"];
+
+    JSONValue pin = ir["upstream_pin"];
+
+    JSONValue[] synthRules;
+    foreach (ref r; ir["rules"].array)
+    {
+        JSONValue sr = stripSpans(r);
+        sr.object.remove("summary");
+
+        JSONValue lbl = sr["label"];
+        sr["label_kind"] = lbl["kind"];
+        sr["label_event"] = lbl["event"];
+        sr.object.remove("label");
+
+        sr["source_line"] = sr["source_loc"]["start_line"];
+        sr.object.remove("source_loc");
+
+        // Flatten rp/rc to their constructor or category names.
+        JSONValue rp = sr["rp"];
+        sr["rp"] = (rp.type == JSONType.object && "name" in rp.object)
+            ? rp["name"] : JSONValue("dynamic");
+        JSONValue rc = sr["rc"];
+        sr["rc"] = (rc.type == JSONType.object && "name" in rc.object)
+            ? rc["name"] : JSONValue("dynamic");
+
+        synthRules ~= sr;
+    }
+
+    JSONValue root = JSONValue.emptyObject;
+    root["ir_version"] = ir["ir_version"];
+    root["source_commit"] = pin["source_commit"];
+    root["rule_count"] = ir["rule_count"];
+    root["rule_ids"] = JSONValue(ruleIds);
+    root["data_model"] = smallDm;
+    root["vocabulary"] = buildVocabulary(modules, tc);
+    root["rules"] = JSONValue(synthRules);
     return root;
 }
