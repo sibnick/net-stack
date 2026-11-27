@@ -1,0 +1,5 @@
+menuconfig LIBNETKRAFT
+	bool "netkraft: NetKraft network stack"
+	default n
+	select LIBUKALLOC
+	select LIBUKNETDEV

@@ -47,8 +47,8 @@ struct PacketSlot
         headroom = head;
         len = cast(ushort) src.length;
         timestampNs = tsNs;
-        if (src.length > 0)
-            storage[head .. head + src.length] = src[];
+        foreach (i; 0 .. src.length)
+            storage[head + i] = src[i];
         return true;
     }
 
@@ -65,7 +65,7 @@ struct PacketSlot
 struct PacketRing(size_t Capacity = DEFAULT_RING_CAPACITY)
 {
     static assert(Capacity > 0 && (Capacity & (Capacity - 1)) == 0,
-        "PacketRing Capacity must be a non-zero power of two.");
+            "PacketRing Capacity must be a non-zero power of two.");
 
 @safe @nogc nothrow pure:
     private enum size_t MASK = Capacity - 1;
@@ -131,8 +131,8 @@ struct PacketRing(size_t Capacity = DEFAULT_RING_CAPACITY)
         const pkt = slots[idx].constSlice();
         if (pkt.length > dst.length)
             return false;
-        if (pkt.length > 0)
-            dst[0 .. pkt.length] = pkt[];
+        foreach (i; 0 .. pkt.length)
+            dst[i] = pkt[i];
         outLen = pkt.length;
         tsNs = slots[idx].timestampNs;
         slots[idx].clear();

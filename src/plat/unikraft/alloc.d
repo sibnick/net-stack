@@ -19,33 +19,33 @@ struct UkAllocOps
 
 version (Unikraft)
 {
-    extern (C) @nogc nothrow
+    private extern (C) @nogc nothrow
     {
-        UkAllocHandle* uk_alloc_get_default();
-        void* uk_malloc(UkAllocHandle* a, size_t size);
-        void* uk_calloc(UkAllocHandle* a, size_t nmemb, size_t size);
-        void* uk_memalign(UkAllocHandle* a, size_t alignment, size_t size);
-        void uk_free(UkAllocHandle* a, void* ptr);
+        UkAllocHandle* netkraft_uk_alloc_get_default();
+        void* netkraft_uk_malloc(UkAllocHandle* a, size_t size);
+        void* netkraft_uk_calloc(UkAllocHandle* a, size_t nmemb, size_t size);
+        void* netkraft_uk_memalign(UkAllocHandle* a, size_t alignment, size_t size);
+        void netkraft_uk_free(UkAllocHandle* a, void* ptr);
     }
 
     private void* ukAllocWrap(void* ctx, size_t size) @system @nogc nothrow
     {
-        return uk_malloc(cast(UkAllocHandle*) ctx, size);
+        return netkraft_uk_malloc(cast(UkAllocHandle*) ctx, size);
     }
 
     private void* ukCallocWrap(void* ctx, size_t nmemb, size_t size) @system @nogc nothrow
     {
-        return uk_calloc(cast(UkAllocHandle*) ctx, nmemb, size);
+        return netkraft_uk_calloc(cast(UkAllocHandle*) ctx, nmemb, size);
     }
 
     private void* ukMemalignWrap(void* ctx, size_t alignment, size_t size) @system @nogc nothrow
     {
-        return uk_memalign(cast(UkAllocHandle*) ctx, alignment, size);
+        return netkraft_uk_memalign(cast(UkAllocHandle*) ctx, alignment, size);
     }
 
     private void ukFreeWrap(void* ctx, void* ptr) @system @nogc nothrow
     {
-        uk_free(cast(UkAllocHandle*) ctx, ptr);
+        netkraft_uk_free(cast(UkAllocHandle*) ctx, ptr);
     }
 }
 else
@@ -93,7 +93,7 @@ struct UkAllocator
         UkAllocator alloc;
         version (Unikraft)
         {
-            alloc.ops.ctx = cast(void*) uk_alloc_get_default();
+            alloc.ops.ctx = cast(void*) netkraft_uk_alloc_get_default();
             alloc.ops.allocFn = &ukAllocWrap;
             alloc.ops.callocFn = &ukCallocWrap;
             alloc.ops.memalignFn = &ukMemalignWrap;

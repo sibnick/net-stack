@@ -1,0 +1,122 @@
+/* Header-backed adapters for the Unikraft uknetdev and uk_netbuf APIs. */
+#include <uk/netdev.h>
+#include <uk/netbuf.h>
+
+void *netkraft_uk_netdev_get(unsigned int id)
+{
+	return uk_netdev_get(id);
+}
+
+void netkraft_uk_netdev_info_get(void *dev, uint16_t *max_rx_queues,
+				 uint16_t *max_tx_queues, uint16_t *max_mtu,
+				 uint16_t *nb_encap_tx, uint16_t *nb_encap_rx,
+				 uint16_t *ioalign, uint32_t *features)
+{
+	struct uk_netdev_info info = { 0 };
+
+	uk_netdev_info_get(dev, &info);
+	*max_rx_queues = info.max_rx_queues;
+	*max_tx_queues = info.max_tx_queues;
+	*max_mtu = info.max_mtu;
+	*nb_encap_tx = info.nb_encap_tx;
+	*nb_encap_rx = info.nb_encap_rx;
+	*ioalign = info.ioalign;
+	*features = info.features;
+}
+
+int netkraft_uk_netdev_configure(void *dev, uint16_t rx_queues,
+				 uint16_t tx_queues, uint8_t lro)
+{
+	const struct uk_netdev_conf conf = {
+		.nb_rx_queues = rx_queues,
+		.nb_tx_queues = tx_queues,
+		.lro = lro,
+	};
+
+	return uk_netdev_configure(dev, &conf);
+}
+
+int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid,
+				     uint16_t nb_desc, void *allocator)
+{
+	struct uk_netdev_rxqueue_conf conf = {
+		.a = allocator,
+	};
+
+	return uk_netdev_rxq_configure(dev, qid, nb_desc, &conf);
+}
+
+int netkraft_uk_netdev_txq_configure(void *dev, uint16_t qid,
+				     uint16_t nb_desc, void *allocator)
+{
+	struct uk_netdev_txqueue_conf conf = {
+		.a = allocator,
+	};
+
+	return uk_netdev_txq_configure(dev, qid, nb_desc, &conf);
+}
+
+int netkraft_uk_netdev_start(void *dev)
+{
+	return uk_netdev_start(dev);
+}
+
+int netkraft_uk_netdev_hwaddr_get(void *dev, uint8_t *address)
+{
+	const struct uk_hwaddr *hwaddr = uk_netdev_hwaddr_get(dev);
+	unsigned int i;
+
+	if (!hwaddr)
+		return 0;
+
+	for (i = 0; i < UK_NETDEV_HWADDR_LEN; i++)
+		address[i] = hwaddr->addr_bytes[i];
+	return 1;
+}
+
+uint16_t netkraft_uk_netdev_mtu_get(void *dev)
+{
+	return uk_netdev_mtu_get(dev);
+}
+
+int netkraft_uk_netdev_rx_one(void *dev, uint16_t qid, void **pkt)
+{
+	struct uk_netbuf *netbuf = NULL;
+	int rc = uk_netdev_rx_one(dev, qid, &netbuf);
+
+	*pkt = netbuf;
+	return rc;
+}
+
+int netkraft_uk_netdev_tx_one(void *dev, uint16_t qid, void *pkt)
+{
+	return uk_netdev_tx_one(dev, qid, pkt);
+}
+
+void *netkraft_uk_netbuf_alloc(void *allocator, size_t len,
+			       uint16_t headroom, uint16_t alignment)
+{
+	size_t bufalign = alignment ? alignment : sizeof(void *);
+
+	return uk_netbuf_alloc_buf(allocator, len, bufalign, headroom, 0, NULL);
+}
+
+void *netkraft_uk_netbuf_data(void *pkt)
+{
+	return ((struct uk_netbuf *)pkt)->data;
+}
+
+uint16_t netkraft_uk_netbuf_len(void *pkt)
+{
+	return ((struct uk_netbuf *)pkt)->len;
+}
+
+void netkraft_uk_netbuf_set_len(void *pkt, uint16_t len)
+{
+	((struct uk_netbuf *)pkt)->len = len;
+}
+
+void netkraft_uk_netbuf_free(void *pkt)
+{
+	uk_netbuf_free_single(pkt);
+}
