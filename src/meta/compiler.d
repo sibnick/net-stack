@@ -354,6 +354,9 @@ public int synthRuleIndex(string ruleId) pure @nogc nothrow
 /// that the parser no longer computes).
 enum string[] ACCEPTED_EXCLUSIONS = [
         "connect_4:unbound_free_variable:initial_cb", // upstream Lem defect
+        // send_13 maps over an autobind port set via the HOL library
+        // constant Set.map, which no vendored upstream module defines.
+        "send_13:unbound_free_variable:Set", // HOL Set.map not vendored
         "getfileflags_1:event_unclassifiable", // host-level, not per-conn
         "getifaddrs_1:event_unclassifiable", // host-level, not per-conn
         "setfileflags_1:event_unclassifiable", // host-level, not per-conn
@@ -933,9 +936,8 @@ string normCtor(string name) pure @nogc nothrow
         return "Some";
     if (name == "None" || name == "NONE" || name == "Nothing")
         return "None";
-    if (name == "TCP_Sock0")
-        return "TCP_Sock"; // upstream mixes these spellings
-    return name;
+    return name; // TCP_Sock0 (record) and TCP_Sock (socktype wrapper) keep
+    // their spelling; the model and matchPat give them meaning.
 }
 
 /// Legacy-compatible name.
@@ -1458,6 +1460,11 @@ struct Interpreter
     {
         if (v.kind != Value.Kind.ctor || k >= v.seqLen)
             return "";
+        if (v.nameStart == uint.max || v.nameStart + k >= fnames.length)
+            return "";
+        // Slots at or above nameSp are stale-but-intact (the name arena
+        // rolls back below committed values); the slot still holds the
+        // interned id, so reading it is correct.
         int id = fnames[v.nameStart + k];
         return id < 0 ? "" : SYNTH_STRS[id];
     }
@@ -1499,6 +1506,16 @@ struct Interpreter
             {
                 string name = normCtor(SYNTH_N_S[pid] < 0 ? "" : SYNTH_STRS[SYNTH_N_S[pid]]);
                 uint nargs = cast(uint) SYNTH_N_CL[pid];
+                if (name == "TCP_Sock0")
+                    name = "TCP_Sock"; // record spelling (TCP1_hostTypes.lem)
+                else if (name == "TCP_Sock" && nargs > 0
+                        && v.kind == Value.Kind.ctor && v.text == "TCP_PROTO" && v.seqLen == 1)
+                {
+                    // HOL unfolds TCP_Sock(...) to TCP_PROTO(TCP_Sock0 (...)).
+                    Value inner = pool[v.seqStart];
+                    if (inner.kind == Value.Kind.ctor && inner.text == "TCP_Sock")
+                        v = inner;
+                }
                 if (nargs == 0)
                 {
                     if (v.kind == Value.Kind.atom)
@@ -1800,6 +1817,19 @@ struct Interpreter
                     return pool[head.seqStart + 2 * f + 1];
             }
             return Value(Value.Kind.unknown);
+        }
+        if (head.kind == Value.Kind.ctor && head.text.length == 0 && n == 1)
+        {
+            // Lem set application (s x): membership in a closed finite set
+            // (e.g. fileflags ff.b applied to a flag name).
+            if (args[0].kind == Value.Kind.unknown)
+                return Value(Value.Kind.unknown);
+            foreach (k; 0 .. head.seqLen)
+            {
+                if (eqTri(pool[head.seqStart + k], args[0]) == Tri.yes)
+                    return Value.tru();
+            }
+            return Value.fls();
         }
         if (head.kind == Value.Kind.atom)
         {
@@ -2283,14 +2313,17 @@ static assert(synthesizedJumpTableVerifies(), "jump-table verification failed");
 // 1. Exit criterion: the partition is exact and nothing is silently dropped.
 // socket_2 (EMFILE) and return_1 (Lh_return) became executable when the
 // parser classified socket/return events (ticket 6c6a1ebeee).
-static assert(defaultJump.report.executableRules == 178);
-static assert(defaultJump.report.excludedRules == 14);
+// send_13 became excluded when the synthesizer began descending into
+// field-position applications, exposing the unvendored HOL constant
+// `Set.map` in its guards (ticket 6c6a1ebeee).
+static assert(defaultJump.report.executableRules == 177);
+static assert(defaultJump.report.excludedRules == 15);
 static assert(
         defaultJump.report.executableRules + defaultJump.report.excludedRules == SYNTH_RULE_COUNT);
 static assert(defaultJump.report.missingSemantics == 0);
 static assert(defaultJump.report.unresolvedConflicts == 0);
 static assert(defaultJump.report.candidateOverflow == 0);
-static assert(ACCEPTED_EXCLUSIONS.length == 14);
+static assert(ACCEPTED_EXCLUSIONS.length == 15);
 
 // 2. The audit regression: ESTABLISHED + deliver_in must not route to
 //    deliver_in_2. Its only in-state is SYN_SENT.

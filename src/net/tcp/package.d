@@ -619,8 +619,22 @@ struct Model
             return spCtor("Timed", args);
         case "Sock":
             return spCtor("Sock", args);
-        case "TCP_Sock":
-            return spCtor("TCP_Sock", args);
+        case "TCP_Sock": // TCP1_hostTypes.lem: TCP_Sock v = TCP_PROTO(TCP_Sock0 v)
+        {
+                // Socktype position: build the wrapped TCP_PROTO form.
+                Value[8] t8;
+                const(Value)[] a = args;
+                if (args.length == 1 && it.listShape(args[0]) && args[0].seqLen == 8)
+                {
+                    foreach (k; 0 .. 8)
+                        t8[k] = it.pool[args[0].seqStart + k];
+                    a = t8[];
+                }
+                if (a.length != 8)
+                    return Value.unknownV();
+                Value[1] wrapped = [spCtor("TCP_Sock", a)];
+                return mkCtor("TCP_PROTO", null, wrapped[]);
+            }
         case "TCP_PROTO":
             return spCtor("TCP_PROTO", args);
         case "UDP_PROTO":
@@ -796,8 +810,15 @@ struct Model
             return args.length == 1 ? sfFlagsOf(args[0]) : Value.unknownV();
         case "sf_default": // TCP1_params.lem
             return args.length == 2 ? sfDefault(args[0], args[1]) : Value.unknownV();
-        case "ff_default":
-            return mkAtom("FF_DEFAULT");
+        case "ff_default": // TCP1_params.lem: <| b = ff_default_b |>;
+            // ff_default_b is F for both filebflags (O_NONBLOCK, O_ASYNC).
+            // b is encoded as the set of flags whose value is T, so the
+            // default is the empty set.
+            {
+                int[1] nm = [strId("b")];
+                Value[1] fv = [mkList(null)];
+                return mkCtor("", nm[], fv[]);
+            }
         case "|++": // map override (right-biased merge)
             if (args.length == 2 && isMap(mapOf(args[0])) && isMap(mapOf(args[1])))
             {
@@ -855,7 +876,19 @@ struct Model
             }
             return Value.unknownV();
         case "TCP_Sock0": // TCP1_hostTypes.lem helper constructor
-            return args.length == 8 ? mkCtor("TCP_Sock", null, args) : Value.unknownV();
+        {
+                // The compiler passes `TCP_Sock0 (a, b, ...)` as one tuple
+                // argument; spread it like spCtor does.
+                Value[8] t8;
+                const(Value)[] a = args;
+                if (args.length == 1 && it.listShape(args[0]) && args[0].seqLen == 8)
+                {
+                    foreach (k; 0 .. 8)
+                        t8[k] = it.pool[args[0].seqStart + k];
+                    a = t8[];
+                }
+                return a.length == 8 ? spCtor("TCP_Sock", a) : Value.unknownV();
+            }
         case "UDP_Sock0": // TCP1_hostTypes.lem helper constructor
             return args.length == 1 ? mkCtor("UDP_Sock", null, args) : Value.unknownV();
         case "initial_cb": // TCP1_auxFns.lem
@@ -1726,7 +1759,11 @@ bool glueSocketCreate(Model* m, Value tid, Value socktype) @nogc nothrow
     Value sock = m.mkCtor("Sock", sn[], sa[]);
     Value[1] ftArgs = [sid];
     Value ft = m.mkCtor("FT_Socket", null, ftArgs[]);
-    Value ff = m.mkAtom("FF_DEFAULT");
+    // ff_default (TCP1_params.lem): the b predicate is false for both
+    // filebflags, so the encoded flag set is empty.
+    int[1] ffn = [strId("b")];
+    Value[1] ffv = [m.mkList(null)];
+    Value ff = m.mkCtor("", ffn[], ffv[]);
     Value[2] fileArgs = [ft, ff];
     Value fileV = m.mkCtor("File", null, fileArgs[]);
     Value filesPrime = m.mapSet(m.fields[HostField.files], fid, fileV);
@@ -1948,6 +1985,7 @@ string fmt(Model* m, Value v) @nogc nothrow
 //   privs <atom>
 //   holes <kind>...
 //   init
+//   set <field>=<value>         scenario host-field configuration
 //   wit <name> <value>          witness bindings for the next ev
 //   ev sock <tid> <socktype>
 //   ev call <tid> <name> <value>...
@@ -2071,6 +2109,48 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
             m.setup(archName);
             m.privs = privsName;
             inited = true;
+        }
+        else if (kw == "set")
+        {
+            // Scenario configuration: replace one host field with the
+            // given value (mirrored exactly by the Python reference).
+            if (!inited)
+                return failAt(diag, lineNo, "set before init");
+            if (nt < 3)
+                return failAt(diag, lineNo, "bad set");
+            ++pos;
+            string fv = toks[pos - 1];
+            size_t eq = 0;
+            bool found = false;
+            foreach (i, c; fv)
+                if (c == '=')
+                {
+                    eq = i;
+                    found = true;
+                    break;
+                }
+            if (!found)
+                return failAt(diag, lineNo, "bad set: missing =");
+            string fname = fv[0 .. eq];
+            int fi = -1;
+            foreach (i, hn; HOST_FIELD_NAMES)
+                if (hn == fname)
+                    fi = cast(int) i;
+            if (fi < 0)
+                return failAt(diag, lineNo, "unknown set field");
+            string[1024] vt;
+            int nrt = 0;
+            string tail = fv[eq + 1 .. $];
+            if (tail.length != 0)
+                vt[nrt++] = tail;
+            foreach (i; pos .. nt)
+                if (nrt < vt.length)
+                    vt[nrt++] = toks[i];
+            uint spos = 0;
+            Value sv = m.parseExpr(vt[0 .. nrt], spos);
+            if (sv.kind == Value.Kind.unknown || spos != nrt)
+                return failAt(diag, lineNo, "bad set value");
+            m.fields[fi] = sv;
         }
         else if (kw == "wit" && nt >= 3)
         {
@@ -2206,13 +2286,16 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
             {
                 pos = 2;
                 Value want = m.parseExpr(toks[0 .. nt], pos);
-                string got = fmt(&m, m.lastRet);
-                if (want.kind == Value.Kind.unknown || got != fmt(&m, want))
+                Buf wb, gb;
+                fmtValue(m, wb, want, 0);
+                fmtValue(m, gb, m.lastRet, 0);
+                string got = gb.s();
+                if (want.kind == Value.Kind.unknown || wb.s() != got)
                 {
                     diag.put("mismatch return for ");
                     diag.put(expRule);
                     diag.put(": expected ");
-                    diag.put(fmt(&m, want));
+                    diag.put(wb.s());
                     diag.put(" got ");
                     diag.putl(got);
                     return false;
@@ -2253,15 +2336,17 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                     vt[nrt++] = toks[i];
             pos = 0;
             Value want = m.parseExpr(vt[0 .. nrt], pos);
-            string got = fmt(&m, m.fields[fi]);
-            if (want.kind == Value.Kind.unknown || fmt(&m, want) != got)
+            Buf wb, gb;
+            fmtValue(m, wb, want, 0);
+            fmtValue(m, gb, m.fields[fi], 0);
+            if (want.kind == Value.Kind.unknown || wb.s() != gb.s())
             {
                 diag.put("mismatch snapshot ");
                 diag.put(fname);
                 diag.put(": expected ");
-                diag.putl(fmt(&m, want));
+                diag.putl(wb.s());
                 diag.put("     got ");
-                diag.putl(got);
+                diag.putl(gb.s());
                 return false;
             }
         }

@@ -42,7 +42,7 @@ lem-parser: $(LEM_PARSER_BIN)
 test-lem: $(LEM_PARSER_BIN)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) -g -unittest -main -w -I. $(PARSER_SRCS) -of=$(LEM_TEST_BIN)
-	./$(LEM_TEST_BIN)
+	$(LEM_TEST_BIN)
 	$(LEM_PARSER_BIN) --verify
 
 test-meta:
@@ -60,7 +60,7 @@ test-qemu-host:
 test: test-meta test-spec test-reference test-qemu-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
-	./$(TEST_BIN)
+	$(TEST_BIN)
 
 unikraft: test-unikraft
 

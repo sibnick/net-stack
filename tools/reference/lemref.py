@@ -66,28 +66,35 @@ def checked_constant(text, pattern, group, cast=int, why=""):
 
 # initial_cb (TCP1_auxFns.lem) names symbolic parameters; resolve the
 # numeric constants from TCP1_params.lem.
-must(AUX, r"snd_cwnd\s*=\s*\(shift_left TCP_MAXWIN TCP_MAXWINSCALE\)",
-     "initial_cb snd_cwnd")
-must(AUX, r"snd_ssthresh\s*=\s*\(shift_left TCP_MAXWIN TCP_MAXWINSCALE\)",
-     "initial_cb snd_ssthresh")
+must(
+    AUX,
+    r"snd_cwnd\s*=\s*\(shift_left TCP_MAXWIN TCP_MAXWINSCALE\)",
+    "initial_cb snd_cwnd",
+)
+must(
+    AUX,
+    r"snd_ssthresh\s*=\s*\(shift_left TCP_MAXWIN TCP_MAXWINSCALE\)",
+    "initial_cb snd_ssthresh",
+)
 must(AUX, r"t_maxseg\s*=\s*MSSDFLT", "initial_cb t_maxseg")
 must(AUX, r"t_srtt\s*=\s*TCPTV_RTOBASE", "initial_cb t_srtt")
 must(AUX, r"t_rttmin\s*=\s*TCPTV_MIN", "initial_cb t_rttmin")
-CB_CWND = checked_constant(PARAMS, r"TCP_MAXWIN = \((\d+):nat\)", 1,
-                           why="TCP_MAXWIN") << checked_constant(
-    PARAMS, r"TCP_MAXWINSCALE = \((\d+):nat\)", 1, why="TCP_MAXWINSCALE")
-CB_MAXSEG = checked_constant(PARAMS, r"MSSDFLT = \((\d+) : nat\)", 1,
-                             why="MSSDFLT")
-CB_SRTT = checked_constant(PARAMS, r"TCPTV_RTOBASE = \(\(real_of_num (\d+)\)",
-                           1, why="TCPTV_RTOBASE")
-CB_RTTMIN = checked_constant(PARAMS, r"TCPTV_MIN = \(\(real_of_num (\d+)\)",
-                             1, why="TCPTV_MIN")
+CB_CWND = checked_constant(
+    PARAMS, r"TCP_MAXWIN = \((\d+):nat\)", 1, why="TCP_MAXWIN"
+) << checked_constant(
+    PARAMS, r"TCP_MAXWINSCALE = \((\d+):nat\)", 1, why="TCP_MAXWINSCALE"
+)
+CB_MAXSEG = checked_constant(PARAMS, r"MSSDFLT = \((\d+) : nat\)", 1, why="MSSDFLT")
+CB_SRTT = checked_constant(
+    PARAMS, r"TCPTV_RTOBASE = \(\(real_of_num (\d+)\)", 1, why="TCPTV_RTOBASE"
+)
+CB_RTTMIN = checked_constant(
+    PARAMS, r"TCPTV_MIN = \(\(real_of_num (\d+)\)", 1, why="TCPTV_MIN"
+)
 
 # Parameters (TCP1_evalSupport.lem).
-MIN_EPH = checked_constant(EVAL, r"min_eph_port := (\d+)", 1,
-                           why="min_eph_port")
-MAX_EPH = checked_constant(EVAL, r"max_eph_port := (\d+)", 1,
-                           why="max_eph_port")
+MIN_EPH = checked_constant(EVAL, r"min_eph_port := (\d+)", 1, why="min_eph_port")
+MAX_EPH = checked_constant(EVAL, r"max_eph_port := (\d+)", 1, why="max_eph_port")
 
 # PRIVILEGED_PORTS: ports below 1024 (TCP1_hostTypes.lem).
 must(TYPES, r"Ports below 1024", "privileged port bound")
@@ -379,7 +386,12 @@ def step_socket(h, tid, socktype, lines):
     )
     h["fds"] = map_set(h["fds"], fd, fid)
     h["files"] = map_set(
-        h["files"], fid, ctor("File", ctor("FT_Socket", sid), atom("FF_DEFAULT"))
+        h["files"],
+        fid,
+        # TCP1_params.lem ff_default = <| b = ff_default_b |>; the
+        # predicate is false for both filebflags, so the encoded flag
+        # set is empty.
+        ctor("File", ctor("FT_Socket", sid), rec(b=lst())),
     )
     h["socks"] = map_set(h["socks"], sid, sock)
     lines.append(f"ev sock {fmt(tid)} {fmt(socktype)}")

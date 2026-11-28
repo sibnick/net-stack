@@ -327,6 +327,16 @@ private int low(Lower L, ref const Vocab V, const JSONValue e, ref string[] bind
                 else
                     head = L.node(N_OPAQUE, L.str(hn));
             }
+            else if (fn.type == JSONType.object && "kind" in fn.object
+                    && fn.object["kind"].str == "field")
+            {
+                // Field selection in function position, e.g. ff.b(O_NONBLOCK):
+                // evaluate the field, then apply its value. A set-valued
+                // field applied to an element is set membership (Lem).
+                head = low(L, V, fn, binds, snk);
+                if (!snk.ok)
+                    return -1;
+            }
             else
             {
                 // dynamic head (lambda, partial application): opaque hole
