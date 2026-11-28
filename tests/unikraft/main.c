@@ -12,6 +12,7 @@ int main(void)
 		return 1;
 	}
 	printf("NETKRAFT READY\n");
+	printf("NETKRAFT ECHO udp:7 tcp:7\n");
 	for (;;) {
 		rc = netkraft_guest_poll();
 		if (rc) {
