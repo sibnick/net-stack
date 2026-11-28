@@ -1,0 +1,1313 @@
+/// POSIX socket shims: a fixed-capacity descriptor table over the
+/// runtime endpoints (ticket cf2dc557f0).
+///
+/// The table maps each descriptor to one UDP or TCP socket state. UDP
+/// slots delegate to netkraft.net.udp.endpoint (bind table, RX ring,
+/// checksums). TCP slots reuse the netkraft.net.tcp.endpoint
+/// reassembly buffers and the netkraft.net.wire codecs, and drive the
+/// socket-level BSD sequencing the RFC 793 rules encode. No call
+/// allocates at runtime and no call blocks: each returns a result or a
+/// SocketError, and the caller polls readiness.
+///
+/// Integration residual (documented for ticket 5ecd91629c): the
+/// synthesized Netsem model executes the socket-call and deliver_in
+/// rule transitions, but the pinned Lem encodes output-segment
+/// construction in trusted HOL helpers, so the compiled rule set has
+/// no executable output-segment rule. An interactive socket therefore
+/// cannot yet obtain its SYN, data, or FIN segments from model
+/// dispatch. This layer carries the socket-level transmit side with
+/// the same wire codec and sequence relations the model verifies, and
+/// keeps transition conformance with the 12 pinned traces. Replacing
+/// the shim sequencer with model-driven segments is Phase 5
+/// integration work. Reliability and congestion control (the model's
+/// retransmit, persist, and keep-alive timers) also stay with the
+/// trace path; the host loopback and QEMU LAN gates are lossless.
+///
+/// Descriptor layout: UDP descriptors use fd 0 to
+/// POSIX_MAX_UDP_SOCKETS minus 1; TCP descriptors use the following
+/// POSIX_MAX_TCP_SOCKETS numbers. accept hands out a preallocated TCP
+/// descriptor, so one descriptor slot stays open per socket in every
+/// state, as in BSD.
+///
+/// Frame flow: every call that can transmit takes a txFrameBuf and
+/// reports the length of the last Ethernet frame it wrote (0 when it
+/// wrote none). Each event produces at most one reply frame per slot,
+/// so one buffer per call is enough. A unikernel glue layer pushes
+/// each frame to its netdev; the host loopback tests feed it back to
+/// ingest.
+module netkraft.posix.socket;
+
+import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
+import netkraft.net.tcp.endpoint : TcpEndpoint;
+import netkraft.net.tcp.reassembly : ReassemblyBuf;
+import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
+import netkraft.net.udp.endpoint : UdpEndpoint, UdpPacket, UDP_MAX_DATAGRAM;
+import netkraft.net.wire.checksum : tcpChecksum, transportChecksum;
+import netkraft.net.wire.endian : writeU16BE;
+import netkraft.net.wire.headers : IPPROTO_TCP, Ipv4Header, TCP_ACK, TCP_FIN,
+    TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
+import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
+
+@safe @nogc nothrow:
+
+/// Concurrent UDP descriptors. Matches the UdpEndpoint bind table.
+enum int POSIX_MAX_UDP_SOCKETS = 8;
+
+/// Concurrent TCP descriptors, listeners and accepted children
+/// together. Matches TcpEndpoint.MAX_ENDPOINT_SOCKETS.
+enum int POSIX_MAX_TCP_SOCKETS = 8;
+
+/// First descriptor of each family.
+enum int POSIX_FD_UDP_BASE = 0;
+enum int POSIX_FD_TCP_BASE = POSIX_MAX_UDP_SOCKETS;
+
+/// Largest accepted-connection backlog one listener holds.
+enum uint POSIX_LISTEN_BACKLOG_MAX = 4;
+
+/// Per-socket transmit and receive byte rings (fixed, no allocation).
+enum uint POSIX_TX_RING_BYTES = 2048;
+enum uint POSIX_RX_RING_BYTES = 2048;
+
+/// Segment payload cap (Ethernet MTU minus IPv4 and TCP base headers).
+enum uint POSIX_TCP_MSS = 1460;
+
+/// Ephemeral client ports, same private-use range as UDP (RFC 6335).
+enum ushort POSIX_TCP_EPHEMERAL_FIRST = 49152;
+enum ushort POSIX_TCP_EPHEMERAL_LAST = 65535;
+
+/// Result or error code of one socket call. The shim never blocks: a
+/// call that cannot complete now returns wouldBlock and the caller
+/// polls readiness. closed names a reset or lost connection,
+/// connRefused a RST answer to a connect, timeout an expired connect,
+/// invalid a bad descriptor or wrong state, and full a bound table,
+/// backlog, or port range with no room.
+enum SocketError : ubyte
+{
+    ok,
+    wouldBlock,
+    closed,
+    connRefused,
+    timeout,
+    invalid,
+    full,
+}
+
+/// socket() type argument. stream maps to TCP, dgram to UDP.
+enum SocketType : ubyte
+{
+    stream,
+    dgram,
+}
+
+/// Readiness bits returned by SocketTable.ready. A poll or epoll shim
+/// drives these without consuming data.
+enum : ubyte
+{
+    READY_READABLE = 1,
+    READY_WRITABLE = 2,
+    READY_ERROR = 4,
+}
+
+/// Socket-level connection state of one TCP descriptor. Names follow
+/// RFC 793 Section 3.2. TIME_WAIT is not modeled: a descriptor closes
+/// when its application closes it (no 2MSL timer runs in this layer).
+enum ShimTcpState : ubyte
+{
+    closed,
+    listen,
+    synSent,
+    synRcvd,
+    established,
+    finWait1,
+    finWait2,
+    closeWait,
+    lastAck,
+}
+
+/// One UDP descriptor: the UdpEndpoint slot (or -1 before bind) plus
+/// the connected peer.
+private struct UdpSlot
+{
+@safe @nogc nothrow:
+    bool used;
+    bool boundOnce; // an explicit bind replaced the implicit one
+    int endpointSlot; // UdpEndpoint slot index, or -1
+    ubyte[4] localIp;
+    ushort localPort;
+    ubyte[4] peerIp;
+    ushort peerPort;
+    bool hasPeer;
+}
+
+/// One TCP descriptor. Sequence bookkeeping uses the pinned mod-2^32
+/// relations from netkraft.net.tcp.seq. The reassembly buffer for the
+/// descriptor lives in the TcpEndpoint slot with the same index.
+private struct TcpSlot
+{
+@safe @nogc nothrow:
+    bool used;
+    ShimTcpState state;
+    bool didBind; // an explicit bind already named the local quad
+    ubyte[4] localIp; // all-zero is the wildcard (ANY) address
+    ushort localPort;
+    ubyte[4] peerIp;
+    ushort peerPort;
+    bool hasPeer;
+    uint iss;
+    SeqLocal sndUna;
+    SeqLocal sndNxt;
+    SeqForeign rcvNxt;
+    uint sndWnd; // peer-advertised window
+    bool synAcked; // our SYN is acknowledged
+    bool finSent; // our FIN consumed one sequence number
+    bool eofSeen; // peer FIN arrived and was acknowledged
+    SocketError softError; // sticky SO_ERROR; ok means none
+    ubyte[POSIX_TX_RING_BYTES] txRing;
+    size_t txHead;
+    size_t txCount; // bytes in the ring
+    size_t txSent; // ring bytes already on the wire, unacked
+    ubyte[POSIX_RX_RING_BYTES] rxRing;
+    size_t rxHead;
+    size_t rxCount;
+    int[POSIX_LISTEN_BACKLOG_MAX] backlog; // listener: child slot ids
+    size_t blHead;
+    size_t blCount;
+    size_t backlogLimit; // listen backlog capped at POSIX_LISTEN_BACKLOG_MAX
+    ulong sinceMs; // connect start, for connectTimeout
+}
+
+/// Remembered address quad of a closed TCP descriptor (a TIME_WAIT
+/// stand-in without the 2MSL timer). Frames that match a ghost are
+/// dropped instead of answered with RST, so the peer's final ACKs and
+/// late segments do not tear a half-close down. A ghost dies when its
+/// descriptor is reused.
+private struct TcpGhost
+{
+@safe @nogc nothrow:
+    bool active;
+    ubyte[4] localIp;
+    ushort localPort;
+    ubyte[4] peerIp;
+    ushort peerPort;
+}
+
+/// Append bytes to one ring, capped at the ring size.
+private void ringPush(ref ubyte[POSIX_RX_RING_BYTES] ring, ref size_t head,
+        ref size_t count, const(ubyte)[] b) pure @nogc nothrow
+{
+    foreach (c; b)
+    {
+        if (count >= POSIX_RX_RING_BYTES)
+            return;
+        ring[(head + count) % POSIX_RX_RING_BYTES] = c;
+        count += 1;
+    }
+}
+
+/// Sink adapter that appends delivered reassembly bytes to a slot RX
+/// ring (netkraft.net.tcp.reassembly insert callback).
+private struct RxRingSink
+{
+@safe @nogc nothrow:
+    TcpSlot* slot;
+
+    void put(const(ubyte)[] b) @safe @nogc nothrow
+    {
+        ringPush(slot.rxRing, slot.rxHead, slot.rxCount, b);
+    }
+}
+
+/// Outcome of handing one segment to Ipv4Stack.sendPacket.
+private enum SegSend : ubyte
+{
+    sent, // frame written to txFrameBuf
+    arpPending, // ARP request frame written; retry after resolve
+    failed, // no route or over MTU; no frame written
+}
+
+/// Fixed-capacity descriptor table over one IPv4 stack, one UDP
+/// endpoint, and one TCP endpoint. All pointers outlive the table.
+struct SocketTable
+{
+@safe @nogc nothrow:
+    private Ipv4Stack* stack_;
+    private UdpEndpoint* udp_;
+    private TcpEndpoint* tcp_;
+    private UdpSlot[POSIX_MAX_UDP_SOCKETS] uslots;
+    private TcpSlot[POSIX_MAX_TCP_SOCKETS] tslots;
+    private TcpGhost[POSIX_MAX_TCP_SOCKETS] ghosts;
+    private ushort nextEphemeral = POSIX_TCP_EPHEMERAL_FIRST;
+    private uint issCounter = 1000;
+
+    /// Total descriptor capacity.
+    enum int NDESCRIPTORS = POSIX_MAX_UDP_SOCKETS + POSIX_MAX_TCP_SOCKETS;
+
+    /// Attach the stack and endpoints. Returns false on a null pointer.
+    bool link(Ipv4Stack* stack, UdpEndpoint* udp, TcpEndpoint* tcp)
+    {
+        if (stack is null || udp is null || tcp is null)
+            return false;
+        stack_ = stack;
+        udp_ = udp;
+        tcp_ = tcp;
+        return true;
+    }
+
+    /// socket(2): allocate a descriptor. Returns the fd, or -1 when
+    /// the family table is full. UDP binds on first use, as POSIX
+    /// requires (socket creation alone assigns no address).
+    int socket(SocketType kind)
+    {
+        if (kind == SocketType.dgram)
+        {
+            foreach (i, ref s; uslots)
+                if (!s.used)
+                {
+                    s = UdpSlot.init;
+                    s.used = true;
+                    s.endpointSlot = -1;
+                    return POSIX_FD_UDP_BASE + cast(int) i;
+                }
+            return -1;
+        }
+        foreach (i, ref s; tslots)
+            if (!s.used)
+            {
+                s = TcpSlot.init;
+                    ghosts[cast(size_t) i] = TcpGhost.init;
+                s.used = true;
+                return POSIX_FD_TCP_BASE + cast(int) i;
+            }
+        return -1;
+    }
+
+    /// bind(2). UDP delegates to the endpoint bind table (a port in
+    /// use or a full table reports full). TCP records the local quad
+    /// on the descriptor; port 0 picks an ephemeral port. Rebinding a
+    /// connected or listening socket reports invalid.
+    SocketError bind(int fd, const ref ubyte[4] ip, ushort port)
+    {
+        int idx;
+        if (!resolveUdp(fd, idx))
+        {
+            int tidx;
+            if (!resolveTcp(fd, tidx))
+                return SocketError.invalid;
+            TcpSlot* s = &tslots[tidx];
+            if (s.state != ShimTcpState.closed || s.hasPeer || s.didBind)
+                return SocketError.invalid;
+            ushort chosen = port;
+            if (chosen == 0)
+            {
+                chosen = pickTcpPort();
+                if (chosen == 0)
+                    return SocketError.full;
+            }
+            else if (tcpPortTaken(chosen))
+                return SocketError.full;
+            s.localIp = ip;
+            s.localPort = chosen;
+            s.didBind = true;
+            return SocketError.ok;
+        }
+        UdpSlot* u = &uslots[idx];
+        if (u.hasPeer)
+            return SocketError.invalid;
+        int fresh = udp_.bind(port); // port 0 picks an ephemeral port
+        if (fresh < 0)
+            return SocketError.full;
+        if (u.endpointSlot >= 0)
+            udp_.close(u.endpointSlot); // replace the implicit bind
+        u.endpointSlot = fresh;
+        u.boundOnce = true;
+        u.localIp = ip;
+        u.localPort = udp_.localPortAt(fresh);
+        return SocketError.ok;
+    }
+
+    /// listen(2). TCP only. An unbound descriptor implicitly binds an
+    /// ephemeral port first, as BSD does. backlog is capped at
+    /// POSIX_LISTEN_BACKLOG_MAX.
+    SocketError listen(int fd, int backlog)
+    {
+        int idx;
+        if (!resolveTcp(fd, idx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[idx];
+        if (s.state != ShimTcpState.closed)
+            return SocketError.invalid;
+        if (s.localPort == 0)
+        {
+            ushort p = pickTcpPort();
+            if (p == 0)
+                return SocketError.full;
+            s.localPort = p;
+        }
+        s.didBind = true;
+        s.state = ShimTcpState.listen;
+        size_t want = backlog > 0 ? cast(size_t) backlog : POSIX_LISTEN_BACKLOG_MAX;
+        if (want > POSIX_LISTEN_BACKLOG_MAX)
+            want = POSIX_LISTEN_BACKLOG_MAX;
+        s.backlogLimit = want;
+        s.blHead = 0;
+        s.blCount = 0;
+        return SocketError.ok;
+    }
+
+    /// connect(2). UDP records the default peer and binds a local
+    /// port. TCP sends one SYN and stays non-blocking: wouldBlock
+    /// means the handshake is in progress (EINPROGRESS), and writable
+    /// readiness with no softError reports its completion. connRefused
+    /// arrives from a RST answer.
+    SocketError connect(int fd, const ref ubyte[4] ip, ushort port, ulong nowMs,
+            ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        int uidx;
+        if (resolveUdp(fd, uidx))
+        {
+            UdpSlot* u = &uslots[uidx];
+            if (u.endpointSlot < 0 && bindUdpImplicit(*u) < 0)
+                return SocketError.full;
+            u.peerIp = ip;
+            u.peerPort = port;
+            u.hasPeer = true;
+            return SocketError.ok;
+        }
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[tidx];
+        if (s.state != ShimTcpState.closed || s.hasPeer)
+            return SocketError.invalid;
+        if (s.localPort == 0)
+        {
+            ushort p = pickTcpPort();
+            if (p == 0)
+                return SocketError.full;
+            s.localPort = p;
+        }
+        s.peerIp = ip;
+        s.peerPort = port;
+        s.hasPeer = true;
+        ghosts[tidx] = TcpGhost.init;
+        s.iss = nextIss();
+        s.sndUna = SeqLocal(s.iss);
+        s.sndNxt = SeqLocal(s.iss + 1);
+        s.rcvNxt = SeqForeign(0);
+        s.sndWnd = 0;
+        s.sinceMs = nowMs;
+        s.state = ShimTcpState.synSent;
+        size_t n;
+        immutable SegSend r = sendSlotSegment(*s, TCP_SYN, s.sndNxt.raw - 1, 0,
+                true, null, nowMs, txFrameBuf, n);
+        txLen = n;
+        if (r == SegSend.failed)
+        {
+            // No route or over MTU: fail now. An ARP-pending route
+            // left the ARP request in txFrameBuf; connectPoll retries
+            // the SYN after the peer resolves.
+            s.state = ShimTcpState.closed;
+            s.hasPeer = false;
+            return SocketError.invalid;
+        }
+        return SocketError.wouldBlock; // EINPROGRESS: poll writable
+    }
+
+    /// Drive a connect that is still in progress (for example after
+    /// an ARP-pending first SYN). Reports the handshake result:
+    /// wouldBlock while SYN_SENT, ok once established, or the sticky
+    /// error. Resends the SYN when it is still outstanding.
+    SocketError connectPoll(int fd, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        int idx;
+        if (!resolveTcp(fd, idx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[idx];
+        if (s.softError != SocketError.ok && s.state == ShimTcpState.closed)
+            return s.softError;
+        if (s.state == ShimTcpState.established)
+            return SocketError.ok;
+        if (s.state != ShimTcpState.synSent)
+            return SocketError.invalid;
+        size_t n;
+        sendSlotSegment(*s, TCP_SYN, s.sndNxt.raw - 1, 0, true, null, nowMs, txFrameBuf, n);
+        txLen = n;
+        return SocketError.wouldBlock;
+    }
+
+    /// accept(2): hand out the first completed connection. The child
+    /// descriptor already exists (BSD allocates it when the SYN,ACK
+    /// goes out). wouldBlock when the backlog is empty.
+    SocketError accept(int fd, out int newFd, out ubyte[4] peerIp, out ushort peerPort)
+    {
+        newFd = -1;
+        int idx;
+        if (!resolveTcp(fd, idx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[idx];
+        if (s.state != ShimTcpState.listen)
+            return SocketError.invalid;
+        if (s.blCount == 0)
+            return SocketError.wouldBlock;
+        immutable int child = s.backlog[s.blHead];
+        s.blHead = (s.blHead + 1) % POSIX_LISTEN_BACKLOG_MAX;
+        s.blCount -= 1;
+        TcpSlot* c = &tslots[child];
+        newFd = POSIX_FD_TCP_BASE + child;
+        peerIp = c.peerIp;
+        peerPort = c.peerPort;
+        return SocketError.ok;
+    }
+
+    /// send(2) on a connected socket. UDP writes one datagram to the
+    /// connected peer; a refusal (unresolved ARP, no route) reports
+    /// wouldBlock and the datagram stays queued for retry. TCP copies
+    /// bytes into the fixed transmit ring (a full ring reports
+    /// wouldBlock and consumes nothing) and flushes one segment up to
+    /// the peer window. written reports the accepted byte count.
+    SocketError send(int fd, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t written, out size_t txLen)
+    {
+        int uidx;
+        if (resolveUdp(fd, uidx))
+        {
+            UdpSlot* u = &uslots[uidx];
+            if (!u.hasPeer)
+            {
+                written = 0;
+                txLen = 0;
+                return SocketError.invalid;
+            }
+            return sendTo(fd, u.peerIp, u.peerPort, data, nowMs, txFrameBuf, written, txLen);
+        }
+        static immutable ubyte[4] anyIp = [0, 0, 0, 0];
+        return sendTo(fd, anyIp, 0, data, nowMs, txFrameBuf, written, txLen);
+    }
+
+    /// sendto(2). The address applies to UDP only; a UDP socket
+    /// without an implicit or explicit bind gets an ephemeral bind.
+    SocketError sendTo(int fd, const ref ubyte[4] ip, ushort port,
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t written,
+            out size_t txLen)
+    {
+        written = 0;
+        txLen = 0;
+        int uidx;
+        if (resolveUdp(fd, uidx))
+        {
+            UdpSlot* u = &uslots[uidx];
+            if (data.length > UDP_MAX_DATAGRAM)
+                return SocketError.invalid;
+            if (u.endpointSlot < 0 && bindUdpImplicit(*u) < 0)
+                return SocketError.full;
+            bool arpPending;
+            if (!udp_.send(*stack_, u.endpointSlot, ip, port, data, nowMs,
+                    txFrameBuf, txLen, arpPending))
+                return SocketError.wouldBlock; // frame not consumed
+            written = data.length;
+            return SocketError.ok;
+        }
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[tidx];
+        if (s.softError != SocketError.ok)
+            return s.softError;
+        if (!s.hasPeer)
+            return SocketError.invalid;
+        if (s.state == ShimTcpState.synSent || s.state == ShimTcpState.synRcvd)
+            return SocketError.wouldBlock; // handshake still open
+        if (s.state != ShimTcpState.established)
+            return SocketError.closed;
+        immutable size_t space = POSIX_TX_RING_BYTES - s.txCount;
+        if (space == 0)
+            return SocketError.wouldBlock; // ring full, nothing consumed
+        immutable size_t n = data.length < space ? data.length : space;
+        foreach (k, c; data[0 .. n])
+            s.txRing[(s.txHead + s.txCount + k) % POSIX_TX_RING_BYTES] = c;
+        s.txCount += n;
+        written = n;
+        size_t flen;
+        flushSegment(tidx, nowMs, txFrameBuf, flen);
+        txLen = flen;
+        return SocketError.ok;
+    }
+
+    /// recv(2) / read(2). Copies up to buf.length bytes. An empty but
+    /// open socket reports wouldBlock. A peer FIN drained reports ok
+    /// with n = 0 (EOF). A reset connection reports its soft error.
+    SocketError recv(int fd, ubyte[] buf, out size_t n)
+    {
+        ubyte[4] ip;
+        ushort port;
+        return recvFrom(fd, buf, n, ip, port);
+    }
+
+    /// recvfrom(2). The source address applies to UDP (truncated to
+    /// buf.length, like POSIX without MSG_TRUNC).
+    SocketError recvFrom(int fd, ubyte[] buf, out size_t n, out ubyte[4] srcIp, out ushort srcPort)
+    {
+        n = 0;
+        srcIp = [0, 0, 0, 0];
+        srcPort = 0;
+        int uidx;
+        if (resolveUdp(fd, uidx))
+        {
+            UdpSlot* u = &uslots[uidx];
+            UdpPacket pkt;
+            if (u.endpointSlot < 0 || !udp_.pop(u.endpointSlot, pkt))
+                return SocketError.wouldBlock;
+            immutable size_t m = pkt.length < buf.length ? pkt.length : buf.length;
+            buf[0 .. m] = pkt.data[0 .. m];
+            srcIp = pkt.srcIp;
+            srcPort = pkt.srcPort;
+            n = m;
+            return SocketError.ok;
+        }
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[tidx];
+        if (s.rxCount > 0)
+        {
+            immutable size_t m = s.rxCount < buf.length ? s.rxCount : buf.length;
+            foreach (k; 0 .. m)
+                buf[k] = s.rxRing[(s.rxHead + k) % POSIX_RX_RING_BYTES];
+            s.rxHead = (s.rxHead + m) % POSIX_RX_RING_BYTES;
+            s.rxCount -= m;
+            n = m;
+            return SocketError.ok;
+        }
+        if (s.eofSeen)
+            return SocketError.ok; // EOF: zero-length read
+        if (s.softError != SocketError.ok)
+            return s.softError;
+        if (s.state == ShimTcpState.established || s.state == ShimTcpState.synRcvd
+                || s.state == ShimTcpState.synSent
+                || s.state == ShimTcpState.finWait1 || s.state == ShimTcpState.finWait2)
+            return SocketError.wouldBlock;
+        return SocketError.closed;
+    }
+
+    /// close(2). UDP frees the endpoint slot. A TCP listener frees
+    /// queued children too. A connected TCP socket sends its final
+    /// segment (FIN when data may flow on, RST while the handshake is
+    /// open) and frees the descriptor. TIME_WAIT is not modeled: the
+    /// descriptor is reusable immediately (see the module header).
+    SocketError close(int fd, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        int uidx;
+        if (resolveUdp(fd, uidx))
+        {
+            UdpSlot* u = &uslots[uidx];
+            if (u.endpointSlot >= 0)
+                udp_.close(u.endpointSlot);
+            *u = UdpSlot.init;
+            return SocketError.ok;
+        }
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[tidx];
+        size_t flen;
+        if (s.state == ShimTcpState.listen)
+        {
+            foreach (k; 0 .. s.blCount)
+                tslots[s.backlog[(s.blHead + k) % POSIX_LISTEN_BACKLOG_MAX]].used = false;
+        }
+        else if (s.hasPeer)
+        {
+            if (s.state == ShimTcpState.established || s.state == ShimTcpState.closeWait)
+            {
+                if (!s.finSent)
+                {
+                    s.finSent = true;
+                    sendSlotSegment(*s, TCP_FIN | TCP_ACK, s.sndNxt.raw,
+                            s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+                    s.sndNxt = s.sndNxt.add(1);
+                    txLen = flen;
+                }
+            }
+            else if (s.state == ShimTcpState.synSent || s.state == ShimTcpState.synRcvd)
+            {
+                sendSlotSegment(*s, TCP_RST, s.sndNxt.raw, 0, false, null, nowMs, txFrameBuf, flen);
+                txLen = flen;
+            }
+        }
+        if (s.hasPeer && s.state != ShimTcpState.listen)
+        {
+            // Keep the quad remembered: the peer's final ACKs and
+            // late segments drop instead of becoming RSTs.
+            ghosts[tidx] = TcpGhost(true, s.localIp, s.localPort, s.peerIp,
+                    s.peerPort);
+        }
+        *s = TcpSlot.init;
+        return SocketError.ok;
+    }
+
+    /// Readiness snapshot for poll/epoll shims. The query never
+    /// consumes data. Bits: READY_READABLE (bytes, EOF, or a new
+    /// child waiting), READY_WRITABLE (send or connect completion
+    /// would proceed now), READY_ERROR (a sticky error; read it with
+    /// softError, then close or reuse the descriptor). A closed or
+    /// unknown descriptor reports 0.
+    ubyte ready(int fd) const
+    {
+        int uidx;
+        if (resolveUdp(fd, uidx))
+        {
+        const UdpSlot* u = &uslots[uidx];
+            ubyte bits = READY_WRITABLE;
+            if (u.endpointSlot >= 0 && udp_.queued(u.endpointSlot) > 0)
+                bits |= READY_READABLE;
+            return bits;
+        }
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return 0;
+        const TcpSlot* s = &tslots[tidx];
+        ubyte bits = 0;
+        if (s.softError != SocketError.ok)
+            bits |= READY_READABLE | READY_ERROR; // drain the error
+        else if (s.state == ShimTcpState.established
+                && s.txCount < POSIX_TX_RING_BYTES)
+            bits |= READY_WRITABLE; // send would buffer now
+        if (s.rxCount > 0 || s.eofSeen)
+            bits |= READY_READABLE;
+        if (s.state == ShimTcpState.listen && s.blCount > 0)
+            bits |= READY_READABLE;
+        return bits;
+    }
+
+    /// SO_ERROR: the sticky connection error (ok when none). Valid
+    /// for open TCP descriptors; UDP never latches one in this
+    /// release (ICMP errors stay with the ICMP layer).
+    SocketError softError(int fd) const
+    {
+        int tidx;
+        if (resolveTcp(fd, tidx))
+            return tslots[tidx].softError;
+        return SocketError.ok;
+    }
+
+    /// True when fd names an open descriptor.
+    bool isOpen(int fd) const
+    {
+        int a, b;
+        return resolveUdp(fd, a) || resolveTcp(fd, b);
+    }
+
+    /// Connection state of an open TCP descriptor.
+    bool stateOf(int fd, out ShimTcpState st) const
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return false;
+        st = tslots[tidx].state;
+        return true;
+    }
+
+    /// Local port of an open descriptor (0 before bind).
+    ushort localPortOf(int fd) const
+    {
+        int a, b;
+        if (resolveUdp(fd, a))
+            return uslots[a].localPort;
+        if (resolveTcp(fd, b))
+            return tslots[b].localPort;
+        return 0;
+    }
+
+    /// True when the peer FIN arrived and all its bytes were reported.
+    bool atEof(int fd) const
+    {
+        int tidx;
+        return resolveTcp(fd, tidx) && tslots[tidx].eofSeen;
+    }
+
+    /// Sequence bookkeeping of an open TCP descriptor, for tests and
+    /// diagnostics.
+    bool seqOf(int fd, out uint iss, out uint sndUna, out uint sndNxt, out uint rcvNxt) const
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return false;
+        const TcpSlot* s = &tslots[tidx];
+        iss = s.iss;
+        sndUna = s.sndUna.raw;
+        sndNxt = s.sndNxt.raw;
+        rcvNxt = s.rcvNxt.raw;
+        return true;
+    }
+
+    /// Number of completed connections waiting on a listener.
+    size_t backlogWaiting(int fd) const
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx) || tslots[tidx].state != ShimTcpState.listen)
+            return 0;
+        return tslots[tidx].blCount;
+    }
+
+    /// Mark connect attempts older than timeoutMs as timed out: each
+    /// expired SYN-SENT slot latches SocketError.timeout, reports
+    /// readable plus error readiness, and recv reports timeout.
+    /// Returns the number of expired slots. (The model's tt_rexmtsyn
+    /// timer stays with the trace path; this is the socket-level
+    /// counterpart for interactive callers.)
+    size_t connectTimeout(ulong nowMs, ulong timeoutMs)
+    {
+        size_t expired;
+        foreach (ref s; tslots)
+            if (s.used && s.state == ShimTcpState.synSent && nowMs >= s.sinceMs + timeoutMs)
+            {
+                s.state = ShimTcpState.closed;
+                s.softError = SocketError.timeout;
+                expired += 1;
+            }
+        return expired;
+    }
+
+    /// Consume one received Ethernet frame: dispatch it through
+    /// Ipv4Stack.receiveFrame, then the UDP endpoint or the TCP socket
+    /// input. Writes at most one reply frame (ARP/ICMP replies,
+    /// handshake segments, data ACKs) into txFrameBuf and reports its
+    /// length, 0 when nothing was written. A host loopback test feeds
+    /// the returned frame and every emitted request frame back here.
+    size_t ingest(const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf)
+    {
+        Ipv4DispatchResult dres = stack_.receiveFrame(rxFrame, nowMs, txFrameBuf);
+        if (dres.event == Ipv4RxEvent.deliverUdp)
+        {
+            auto r = udp_.receive(*stack_, rxFrame, dres, nowMs, txFrameBuf);
+            return r.icmpTx ? r.txLen : 0;
+        }
+        if (dres.event == Ipv4RxEvent.deliverTcp)
+            return handleTcp(dres, nowMs, txFrameBuf);
+        return dres.txLen;
+    }
+
+    // -- private helpers ------------------------------------------------
+
+    private bool resolveUdp(int fd, out int idx) const
+    {
+        idx = fd - POSIX_FD_UDP_BASE;
+        return idx >= 0 && idx < POSIX_MAX_UDP_SOCKETS && uslots[idx].used;
+    }
+
+    private bool resolveTcp(int fd, out int idx) const
+    {
+        idx = fd - POSIX_FD_TCP_BASE;
+        return idx >= 0 && idx < POSIX_MAX_TCP_SOCKETS && tslots[idx].used;
+    }
+
+    private int findFreeTcpIdx() const
+    {
+        foreach (i, ref s; tslots)
+            if (!s.used)
+                return cast(int) i;
+        return -1;
+    }
+
+    private bool tcpPortTaken(ushort port) const
+    {
+        foreach (ref s; tslots)
+            if (s.used && s.localPort == port)
+                return true;
+        return false;
+    }
+
+    private ushort pickTcpPort()
+    {
+        enum uint RANGE = POSIX_TCP_EPHEMERAL_LAST - POSIX_TCP_EPHEMERAL_FIRST + 1;
+        foreach (step; 0 .. RANGE)
+        {
+            ushort port = nextEphemeral;
+            nextEphemeral = port == POSIX_TCP_EPHEMERAL_LAST ? POSIX_TCP_EPHEMERAL_FIRST : cast(
+                    ushort)(port + 1);
+            if (!tcpPortTaken(port))
+                return port;
+        }
+        return 0;
+    }
+
+    private int bindUdpImplicit(ref UdpSlot u)
+    {
+        immutable int slot = udp_.bind(0);
+        if (slot >= 0)
+        {
+            u.endpointSlot = slot;
+            u.localPort = udp_.localPortAt(slot);
+        }
+        return slot;
+    }
+
+    /// Deterministic initial sequence numbers (a counter step of
+    /// 1000; tests rely on the value, RFC 6528 generation is model
+    /// work outside this layer).
+    private uint nextIss()
+    {
+        issCounter += 1000;
+        return issCounter;
+    }
+
+    /// Build and send one segment from slot state. The source is the
+    /// slot's bound address; the wildcard resolves to the stack's
+    /// configured address. The advertised window is the free receive
+    /// ring space.
+    private SegSend sendSlotSegment(ref TcpSlot s, ubyte flags, uint seq, uint ack,
+            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    {
+        ubyte[4] srcIp = s.localIp;
+        if (isWildcardIp(srcIp))
+            srcIp = stack_.config.localIp;
+        immutable ushort wnd = cast(ushort)(POSIX_RX_RING_BYTES - s.rxCount);
+        return buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort, seq,
+                ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen);
+    }
+
+    /// Build one TCP segment (base header, optional MSS option), write
+    /// the RFC 793 pseudo-header checksum, and hand it to
+    /// Ipv4Stack.sendPacket.
+    private SegSend buildTcpSegment(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
+            ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
+            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    {
+        frameLen = 0;
+        if (data.length > POSIX_TCP_MSS)
+            return SegSend.failed;
+        immutable size_t hlen = TCP_HLEN_MIN + (withOpts ? 4 : 0);
+        ubyte[TCP_HLEN_MIN + 4 + POSIX_TCP_MSS] seg;
+
+        TcpHeader th;
+        th.srcPort(sp);
+        th.dstPort(dp);
+        th.seqNum(seq);
+        th.ackNum(ack);
+        th.setDataOffset(cast(ubyte)(hlen / 4));
+        th.flags = flags;
+        th.window(wnd);
+        th.checksum(0);
+        th.urgentPtr(0);
+        auto hs = MutPacketSlice(seg[0 .. TCP_HLEN_MIN]);
+        if (!writeTcpHeader(hs, th))
+            return SegSend.failed;
+
+        size_t len = TCP_HLEN_MIN;
+        if (withOpts)
+        {
+            seg[len + 0] = 2; // MSS option
+            seg[len + 1] = 4;
+            seg[len + 2] = cast(ubyte)(POSIX_TCP_MSS >> 8);
+            seg[len + 3] = cast(ubyte)(POSIX_TCP_MSS & 0xFF);
+            len += 4;
+        }
+        seg[len .. len + data.length] = data[];
+        len += data.length;
+
+        ushort csum = tcpChecksum(srcIp, dstIp, seg[0 .. len]);
+        writeU16BE(seg[16 .. 18], csum);
+
+        bool arpPending;
+        if (!stack_.sendPacket(dstIp, IPPROTO_TCP, seg[0 .. len], nowMs,
+                txFrameBuf, frameLen, arpPending))
+            return arpPending ? SegSend.arpPending : SegSend.failed;
+        return SegSend.sent;
+    }
+
+    /// Move at most one un-sent ring segment onto the wire, capped by
+    /// the peer window and the MSS. Window or ARP exhaustion leaves
+    /// the bytes queued for the next call.
+    private bool flushSegment(int tidx, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    {
+        frameLen = 0;
+        TcpSlot* s = &tslots[tidx];
+        if (s.state != ShimTcpState.established || s.txCount == s.txSent)
+            return false;
+        immutable uint inflight = s.sndNxt.raw - s.sndUna.raw - (s.synAcked ? 0 : 1);
+        immutable uint room = s.sndWnd >= inflight ? s.sndWnd - inflight : 0;
+        immutable size_t unsent = s.txCount - s.txSent;
+        size_t n = unsent < POSIX_TCP_MSS ? unsent : POSIX_TCP_MSS;
+        if (n > room)
+            n = room;
+        if (n == 0)
+            return false;
+        ubyte[POSIX_TCP_MSS] chunk;
+        size_t pos = (s.txHead + s.txSent) % POSIX_TX_RING_BYTES;
+        foreach (k; 0 .. n)
+        {
+            chunk[k] = s.txRing[pos];
+            pos = (pos + 1) % POSIX_TX_RING_BYTES;
+        }
+        size_t flen;
+        if (sendSlotSegment(*s, TCP_PSH | TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                false, chunk[0 .. n], nowMs, txFrameBuf, flen) != SegSend.sent)
+            return false;
+        s.sndNxt = s.sndNxt.add(cast(uint) n);
+        s.txSent += n;
+        frameLen = flen;
+        return true;
+    }
+
+    /// Apply one acknowledgement: advance sndUna, drop acknowledged
+    /// bytes from the transmit ring, and promote a fully acknowledged
+    /// SYN-RECEIVED socket to ESTABLISHED (RFC 793 Section 3.3).
+    private static void advanceAck(ref TcpSlot s, uint ackRaw)
+    {
+        immutable SeqLocal ack = SeqLocal(ackRaw);
+        if (!ack.gt(s.sndUna) || ack.gt(s.sndNxt))
+            return;
+        immutable uint delta = ackRaw - s.sndUna.raw;
+        uint ackedData = delta;
+        if (!s.synAcked)
+        {
+            ackedData = delta - 1; // the SYN octet occupies one number
+            s.synAcked = true;
+        }
+        if (ackedData > s.txSent)
+            ackedData = cast(uint) s.txSent;
+        s.txHead = (s.txHead + ackedData) % POSIX_TX_RING_BYTES;
+        s.txCount -= ackedData;
+        s.txSent -= ackedData;
+        s.sndUna = ack;
+        if (s.synAcked && s.state == ShimTcpState.synRcvd)
+            s.state = ShimTcpState.established;
+    }
+
+    private static bool isWildcardIp(const ref ubyte[4] ip) pure @nogc nothrow
+    {
+        return ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0;
+    }
+
+    private int tcpMatchSlot(const ref ubyte[4] peerIp, ushort peerPort,
+            const ref ubyte[4] localIp, ushort localPort) const
+    {
+        foreach (i, ref s; tslots)
+            if (s.used && s.hasPeer && s.localPort == localPort
+                    && s.peerIp == peerIp && s.peerPort == peerPort
+                    && (isWildcardIp(s.localIp) || s.localIp == localIp))
+                return cast(int) i;
+        return -1;
+    }
+
+    private int tcpMatchListener(const ref ubyte[4] localIp, ushort localPort) const
+    {
+        foreach (i, ref s; tslots)
+            if (s.used && s.state == ShimTcpState.listen && s.localPort == localPort
+                    && (isWildcardIp(s.localIp) || s.localIp == localIp))
+                return cast(int) i;
+        return -1;
+    }
+
+    /// Move a closing slot's quad into the ghost table (the slot
+    /// closes inside dispatch, where close() was not called).
+    private void closeGhost(int tidx, const TcpSlot* s)
+    {
+        if (s.hasPeer)
+            ghosts[tidx] = TcpGhost(true, s.localIp, s.localPort, s.peerIp,
+                    s.peerPort);
+    }
+
+    /// True when the segment's address quad matches a remembered
+    /// closed quad in either direction.
+    private bool ghostMatch(const ref ubyte[4] srcIp, ushort srcPort,
+            const ref ubyte[4] dstIp, ushort dstPort) const
+    {
+        foreach (ref g; ghosts)
+        {
+            if (!g.active)
+                continue;
+            bool l2r = (isWildcardIp(g.localIp) || g.localIp == dstIp)
+                && g.localPort == dstPort && g.peerIp == srcIp
+                && g.peerPort == srcPort;
+            bool r2l = (isWildcardIp(g.localIp) || g.localIp == srcIp)
+                && g.localPort == srcPort && g.peerIp == dstIp
+                && g.peerPort == dstPort;
+            if (l2r || r2l)
+                return true;
+        }
+        return false;
+    }
+
+    /// Socket-level TCP input (RFC 793 Section 3.2 event list, at the
+    /// granularity this layer needs): RST, LISTEN SYN, handshake
+    /// completion, acknowledgements, SYN retransmits, in-window data
+    /// into the endpoint reassembly buffer, and FIN. Writes at most
+    /// one reply frame and reports its length. Data and FIN in one
+    /// segment is out of scope: the host peers this layer serves send
+    /// data and FIN in separate segments.
+    private size_t tcpSlotEvent(int idx, bool isListener, const ref Ipv4Header ipHdr,
+            const ref TcpHeader th, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf)
+    {
+        TcpSlot* s = &tslots[idx];
+
+        // RST: the connection is gone; report the cause via softError.
+        if (th.isRst())
+        {
+            if (!isListener && s.state != ShimTcpState.closed && s.state != ShimTcpState.listen)
+            {
+                s.softError = s.state == ShimTcpState.synSent
+                    ? SocketError.connRefused : SocketError.closed;
+                s.state = ShimTcpState.closed;
+                s.rxCount = 0;
+                s.txCount = 0;
+                s.txSent = 0;
+            }
+            return 0;
+        }
+
+        // LISTEN: a SYN creates the child descriptor, answers
+        // SYN,ACK, and joins the accept backlog (BSD early accept).
+        if (isListener)
+        {
+            if (!th.isSyn())
+            {
+                size_t flen;
+                ubyte[4] srcIp = ipHdr.dstAddr;
+                buildTcpSegment(srcIp, ipHdr.srcAddr, th.dstPort(),
+                        th.srcPort(), 0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
+                return flen;
+            }
+            if (s.blCount >= s.backlogLimit)
+                return 0; // backlog full: drop the SYN, client retries
+            immutable int childIdx = findFreeTcpIdx();
+            if (childIdx < 0)
+                return 0; // no descriptor: drop the SYN
+            TcpSlot* c = &tslots[childIdx];
+            *c = TcpSlot.init;
+            ghosts[childIdx] = TcpGhost.init;
+            c.used = true;
+            c.state = ShimTcpState.synRcvd;
+            c.localIp = s.localIp;
+            c.localPort = s.localPort;
+            c.peerIp = ipHdr.srcAddr;
+            c.peerPort = th.srcPort();
+            c.hasPeer = true;
+            c.iss = nextIss();
+            c.sndUna = SeqLocal(c.iss);
+            c.sndNxt = SeqLocal(c.iss + 1);
+            c.rcvNxt = SeqForeign(th.seqNum() + 1);
+            c.sndWnd = th.window();
+            c.sinceMs = nowMs;
+            ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) childIdx);
+            if (rb !is null)
+                rb.reset(c.rcvNxt);
+            size_t flen;
+            sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw, true,
+                    null, nowMs, txFrameBuf, flen);
+            s.backlog[(s.blHead + s.blCount) % POSIX_LISTEN_BACKLOG_MAX] = childIdx;
+            s.blCount += 1;
+            return flen;
+        }
+
+        // SYN,ACK completes an active connect.
+        if (s.state == ShimTcpState.synSent && th.isSyn() && th.isAck())
+        {
+            if (th.ackNum() != s.sndUna.raw + 1)
+                return 0; // not our SYN
+            s.rcvNxt = SeqForeign(th.seqNum() + 1);
+            ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
+            if (rb !is null)
+                rb.reset(s.rcvNxt);
+            s.sndWnd = th.window();
+            advanceAck(*s, th.ackNum());
+            s.state = ShimTcpState.established;
+            size_t flen;
+            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
+                    null, nowMs, txFrameBuf, flen);
+            return flen;
+        }
+
+        // Acknowledgements advance sndUna and refresh the window.
+        if (th.isAck())
+        {
+            advanceAck(*s, th.ackNum());
+            if (th.ackNum() == s.sndNxt.raw)
+                s.sndWnd = th.window();
+            if (s.finSent && th.ackNum() == s.sndNxt.raw)
+            {
+                if (s.state == ShimTcpState.finWait1)
+                    s.state = ShimTcpState.finWait2;
+                else if (s.state == ShimTcpState.lastAck)
+                {
+                    closeGhost(idx, s);
+                    *s = TcpSlot.init; // connection fully closed
+                    return 0;
+                }
+            }
+        }
+
+        // SYN retransmit during SYN-RECEIVED: repeat the SYN,ACK.
+        if (s.state == ShimTcpState.synRcvd && th.isSyn() && !th.isAck())
+        {
+            size_t flen;
+            sendSlotSegment(*s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1, s.rcvNxt.raw,
+                    true, null, nowMs, txFrameBuf, flen);
+            return flen;
+        }
+
+        // In-window data: reassemble, then acknowledge.
+        if (data.length > 0 && (s.state == ShimTcpState.established
+                || s.state == ShimTcpState.synRcvd
+                || s.state == ShimTcpState.finWait1 || s.state == ShimTcpState.finWait2))
+        {
+            ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
+            if (rb !is null)
+            {
+                immutable size_t free = POSIX_RX_RING_BYTES - s.rxCount;
+                RxRingSink sink;
+                sink.slot = &tslots[idx];
+                rb.insert(SeqForeign(th.seqNum()), data, cast(uint) free, &sink.put);
+                s.rcvNxt = rb.rcvNxt;
+            }
+            size_t flen;
+            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
+                    null, nowMs, txFrameBuf, flen);
+            return flen;
+        }
+
+        // FIN: acknowledge, record EOF, step the close state machine.
+        immutable SeqForeign finSeq = SeqForeign(th.seqNum() + cast(uint) data.length);
+        if (th.isFin() && finSeq == s.rcvNxt)
+        {
+            s.rcvNxt = s.rcvNxt.add(1);
+            ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
+            if (rb !is null)
+                rb.rcvNxt = s.rcvNxt;
+            s.eofSeen = true;
+            size_t flen = 0;
+            if (s.state == ShimTcpState.established || s.state == ShimTcpState.synRcvd)
+            {
+                s.state = ShimTcpState.closeWait;
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
+                        null, nowMs, txFrameBuf, flen);
+            }
+            else if (s.state == ShimTcpState.finWait1 || s.state == ShimTcpState.finWait2)
+            {
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
+                        null, nowMs, txFrameBuf, flen);
+                closeGhost(idx, s);
+                *s = TcpSlot.init; // simultaneous close: no 2MSL modeled
+            }
+            return flen;
+        }
+        return 0;
+    }
+
+    /// TCP half of ingest: verify, match, and dispatch one segment.
+    private size_t handleTcp(const ref Ipv4DispatchResult dres, ulong nowMs, ubyte[] txFrameBuf)
+    {
+        const(ubyte)[] segBytes = dres.payload;
+        if (segBytes.length < TCP_HLEN_MIN)
+            return 0;
+        if (transportChecksum(dres.ipHdr.srcAddr, dres.ipHdr.dstAddr, 6, segBytes) != 0)
+            return 0;
+        PacketSlice ps = PacketSlice(segBytes);
+        TcpHeader th;
+        if (!parseTcpHeader(ps, th) || !th.isValid())
+            return 0;
+        immutable size_t hlen = th.headerLength();
+        if (hlen > segBytes.length)
+            return 0;
+        const(ubyte)[] data = segBytes[hlen .. $];
+
+        int midx = tcpMatchSlot(dres.ipHdr.srcAddr, th.srcPort(),
+                dres.ipHdr.dstAddr, th.dstPort());
+        if (midx >= 0)
+            return tcpSlotEvent(midx, false, dres.ipHdr, th, data, nowMs, txFrameBuf);
+        int lidx = tcpMatchListener(dres.ipHdr.dstAddr, th.dstPort());
+        if (lidx >= 0)
+            return tcpSlotEvent(lidx, true, dres.ipHdr, th, data, nowMs, txFrameBuf);
+
+        // No socket matched: drop silently when the quad belongs to a
+        // just-closed descriptor, and never answer a RST (RFC 793).
+        if (th.isRst())
+            return 0;
+        if (ghostMatch(dres.ipHdr.srcAddr, th.srcPort(), dres.ipHdr.dstAddr,
+                th.dstPort()))
+            return 0;
+        size_t flen;
+        ubyte[4] srcIp = dres.ipHdr.dstAddr;
+        buildTcpSegment(srcIp, dres.ipHdr.srcAddr, th.dstPort(), th.srcPort(),
+                th.isAck() ? th.ackNum() : 0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
+        return flen;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (the end-to-end loopback suite lives in tests/netkraft/posix_shims.d)
+// ---------------------------------------------------------------------------
+
+@("error codes and readiness bits are distinct values")
+unittest
+{
+    assert(SocketError.ok != SocketError.wouldBlock);
+    assert(SocketError.wouldBlock != SocketError.closed);
+    assert(SocketError.closed != SocketError.connRefused);
+    assert(SocketError.connRefused != SocketError.timeout);
+    assert(SocketError.timeout != SocketError.invalid);
+    assert(SocketError.invalid != SocketError.full);
+    assert((READY_READABLE & READY_WRITABLE) == 0);
+    assert((READY_READABLE & READY_ERROR) == 0);
+    assert((READY_WRITABLE & READY_ERROR) == 0);
+}
+
+@("descriptor table: capacity, family bases, close frees the descriptor")
+unittest
+{
+    SocketTable t;
+    int[POSIX_MAX_UDP_SOCKETS] ufd;
+    foreach (i; 0 .. ufd.length)
+    {
+        ufd[i] = t.socket(SocketType.dgram);
+        assert(ufd[i] == POSIX_FD_UDP_BASE + i);
+        assert(t.isOpen(ufd[i]));
+    }
+    assert(t.socket(SocketType.dgram) == -1); // UDP table full
+    int[POSIX_MAX_TCP_SOCKETS] tfd;
+    foreach (i; 0 .. tfd.length)
+    {
+        tfd[i] = t.socket(SocketType.stream);
+        assert(tfd[i] == POSIX_FD_TCP_BASE + i);
+    }
+    assert(t.socket(SocketType.stream) == -1); // TCP table full
+    assert(!t.isOpen(t.NDESCRIPTORS));
+    assert(t.ready(t.NDESCRIPTORS) == 0);
+    assert(t.ready(tfd[0]) == 0); // open, unbound, no readiness
+
+    ubyte[64] dummy;
+    size_t txLen;
+    assert(t.close(ufd[0], 0, dummy[], txLen) == SocketError.ok);
+    assert(t.socket(SocketType.dgram) == ufd[0]); // slot reused
+    assert(t.close(tfd[0], 0, dummy[], txLen) == SocketError.ok);
+    assert(t.socket(SocketType.stream) == tfd[0]);
+    assert(t.close(tfd[0] + 100, 0, dummy[], txLen) == SocketError.invalid);
+}
+
+@("calls on unconnected or wrong-kind descriptors report their code")
+unittest
+{
+    SocketTable t;
+    int s = t.socket(SocketType.stream);
+    assert(s >= 0);
+    ubyte[8] buf;
+    size_t n;
+    size_t txLen;
+    ubyte[64] dummy;
+    static immutable ubyte[4] ip = [10, 0, 0, 1];
+    assert(t.recv(s, buf[], n) == SocketError.closed); // never connected
+    assert(t.send(s, buf[], 0, dummy[], n, txLen) == SocketError.invalid);
+    assert(t.softError(s) == SocketError.ok);
+    ShimTcpState st;
+    assert(t.stateOf(s, st) && st == ShimTcpState.closed);
+    assert(t.bind(s, ip, 8080) == SocketError.ok);
+    assert(t.bind(s, ip, 8081) == SocketError.invalid); // already bound
+    assert(t.listen(s, 2) == SocketError.ok);
+    assert(t.stateOf(s, st) && st == ShimTcpState.listen);
+    assert(t.listen(s, 2) == SocketError.invalid); // already listening
+    assert(t.recv(s, buf[], n) == SocketError.closed); // listener: not connected
+    assert(t.close(s, 0, dummy[], txLen) == SocketError.ok);
+}
