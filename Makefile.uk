@@ -22,4 +22,10 @@ $(LIBNETKRAFT_BUILD)/d/%.o: $(LIBNETKRAFT_BASE)/src/%.d $(LIBNETKRAFT_BASE)/spec
 LIBNETKRAFT_CSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.c' | sort)
 LIBNETKRAFT_SRCS-y += $(LIBNETKRAFT_CSRCS-y)
 CINCLUDES-$(CONFIG_LIBNETKRAFT) += -I$(LIBUKNETDEV_BASE)/include
+
+# The posix_netsock adapter compiles against the posix-socket driver
+# header. Add its include path when that library is enabled.
+ifeq ($(CONFIG_LIBPOSIX_SOCKET),y)
+CINCLUDES-$(CONFIG_LIBNETKRAFT) += -I$(LIBPOSIX_SOCKET_BASE)/include
+endif
 endif

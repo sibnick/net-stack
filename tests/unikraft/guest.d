@@ -1,23 +1,43 @@
 module netkraft.guest;
 
-version (Unikraft)  : import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4RxEvent, Ipv4Stack;
+version (Unikraft)  : import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.tcp.endpoint : TcpEndpoint;
+import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.plat.unikraft.alloc : UkAllocator;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
+import netkraft.posix.socket;
 
 @safe @nogc nothrow:
 
 private __gshared NetdevShim device;
+private __gshared PlatformClock clock;
 private __gshared Ipv4Stack stack;
+private __gshared UdpEndpoint udp;
+private __gshared TcpEndpoint tcp;
+private __gshared SocketTable table;
 private __gshared ubyte[2048] rxBuffer;
 private __gshared ubyte[2048] txBuffer;
+private __gshared ubyte[2048] echoBuffer;
+
+/// Both echo listeners use port 7 (RFC 862 echo). The QEMU gate peer
+/// addresses the UDP echo with a datagram and the TCP echo with a full
+/// handshake, one data exchange, and an orderly close.
+private enum ushort ECHO_PORT = 7;
+
+private __gshared int udpEchoFd = -1;
+private __gshared int tcpListenFd = -1;
+private __gshared int[POSIX_MAX_TCP_SOCKETS] tcpChildren;
+private __gshared size_t childCount;
+private static immutable ubyte[4] ANY_IP = [0, 0, 0, 0];
 
 extern (C) int netkraft_guest_init() @trusted
 {
     UkNetdevOps ops;
     if (!bindUnikraftNetdev(0, ops))
         return -1;
-    device.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    clock = PlatformClock.createDefault();
+    device.setDriver(ops, UkAllocator.createDefault(), clock);
     if (!device.init() || !device.start())
         return -2;
 
@@ -28,6 +48,24 @@ extern (C) int netkraft_guest_init() @trusted
     cfg.mtu = device.mtu();
     if (cfg.localMac != [0x52, 0x54, 0x00, 0x12, 0x34, 0x56] || !stack.init(cfg))
         return -3;
+    if (!table.link(&stack, &udp, &tcp))
+        return -4;
+    // Wire the posix_netsock AF_INET driver to this descriptor table so
+    // socket(2)/poll(2) calls reach netkraft. The listeners below drive
+    // the table directly, which keeps the gate deterministic.
+    netkraft_posix_register(&table, &glueFlush);
+
+    // UDP echo listener on port 7.
+    udpEchoFd = table.socket(SocketType.dgram);
+    if (udpEchoFd < 0 || table.bind(udpEchoFd, ANY_IP, ECHO_PORT) != SocketError.ok)
+        return -5;
+
+    // TCP echo listener on port 7.
+    tcpListenFd = table.socket(SocketType.stream);
+    if (tcpListenFd < 0 || table.bind(tcpListenFd, ANY_IP, ECHO_PORT) != SocketError.ok)
+        return -6;
+    if (table.listen(tcpListenFd, cast(int) POSIX_LISTEN_BACKLOG_MAX) != SocketError.ok)
+        return -7;
     return 0;
 }
 
@@ -36,15 +74,114 @@ extern (C) int netkraft_guest_poll() @trusted
     device.pollRx();
     if (device.hasIoError())
         return -3;
+
     size_t len;
-    ulong timestamp;
-    while (device.recvPacket(rxBuffer[], len, timestamp))
+    ulong tsNs;
+    ulong nowMs = clock.monotonicMs();
+    while (device.recvPacket(rxBuffer[], len, tsNs))
     {
-        auto result = stack.receiveFrame(rxBuffer[0 .. len], timestamp / 1_000_000, txBuffer[]);
-        if (result.event != Ipv4RxEvent.arpReplyTx && result.event != Ipv4RxEvent.icmpReplyTx)
-            return -1;
-        if (!device.stageTx(txBuffer[0 .. result.txLen]) || device.flushTx() != 1)
-            return -2;
+        nowMs = tsNs / 1_000_000;
+        size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[]);
+        if (!flush(txLen))
+            return -4;
     }
+    serviceUdp(nowMs);
+    serviceTcp(nowMs);
     return 0;
+}
+
+private bool flush(size_t txLen) @trusted
+{
+    if (txLen == 0)
+        return true;
+    return device.stageTx(txBuffer[0 .. txLen]) && device.flushTx() >= 1;
+}
+
+/// Frame sink the posix_netsock bridge calls to emit one Ethernet
+/// frame onto the netdev. Returns 1 when the frame left the shim.
+private int glueFlush(const ubyte* data, size_t len) @trusted
+{
+    return device.stageTx(data[0 .. len]) && device.flushTx() >= 1 ? 1 : 0;
+}
+
+/// Echo one datagram per poll to the sender. The UDP RX ring is four
+/// deep, so a bounded drain is enough; the QEMU peer sends one at a
+/// time and waits for the reply.
+private void serviceUdp(ulong nowMs) @trusted
+{
+    if (udpEchoFd < 0)
+        return;
+    foreach (i; 0 .. 4)
+    {
+        if ((table.ready(udpEchoFd) & READY_READABLE) == 0)
+            break;
+        size_t n;
+        ubyte[4] srcIp;
+        ushort srcPort;
+        if (table.recvFrom(udpEchoFd, echoBuffer[], n, srcIp, srcPort) != SocketError.ok || n == 0)
+            break;
+        size_t wrote, txLen;
+        table.sendTo(udpEchoFd, srcIp, srcPort, echoBuffer[0 .. n], nowMs,
+                txBuffer[], wrote, txLen);
+        if (!flush(txLen))
+            return;
+    }
+}
+
+private void serviceTcp(ulong nowMs) @trusted
+{
+    // Admit every completed connection the listener backlog holds.
+    if (tcpListenFd >= 0)
+        while ((table.ready(tcpListenFd) & READY_READABLE) != 0)
+        {
+            int child;
+            ubyte[4] peerIp;
+            ushort peerPort;
+            if (table.accept(tcpListenFd, child, peerIp, peerPort) != SocketError.ok)
+                break;
+            if (childCount < tcpChildren.length)
+                tcpChildren[childCount++] = child;
+        }
+
+    size_t idx = 0;
+    while (idx < childCount)
+    {
+        int fd = tcpChildren[idx];
+        bool done = false;
+        while ((table.ready(fd) & READY_READABLE) != 0)
+        {
+            size_t n;
+            auto err = table.recv(fd, echoBuffer[], n);
+            if (err == SocketError.ok && n > 0)
+            {
+                size_t wrote, txLen;
+                table.send(fd, echoBuffer[0 .. n], nowMs, txBuffer[], wrote, txLen);
+                if (!flush(txLen))
+                    return;
+                continue;
+            }
+            // A drained peer FIN (ok, n 0) or a latched close ends it.
+            if (err == SocketError.ok || err == SocketError.closed
+                    || err == SocketError.connRefused || err == SocketError.timeout)
+                done = true;
+            break;
+        }
+        if (done)
+        {
+            size_t txLen;
+            table.close(fd, nowMs, txBuffer[], txLen);
+            if (!flush(txLen))
+                return;
+            removeChild(idx);
+            continue;
+        }
+        idx += 1;
+    }
+}
+
+private void removeChild(size_t idx) @trusted
+{
+    foreach (j; idx .. childCount - 1)
+        tcpChildren[j] = tcpChildren[j + 1];
+    childCount -= 1;
 }

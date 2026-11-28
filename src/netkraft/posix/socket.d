@@ -274,7 +274,7 @@ struct SocketTable
             if (!s.used)
             {
                 s = TcpSlot.init;
-                    ghosts[cast(size_t) i] = TcpGhost.init;
+                ghosts[cast(size_t) i] = TcpGhost.init;
                 s.used = true;
                 return POSIX_FD_TCP_BASE + cast(int) i;
             }
@@ -633,7 +633,8 @@ struct SocketTable
             }
             else if (s.state == ShimTcpState.synSent || s.state == ShimTcpState.synRcvd)
             {
-                sendSlotSegment(*s, TCP_RST, s.sndNxt.raw, 0, false, null, nowMs, txFrameBuf, flen);
+                sendSlotSegment(*s, TCP_RST, s.sndNxt.raw, 0, false, null,
+                        nowMs, txFrameBuf, flen);
                 txLen = flen;
             }
         }
@@ -641,8 +642,7 @@ struct SocketTable
         {
             // Keep the quad remembered: the peer's final ACKs and
             // late segments drop instead of becoming RSTs.
-            ghosts[tidx] = TcpGhost(true, s.localIp, s.localPort, s.peerIp,
-                    s.peerPort);
+            ghosts[tidx] = TcpGhost(true, s.localIp, s.localPort, s.peerIp, s.peerPort);
         }
         *s = TcpSlot.init;
         return SocketError.ok;
@@ -659,7 +659,7 @@ struct SocketTable
         int uidx;
         if (resolveUdp(fd, uidx))
         {
-        const UdpSlot* u = &uslots[uidx];
+            const UdpSlot* u = &uslots[uidx];
             ubyte bits = READY_WRITABLE;
             if (u.endpointSlot >= 0 && udp_.queued(u.endpointSlot) > 0)
                 bits |= READY_READABLE;
@@ -672,8 +672,7 @@ struct SocketTable
         ubyte bits = 0;
         if (s.softError != SocketError.ok)
             bits |= READY_READABLE | READY_ERROR; // drain the error
-        else if (s.state == ShimTcpState.established
-                && s.txCount < POSIX_TX_RING_BYTES)
+        else if (s.state == ShimTcpState.established && s.txCount < POSIX_TX_RING_BYTES)
             bits |= READY_WRITABLE; // send would buffer now
         if (s.rxCount > 0 || s.eofSeen)
             bits |= READY_READABLE;
@@ -719,6 +718,48 @@ struct SocketTable
         if (resolveTcp(fd, b))
             return tslots[b].localPort;
         return 0;
+    }
+
+    /// Local endpoint of an open descriptor. UDP reports its bound
+    /// quad; TCP reports the quad set by bind or an implicit bind.
+    /// Returns false for an unknown descriptor.
+    bool localOf(int fd, out ubyte[4] localIp, out ushort localPort) const
+    {
+        int a, b;
+        if (resolveUdp(fd, a))
+        {
+            localIp = uslots[a].localIp;
+            localPort = uslots[a].localPort;
+            return true;
+        }
+        if (resolveTcp(fd, b))
+        {
+            localIp = tslots[b].localIp;
+            localPort = tslots[b].localPort;
+            return true;
+        }
+        return false;
+    }
+
+    /// Peer endpoint of a descriptor that has a peer (a UDP socket
+    /// after connect, a TCP socket that has sent or accepted traffic).
+    /// Returns false when the descriptor is unknown or has no peer.
+    bool peerOf(int fd, out ubyte[4] peerIp, out ushort peerPort) const
+    {
+        int a, b;
+        if (resolveUdp(fd, a))
+        {
+            peerIp = uslots[a].peerIp;
+            peerPort = uslots[a].peerPort;
+            return uslots[a].hasPeer;
+        }
+        if (resolveTcp(fd, b))
+        {
+            peerIp = tslots[b].peerIp;
+            peerPort = tslots[b].peerPort;
+            return tslots[b].hasPeer;
+        }
+        return false;
     }
 
     /// True when the peer FIN arrived and all its bytes were reported.
@@ -1007,8 +1048,7 @@ struct SocketTable
     private void closeGhost(int tidx, const TcpSlot* s)
     {
         if (s.hasPeer)
-            ghosts[tidx] = TcpGhost(true, s.localIp, s.localPort, s.peerIp,
-                    s.peerPort);
+            ghosts[tidx] = TcpGhost(true, s.localIp, s.localPort, s.peerIp, s.peerPort);
     }
 
     /// True when the segment's address quad matches a remembered
@@ -1021,11 +1061,9 @@ struct SocketTable
             if (!g.active)
                 continue;
             bool l2r = (isWildcardIp(g.localIp) || g.localIp == dstIp)
-                && g.localPort == dstPort && g.peerIp == srcIp
-                && g.peerPort == srcPort;
+                && g.localPort == dstPort && g.peerIp == srcIp && g.peerPort == srcPort;
             bool r2l = (isWildcardIp(g.localIp) || g.localIp == srcIp)
-                && g.localPort == srcPort && g.peerIp == dstIp
-                && g.peerPort == dstPort;
+                && g.localPort == srcPort && g.peerIp == dstIp && g.peerPort == dstPort;
             if (l2r || r2l)
                 return true;
         }
@@ -1144,8 +1182,8 @@ struct SocketTable
         if (s.state == ShimTcpState.synRcvd && th.isSyn() && !th.isAck())
         {
             size_t flen;
-            sendSlotSegment(*s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1, s.rcvNxt.raw,
-                    true, null, nowMs, txFrameBuf, flen);
+            sendSlotSegment(*s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
+                    s.rcvNxt.raw, true, null, nowMs, txFrameBuf, flen);
             return flen;
         }
 
@@ -1182,13 +1220,13 @@ struct SocketTable
             if (s.state == ShimTcpState.established || s.state == ShimTcpState.synRcvd)
             {
                 s.state = ShimTcpState.closeWait;
-                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
-                        null, nowMs, txFrameBuf, flen);
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                        false, null, nowMs, txFrameBuf, flen);
             }
             else if (s.state == ShimTcpState.finWait1 || s.state == ShimTcpState.finWait2)
             {
-                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
-                        null, nowMs, txFrameBuf, flen);
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                        false, null, nowMs, txFrameBuf, flen);
                 closeGhost(idx, s);
                 *s = TcpSlot.init; // simultaneous close: no 2MSL modeled
             }
@@ -1226,8 +1264,7 @@ struct SocketTable
         // just-closed descriptor, and never answer a RST (RFC 793).
         if (th.isRst())
             return 0;
-        if (ghostMatch(dres.ipHdr.srcAddr, th.srcPort(), dres.ipHdr.dstAddr,
-                th.dstPort()))
+        if (ghostMatch(dres.ipHdr.srcAddr, th.srcPort(), dres.ipHdr.dstAddr, th.dstPort()))
             return 0;
         size_t flen;
         ubyte[4] srcIp = dres.ipHdr.dstAddr;
@@ -1310,4 +1347,267 @@ unittest
     assert(t.listen(s, 2) == SocketError.invalid); // already listening
     assert(t.recv(s, buf[], n) == SocketError.closed); // listener: not connected
     assert(t.close(s, 0, dummy[], txLen) == SocketError.ok);
+}
+
+@("localOf and peerOf report the bound and connected quads")
+@trusted unittest
+{
+    SocketTable t;
+    Ipv4Stack stack;
+    UdpEndpoint udp;
+    TcpEndpoint tcp;
+    ubyte[4] lip;
+    ubyte[4] pip;
+    ushort lport;
+    ushort pport;
+    ubyte[64] dummy;
+    size_t txLen;
+
+    assert(t.link(&stack, &udp, &tcp));
+
+    int u = t.socket(SocketType.dgram);
+    static immutable ubyte[4] laddr = [10, 0, 0, 1];
+    static immutable ubyte[4] any = [0, 0, 0, 0];
+    assert(t.localOf(u, lip, lport) && lip == any && lport == 0); // open, unbound
+    assert(t.bind(u, laddr, 7) == SocketError.ok);
+    assert(t.localOf(u, lip, lport) && lip == laddr && lport == 7);
+    assert(!t.peerOf(u, pip, pport)); // no peer before connect
+
+    static immutable ubyte[4] raddr = [10, 0, 0, 2];
+    assert(t.connect(u, raddr, 53, 0, dummy[], txLen) == SocketError.ok);
+    assert(t.peerOf(u, pip, pport) && pip == raddr && pport == 53);
+    assert(t.localOf(u, lip, lport) && lip == laddr && lport == 7);
+
+    int bad = t.NDESCRIPTORS;
+    assert(!t.localOf(bad, lip, lport));
+    assert(!t.peerOf(bad, pip, pport));
+}
+
+// ---------------------------------------------------------------------------
+// Unikraft posix_netsock glue (thin; logic is host-tested above)
+// ---------------------------------------------------------------------------
+
+version (Unikraft)
+{
+    extern (C) @nogc nothrow ulong ukplat_monotonic_clock();
+
+    // Negative-errno returns for the C socket driver. Values match the
+    // newlib/POSIX numbers Unikraft's libc uses.
+    private enum : int
+    {
+        E_IO = 5,
+        E_BADF = 9,
+        E_AGAIN = 11,
+        E_NOMEM = 12,
+        E_INVAL = 22,
+        E_NOBUFS = 105,
+        E_NOTSOCK = 88,
+        E_MSGSIZE = 90,
+        E_NOTSUP = 95,
+        E_AFNOSUPPORT = 97,
+        E_ADDRINUSE = 98,
+        E_CONNABORTED = 103,
+        E_CONNRESET = 104,
+        E_NOTCONN = 107,
+        E_CONNREFUSED = 111,
+        E_TIMEDOUT = 110,
+    }
+
+    private SocketTable* glueTable;
+    private ubyte[2048] glueTx;
+
+    /// Sink that stages one emitted Ethernet frame onto the netdev. The
+    /// guest installs it at init, so connect/send/close reach the wire.
+    alias GlueFlush = int function(const(ubyte)* data, size_t len);
+    private GlueFlush glueFlush;
+
+    /// Map a SocketError to the errno a posix call returns.
+    private int errOf(SocketError e)
+    {
+        final switch (e)
+        {
+        case SocketError.ok:
+            return 0;
+        case SocketError.wouldBlock:
+            return -E_AGAIN;
+        case SocketError.closed:
+            return -E_NOTCONN;
+        case SocketError.connRefused:
+            return -E_CONNREFUSED;
+        case SocketError.timeout:
+            return -E_TIMEDOUT;
+        case SocketError.invalid:
+            return -E_INVAL;
+        case SocketError.full:
+            return -E_NOBUFS;
+        }
+    }
+
+    private ulong nowMs() @trusted
+    {
+        return ukplat_monotonic_clock() / 1_000_000UL;
+    }
+
+    private void push(size_t txLen) @trusted
+    {
+        if (txLen != 0 && glueFlush !is null)
+            glueFlush(glueTx.ptr, txLen);
+    }
+
+    /// Register the descriptor table and frame sink that the C socket
+    /// driver drives. The stack owner calls this once at init.
+    extern (C) void netkraft_posix_register(SocketTable* table, GlueFlush flush) @trusted
+    {
+        glueTable = table;
+        glueFlush = flush;
+    }
+
+    private ubyte[4] fromPtr(const(ubyte)* p) @trusted
+    {
+        ubyte[4] a;
+        foreach (i, ref b; a)
+            b = p[i];
+        return a;
+    }
+
+    private void toPtr(ubyte* dst, const ref ubyte[4] src) @trusted
+    {
+        foreach (i; 0 .. 4)
+            dst[i] = src[i];
+    }
+
+    extern (C) int netkraft_posix_create(int type) @trusted
+    {
+        if (glueTable is null)
+            return -E_AFNOSUPPORT;
+        // SOCK_STREAM == 1, SOCK_DGRAM == 2.
+        immutable SocketType kind = type == 1 ? SocketType.stream : SocketType.dgram;
+        int fd = glueTable.socket(kind);
+        return fd < 0 ? -E_NOBUFS : fd;
+    }
+
+    extern (C) int netkraft_posix_bind(int fd, const(ubyte)* ip, int port) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        ubyte[4] a = fromPtr(ip);
+        return errOf(glueTable.bind(fd, a, cast(ushort) port));
+    }
+
+    extern (C) int netkraft_posix_listen(int fd, int backlog) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        return errOf(glueTable.listen(fd, backlog));
+    }
+
+    extern (C) int netkraft_posix_accept(int fd, ubyte* peerIp, int* peerPort) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        int child;
+        ubyte[4] pip;
+        ushort pport;
+        immutable SocketError e = glueTable.accept(fd, child, pip, pport);
+        if (e != SocketError.ok)
+            return errOf(e);
+        if (peerIp !is null)
+            toPtr(peerIp, pip);
+        if (peerPort !is null)
+            *peerPort = pport;
+        return child;
+    }
+
+    extern (C) int netkraft_posix_connect(int fd, const(ubyte)* ip, int port) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        ubyte[4] a = fromPtr(ip);
+        size_t txLen;
+        immutable SocketError e = glueTable.connect(fd, a, cast(ushort) port,
+                nowMs(), glueTx[], txLen);
+        push(txLen);
+        return errOf(e);
+    }
+
+    extern (C) long netkraft_posix_sendto(int fd, const(ubyte)* ip, int port,
+            const(ubyte)* data, size_t len) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        ubyte[4] a;
+        if (ip !is null)
+            a = fromPtr(ip);
+        size_t written, txLen;
+        immutable SocketError e = glueTable.sendTo(fd, a, cast(ushort) port,
+                data[0 .. len], nowMs(), glueTx[], written, txLen);
+        push(txLen);
+        return e == SocketError.ok ? cast(long) written : errOf(e);
+    }
+
+    extern (C) long netkraft_posix_recvfrom(int fd, ubyte* buf, size_t len,
+            ubyte* srcIp, int* srcPort) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        size_t n;
+        ubyte[4] sip;
+        ushort sport;
+        immutable SocketError e = glueTable.recvFrom(fd, buf[0 .. len], n, sip, sport);
+        if (e == SocketError.ok)
+        {
+            if (srcIp !is null)
+                toPtr(srcIp, sip);
+            if (srcPort !is null)
+                *srcPort = sport;
+            return cast(long) n;
+        }
+        // A drained peer FIN reads as a zero-length return (EOF).
+        if (e == SocketError.closed && glueTable.atEof(fd))
+            return 0;
+        return errOf(e);
+    }
+
+    extern (C) int netkraft_posix_close(int fd) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        size_t txLen;
+        immutable SocketError e = glueTable.close(fd, nowMs(), glueTx[], txLen);
+        push(txLen);
+        return errOf(e);
+    }
+
+    extern (C) int netkraft_posix_getsockname(int fd, ubyte* ip, int* port) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        ubyte[4] lip;
+        ushort lport;
+        if (!glueTable.localOf(fd, lip, lport))
+            return -E_NOTCONN;
+        toPtr(ip, lip);
+        *port = lport;
+        return 0;
+    }
+
+    extern (C) int netkraft_posix_getpeername(int fd, ubyte* ip, int* port) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        ubyte[4] pip;
+        ushort pport;
+        if (!glueTable.peerOf(fd, pip, pport))
+            return -E_NOTCONN;
+        toPtr(ip, pip);
+        *port = pport;
+        return 0;
+    }
+
+    extern (C) int netkraft_posix_getsockopt_error(int fd) @trusted
+    {
+        if (glueTable is null)
+            return -E_BADF;
+        return errOf(glueTable.softError(fd));
+    }
 }

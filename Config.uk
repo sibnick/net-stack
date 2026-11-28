@@ -3,6 +3,10 @@ menuconfig LIBNETKRAFT
 	default n
 	select LIBUKALLOC
 	select LIBUKNETDEV
+	select LIBPOSIX_SOCKET
+	select LIBPOSIX_POLL
 	help
 	  Enable the NetKraft stack and its Unikraft netdev adapters.
+	  The stack registers an AF_INET driver with the posix-socket
+	  layer and a poll/epoll/fcntl mapping with the posix-poll layer.
 	  Select a network driver in the guest configuration.

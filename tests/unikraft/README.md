@@ -1,14 +1,16 @@
 # Unikraft QEMU integration gate
 
-Run this gate before Phase 4. It boots a Unikraft guest and checks ARP and ICMP
-Echo replies from the NetKraft IPv4 stack.
+Run this gate before Phase 4. It boots a Unikraft guest and checks ARP,
+ICMP Echo, UDP echo, and a TCP handshake, data exchange, and orderly close
+from the NetKraft IPv4 stack. The guest runs UDP and TCP echo listeners on
+port 7 and registers an AF_INET driver with the posix-socket layer.
 
 ## Requirements
 
 - Linux x86-64, Python 3, Git, GNU Make, LDC, and a C toolchain.
 - `qemu-system-x86_64` with TCG and the `virtio-net-pci` device.
 - A clean Unikraft Git checkout at commit
-  `c745db2fc9300ec4159076946cc772c964c50c87` (Ijiraq 0.21.0).
+  `d44259d7a91c44946ef193db1ca7cb3f6a1ff148` (Ijiraq 0.21.0).
 
 The build checks the commit and rejects tracked changes. Untracked files do not
 change the check. The test uses TCG. It does not need KVM, root, a TAP device,
