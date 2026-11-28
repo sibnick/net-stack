@@ -2,7 +2,7 @@
 
 These five Lem modules are pinned auxiliary sources from the same
 upstream pin as the nine IR modules. They are not parsed into the
-protocol IR. The executable transition model (`src/net/tcp/package.d`)
+protocol IR. The executable transition model (`src/netkraft/net/tcp/package.d`)
 and the Python reference evaluator (`tools/reference/lemref.py`) read
 helper definitions from them: `initial_cb`, `tcp_close`,
 `bound_port_allowed`, `autobind`, `match_score`, `tcp_socket_best_match`,

@@ -25,15 +25,17 @@ The repository is structured to isolate compile-time meta-synthesis from low-lev
 │   ├── ast/              # Extracted JSON/DSL rule definitions
 │   └── scripts/          # Extraction scripts from Lem sources
 ├── src/
-│   ├── meta/             # CTFE synthesis engine, rule verifiers, AST parsers
-│   ├── net/
-│   │   ├── wire/         # Low-level headers, bitfields, endianness, zero-copy slices
-│   │   ├── ipv4/         # IPv4, ICMP, and ARP engines
-│   │   ├── tcp/          # Synthesized TCP state machine, timers, reassembly
-│   │   └── udp/          # UDP endpoint handling
-│   ├── posix/            # POSIX socket shims (socket, bind, listen, accept, etc.)
-│   └── plat/
-│       └── unikraft/     # uknetdev shims, ukalloc wrappers, platform clock
+│   └── netkraft/         # All D modules: one netkraft.* module root
+│       ├── meta/         # CTFE synthesis engine, rule verifiers
+│       ├── proto/        # Shared protocol types, defined once (ticket 07e47731ca)
+│       ├── net/
+│       │   ├── wire/     # Low-level headers, bitfields, endianness, zero-copy slices
+│       │   ├── ipv4/     # IPv4, ICMP, and ARP engines
+│       │   ├── tcp/      # Synthesized TCP state machine, timers, reassembly
+│       │   └── udp/      # UDP endpoint handling
+│       ├── posix/        # POSIX socket shims (socket, bind, listen, accept, etc.)
+│       └── plat/
+│           └── unikraft/ # uknetdev shims, ukalloc wrappers, platform clock
 ├── tests/                # Deterministic trace replay and unit tests
 ├── Makefile              # Unikraft build system integration
 └── README.md
@@ -95,7 +97,7 @@ fossil open ../netkraft.fossil
 ### Building Initial Targets
 ```bash
 # Verify CTFE state generation and run host unit tests
-ldc2 -betterC -unittest -main -run src/meta/compiler.d
+ldc2 -betterC -unittest -main -run src/netkraft/meta/compiler.d
 
 # Build Unikraft unikernel image
 make

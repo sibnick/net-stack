@@ -4,7 +4,10 @@
 Reads pinned Lem sources from spec/upstream/ and emits:
   - spec/ast/data_model.json
   - spec/ast/rules.json
-  - spec/ast/types.d
+
+This script is a diagnostic reference, not the synthesis input path. It
+no longer emits a D type mirror. The shared protocol types are defined
+once in src/netkraft/proto/types.d (ticket 07e47731ca).
 """
 
 from __future__ import annotations
@@ -166,7 +169,9 @@ def split_top_level(expr: str, sep: str) -> list[str]:
     return parts
 
 
-def extract_balanced_block(text: str, start_pos: int, open_tok: str, close_tok: str) -> tuple[str, int]:
+def extract_balanced_block(
+    text: str, start_pos: int, open_tok: str, close_tok: str
+) -> tuple[str, int]:
     """Extract balanced block starting at start_pos (which points to open_tok)."""
     depth = 0
     i = start_pos
@@ -301,7 +306,9 @@ def extract_tcpcb_mutations(premise: str, conclusion_h2: str) -> list[dict[str, 
     """Extract <| cb... with field = expr; ... |> record updates."""
     mutations: list[dict[str, Any]] = []
     combined = premise + "\n" + conclusion_h2
-    pattern = re.compile(r"\b([a-zA-Z0-9_']*cb[a-zA-Z0-9_']*)\s*=\s*<\|\s*(cb[a-zA-Z0-9_']*)\s+with\b")
+    pattern = re.compile(
+        r"\b([a-zA-Z0-9_']*cb[a-zA-Z0-9_']*)\s*=\s*<\|\s*(cb[a-zA-Z0-9_']*)\s+with\b"
+    )
     for m in pattern.finditer(combined):
         target = m.group(1)
         base = m.group(2)
@@ -321,7 +328,9 @@ def extract_tcpcb_mutations(premise: str, conclusion_h2: str) -> list[dict[str, 
     return mutations
 
 
-def extract_output_actions(premise: str, conclusion_lbl: str, conclusion_h2: str) -> list[str]:
+def extract_output_actions(
+    premise: str, conclusion_lbl: str, conclusion_h2: str
+) -> list[str]:
     """Detect high-level output actions and timer effects in a rule."""
     actions: list[str] = []
     combined = f"{premise}\n{conclusion_lbl}\n{conclusion_h2}"
@@ -344,7 +353,9 @@ def extract_output_actions(premise: str, conclusion_lbl: str, conclusion_h2: str
     return actions
 
 
-def extract_states_in_out(premise: str, conclusion_h1: str, conclusion_h2: str) -> dict[str, list[str]]:
+def extract_states_in_out(
+    premise: str, conclusion_h1: str, conclusion_h2: str
+) -> dict[str, list[str]]:
     """Detect input and output TcpState values referenced in a rule."""
     state_rx = re.compile(r"\b(" + "|".join(TCP_STATES_ORDER) + r")\b")
     in_states: list[str] = []
@@ -356,7 +367,9 @@ def extract_states_in_out(premise: str, conclusion_h1: str, conclusion_h2: str) 
             in_states.append(st)
 
     # Check explicit st' = STATE or conclusion h2 states
-    for m in re.finditer(r"\bst'\s*=\s*(" + "|".join(TCP_STATES_ORDER) + r")\b", premise):
+    for m in re.finditer(
+        r"\bst'\s*=\s*(" + "|".join(TCP_STATES_ORDER) + r")\b", premise
+    ):
         st = m.group(1)
         if st not in out_states:
             out_states.append(st)
@@ -456,166 +469,6 @@ def extract_rules() -> list[dict[str, Any]]:
     return rules
 
 
-def generate_d_types(data_model: dict[str, Any]) -> str:
-    """Generate D (-betterC) data model definitions in spec/ast/types.d."""
-    states_d = ",\n    ".join(data_model["tcp_states"])
-    rexmt_d = ",\n    ".join(data_model["rexmt_modes"])
-    return f"""/// Netsem data model types extracted from spec/upstream/.
-/// Pin: {SOURCE_COMMIT}
-module spec.ast.types;
-
-@safe @nogc nothrow pure:
-
-/// TCP connection states (RFC 793 / Netsem TCP1_preHostTypes.tcpstate).
-enum TcpState : ubyte
-{{
-    {states_d}
-}}
-
-/// Retransmission timer modes (Netsem TCP1_hostTypes.rexmtmode).
-enum RexmtMode : ubyte
-{{
-    {rexmt_d}
-}}
-
-/// Modulo 2^32 sequence number wrapper (Netsem seq32).
-struct Seq32(bool isLocal)
-{{
-@safe @nogc nothrow pure:
-    uint raw;
-
-    /// Returns true if this sequence number is strictly less than other in mod 2^32 space.
-    bool opLess(Seq32 other) const
-    {{
-        return cast(int)(raw - other.raw) < 0;
-    }}
-
-    /// Returns true if this sequence number is less than or equal to other in mod 2^32 space.
-    bool leq(Seq32 other) const
-    {{
-        return cast(int)(raw - other.raw) <= 0;
-    }}
-
-    /// Advances the sequence number by delta modulo 2^32.
-    Seq32 add(uint delta) const
-    {{
-        return Seq32(raw + delta);
-    }}
-
-    /// Returns signed distance (this - other) in mod 2^32 space.
-    int diff(Seq32 other) const
-    {{
-        return cast(int)(raw - other.raw);
-    }}
-}}
-
-/// Local sequence number (Netsem tcp_seq_local).
-alias SeqLocal = Seq32!true;
-
-/// Foreign sequence number (Netsem tcp_seq_foreign).
-alias SeqForeign = Seq32!false;
-
-/// Netsem timer identifiers mapped from TCP1_hostTypes.tcpcb.
-enum TcpTimerKind : ubyte
-{{
-    tt_rexmt,
-    tt_2msl,
-    tt_delack,
-    tt_keep,
-    tt_conn_est,
-    tt_fin_wait_2
-}}
-
-/// Timer state for a single Netsem deadline timer.
-struct DeadlineTimer
-{{
-    bool active;
-    ulong deadlineNs;
-}}
-
-/// Timer bank for a TCP control block.
-struct TcpTimers
-{{
-    DeadlineTimer tt_rexmt;
-    RexmtMode rexmtMode;
-    ubyte rexmtShift;
-    DeadlineTimer tt_2msl;
-    DeadlineTimer tt_delack;
-    DeadlineTimer tt_keep;
-    DeadlineTimer tt_conn_est;
-    DeadlineTimer tt_fin_wait_2;
-    ulong t_idletimeNs;
-}}
-
-/// Packed wire representation of Netsem tcpSegment fixed header (20 bytes).
-align(1) struct TcpSegmentWire
-{{
-align(1):
-    ushort srcPortBE;
-    ushort dstPortBE;
-    uint seqBE;
-    uint ackBE;
-    ubyte dataOffsetFlags;
-    ubyte flags;
-    ushort windowBE;
-    ushort checksumBE;
-    ushort urgentPtrBE;
-}}
-
-static assert(TcpSegmentWire.sizeof == 20);
-
-/// Core TCP control block fields mapped from Netsem TCP1_hostTypes.tcpcb.
-struct TcpCb
-{{
-    TcpState state;
-    TcpTimers timers;
-    bool tf_needfin;
-    bool tf_shouldacknow;
-    bool bsd_cantconnect;
-    SeqLocal snd_una;
-    SeqLocal snd_max;
-    SeqLocal snd_nxt;
-    SeqForeign snd_wl1;
-    SeqLocal snd_wl2;
-    SeqLocal iss;
-    uint snd_wnd;
-    uint snd_cwnd;
-    uint snd_ssthresh;
-    uint rcv_wnd;
-    bool tf_rxwin0sent;
-    SeqForeign rcv_nxt;
-    SeqForeign rcv_up;
-    SeqForeign irs;
-    SeqForeign rcv_adv;
-    SeqForeign last_ack_sent;
-    uint t_maxseg;
-    bool tf_doing_ws;
-    ubyte snd_scale;
-    ubyte rcv_scale;
-    bool tf_doing_tstmp;
-    bool tf_req_tstmp;
-    uint ts_recent;
-    ubyte t_dupacks;
-    SeqLocal snd_recover;
-}}
-
-unittest
-{{
-    // Verify mod 2^32 wraparound comparison
-    auto a = SeqLocal(0xFFFF_FFF0u);
-    auto b = a.add(32);
-    assert(b.raw == 0x0000_0010u);
-    assert(a.opLess(b));
-    assert(!b.opLess(a));
-    assert(b.diff(a) == 32);
-
-    // Verify all 11 RFC 793 states exist
-    assert(TcpState.CLOSED == 0);
-    assert(TcpState.TIME_WAIT == 10);
-}}
-"""
-
-
 def verify_outputs(data_model: dict[str, Any], rules: list[dict[str, Any]]) -> None:
     """Validate extracted data model and core transition rules."""
     assert len(data_model["tcp_states"]) == 11, "Expected 11 TcpState variants"
@@ -625,7 +478,9 @@ def verify_outputs(data_model: dict[str, Any], rules: list[dict[str, Any]]) -> N
     rule_map = {r["rule_id"]: r for r in rules}
     for required in ("deliver_in_1", "bind_5", "connect_1", "close_1"):
         assert required in rule_map, f"Missing required rule {required}"
-        assert len(rule_map[required]["preconditions"]) > 0, f"Empty preconditions in {required}"
+        assert len(rule_map[required]["preconditions"]) > 0, (
+            f"Empty preconditions in {required}"
+        )
 
     # Verify deliver_in_1 has LISTEN -> SYN_RECEIVED and tcpcb mutations
     d1 = rule_map["deliver_in_1"]
@@ -640,8 +495,12 @@ def verify_outputs(data_model: dict[str, Any], rules: list[dict[str, Any]]) -> N
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Extract Netsem AST/DSL from Lem sources.")
-    parser.add_argument("--verify", action="store_true", help="Run sanity checks on extracted AST.")
+    parser = argparse.ArgumentParser(
+        description="Extract Netsem AST/DSL from Lem sources."
+    )
+    parser.add_argument(
+        "--verify", action="store_true", help="Run sanity checks on extracted AST."
+    )
     args = parser.parse_args()
 
     AST_DIR.mkdir(parents=True, exist_ok=True)
@@ -667,7 +526,6 @@ def main() -> int:
         + "\n",
         encoding="utf-8",
     )
-    (AST_DIR / "types.d").write_text(generate_d_types(data_model), encoding="utf-8")
 
     print(
         f"Extracted {len(rules)} rules, {len(data_model['tcp_states'])} TCP states, "
