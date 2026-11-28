@@ -1,0 +1,624 @@
+/// Pluggable congestion control: NewReno, CUBIC, and BBRv1 (ticket
+/// af835536c0).
+///
+/// The algorithms operate on the TcpCb window fields (snd_cwnd,
+/// snd_ssthresh, snd_recover, t_dupacks) and one CcState per socket.
+/// The endpoint calls onDupAck / onAck / onTimeout after its own
+/// acknowledgment bookkeeping; onDupAck reports when the third
+/// duplicate ACK (reno_dupseg = 3, TCP1_params.lem TCP_FAST_RETRANS...
+/// see also RFC 5681 section 3.2) asks the caller to retransmit
+/// snd_una (fast retransmit).
+///
+/// References implemented:
+///   * RFC 5681 sections 3.1 (slow start, congestion avoidance) and
+///     3.2 (fast retransmit);
+///   * RFC 6582 (NewReno recovery, including the Appendix A worked
+///     example encoded in the unittests);
+///   * RFC 8312 (CUBIC with beta = 0.7 and C = 0.4; with these values
+///     (1 - beta) / C = 3 / 4 exactly, so K = cbrt(3 * Wmax / 4) in
+///     MSS units);
+///   * the BBRv1 control law (ACM Queue 2017): STARTUP gain 2.89,
+///     DRAIN gain 0.75, the eight-phase ProbeBW gain cycle, ProbeRTT,
+///     and a sliding max-filter for BtlBw.
+///
+/// Documented simplifications, stated so callers know the scope:
+///   * time advances in whole model ticks (1 ms each);
+///   * CUBIC recomputes its target at RTT boundaries, not per ACK;
+///   * BBR rate samples arrive per acknowledgement and the BtlBw
+///     window holds the last ten samples (BBRv1 filters per
+///     transmission round).
+module netkraft.net.tcp.congestion;
+
+import netkraft.meta.config : CongestionAlgo;
+import netkraft.net.tcp.seq : SeqLocal;
+import netkraft.net.tcp.tcb : TcpCb;
+
+@safe @nogc nothrow pure:
+
+/// Reno's duplicate-ACK threshold (reno_dupseg = 3 in TCP1_params.lem;
+/// RFC 5681 section 3.2).
+enum ubyte RENO_DUPSEG = 3;
+
+/// One acknowledgement observed by the endpoint.
+struct CcAck
+{
+    uint ackedBytes; // bytes newly acknowledged by this ACK
+    uint priorFlight; // bytes in flight before the ACK
+    uint inFlight; // bytes in flight after the ACK
+    uint mss; // effective MSS
+    uint srttTicks; // smoothed RTT (>= 1)
+    ulong nowTicks; // model clock
+}
+
+/// Per-socket congestion state beside the TcpCb.
+struct CcState
+{
+    bool inRecovery; // RFC 6582 recovery epoch active
+    // CUBIC: RFC 8312 state, MSS units.
+    uint wmaxMss; // W_max at the last loss
+    ulong lossTick; // window start for W_cubic(t)
+    // BBR: full mode machine.
+    Bbr bbr;
+
+    /// Reset to an idle sender (new connection).
+    void reset() pure @nogc nothrow
+    {
+        inRecovery = false;
+        wmaxMss = 0;
+        lossTick = 0;
+        bbr = Bbr.init;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5681 / RFC 6582 shared path
+// ---------------------------------------------------------------------------
+
+/// Record one duplicate ACK. Returns true exactly on the third
+/// duplicate (reno_dupseg), when the caller must retransmit snd_una
+/// and enter recovery. ssthresh/cwnd at that point follow the
+/// algorithm's loss response; RFC 6582 adds 3*MSS of "inflated" cwnd
+/// for NewReno.
+bool onDupAck(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const uint mss,
+        const uint priorFlight, const ulong nowTicks) pure @nogc nothrow
+{
+    if (st.inRecovery)
+    {
+        // RFC 6582 section 3.4: each further duplicate ACK inflates
+        // cwnd by one segment so the sender can probe the path.
+        cb.snd_cwnd += mss;
+        return false;
+    }
+    if (cb.t_dupacks < ubyte.max)
+        cb.t_dupacks += 1;
+    if (cb.t_dupacks < RENO_DUPSEG)
+        return false;
+    // Fast retransmit point (RFC 5681 3.2): halve the window.
+    st.inRecovery = true;
+    cb.snd_recover = SeqLocal(cb.snd_nxt.raw);
+    lossResponse(cb, st, algo, mss, priorFlight, nowTicks, true);
+    if (algo != CongestionAlgo.bbr)
+        cb.snd_cwnd += 3 * mss; // RFC 6582 reno inflation
+    return true;
+}
+
+/// Process one positive acknowledgement. The caller has already
+/// advanced snd_una; `e` reports the byte deltas. Recovery epochs
+/// follow RFC 6582; growth follows the selected algorithm.
+void onAck(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const CcAck e) pure @nogc nothrow
+{
+    cb.t_dupacks = 0;
+    if (st.inRecovery)
+    {
+        if (cb.snd_una.gt(cb.snd_recover))
+        {
+            // Full acknowledgement of everything sent at the loss
+            // moment (RFC 6582 3.5): exit recovery, cwnd = ssthresh.
+            st.inRecovery = false;
+            cb.snd_cwnd = cb.snd_ssthresh;
+            return;
+        }
+        // RFC 6582 3.4/3.5 partial acknowledgement: cwnd accounts the
+        // flight the ACK moved out, plus one segment.
+        immutable uint moved = e.priorFlight > e.inFlight ? e.priorFlight - e.inFlight : 0;
+        cb.snd_cwnd = cb.snd_cwnd > moved + mss(e) ? cb.snd_cwnd - moved + mss(e) : mss(e);
+        return;
+    }
+    switch (algo)
+    {
+    case CongestionAlgo.newReno:
+        // RFC 5681 3.1: slow start below ssthresh, additive growth at
+        // or above it.
+        if (cb.snd_cwnd < cb.snd_ssthresh)
+            cb.snd_cwnd += e.ackedBytes > e.mss ? e.mss : e.ackedBytes;
+        else
+            cb.snd_cwnd += e.mss * e.mss / cb.snd_cwnd;
+        break;
+    case CongestionAlgo.cubic:
+        cubicAck(cb, st, e);
+        break;
+    case CongestionAlgo.bbr:
+        bbrAck(cb, st.bbr, e);
+        break;
+    default:
+        break;
+    }
+}
+
+/// Handle a retransmission timeout (RFC 5681 3.1: exponential-style
+/// backoff to one segment, ssthresh halved) and leave recovery.
+void onTimeout(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const uint mss,
+        const uint priorFlight, const ulong nowTicks) pure @nogc nothrow
+{
+    st.inRecovery = false;
+    cb.t_dupacks = 0;
+    lossResponse(cb, st, algo, mss, priorFlight, nowTicks, false);
+    cb.snd_cwnd = mss;
+    if (algo == CongestionAlgo.bbr)
+    {
+        // BBRv1: a timeout is a severe signal; ProbeRTT re-measures.
+        st.bbr.mode = BbrMode.probeRtt;
+        st.bbr.probeRttStart = nowTicks;
+        st.bbr.probeRttUntil = nowTicks + 200; // 200 ms (1 tick = 1 ms)
+        cb.snd_cwnd = 4 * mss < priorFlight ? 4 * mss : priorFlight;
+        if (cb.snd_cwnd < mss)
+            cb.snd_cwnd = mss;
+    }
+}
+
+/// Shared loss response: halve the window (or run the algorithm's
+/// own window choice), set ssthresh, and record CUBIC's W_max.
+private void lossResponse(ref TcpCb cb, ref CcState st, const CongestionAlgo algo,
+        const uint mss, const uint priorFlight, const ulong nowTicks, const bool fast) pure @nogc nothrow
+{
+    final switch (algo)
+    {
+    case CongestionAlgo.newReno:
+        // RFC 5681 3.2 / RFC 6582: ssthresh = max(2*MSS, flight/2).
+        immutable uint half = priorFlight / 2 < 2 * mss ? 2 * mss : priorFlight / 2;
+        cb.snd_ssthresh = half;
+        cb.snd_cwnd = half;
+        break;
+    case CongestionAlgo.cubic:
+        // RFC 8312 4.1 with beta = 0.7; fast convergence: reuse a
+        // smaller current window instead of the stale W_max.
+        immutable uint wMss = cb.snd_cwnd / mss;
+        immutable uint wmax = wMss < st.wmaxMss ? wMss * 17 / 20 : wMss;
+        st.wmaxMss = wmax;
+        cb.snd_ssthresh = wmax * 7 / 10 * mss < 2 * mss ? 2 * mss : wmax * 7 / 10 * mss;
+        cb.snd_cwnd = cb.snd_ssthresh;
+        st.lossTick = nowTicks;
+        break;
+    case CongestionAlgo.bbr:
+        // BBRv1 does not halve cwnd on loss; the model-driven window
+        // stands. ssthresh records the event for external observers.
+        cb.snd_ssthresh = snd_snd_wnd_floor(cb, priorFlight);
+        break;
+    }
+}
+
+/// BBR keeps ssthresh out of its control law; it stores a flight
+/// floor so a peer's window bookkeeping stays monotone.
+uint snd_snd_wnd_floor(ref TcpCb cb, const uint priorFlight) pure @nogc nothrow
+{
+    return priorFlight / 2 < cb.snd_cwnd ? priorFlight / 2 : cb.snd_cwnd;
+}
+
+private uint mss(const CcAck e) pure @nogc nothrow
+{
+    return e.mss;
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8312 CUBIC
+// ---------------------------------------------------------------------------
+
+/// Fixed-point scale for RTT fractions (RFC 8312 recommends fixed-
+/// point arithmetic for kernel paths).
+enum uint CUBIC_FP = 1024;
+
+/// CUBIC's target window in MSS units at RTT offset t (fixed point):
+/// W_cubic(t) = C (t - K)^3 + W_max with C = 0.4 and K^3 = 3 W_max / 4.
+uint cubicTargetMss(const uint wmaxMss, const ulong tFp) pure @nogc nothrow
+{
+    if (wmaxMss == 0)
+        return 0;
+    immutable long k = icbrt(3L * wmaxMss / 4L);
+    immutable long u = cast(long) tFp - k * CUBIC_FP; // fixed-point (t-K)
+    if (u <= 0)
+        return wmaxMss; // below the plateau
+    // 0.4 * u^3 in fixed point: u^3 scales by 1024^3.
+    immutable ulong num = cast(ulong) u * cast(ulong) u * cast(ulong) u;
+    immutable ulong add = num * 2UL / (5UL * CUBIC_FP * CUBIC_FP * CUBIC_FP);
+    return wmaxMss + cast(uint) add;
+}
+
+/// RFC 8312 5.3 (friendly mode): the Reno-equivalent estimate
+/// W_est(t) = W_max beta + 1.5 (t - K) in MSS units, fixed point.
+uint cubicFriendlyMss(const uint wmaxMss, const ulong tFp) pure @nogc nothrow
+{
+    immutable long k = icbrt(3L * wmaxMss / 4L);
+    immutable long base = cast(long) wmaxMss * 7L / 10L * CUBIC_FP;
+    immutable long grow = 3L * (cast(long) tFp - k * CUBIC_FP) / 2L;
+    if (grow <= 0)
+        return cast(uint)(base / CUBIC_FP);
+    return cast(uint)((base + grow) / CUBIC_FP);
+}
+
+private void cubicAck(ref TcpCb cb, ref CcState st, const CcAck e) pure @nogc nothrow
+{
+    if (st.wmaxMss == 0)
+    {
+        // No loss history: plain slow start (RFC 8312 section 4.2).
+        if (cb.snd_cwnd < cb.snd_ssthresh)
+            cb.snd_cwnd += e.ackedBytes > e.mss ? e.mss : e.ackedBytes;
+        else
+            cb.snd_cwnd += e.mss;
+        return;
+    }
+    // RTT-boundary update: advance one MSS worth of RTT per window.
+    immutable ulong elapsed = e.nowTicks > st.lossTick ? e.nowTicks - st.lossTick : 0;
+    if (elapsed < e.srttTicks)
+        return; // inside the first RTT after the loss epoch
+    immutable ulong tFp = CUBIC_FP * (elapsed / e.srttTicks);
+    immutable uint wMss = cb.snd_cwnd / e.mss;
+    immutable uint target = cubicTargetMss(st.wmaxMss, tFp);
+    immutable uint friendly = cubicFriendlyMss(st.wmaxMss, tFp);
+    immutable bool friendlyRegion = target < friendly; // RFC 8312 5.3
+    uint next = friendlyRegion ? friendly > wMss ? friendly : wMss + 1 : target > wMss
+        ? target : wMss + 1;
+    if (next > cb.snd_cwnd / e.mss) // never shrink at an RTT boundary
+        cb.snd_cwnd = next * e.mss;
+}
+
+/// Integer cube root (floor), binary search over uint range.
+uint icbrt(ulong x) pure @nogc nothrow
+{
+    if (x == 0)
+        return 0;
+    ulong lo = 0, hi = 1;
+    while (hi * hi * hi <= x && hi < 0x10000)
+        hi *= 2;
+    while (lo + 1 < hi)
+    {
+        immutable ulong mid = (lo + hi) / 2;
+        if (mid * mid * mid <= x)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return cast(uint) lo;
+}
+
+// ---------------------------------------------------------------------------
+// BBRv1
+// ---------------------------------------------------------------------------
+
+/// BBR operating modes (ACM Queue 2017, section 4).
+enum BbrMode : ubyte
+{
+    startup,
+    drain,
+    probeBw,
+    probeRtt,
+}
+
+/// BtlBw sliding-window size in rate samples (BBRv1: ten rounds).
+enum uint BBR_BW_WINDOW = 10;
+/// BBRv1 gain constants in 1/16 units: 2.89 rounds to 46/16.
+enum uint BBR_STARTUP_GAIN16 = 46;
+enum uint BBR_DRAIN_GAIN16 = 12; // 0.75
+/// ProbeBW cycle (PACING_GAIN_CYCLE): 1.25, 1.125, 0.9375, 0.875,
+/// 0.75, 0.5625, 0.5, 0.25 in 1/16 units.
+enum uint[8] BBR_PROBE_GAIN16 = [20, 18, 15, 14, 12, 9, 8, 4];
+/// ProbeRTT cadence: every 10 s, for 200 ms (model ticks, 1 ms each).
+enum ulong BBR_PROBE_RTT_INTERVAL = 10_000;
+enum ulong BBR_PROBE_RTT_DURATION = 200;
+/// cwnd cap: twice the BDP plus ten segments (BBRv1 maxBdpGain + slop).
+enum uint BBR_CWND_HEADROOM_MSS = 10;
+
+/// BBRv1 model state: bandwidth/RTprop filters plus mode machine.
+struct Bbr
+{
+    BbrMode mode = BbrMode.startup;
+    ulong[BBR_BW_WINDOW] bw; // delivered bytes/sec, ring
+    uint bwNext;
+    ulong btlBwBps; // delivered bytes/sec
+    uint rtpropTicks; // min-filtered RTT (0 = unknown yet)
+    ulong rtpropStamp; // when rtprop was last refreshed
+    ulong delivered; // total delivered bytes
+    ulong roundAckedBytes; // bytes acked in the current estimate round
+    ulong roundTicks; // elapsed ticks in the current estimate round
+    ubyte probePhase;
+    ulong probeStart;
+    ulong probeRttStart;
+    ulong probeRttUntil;
+    ulong lastProbeRtt;
+}
+
+/// Bytes/sec delivered over the current ACK grouping (BBR's delivery
+/// rate estimate, per-ack simplification documented in the header;
+/// one model tick is one millisecond).
+private ulong deliveryRate(const CcAck e) pure @nogc nothrow
+{
+    if (e.srttTicks == 0)
+        return 0;
+    return cast(ulong) e.ackedBytes * 1000UL / e.srttTicks;
+}
+
+/// Filter one sample into the max-filtered window.
+private void bwInsert(ref Bbr b, ulong rate) pure @nogc nothrow
+{
+    b.bw[b.bwNext] = rate;
+    b.bwNext = (b.bwNext + 1) % BBR_BW_WINDOW;
+    ulong m = 0;
+    foreach (x; b.bw)
+        if (x > m)
+            m = x;
+    b.btlBwBps = m;
+}
+
+/// BBR's BDP in bytes: BtlBw * RTprop (RTT in ms = ticks).
+uint bbrBdp(const Bbr b) pure @nogc nothrow
+{
+    return cast(uint)(b.btlBwBps * b.rtpropTicks / 1000UL);
+}
+
+/// The current pacing gain in 1/16 units.
+uint bbrGain16(const Bbr b) pure @nogc nothrow
+{
+    final switch (b.mode)
+    {
+    case BbrMode.startup:
+        return BBR_STARTUP_GAIN16;
+    case BbrMode.drain:
+        return BBR_DRAIN_GAIN16;
+    case BbrMode.probeBw:
+        return BBR_PROBE_GAIN16[b.probePhase];
+    case BbrMode.probeRtt:
+        return 4; // 0.25 while cwnd is pinned down
+    }
+}
+
+/// The pacing rate in bytes/sec. Pacing itself belongs to the sender
+/// scheduler; this stack exposes the value (documented in the header).
+ulong bbrPacingRate(const Bbr b) pure @nogc nothrow
+{
+    return b.btlBwBps * bbrGain16(b) / 16;
+}
+
+private void bbrAck(ref TcpCb cb, ref Bbr b, const CcAck e) pure @nogc nothrow
+{
+    // Update the RTprop min-filter while queuing is low (BBRv1:
+    // filter RTT only when inflight <= BDP + headroom).
+    if (b.rtpropTicks == 0 || e.srttTicks < b.rtpropTicks)
+    {
+        b.rtpropTicks = e.srttTicks;
+        b.rtpropStamp = e.nowTicks;
+    }
+    immutable ulong rate = deliveryRate(e);
+    if (rate > 0)
+        bwInsert(b, rate);
+    b.delivered += e.ackedBytes;
+    // ProbeRTT bookkeeping first.
+    if (b.mode == BbrMode.probeRtt)
+    {
+        if (e.nowTicks >= b.probeRttUntil)
+        {
+            b.mode = BbrMode.probeBw;
+            b.probePhase = 0;
+            b.probeStart = e.nowTicks;
+            b.lastProbeRtt = e.nowTicks;
+            cb.snd_cwnd = cwndTarget(b, e.mss);
+        }
+        else if (e.inFlight <= 4 * e.mss)
+            b.probeRttUntil = e.nowTicks + BBR_PROBE_RTT_DURATION / 4; // refill early
+        return;
+    }
+    final switch (b.mode)
+    {
+    case BbrMode.startup:
+        // Exponential-ish growth until 2.89 * BDP delivered.
+        if (b.btlBwBps == 0 || b.rtpropTicks == 0)
+            return; // no model yet
+        immutable ulong bdp = bbrBdp(b);
+        if (bdp != 0 && b.delivered >= BBR_STARTUP_GAIN16 * bdp / 16)
+            b.mode = BbrMode.drain;
+        cb.snd_cwnd = cwndTarget(b, e.mss);
+        break;
+    case BbrMode.drain:
+        if (e.inFlight <= bbrBdp(b))
+        {
+            b.mode = BbrMode.probeBw;
+            b.probePhase = 0;
+            b.probeStart = e.nowTicks;
+            b.lastProbeRtt = e.nowTicks;
+        }
+        cb.snd_cwnd = cwndTarget(b, e.mss);
+        break;
+    case BbrMode.probeBw:
+        if (e.nowTicks >= b.probeStart + 2UL * e.srttTicks)
+        {
+            b.probePhase = cast(ubyte)((b.probePhase + 1) % 8);
+            b.probeStart = e.nowTicks;
+        }
+        cb.snd_cwnd = cwndTarget(b, e.mss);
+        break;
+    case BbrMode.probeRtt:
+        break; // handled above
+    }
+    // Periodic ProbeRTT (BBRv1: about every 10 s).
+    if (b.mode == BbrMode.probeBw && e.nowTicks >= b.lastProbeRtt + BBR_PROBE_RTT_INTERVAL)
+    {
+        b.mode = BbrMode.probeRtt;
+        b.probeRttStart = e.nowTicks;
+        b.probeRttUntil = e.nowTicks + BBR_PROBE_RTT_DURATION;
+        cb.snd_cwnd = 4 * e.mss < e.inFlight ? 4 * e.mss : e.inFlight;
+        if (cb.snd_cwnd < e.mss)
+            cb.snd_cwnd = e.mss;
+    }
+}
+
+/// The mode's cwnd target in bytes: gain * BDP, capped at
+/// 2 * BDP + 10 * MSS (BBRv1 "max cwnd gain about 2 plus headroom").
+private uint cwndTarget(const Bbr b, const uint mss) pure @nogc nothrow
+{
+    immutable uint bdp = bbrBdp(b);
+    if (bdp == 0)
+        return 0; // no model yet: leave cwnd as the caller set it
+    immutable ulong t = bdp * bbrGain16(b) / 16;
+    immutable ulong cap = 2UL * bdp + BBR_CWND_HEADROOM_MSS * mss;
+    return cast(uint)(t < cap ? t : cap);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+private TcpCb rtestCb(uint cwnd, uint mss) pure @nogc nothrow
+{
+    TcpCb cb;
+    cb.snd_cwnd = cwnd;
+    cb.snd_ssthresh = 1_073_725_440;
+    cb.snd_una = SeqLocal(0);
+    cb.snd_nxt = SeqLocal(cwnd);
+    cb.snd_max = SeqLocal(cwnd);
+    cb.snd_recover = SeqLocal(0);
+    return cb;
+}
+
+@("RFC 6582 Appendix A: NewReno fast recovery end to end")
+unittest
+{
+    // MSS 500, cwnd 4000, flight 4000. Three duplicate ACKs trigger
+    // fast retransmit; a partial ACK then a full ACK finish recovery.
+    TcpCb cb = rtestCb(4000, 500);
+    CcState st;
+    enum uint m = 500;
+    assert(!onDupAck(cb, st, CongestionAlgo.newReno, m, 4000, 0));
+    assert(!onDupAck(cb, st, CongestionAlgo.newReno, m, 4000, 1));
+    assert(onDupAck(cb, st, CongestionAlgo.newReno, m, 4000, 2));
+    assert(cb.snd_ssthresh == 2000); // max(2*MSS, flight/2)
+    assert(cb.snd_cwnd == 3500); // ssthresh + 3*MSS (RFC 6582 A.1)
+    assert(st.inRecovery && cb.snd_recover == SeqLocal(4000));
+    // A.3: partial ack moved 1000 bytes of flight out.
+    onAck(cb, st, CongestionAlgo.newReno, CcAck(1000, 3500, 2500, m, 100, 10));
+    assert(cb.snd_cwnd == 3000); // 3500 - 1000 + 500
+    // A.4: another duplicate ack inflates by one segment.
+    assert(!onDupAck(cb, st, CongestionAlgo.newReno, m, 2500, 12));
+    assert(cb.snd_cwnd == 3500);
+    // Full ack past recover (RFC 6582 3.5): cwnd = ssthresh.
+    cb.snd_una = SeqLocal(4001);
+    onAck(cb, st, CongestionAlgo.newReno, CcAck(1500, 2000, 500, m, 100, 20));
+    assert(!st.inRecovery && cb.snd_cwnd == 2000);
+}
+
+@("RFC 5681 slow start and congestion avoidance growth")
+unittest
+{
+    TcpCb cb = rtestCb(2000, 1000);
+    cb.snd_ssthresh = 8000;
+    CcState st;
+    // Slow start: one MSS credited per full-segment ack.
+    onAck(cb, st, CongestionAlgo.newReno, CcAck(1000, 2000, 1000, 1000, 10, 0));
+    assert(cb.snd_cwnd == 3000);
+    // Congestion avoidance at/above ssthresh: += MSS*MSS/cwnd.
+    cb.snd_cwnd = 8000;
+    onAck(cb, st, CongestionAlgo.newReno, CcAck(1000, 8000, 7000, 1000, 10, 1));
+    assert(cb.snd_cwnd == 8125); // += 1_000_000/8000 = 125
+}
+
+@("icbrt matches integer cubes")
+unittest
+{
+    assert(icbrt(0) == 0);
+    assert(icbrt(64) == 4);
+    assert(icbrt(65) == 4);
+    assert(icbrt(3 * 100 / 4) == 4); // K for Wmax = 100 MSS
+    assert(icbrt(8000) == 20);
+    assert(icbrt(27_000) == 30);
+}
+
+@("CUBIC reaches W_max at K and grows beyond it (RFC 8312)")
+unittest
+{
+    // Wmax = 1000 MSS -> K = cbrt(750) = 9.
+    immutable uint wmax = 1000;
+    immutable ulong kFp = icbrt(3 * wmax / 4) * 1024;
+    assert(cubicTargetMss(wmax, kFp) == wmax); // W_cubic(K) = Wmax
+    assert(cubicTargetMss(wmax, 0) == wmax); // below K: plateau
+    assert(cubicTargetMss(wmax, 2 * kFp) > wmax); // t = 2K: growth
+    // Friendly-mode estimate at t = K equals Wmax * beta.
+    assert(cubicFriendlyMss(wmax, kFp) == wmax * 7 / 10);
+}
+
+@("CUBIC loss response sets ssthresh to beta * Wmax")
+unittest
+{
+    TcpCb cb = rtestCb(100_000, 1000); // 100 MSS in flight
+    CcState st;
+    assert(!onDupAck(cb, st, CongestionAlgo.cubic, 1000, 100_000, 0));
+    assert(!onDupAck(cb, st, CongestionAlgo.cubic, 1000, 100_000, 1));
+    assert(onDupAck(cb, st, CongestionAlgo.cubic, 1000, 100_000, 2));
+    assert(cb.snd_ssthresh == 70_000); // 100 * 0.7 * 1000
+    assert(st.wmaxMss == 100);
+    assert(cb.snd_cwnd == 70_000 + 3000); // inflation applies to cubic too
+}
+
+@("BBR startup: 2.89 gain, BDP model, and drain handoff")
+unittest
+{
+    TcpCb cb = rtestCb(50_000, 1500);
+    CcState st;
+    // One sample: 10 segments acked over one srtt of 40 ticks.
+    onAck(cb, st, CongestionAlgo.bbr, CcAck(15_000, 60_000, 45_000, 1500, 40, 1));
+    assert(st.bbr.btlBwBps == 375_000); // 15000 bytes over 40 ms
+    assert(st.bbr.rtpropTicks == 40);
+    assert(bbrBdp(st.bbr) == 15_000); // BDP = 375 kB/s * 40 ms
+    assert(bbrGain16(st.bbr) == 46); // startup gain
+    assert(bbrPacingRate(st.bbr) == st.bbr.btlBwBps * 46 / 16);
+    // After 2.89 * BDP delivered, drain starts at 0.75 gain.
+    st.bbr.delivered = 0;
+    foreach (i; 0 .. 3)
+        onAck(cb, st, CongestionAlgo.bbr, CcAck(15_000, 60_000, 45_000, 1500, 40, 2 + i));
+    assert(st.bbr.mode == BbrMode.drain);
+    assert(bbrGain16(st.bbr) == 12); // 0.75
+}
+
+@("BBR probe phases and ProbeRTT cadence")
+unittest
+{
+    TcpCb cb = rtestCb(50_000, 1500);
+    CcState st;
+    onAck(cb, st, CongestionAlgo.bbr, CcAck(15_000, 60_000, 45_000, 1500, 40, 1));
+    st.bbr.mode = BbrMode.probeBw;
+    st.bbr.probePhase = 0;
+    st.bbr.probeStart = 0;
+    st.bbr.lastProbeRtt = 0;
+    // Advance 2*RTT per ack: the gain cycle walks the eight phases
+    // (seven advances after the initial 2-RTT wait).
+    foreach (k; 0 .. 8)
+        onAck(cb, st, CongestionAlgo.bbr, CcAck(1500, 50_000, 48_500, 1500, 40, 1 + 80 * k));
+    assert(st.bbr.mode == BbrMode.probeBw && st.bbr.probePhase == 7);
+    // The 10 s cadence enters ProbeRTT, pinning cwnd to four segments.
+    onAck(cb, st, CongestionAlgo.bbr, CcAck(1500, 50_000, 48_500, 1500, 40, 10_001));
+    assert(st.bbr.mode == BbrMode.probeRtt);
+    assert(cb.snd_cwnd == 4 * 1500);
+    // After the 200 ms window the sender returns to ProbeBW.
+    onAck(cb, st, CongestionAlgo.bbr, CcAck(1500, 20_000, 4 * 1500, 1500, 40, 10_401));
+    assert(st.bbr.mode == BbrMode.probeBw && st.bbr.probePhase == 0);
+    // The first 375 kB/s sample has aged out of the ten-sample max
+    // filter by now: the model re-baselines to the current 37.5 kB/s
+    // delivery rate, BDP 1500, gain 1.25.
+    assert(cb.snd_cwnd == 1875);
+}
+
+@("timeout leaves recovery and drops cwnd to one segment")
+unittest
+{
+    TcpCb cb = rtestCb(3500, 500);
+    CcState st;
+    st.inRecovery = true;
+    onTimeout(cb, st, CongestionAlgo.newReno, 500, 4000, 0);
+    assert(!st.inRecovery && cb.snd_cwnd == 500 && cb.snd_ssthresh == 2000);
+}

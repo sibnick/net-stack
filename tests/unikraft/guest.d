@@ -1,9 +1,9 @@
-module guest;
+module netkraft.guest;
 
-version (Unikraft)  : import net.ipv4.dispatch : Ipv4Config, Ipv4RxEvent, Ipv4Stack;
-import plat.unikraft.alloc : UkAllocator;
-import plat.unikraft.clock : PlatformClock;
-import plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
+version (Unikraft)  : import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4RxEvent, Ipv4Stack;
+import netkraft.plat.unikraft.alloc : UkAllocator;
+import netkraft.plat.unikraft.clock : PlatformClock;
+import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
 
 @safe @nogc nothrow:
 

@@ -818,7 +818,7 @@ private void writeCompact(ref Appender!string buf, const JSONValue val)
 // ---------------------------------------------------------------------------
 
 /// Deep-copies a JSON tree, dropping every `span` key.
-/// The synthesis slice consumed by `src/meta` carries no source spans, so its
+/// The synthesis slice consumed by `src/netkraft/meta` carries no source spans, so its
 /// byte size stays inside the CTFE budget.
 JSONValue stripSpans(const JSONValue val)
 {
@@ -1156,7 +1156,7 @@ JSONValue buildProtocolIr(ModuleAst[] modules, const TypeChecker tc)
 }
 
 /// Builds the span-free synthesis slice consumed by the CTFE compiler in
-/// `src/meta`. It carries the rule bodies, the closed-world symbol
+/// `src/netkraft/meta`. It carries the rule bodies, the closed-world symbol
 /// vocabulary, and the data-model subsets the compiler resolves names
 /// against. Rule ordering matches `buildProtocolIr` (source order).
 JSONValue buildSynthesisIr(ModuleAst[] modules, const TypeChecker tc)

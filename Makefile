@@ -25,7 +25,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-meta test-spec test-reference test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu clean
 
 all: $(LIB_TARGET)
 
@@ -49,11 +49,14 @@ test-lem: $(LEM_PARSER_BIN)
 	$(LEM_TEST_BIN)
 	$(LEM_PARSER_BIN) --verify
 
+test-hygiene:
+	python3 -B tools/check_module_hygiene.py
+
 test-meta:
-	$(LDC2) $(TEST_DFLAGS) -main -run src/meta/compiler.d
+	$(LDC2) $(TEST_DFLAGS) -main -run src/netkraft/meta/compiler.d
 
 test-spec: test-lem
-	$(LDC2) $(TEST_DFLAGS) -main -run spec/ast/types.d
+	$(LDC2) $(TEST_DFLAGS) -main -run src/netkraft/proto/types.d
 
 test-reference:
 	python3 tools/reference/lemref.py --check
@@ -61,7 +64,7 @@ test-reference:
 test-qemu-host:
 	python3 -B tests/unikraft/test_qemu_gate.py
 
-test: test-meta test-spec test-reference test-qemu-host $(SRCS) $(TESTS)
+test: test-hygiene test-meta test-spec test-reference test-qemu-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	$(TEST_BIN)
