@@ -6,3 +6,5 @@ _FOSSIL_
 *.o
 *.a
 build/*
+*.pyc
+__pycache__/
