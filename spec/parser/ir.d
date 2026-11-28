@@ -626,7 +626,10 @@ private void collectActions(const Expr h2, const Expr premise, ref JSONValue[] a
             {
                 if (f.name == "oq" || f.name == "iq" || f.name == "ts"
                         || f.name == "fds" || f.name == "files"
-                        || f.name == "socks" || TIMER_FIELDS.canFind(f.name))
+                        || f.name == "socks" || f.name == "ifds"
+                        || f.name == "rttab" || f.name == "listen"
+                        || f.name == "bound" || f.name == "bndlm"
+                        || TIMER_FIELDS.canFind(f.name))
                 {
                     JSONValue a = JSONValue.emptyObject;
                     a["kind"] = TIMER_FIELDS.canFind(f.name) ? "timer_update" : "host_field_update";

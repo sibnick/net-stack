@@ -25967,6 +25967,29 @@
             },
             "ty": "any"
           }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 39,
+            "end_line": 2211,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 11,
+            "start_line": 2208
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 36,
+              "end_line": 2211,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 31,
+              "start_line": 2211
+            },
+            "ty": "any"
+          }
         }
       ],
       "forall_vars": [
@@ -52510,6 +52533,29 @@
           }
         },
         {
+          "field": "listen",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 31,
+            "end_line": 3381,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 3376
+          },
+          "value": {
+            "kind": "var",
+            "name": "listen'",
+            "span": {
+              "end_col": 33,
+              "end_line": 3380,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 3380
+            },
+            "ty": "any"
+          }
+        },
+        {
           "field": "oq",
           "kind": "host_field_update",
           "span": {
@@ -58900,6 +58946,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 31,
               "start_line": 3719
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 3723,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 11,
+            "start_line": 3718
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 36,
+              "end_line": 3722,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 31,
+              "start_line": 3722
             },
             "ty": "any"
           }
@@ -77913,6 +77982,29 @@
             },
             "ty": "any"
           }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 26,
+            "end_line": 4537,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 4534
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 23,
+              "end_line": 4537,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 18,
+              "start_line": 4537
+            },
+            "ty": "any"
+          }
         }
       ],
       "forall_vars": [
@@ -80746,6 +80838,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 25,
               "start_line": 4599
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 4601,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 4598
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound'",
+            "span": {
+              "end_col": 31,
+              "end_line": 4601,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 4601
             },
             "ty": "any"
           }
@@ -88976,6 +89091,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 25,
               "start_line": 4813
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 15,
+            "end_line": 4816,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 4812
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 30,
+              "end_line": 4815,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 4815
             },
             "ty": "any"
           }
@@ -107466,6 +107604,65 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 26,
               "start_line": 5322
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 42,
+            "end_line": 5324,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 5321
+          },
+          "value": {
+            "kind": "binop",
+            "left": {
+              "kind": "var",
+              "name": "sid",
+              "span": {
+                "end_col": 29,
+                "end_line": 5324,
+                "file": "spec/upstream/TCP1_hostLTS.lem",
+                "start_col": 26,
+                "start_line": 5324
+              },
+              "ty": "any"
+            },
+            "op": "::",
+            "right": {
+              "field": "bound",
+              "kind": "field",
+              "span": {
+                "end_col": 39,
+                "end_line": 5324,
+                "file": "spec/upstream/TCP1_hostLTS.lem",
+                "start_col": 31,
+                "start_line": 5324
+              },
+              "target": {
+                "kind": "var",
+                "name": "h0",
+                "span": {
+                  "end_col": 33,
+                  "end_line": 5324,
+                  "file": "spec/upstream/TCP1_hostLTS.lem",
+                  "start_col": 31,
+                  "start_line": 5324
+                },
+                "ty": "any"
+              },
+              "ty": "list (sid)"
+            },
+            "span": {
+              "end_col": 39,
+              "end_line": 5324,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 5324
             },
             "ty": "any"
           }
@@ -146114,6 +146311,76 @@
             },
             "ty": "any"
           }
+        },
+        {
+          "field": "listen",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 33,
+            "end_line": 7572,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 7567
+          },
+          "value": {
+            "kind": "binop",
+            "left": {
+              "kind": "var",
+              "name": "sid",
+              "span": {
+                "end_col": 29,
+                "end_line": 7571,
+                "file": "spec/upstream/TCP1_hostLTS.lem",
+                "start_col": 26,
+                "start_line": 7571
+              },
+              "ty": "any"
+            },
+            "op": "::",
+            "right": {
+              "kind": "var",
+              "name": "listen0",
+              "span": {
+                "end_col": 40,
+                "end_line": 7571,
+                "file": "spec/upstream/TCP1_hostLTS.lem",
+                "start_col": 33,
+                "start_line": 7571
+              },
+              "ty": "any"
+            },
+            "span": {
+              "end_col": 40,
+              "end_line": 7571,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 7571
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 33,
+            "end_line": 7572,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 7567
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 30,
+              "end_line": 7572,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 7572
+            },
+            "ty": "any"
+          }
         }
       ],
       "forall_vars": [
@@ -149200,6 +149467,53 @@
             },
             "ty": "any"
           }
+        },
+        {
+          "field": "listen",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 43,
+            "end_line": 7653,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 7649
+          },
+          "value": {
+            "kind": "binop",
+            "left": {
+              "kind": "var",
+              "name": "sid",
+              "span": {
+                "end_col": 29,
+                "end_line": 7653,
+                "file": "spec/upstream/TCP1_hostLTS.lem",
+                "start_col": 26,
+                "start_line": 7653
+              },
+              "ty": "any"
+            },
+            "op": "::",
+            "right": {
+              "kind": "var",
+              "name": "listen0",
+              "span": {
+                "end_col": 40,
+                "end_line": 7653,
+                "file": "spec/upstream/TCP1_hostLTS.lem",
+                "start_col": 33,
+                "start_line": 7653
+              },
+              "ty": "any"
+            },
+            "span": {
+              "end_col": 40,
+              "end_line": 7653,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 7653
+            },
+            "ty": "any"
+          }
         }
       ],
       "forall_vars": [
@@ -151405,6 +151719,53 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 25,
               "start_line": 7711
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "listen",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 43,
+            "end_line": 7713,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 7710
+          },
+          "value": {
+            "kind": "binop",
+            "left": {
+              "kind": "var",
+              "name": "sid",
+              "span": {
+                "end_col": 29,
+                "end_line": 7713,
+                "file": "spec/upstream/TCP1_hostLTS.lem",
+                "start_col": 26,
+                "start_line": 7713
+              },
+              "ty": "any"
+            },
+            "op": "::",
+            "right": {
+              "kind": "var",
+              "name": "listen0",
+              "span": {
+                "end_col": 40,
+                "end_line": 7713,
+                "file": "spec/upstream/TCP1_hostLTS.lem",
+                "start_col": 33,
+                "start_line": 7713
+              },
+              "ty": "any"
+            },
+            "span": {
+              "end_col": 40,
+              "end_line": 7713,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 7713
             },
             "ty": "any"
           }
@@ -210100,6 +210461,29 @@
           }
         },
         {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 35,
+            "end_line": 9873,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 16,
+            "start_line": 9870
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 32,
+              "end_line": 9873,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 27,
+              "start_line": 9873
+            },
+            "ty": "any"
+          }
+        },
+        {
           "field": "ts",
           "kind": "host_field_update",
           "span": {
@@ -261169,6 +261553,29 @@
           }
         },
         {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 29,
+            "end_line": 11586,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 16,
+            "start_line": 11582
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 31,
+              "end_line": 11585,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 11585
+            },
+            "ty": "any"
+          }
+        },
+        {
           "field": "oq",
           "kind": "host_field_update",
           "span": {
@@ -264726,6 +265133,29 @@
           }
         },
         {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 29,
+            "end_line": 11680,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 16,
+            "start_line": 11672
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 31,
+              "end_line": 11679,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 11679
+            },
+            "ty": "any"
+          }
+        },
+        {
           "field": "oq",
           "kind": "host_field_update",
           "span": {
@@ -268229,6 +268659,29 @@
           }
         },
         {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 29,
+            "end_line": 11762,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 16,
+            "start_line": 11758
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 31,
+              "end_line": 11761,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 11761
+            },
+            "ty": "any"
+          }
+        },
+        {
           "field": "oq",
           "kind": "host_field_update",
           "span": {
@@ -271473,6 +271926,29 @@
           }
         },
         {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 11840,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 16,
+            "start_line": 11837
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 31,
+              "end_line": 11840,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 11840
+            },
+            "ty": "any"
+          }
+        },
+        {
           "field": "ts",
           "kind": "host_field_update",
           "span": {
@@ -274596,6 +275072,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 26,
               "start_line": 11905
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 11907,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 16,
+            "start_line": 11904
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 31,
+              "end_line": 11907,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 26,
+              "start_line": 11907
             },
             "ty": "any"
           }
@@ -285800,6 +286299,29 @@
           }
         },
         {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 32,
+            "end_line": 12209,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 14,
+            "start_line": 12206
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 29,
+              "end_line": 12209,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 24,
+              "start_line": 12209
+            },
+            "ty": "any"
+          }
+        },
+        {
           "field": "ts",
           "kind": "host_field_update",
           "span": {
@@ -288625,6 +289147,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 25,
               "start_line": 12278
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bound",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 33,
+            "end_line": 12280,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 12277
+          },
+          "value": {
+            "kind": "var",
+            "name": "bound",
+            "span": {
+              "end_col": 30,
+              "end_line": 12280,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 12280
             },
             "ty": "any"
           }
@@ -345766,6 +346311,29 @@
           }
         },
         {
+          "field": "bndlm",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 14981,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 14978
+          },
+          "value": {
+            "kind": "var",
+            "name": "bndlm'",
+            "span": {
+              "end_col": 31,
+              "end_line": 14981,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 14981
+            },
+            "ty": "any"
+          }
+        },
+        {
           "expr": {
             "arg": {
               "elems": [
@@ -364219,6 +364787,29 @@
           }
         },
         {
+          "field": "bndlm",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 15511,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 15507
+          },
+          "value": {
+            "kind": "var",
+            "name": "bndlm'",
+            "span": {
+              "end_col": 31,
+              "end_line": 15511,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 15511
+            },
+            "ty": "any"
+          }
+        },
+        {
           "expr": {
             "arg": {
               "elems": [
@@ -368381,6 +368972,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 22,
               "start_line": 15678
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bndlm",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 15679,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 15676
+          },
+          "value": {
+            "kind": "var",
+            "name": "bndlm'",
+            "span": {
+              "end_col": 31,
+              "end_line": 15679,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 15679
             },
             "ty": "any"
           }
@@ -375015,6 +375629,29 @@
           }
         },
         {
+          "field": "bndlm",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 15850,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 15847
+          },
+          "value": {
+            "kind": "var",
+            "name": "bndlm'",
+            "span": {
+              "end_col": 31,
+              "end_line": 15850,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 15850
+            },
+            "ty": "any"
+          }
+        },
+        {
           "expr": {
             "arg": {
               "elems": [
@@ -377593,6 +378230,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 22,
               "start_line": 15933
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bndlm",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 15934,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 15931
+          },
+          "value": {
+            "kind": "var",
+            "name": "bndlm'",
+            "span": {
+              "end_col": 31,
+              "end_line": 15934,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 15934
             },
             "ty": "any"
           }
@@ -381562,6 +382222,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 21,
               "start_line": 16023
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bndlm",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 33,
+            "end_line": 16024,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 16022
+          },
+          "value": {
+            "kind": "var",
+            "name": "bndlm'",
+            "span": {
+              "end_col": 30,
+              "end_line": 16024,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 24,
+              "start_line": 16024
             },
             "ty": "any"
           }
@@ -398289,6 +398972,29 @@
           }
         },
         {
+          "field": "bndlm",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 16529,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 16526
+          },
+          "value": {
+            "kind": "var",
+            "name": "bndlm'",
+            "span": {
+              "end_col": 31,
+              "end_line": 16529,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 16529
+            },
+            "ty": "any"
+          }
+        },
+        {
           "expr": {
             "arg": {
               "elems": [
@@ -401886,6 +402592,29 @@
               "file": "spec/upstream/TCP1_hostLTS.lem",
               "start_col": 22,
               "start_line": 16597
+            },
+            "ty": "any"
+          }
+        },
+        {
+          "field": "bndlm",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 34,
+            "end_line": 16598,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 16595
+          },
+          "value": {
+            "kind": "var",
+            "name": "bndlm'",
+            "span": {
+              "end_col": 31,
+              "end_line": 16598,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 25,
+              "start_line": 16598
             },
             "ty": "any"
           }
@@ -457181,7 +457910,31 @@
       "tcpcb_mutations": []
     },
     {
-      "actions": [],
+      "actions": [
+        {
+          "field": "ifds",
+          "kind": "host_field_update",
+          "span": {
+            "end_col": 42,
+            "end_line": 18148,
+            "file": "spec/upstream/TCP1_hostLTS.lem",
+            "start_col": 15,
+            "start_line": 18148
+          },
+          "value": {
+            "kind": "var",
+            "name": "ifds'",
+            "span": {
+              "end_col": 39,
+              "end_line": 18148,
+              "file": "spec/upstream/TCP1_hostLTS.lem",
+              "start_col": 34,
+              "start_line": 18148
+            },
+            "ty": "any"
+          }
+        }
+      ],
       "forall_vars": [
         "h",
         "ifid",
