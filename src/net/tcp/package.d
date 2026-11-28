@@ -155,6 +155,13 @@ struct Model
     string ruleId;
     string fail; // diagnostic when a step did not complete
 
+    // Furthest-progress telemetry from the last candidate sweep: the
+    // candidate that reached the deepest stage, with its failing node.
+    int failRule = -1; // synth rule index of the deepest failing candidate
+    int failGuard = -1; // guard slot, or -2/-3/-4 for action stages
+    int failNode = -1; // guard node that failed, when known
+    uint failDepth; // internal: stage rank of the stored failure
+
     // -------------------------------------------------------------------------
 
     void setup(string archName) @nogc nothrow
@@ -731,6 +738,8 @@ struct Model
             return Value.unknownV();
 
         case "IN": // symbolic set membership (privileged / ephemeral)
+            if (args.length == 2 && args[0].kind == Value.Kind.unknown)
+                return Value.unknownV();
             if (args.length == 2 && isSymSet(args[1]))
                 return mkBool(portIn(args[0], args[1]));
             return Value.unknownV();
@@ -749,6 +758,8 @@ struct Model
                 return mapSet(args[0], it.pool[args[1].seqStart], it.pool[args[1].seqStart + 1]);
             return Value.unknownV();
         case "NOTIN":
+            if (args.length == 2 && args[0].kind == Value.Kind.unknown)
+                return Value.unknownV();
             if (args.length == 2 && (isMap(args[1]) || it.listShape(args[1])))
             {
                 bool has = isMap(args[1]) ? mapHas(args[1], args[0]) : listElem(args[1], args[0]);
@@ -798,8 +809,7 @@ struct Model
                 {
                     bool over = false;
                     foreach (j; 0 .. r.seqLen / 2)
-                        if (it.eqTri(mapKey(l, cast(uint) i),
-                                mapKey(r, cast(uint) j)) == Tri.yes)
+                        if (it.eqTri(mapKey(l, cast(uint) i), mapKey(r, cast(uint) j)) == Tri.yes)
                         {
                             over = true;
                             break;
@@ -845,11 +855,9 @@ struct Model
             }
             return Value.unknownV();
         case "TCP_Sock0": // TCP1_hostTypes.lem helper constructor
-            return args.length == 8 ? mkCtor("TCP_Sock", null, args)
-                    : Value.unknownV();
+            return args.length == 8 ? mkCtor("TCP_Sock", null, args) : Value.unknownV();
         case "UDP_Sock0": // TCP1_hostTypes.lem helper constructor
-            return args.length == 1 ? mkCtor("UDP_Sock", null, args)
-                    : Value.unknownV();
+            return args.length == 1 ? mkCtor("UDP_Sock", null, args) : Value.unknownV();
         case "initial_cb": // TCP1_auxFns.lem
             return initialCb();
         case "tcp_close": // TCP1_auxFns.lem
@@ -915,7 +923,7 @@ struct Model
     {
         ulong lo = recGet(params, "min_eph_port").num;
         ulong hi = recGet(params, "max_eph_port").num;
-        Value[4] a = [ mkNum(lo), mkNum(hi), pr, socksM ];
+        Value[4] a = [mkNum(lo), mkNum(hi), pr, socksM];
         return mkCtor("EphemeralRange", null, a[]);
     }
 
@@ -985,7 +993,7 @@ struct Model
 
     Value sfDefault(Value archV, Value socktypeV) @nogc nothrow
     {
-        Value[2] a = [ archV, socktypeV ];
+        Value[2] a = [archV, socktypeV];
         return mkCtor("SF_DEFAULT", null, a[]);
     }
 
@@ -1080,7 +1088,7 @@ struct Model
         Value t2 = recSet(tcp, "st", mkAtom("CLOSED"));
         t2 = recSet(t2, "cb", cb);
         t2 = recSet(t2, "sndq", mkList(null));
-        Value[1] pa = [ t2 ];
+        Value[1] pa = [t2];
         Value prn = mkCtor("TCP_PROTO", null, pa[]);
         Value r = sock;
         r = recSet(r, "cantrcvmore", Value.tru());
@@ -1195,7 +1203,6 @@ struct Model
         return -1;
     }
 
-
     Value lastRet; // definite return value from the last step (unknown if none)
     bool hasRet;
 
@@ -1252,6 +1259,7 @@ struct Model
             Value v = it.evalNode(SYNTH_GUARDS[g], rc);
             if (v.kind != Value.Kind.true_)
             {
+                noteFailure(1, ri, cast(int)(g - SYNTH_R_GSTART[ri]), SYNTH_GUARDS[g]);
                 return false;
             }
         }
@@ -1268,6 +1276,7 @@ struct Model
             {
                 if (v.kind == Value.Kind.unknown || n >= vals.length || SYNTH_A_FIELD[k] < 0)
                 {
+                    noteFailure(2, ri, -2, SYNTH_A_ROOT[k]);
                     return false;
                 }
                 flds[n] = SYNTH_STRS[SYNTH_A_FIELD[k]];
@@ -1288,15 +1297,36 @@ struct Model
             // evaluate to a definite value.
             if (v.kind == Value.Kind.unknown)
             {
+                noteFailure(3, ri, -3, SYNTH_A_ROOT[k]);
                 return false;
             }
         }
         foreach (i; 0 .. n)
             if (!commitField(flds[i], vals[i]))
             {
+                noteFailure(4, ri, -4, -1);
                 return false;
             }
         return true;
+    }
+
+    /// Keep the deepest-stage failure seen in the current sweep.
+    void noteFailure(uint depth, uint ri, int slot, int node) pure @nogc nothrow
+    {
+        if (depth < failDepth)
+            return;
+        failDepth = depth;
+        failRule = cast(int) ri;
+        failGuard = slot;
+        failNode = node;
+    }
+
+    void resetFailure() pure @nogc nothrow
+    {
+        failDepth = 0;
+        failRule = -1;
+        failGuard = -1;
+        failNode = -1;
     }
 
     /// Try candidate rule indices in order; first definite match commits.
@@ -1384,7 +1414,7 @@ struct Model
             if (pos >= toks.length)
                 return Value.unknownV();
             string head = normCtor(toks[pos++]);
-            Value[24] args;
+            Value[64] args;
             uint n = 0;
             while (pos < toks.length && toks[pos] != ")")
             {
@@ -1402,7 +1432,7 @@ struct Model
                 return mkList(args[0 .. n]);
             if (head == "M")
             {
-                Value[48] slots;
+                Value[128] slots;
                 uint s = 0;
                 foreach (a; args[0 .. n])
                 {
@@ -1416,8 +1446,8 @@ struct Model
             }
             if (head == "R")
             {
-                int[24] nm;
-                Value[24] vs;
+                int[64] nm;
+                Value[64] vs;
                 foreach (k; 0 .. n)
                 {
                     if (args[k].kind != Value.Kind.ctor || args[k].seqLen != 1)
@@ -1501,6 +1531,7 @@ private Value fieldThunk(string f, Value tgt, const(void)* c) @nogc nothrow
 /// witnesses bind during guard evaluation.
 bool stepCall(Model* m, Value tid, string callName, const Value[] argv) @nogc nothrow
 {
+    m.resetFailure();
     m.matched = false;
     m.fail = "";
     m.hasRet = false;
@@ -1553,6 +1584,7 @@ bool stepCall(Model* m, Value tid, string callName, const Value[] argv) @nogc no
 /// socket whose timer has expired.
 bool stepTime(Model* m, ulong t) @nogc nothrow
 {
+    m.resetFailure();
     m.matched = false;
     m.fail = "";
     m.hasRet = false;
@@ -1612,6 +1644,7 @@ bool stepTime(Model* m, ulong t) @nogc nothrow
 /// segment and the residual queue bind through the dequeue relation.
 bool deliverStep(Model* m) @nogc nothrow
 {
+    m.resetFailure();
     m.matched = false;
     m.fail = "";
     m.hasRet = false;
@@ -1648,6 +1681,7 @@ int sockTcpState(Model* m, Value sock) @nogc nothrow
 /// implements the same pinned upstream rule text.
 bool glueSocketCreate(Model* m, Value tid, Value socktype) @nogc nothrow
 {
+    m.resetFailure();
     m.matched = false;
     m.fail = "";
     m.hasRet = false;
@@ -1668,7 +1702,7 @@ bool glueSocketCreate(Model* m, Value tid, Value socktype) @nogc nothrow
     Value fd = m.freshKey(fdsM, "FD");
     bool stream = socktype.text == "SOCK_STREAM";
     Value archA = m.mkAtom(m.arch);
-    Value[2] sfArgs = [ archA, socktype ];
+    Value[2] sfArgs = [archA, socktype];
     Value sfv = m.mkCtor("SF_DEFAULT", null, sfArgs[]);
     Value[10] sa;
     sa[0] = m.some(fid);
@@ -1681,27 +1715,28 @@ bool glueSocketCreate(Model* m, Value tid, Value socktype) @nogc nothrow
     Value udpV = m.udpSockCreate();
     Value[1] prArgs;
     prArgs[0] = stream ? tcpV : udpV;
-    sa[9] = stream ? m.mkCtor("TCP_PROTO", null, prArgs[])
-            : m.mkCtor("UDP_PROTO", null, prArgs[]);
+    sa[9] = stream ? m.mkCtor("TCP_PROTO", null, prArgs[]) : m.mkCtor("UDP_PROTO", null, prArgs[]);
     int[10] sn;
-    const string[10] SF_ = [ "fid", "sf", "is1", "ps1", "is2", "ps2", "es",
-        "cantsndmore", "cantrcvmore", "pr" ];
+    const string[10] SF_ = [
+        "fid", "sf", "is1", "ps1", "is2", "ps2", "es", "cantsndmore",
+        "cantrcvmore", "pr"
+    ];
     foreach (i, f; SF_)
         sn[i] = strId(f);
     Value sock = m.mkCtor("Sock", sn[], sa[]);
-    Value[1] ftArgs = [ sid ];
+    Value[1] ftArgs = [sid];
     Value ft = m.mkCtor("FT_Socket", null, ftArgs[]);
     Value ff = m.mkAtom("FF_DEFAULT");
-    Value[2] fileArgs = [ ft, ff ];
+    Value[2] fileArgs = [ft, ff];
     Value fileV = m.mkCtor("File", null, fileArgs[]);
     Value filesPrime = m.mapSet(m.fields[HostField.files], fid, fileV);
     Value fdsPrime = m.mapSet(fdsM, fd, fid);
-    Value[1] okArgs = [ fd ];
+    Value[1] okArgs = [fd];
     Value okv = m.mkCtor("OK'_fd", null, okArgs[]);
-    Value[1] retArgs = [ okv ];
+    Value[1] retArgs = [okv];
     Value retV = m.mkCtor("Ret", null, retArgs[]);
     Value sched = m.mkAtom("sched_timer");
-    Value[2] timedArgs = [ retV, sched ];
+    Value[2] timedArgs = [retV, sched];
     Value timedV = m.mkCtor("Timed", null, timedArgs[]);
     Value tsPrime = m.mapSet(m.fields[HostField.ts], tid, timedV);
     m.fields[HostField.files] = filesPrime;
@@ -1925,7 +1960,23 @@ string fmt(Model* m, Value v) @nogc nothrow
 // (L x y), (R (f v) ...), (M (P k v) ...).
 // ---------------------------------------------------------------------------
 
-private int tokenize(string line, ref string[1024] toks) pure @nogc nothrow
+string numBuf(int x, ref char[12] b) @trusted pure @nogc nothrow
+{
+    bool neg = x < 0;
+    uint u = neg ? cast(uint)(-(x + 1)) + 1U : cast(uint) x;
+    uint i = b.length;
+    do
+    {
+        b[--i] = cast(char)('0' + u % 10);
+        u /= 10;
+    }
+    while (u != 0);
+    if (neg)
+        b[--i] = '-';
+    return cast(string) b[i .. $];
+}
+
+int tokenize(string line, ref string[1024] toks) pure @nogc nothrow
 {
     uint n = 0;
     size_t i = 0;
@@ -2059,13 +2110,14 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                 m.bindVar(w.name, w.val);
             nWits = 0;
             bool ok = false;
-            if (kind == "sock" && nt - pos == 2)
+            if (kind == "sock")
             {
                 Value tv = m.parseExpr(toks[0 .. nt], pos);
                 Value st = m.parseExpr(toks[0 .. nt], pos);
-                ok = tv.kind != Value.Kind.unknown && glueSocketCreate(&m, tv, st);
+                ok = tv.kind != Value.Kind.unknown && st.kind != Value.Kind.unknown
+                    && pos == nt && glueSocketCreate(&m, tv, st);
             }
-            else if (kind == "call" && nt - pos >= 2)
+            else if (kind == "call")
             {
                 Value tv = m.parseExpr(toks[0 .. nt], pos);
                 if (tv.kind == Value.Kind.unknown || pos >= nt)
@@ -2119,7 +2171,25 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                 diag.putl("mismatch: step did not fire; expected ");
                 diag.putl(toks[1]);
                 diag.put("fail: ");
-                diag.putl(m.fail);
+                diag.put(m.fail);
+                if (m.failRule >= 0)
+                {
+                    diag.put(" deepest ");
+                    diag.put(SYNTH_STRS[SYNTH_R_ID[m.failRule]]);
+                    diag.put(" guard ");
+                    char[12] nb;
+                    diag.putl(numBuf(m.failGuard, nb));
+                    if (m.failNode >= 0)
+                    {
+                        int ns = SYNTH_N_S[m.failNode] >= 0 ? SYNTH_N_S[m.failNode]
+                            : SYNTH_N_A[m.failNode];
+                        if (ns >= 0)
+                        {
+                            diag.put(" node ");
+                            diag.putl(SYNTH_STRS[ns]);
+                        }
+                    }
+                }
                 return false;
             }
             if (m.ruleId != toks[1])
@@ -2171,11 +2241,18 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                     fi = cast(int) i;
             if (fi < 0)
                 return failAt(diag, lineNo, "unknown snap field");
-            pos = 1;
-            string rest = fv[eq + 1 .. $];
-            int nrt = tokenize(rest, toks);
+            // The value continues with the rest of the line: reassemble
+            // the tail of toks[1] (form `field=(...`) plus toks[2 .. nt].
+            string[1024] vt;
+            int nrt = 0;
+            string tail = fv[eq + 1 .. $];
+            if (tail.length != 0)
+                vt[nrt++] = tail;
+            foreach (i; 2 .. nt)
+                if (nrt < vt.length)
+                    vt[nrt++] = toks[i];
             pos = 0;
-            Value want = m.parseExpr(toks[0 .. nrt], pos);
+            Value want = m.parseExpr(vt[0 .. nrt], pos);
             string got = fmt(&m, m.fields[fi]);
             if (want.kind == Value.Kind.unknown || fmt(&m, want) != got)
             {

@@ -8,7 +8,7 @@ UK_ROOT     ?= $(CURDIR)/.unikraft/unikraft
 UK_BUILD    ?= $(abspath $(BUILD_DIR)/unikraft)
 
 DFLAGS      ?= -betterC -O2 -w -Isrc -Jspec/ast
-TEST_DFLAGS ?= -betterC -g -unittest -w -Isrc -Jspec/ast
+TEST_DFLAGS ?= -betterC -g -unittest -w -Isrc -Jspec/ast -J.
 
 SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
@@ -21,7 +21,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-meta test-spec test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu clean
+.PHONY: all test test-meta test-spec test-reference test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu clean
 
 all: $(LIB_TARGET)
 
@@ -51,10 +51,13 @@ test-meta:
 test-spec: test-lem
 	$(LDC2) $(TEST_DFLAGS) -main -run spec/ast/types.d
 
+test-reference:
+	python3 tools/reference/lemref.py --check
+
 test-qemu-host:
 	python3 -B tests/unikraft/test_qemu_gate.py
 
-test: test-meta test-spec test-qemu-host $(SRCS) $(TESTS)
+test: test-meta test-spec test-reference test-qemu-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	./$(TEST_BIN)
