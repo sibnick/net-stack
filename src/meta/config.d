@@ -11,6 +11,15 @@ enum TargetArch : ubyte
     windows
 }
 
+/// The selectable congestion controller (ticket af835536c0). The
+/// implementations live in netkraft.net.tcp.congestion.
+enum CongestionAlgo : ubyte
+{
+    newReno,
+    cubic,
+    bbr,
+}
+
 /// Strategy for resolving initial send sequence numbers (ISS).
 enum IssStrategy : ubyte
 {
@@ -46,6 +55,14 @@ struct DeterminizationPolicy
     bool enableWindowScale = true;
     ubyte defaultRcvScale = 4;
     uint defaultAdvmss = 1460;
+
+    /// Congestion controller selection (ticket af835536c0). NewReno is
+    /// the default, matching the model's RFC 5681/6582 behaviour.
+    CongestionAlgo ccAlgo = CongestionAlgo.newReno;
+
+    /// Duplicate-ACK threshold that starts fast retransmit
+    /// (reno_dupseg = 3 in TCP1_params.lem, RFC 5681 section 3.2).
+    ubyte dupSegThreshold = 3;
 }
 
 /// Default compile-time determinization policy.
@@ -55,9 +72,8 @@ enum DeterminizationPolicy defaultPolicy = DeterminizationPolicy.init;
 bool isValidPolicy(DeterminizationPolicy policy)
 {
     // Exactly one target architecture flag must be active.
-    int activeArchCount = (policy.bsd_arch ? 1 : 0)
-        + (policy.linux_arch ? 1 : 0)
-        + (policy.windows_arch ? 1 : 0);
+    int activeArchCount = (policy.bsd_arch ? 1 : 0) + (policy.linux_arch
+            ? 1 : 0) + (policy.windows_arch ? 1 : 0);
     if (activeArchCount != 1)
         return false;
 
@@ -71,6 +87,8 @@ bool isValidPolicy(DeterminizationPolicy policy)
         return false;
     if (policy.defaultAdvmss < 64 || policy.defaultAdvmss > 65495)
         return false;
+    if (policy.dupSegThreshold < 1 || policy.dupSegThreshold > 16)
+        return false;
 
     return true;
 }
@@ -78,12 +96,8 @@ bool isValidPolicy(DeterminizationPolicy policy)
 static assert(isValidPolicy(defaultPolicy));
 
 /// Decides if the stack should send an immediate ACK instead of arming tt_delack.
-bool shouldAckImmediately(
-    bool hasSynOrFin,
-    bool isOutOfOrder,
-    uint unackedSegs,
-    DeterminizationPolicy policy = defaultPolicy
-)
+bool shouldAckImmediately(bool hasSynOrFin, bool isOutOfOrder, uint unackedSegs,
+        DeterminizationPolicy policy = defaultPolicy)
 {
     if (!policy.delackEnabled)
         return true;
@@ -95,12 +109,8 @@ bool shouldAckImmediately(
 }
 
 /// Returns the delayed ACK timeout in milliseconds, or 0 when immediate ACK is required.
-uint selectDelayedAckMs(
-    bool hasSynOrFin,
-    bool isOutOfOrder,
-    uint unackedSegs,
-    DeterminizationPolicy policy = defaultPolicy
-)
+uint selectDelayedAckMs(bool hasSynOrFin, bool isOutOfOrder, uint unackedSegs,
+        DeterminizationPolicy policy = defaultPolicy)
 {
     if (shouldAckImmediately(hasSynOrFin, isOutOfOrder, unackedSegs, policy))
         return 0;
@@ -139,13 +149,8 @@ private ulong readLe64(const(ubyte)[] bytes)
 }
 
 /// Computes a deterministic SipHash-2-4 digest over a 12-byte connection tuple.
-ulong sipHash24Tuple(
-    uint localIp,
-    ushort localPort,
-    uint remoteIp,
-    ushort remotePort,
-    const(ubyte[16]) secretKey
-)
+ulong sipHash24Tuple(uint localIp, ushort localPort, uint remoteIp,
+        ushort remotePort, const(ubyte[16]) secretKey)
 {
     ulong k0 = readLe64(secretKey[0 .. 8]);
     ulong k1 = readLe64(secretKey[8 .. 16]);
@@ -162,9 +167,7 @@ ulong sipHash24Tuple(
     v0 ^= m0;
 
     // Second block includes ports and SipHash length byte (12 bytes = 0x0c).
-    ulong m1 = (cast(ulong) 12 << 56)
-        | cast(ulong) localPort
-        | (cast(ulong) remotePort << 16);
+    ulong m1 = (cast(ulong) 12 << 56) | cast(ulong) localPort | (cast(ulong) remotePort << 16);
     v3 ^= m1;
     sipRound(v0, v1, v2, v3);
     sipRound(v0, v1, v2, v3);
@@ -180,26 +183,19 @@ ulong sipHash24Tuple(
 }
 
 /// Computes a deterministic Initial Send Sequence (ISS) number per RFC 6528.
-uint computeDeterministicIss(
-    uint localIp,
-    ushort localPort,
-    uint remoteIp,
-    ushort remotePort,
-    ulong timeNs,
-    const(ubyte[16]) secretKey,
-    DeterminizationPolicy policy = defaultPolicy
-)
+uint computeDeterministicIss(uint localIp, ushort localPort, uint remoteIp, ushort remotePort,
+        ulong timeNs, const(ubyte[16]) secretKey, DeterminizationPolicy policy = defaultPolicy)
 {
     final switch (policy.issStrategy)
     {
-        case IssStrategy.fixedTestSeed:
-            return policy.issFixedSeed;
-        case IssStrategy.monotonicCounter:
-            return policy.issFixedSeed + cast(uint)(timeNs / policy.issTickQuantumNs);
-        case IssStrategy.rfc6528SipHash:
-            ulong timerTicks = timeNs / policy.issTickQuantumNs;
-            ulong hash = sipHash24Tuple(localIp, localPort, remoteIp, remotePort, secretKey);
-            return cast(uint)(timerTicks + hash);
+    case IssStrategy.fixedTestSeed:
+        return policy.issFixedSeed;
+    case IssStrategy.monotonicCounter:
+        return policy.issFixedSeed + cast(uint)(timeNs / policy.issTickQuantumNs);
+    case IssStrategy.rfc6528SipHash:
+        ulong timerTicks = timeNs / policy.issTickQuantumNs;
+        ulong hash = sipHash24Tuple(localIp, localPort, remoteIp, remotePort, secretKey);
+        return cast(uint)(timerTicks + hash);
     }
 }
 
@@ -220,10 +216,34 @@ unittest
 
     // Verify deterministic RFC 6528 ISS hook at compile time and runtime.
     enum ubyte[16] key = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-    enum uint issA = computeDeterministicIss(0x0A000001u, 8080, 0x0A000002u, 54321, 1_000_000UL, key);
-    enum uint issB = computeDeterministicIss(0x0A000001u, 8080, 0x0A000002u, 54321, 1_000_000UL, key);
-    enum uint issC = computeDeterministicIss(0x0A000001u, 8080, 0x0A000002u, 54322, 1_000_000UL, key);
+    enum uint issA = computeDeterministicIss(0x0A000001u, 8080, 0x0A000002u,
+                54321, 1_000_000UL, key);
+    enum uint issB = computeDeterministicIss(0x0A000001u, 8080, 0x0A000002u,
+                54321, 1_000_000UL, key);
+    enum uint issC = computeDeterministicIss(0x0A000001u, 8080, 0x0A000002u,
+                54322, 1_000_000UL, key);
     static assert(issA == issB);
     static assert(issA != issC);
     assert(issA == issB);
+}
+
+@("congestion-control policy fields validate")
+unittest
+{
+    static assert(defaultPolicy.ccAlgo == CongestionAlgo.newReno);
+    static assert(defaultPolicy.dupSegThreshold == 3);
+    assert(isValidPolicy(defaultPolicy));
+    DeterminizationPolicy p = defaultPolicy;
+    p.ccAlgo = CongestionAlgo.cubic;
+    assert(isValidPolicy(p));
+    p.ccAlgo = CongestionAlgo.bbr;
+    assert(isValidPolicy(p));
+    p.dupSegThreshold = 0;
+    assert(!isValidPolicy(p));
+    p = defaultPolicy;
+    p.dupSegThreshold = 17;
+    assert(!isValidPolicy(p));
+    p = defaultPolicy;
+    p.defaultRcvScale = 15;
+    assert(!isValidPolicy(p));
 }

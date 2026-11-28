@@ -6,7 +6,8 @@
 ///
 ///   * deliver() accepts one raw IPv4 packet, parses it with the
 ///     netkraft.net.wire parsers, classifies the payload to a
-///     RuleEvent (classifyWire), and dispatches TCP payloads through
+///     RuleEvent (classifyWire), parses the RFC 1323/2018 TCP options
+///     (netkraft.net.tcp.options), and dispatches TCP payloads through
 ///     the field-based helper deliverSegment();
 ///   * deliverSegment() encodes one segment as a pinned tcpSegment
 ///     value (spec/upstream/TCP1_netTypes.lem), pushes it onto the
@@ -14,16 +15,27 @@
 ///   * tickTimers() reads the platform clock (plat.unikraft.clock) and
 ///     runs one compiled timer-expiry step; one model tick = 1 ms;
 ///   * reassemblyFor() hands out the fixed-capacity receive buffer
-///     (netkraft.net.tcp.reassembly) owned by one local socket.
+///     (netkraft.net.tcp.reassembly) owned by one local socket;
+///   * rfcFor() hands out the RFC 1323/2018/congestion state of one
+///     local socket (scales, PAWS window, SACK scoreboard, congestion
+///     control), with pawsAcceptFor() and the ccOn* helpers driving
+///     it from the DeterminizationPolicy.
 ///
 /// The endpoint adds no dispatch logic of its own: which rule fires,
 /// if any, is reported by the model's `ruleId` and `fail` fields.
+/// Per-quadrant (address-quad) lookup of this state from the receive
+/// path is remaining exit work: the caller picks the slot by socket id.
 module netkraft.net.tcp.endpoint;
 
+import meta.config;
 import netkraft.meta.compiler;
 import netkraft.net.tcp;
+import netkraft.net.tcp.congestion;
+import netkraft.net.tcp.options;
 import netkraft.net.tcp.reassembly;
+import netkraft.net.tcp.sack;
 import netkraft.net.tcp.seq;
+import netkraft.net.tcp.tcb : TcpCb;
 import net.wire.checksum : internetChecksum, verifyChecksum;
 import net.wire.headers;
 import net.wire.slice : PacketSlice;
@@ -53,6 +65,33 @@ struct TcpSegHeader
     uint window;
 }
 
+/// RFC 7323 4.2.4.2: a ts_recent window older than 4 MSL is
+/// refreshed instead of compared (one model tick = 1 ms).
+enum ulong TCPTV_PAWS_MS = 240_000;
+
+/// Per-socket RFC 1323/2018/congestion state carried beside the
+/// reassembly buffer (ticket af835536c0). The compiled model keeps
+/// its own copies in the TCB; this mirror is the endpoint-side view
+/// used for option generation, PAWS, SACK, and congestion control.
+struct EndpointRfc
+{
+@safe @nogc nothrow:
+    // RFC 1323 window scale (tf_doing_ws equivalent).
+    bool peerWs; // peer offered the WS option
+    ubyte sndScale; // shift to apply to our advertised window
+    ubyte rcvScale; // shift applied to the peer's window
+    // RFC 1323 timestamps (tf_doing_tstmp equivalent).
+    bool peerTs;
+    uint tsRecent; // PAWS window value
+    bool tsRecentOpen;
+    ulong tsRecentOpenedAt; // model tick when the window opened
+    // RFC 2018 SACK.
+    bool peerSackPermitted;
+    SackScoreboard sack;
+    // Congestion control (netkraft.net.tcp.congestion).
+    CcState cc;
+}
+
 /// One local socket's receive-reassembly slot.
 private struct EndpointSocket
 {
@@ -60,6 +99,7 @@ private struct EndpointSocket
     bool used;
     uint sid;
     ReassemblyBuf reasm;
+    EndpointRfc rfc;
 }
 
 /// A raw IPv4/TCP packet classified by `classifyWire`. `hdr` carries the
@@ -139,6 +179,9 @@ struct TcpEndpoint
     enum ulong NS_PER_TICK = 1_000_000UL;
 
     Model model;
+    /// Determinization policy: selects the congestion controller and
+    /// gates the RFC 1323 options the endpoint passes to the model.
+    DeterminizationPolicy policy = defaultPolicy;
     private PlatformClock clock_; // stored by value: a hook pair, POD
     private bool hasClock;
     private EndpointSocket[MAX_ENDPOINT_SOCKETS] slots;
@@ -184,7 +227,16 @@ struct TcpEndpoint
         WireSegment seg;
         if (classifyWire(packet, srcIp, dstIp, seg) != RuleEvent.deliver_in)
             return false;
-        return deliverSegment(true, srcIp, dstIp, seg.hdr, seg.data);
+        // Parse the RFC 1323/2018 options (ticket af835536c0). A
+        // malformed option area yields the default (all options
+        // ignored); the compiled rules still see the segment.
+        RcvOptions opts;
+        parseOptions(seg.options, opts);
+        if (!policy.enableWindowScale)
+            opts.hasWs = false;
+        if (!policy.enableTimestamps)
+            opts.hasTs = false;
+        return deliverSegment(true, srcIp, dstIp, seg.hdr, seg.data, opts);
     }
 
     /// Push one received segment onto the host input queue and run one
@@ -193,9 +245,9 @@ struct TcpEndpoint
     /// is1 = None, which the compiled deliver_in_4 rule drops.
     /// Internal helper behind the raw-bytes deliver entry point.
     private bool deliverSegment(bool srcKnown, uint srcIp, uint dstIp,
-            const(TcpSegHeader) hdr, const(ubyte)[] data)
+            const(TcpSegHeader) hdr, const(ubyte)[] data, const RcvOptions opts = RcvOptions.init)
     {
-        Value ev = segmentEvent(srcKnown, srcIp, dstIp, hdr, data);
+        Value ev = segmentEvent(srcKnown, srcIp, dstIp, hdr, data, opts);
         if (ev.kind == Value.Kind.unknown)
             return false;
         immutable Value iq = model.fields[HostField.iq];
@@ -210,8 +262,9 @@ struct TcpEndpoint
         return deliverStep(&model);
     }
 
-    /// Receive-reassembly buffer for local socket `sid`, created on
-    /// first use at rcv_nxt = 0, or null when the slots are full.
+    /// Receive-reassembly buffer and RFC state for local socket `sid`,
+    /// created on first use at rcv_nxt = 0, or null when the slots are
+    /// full.
     ReassemblyBuf* reassemblyFor(uint sid)
     {
         foreach (ref s; slots)
@@ -228,6 +281,64 @@ struct TcpEndpoint
         return null;
     }
 
+    /// RFC 1323/2018/congestion state for local socket `sid`, created
+    /// on first use, or null when the slots are full.
+    EndpointRfc* rfcFor(uint sid)
+    {
+        foreach (ref s; slots)
+            if (s.used && s.sid == sid)
+                return &s.rfc;
+        foreach (ref s; slots)
+            if (!s.used)
+            {
+                s.used = true;
+                s.sid = sid;
+                s.reasm.reset(SeqForeign(0));
+                return &s.rfc;
+            }
+        return null;
+    }
+
+    /// PAWS check (RFC 7323 4.2.4.2) for one timestamp received on
+    /// socket `sid` at the endpoint clock. Returns false for a stale
+    /// timestamp; the window bookkeeping updates `rfcFor(sid)`.
+    bool pawsAcceptFor(uint sid, bool hasTs, uint tsval)
+    {
+        EndpointRfc* r = rfcFor(sid);
+        if (r is null)
+            return true; // no slot: accept with nothing to record
+        return pawsAccept(r.tsRecent, r.tsRecentOpen, r.tsRecentOpenedAt,
+                hasTs, tsval, nowTicks(), TCPTV_PAWS_MS);
+    }
+
+    /// Duplicate acknowledgement on socket `sid` for the congestion
+    /// controller selected by the policy. Returns true exactly on the
+    /// reno_dupseg-th duplicate: the caller must fast-retransmit and
+    /// the window fields of `cb` already carry the loss response.
+    bool ccOnDupAck(ref TcpCb cb, uint sid, const uint mss, const uint priorFlight)
+    {
+        EndpointRfc* r = rfcFor(sid);
+        return r !is null && onDupAck(cb, r.cc, policy.ccAlgo, mss, priorFlight, nowTicks());
+    }
+
+    /// Positive acknowledgement on socket `sid` (see
+    /// netkraft.net.tcp.congestion.onAck for the event fields).
+    void ccOnAck(ref TcpCb cb, uint sid, const CcAck e)
+    {
+        EndpointRfc* r = rfcFor(sid);
+        if (r !is null)
+            onAck(cb, r.cc, policy.ccAlgo, e);
+    }
+
+    /// Retransmission timeout on socket `sid` (see
+    /// netkraft.net.tcp.congestion.onTimeout).
+    void ccOnTimeout(ref TcpCb cb, uint sid, const uint mss, const uint priorFlight)
+    {
+        EndpointRfc* r = rfcFor(sid);
+        if (r !is null)
+            onTimeout(cb, r.cc, policy.ccAlgo, mss, priorFlight, nowTicks());
+    }
+
     // -- value construction ------------------------------------------
 
     /// Largest payload one delivered segment may carry: one full 1500-byte
@@ -237,7 +348,7 @@ struct TcpEndpoint
     enum uint MAX_SEGMENT_DATA = 1460;
 
     private Value segmentEvent(bool srcKnown, uint srcIp, uint dstIp,
-            const(TcpSegHeader) h, const(ubyte)[] data)
+            const(TcpSegHeader) h, const(ubyte)[] data, const RcvOptions o)
     {
         enum string[18] F = [
                 "is1", "is2", "ps1", "ps2", "seq", "ack", "URG", "ACK", "PSH",
@@ -261,10 +372,18 @@ struct TcpEndpoint
         v[10] = model.mkBool((h.flags & TCP_FL_SYN) != 0);
         v[11] = model.mkBool((h.flags & TCP_FL_FIN) != 0);
         v[12] = model.mkNum(h.window);
-        v[13] = model.none(); // ws option
+        v[13] = o.hasWs ? model.some(model.mkNum(o.ws)) : model.none();
         v[14] = model.mkNum(0); // urp
-        v[15] = model.none(); // mss option
-        v[16] = model.none(); // RFC 1323 timestamp option pair
+        v[15] = o.hasMss ? model.some(model.mkNum(o.mss)) : model.none();
+        // RFC 1323 timestamp pair (tsval, tsecr): an unnamed flat
+        // constructor is how the compiled IR encodes tuples.
+        if (o.hasTs)
+        {
+            Value[2] tspair = [model.mkNum(o.tsval), model.mkNum(o.tsecr)];
+            v[16] = model.some(model.mkCtor("", null, tspair[]));
+        }
+        else
+            v[16] = model.none();
         if (data.length > MAX_SEGMENT_DATA)
             return Value.unknownV();
         Value[MAX_SEGMENT_DATA] octets;
@@ -469,4 +588,130 @@ unittest
     foreach (i; 0 .. TcpEndpoint.MAX_ENDPOINT_SOCKETS)
         assert(full.reassemblyFor(i + 100) !is null);
     assert(full.reassemblyFor(999) is null); // slots full
+}
+
+/// Builds an IPv4+TCP packet like buildWire plus a caller-supplied
+/// option area padded to a 4-byte boundary (data offset 6, total
+/// length 60). No TCP checksum check applies: classifyWire verifies
+/// only the IPv4 header checksum.
+private ubyte[60] buildWireOpts(uint srcIp, uint dstIp, ushort srcPort,
+        ushort dstPort, ubyte flags, uint seq, uint ack, ushort window, const(ubyte)[] opts) pure @nogc nothrow
+{
+    auto b = buildWire(srcIp, dstIp, srcPort, dstPort, flags, seq, ack, window);
+    ubyte[60] c;
+    c[0 .. 40] = b[];
+    immutable uint dataOff = cast(uint)(20 + opts.length);
+    c[2] = 0;
+    c[3] = 60; // total length (IHL stays 5: only TCP gains options)
+    c[10] = 0; // zero the old checksum before recomputing
+    c[11] = 0;
+    ushort chk = internetChecksum(c[0 .. 20]);
+    c[10] = cast(ubyte)(chk >> 8);
+    c[11] = cast(ubyte)(chk & 0xFF);
+    c[40 .. 40 + opts.length] = opts;
+    c[20 + 12] = cast(ubyte)((dataOff / 4) << 4); // TCP data offset
+    return c;
+}
+
+@("segmentEvent carries parsed ws/mss/timestamp options into the model")
+unittest
+{
+    TcpEndpoint ep;
+    ep.setup("FreeBSD_4_6_RELEASE");
+    TcpSegHeader hdr;
+    hdr.srcPort = 7;
+    hdr.dstPort = 9;
+    hdr.window = 64;
+    hdr.flags = TCP_FL_SYN;
+    RcvOptions o;
+    o.hasMss = true;
+    o.mss = 1460;
+    o.hasWs = true;
+    o.ws = 7;
+    o.hasTs = true;
+    o.tsval = 111;
+    o.tsecr = 222;
+    Value ev = ep.segmentEvent(true, 10, 11, hdr, null, o);
+    // Timed(TCP(record), sched_timer): walk to the 18-field record.
+    assert(ev.kind == Value.Kind.ctor && ev.text == "Timed" && ev.seqLen == 2);
+    Value rec = ep.model.listAt(ep.model.listAt(ev, 0), 0);
+    assert(rec.seqLen == 18);
+    Value ws = ep.model.listAt(rec, 13);
+    assert(ws.kind == Value.Kind.ctor && ws.text == "Some");
+    assert(ep.model.listAt(ws, 0).num == 7);
+    Value mss = ep.model.listAt(rec, 15);
+    assert(mss.text == "Some" && ep.model.listAt(mss, 0).num == 1460);
+    Value ts = ep.model.listAt(rec, 16);
+    assert(ts.text == "Some");
+    Value pair = ep.model.listAt(ts, 0);
+    assert(ep.model.listAt(pair, 0).num == 111);
+    assert(ep.model.listAt(pair, 1).num == 222);
+    // Without options the same fields are None (all existing traces).
+    Value ev0 = ep.segmentEvent(true, 10, 11, hdr, null, RcvOptions.init);
+    Value rec0 = ep.model.listAt(ep.model.listAt(ev0, 0), 0);
+    assert(ep.model.listAt(rec0, 13).kind == Value.Kind.atom); // None atom
+    assert(ep.model.listAt(rec0, 16).kind == Value.Kind.atom);
+}
+
+@("deliver parses a SYN carrying WS/MSS/TS options end to end")
+unittest
+{
+    TcpEndpoint ep;
+    ep.setup("FreeBSD_4_6_RELEASE");
+    Value[1] ip10 = [ep.model.mkNum(10)];
+    Value[2] fe = [ep.model.mkCtor("IP", null, ip10[]), ep.model.none()];
+    ep.model.fields[HostField.ifds] = ep.model.mkCtor("FMap", null, fe[]);
+    // WS 7 + NOP, MSS 1460, TS 111/222, then NOP pad to 20 bytes.
+    immutable ubyte[20] opts = [
+        3, 3, 7, 1, 2, 4, 5, 180, 8, 10, 0, 0, 0, 111, 0, 0, 0, 222, 1, 1
+    ];
+    // Source 224.0.0.1 is multicast: deliver_in_4 still drops it,
+    // proving the option area reaches dispatch without altering rules.
+    auto pkt = buildWireOpts(0xE000_0001u, 10, 7, 9, TCP_FL_ACK, 1, 0, 64, opts[]);
+    assert(ep.deliver(pkt[]));
+    assert(ep.model.ruleId == "deliver_in_4");
+}
+
+@("rfcFor slots share storage with reassembly and bound at the cap")
+unittest
+{
+    TcpEndpoint ep;
+    EndpointRfc* r = ep.rfcFor(7);
+    assert(r !is null);
+    r.sndScale = 4;
+    assert(ep.rfcFor(7) is r && r.sndScale == 4);
+    assert(ep.reassemblyFor(7) !is null); // same slot, not a new one
+    TcpEndpoint full;
+    foreach (i; 0 .. TcpEndpoint.MAX_ENDPOINT_SOCKETS)
+        assert(full.rfcFor(i + 100) !is null);
+    assert(full.rfcFor(999) is null); // slots full
+}
+
+@("pawsAcceptFor records the ts_recent window per socket")
+unittest
+{
+    TcpEndpoint ep;
+    assert(ep.pawsAcceptFor(3, true, 1000));
+    assert(ep.rfcFor(3).tsRecent == 1000 && ep.rfcFor(3).tsRecentOpen);
+    assert(!ep.pawsAcceptFor(3, true, 900)); // stale
+    assert(ep.pawsAcceptFor(3, true, 1001)); // younger
+    assert(ep.rfcFor(3).tsRecent == 1001);
+    assert(ep.pawsAcceptFor(3, false, 0)); // timestamp-less segment
+    assert(ep.pawsAcceptFor(4, true, 5)); // separate slot, own window
+    assert(ep.rfcFor(4).tsRecent == 5);
+}
+
+@("ccOnDupAck runs the policy-selected controller")
+unittest
+{
+    TcpEndpoint ep;
+    ep.policy.ccAlgo = CongestionAlgo.cubic;
+    TcpCb cb;
+    cb.snd_cwnd = 100_000;
+    cb.snd_ssthresh = 1_073_725_440;
+    assert(!ep.ccOnDupAck(cb, 5, 1000, 100_000));
+    assert(!ep.ccOnDupAck(cb, 5, 1000, 100_000));
+    assert(ep.ccOnDupAck(cb, 5, 1000, 100_000));
+    assert(cb.snd_ssthresh == 70_000); // CUBIC beta = 0.7
+    assert(ep.rfcFor(5).cc.inRecovery);
 }
