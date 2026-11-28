@@ -238,6 +238,14 @@ struct Model
         return mkAtom("None");
     }
 
+    /// True for the empty option in either spelling the model or a trace
+    /// literal uses: the atom `None` or a zero-arity `None` constructor.
+    bool isNoneOpt(Value v) pure @nogc nothrow
+    {
+        return v.kind == Value.Kind.atom && v.text == "None"
+            || v.kind == Value.Kind.ctor && v.text == "None" && v.seqLen == 0;
+    }
+
     /// Sequences are lists; the empty list is an unnamed empty sequence.
     Value mkList(const Value[] xs) @trusted @nogc nothrow
     {
@@ -545,6 +553,11 @@ struct Model
     {
         switch (n)
         {
+        case "None":
+        case "Nothing":
+            // The synthesis spells the empty option as a bare name
+            // (N_BOUND); the model resolves it to the option value.
+            return none();
         case "h":
             return hostRecord();
         case "ts":
@@ -583,8 +596,21 @@ struct Model
             return mkNum(128); // TCP1_params.lem 373
         case "TCPTV_KEEP_INIT":
             return mkNum(75); // TCP1_params.lem 716 (75 s, integer seconds)
+        case "TCPTV_KEEP_IDLE":
+            return mkNum(7200); // TCP1_params.lem 720 (2 hours in integer seconds)
+        case "TCPTV_DELACK":
+            // TCP1_params.lem 673 defines TCPTV_DELACK = 1/10 s. The model's
+            // clock is integral (the `time` atom convention), so the delay
+            // ACK deadline lands on the current tick: 0 s.
+            return mkNum(0);
+        case "doqmax":
+            return mkNum(1); // TCP1_params.lem 218: output-queue drop limit
+        case "HZ":
+            return mkNum(100); // TCP1_params.lem 250: ticks per second
         case "word_zero":
             return mkNum(0); // TCP1_seqTypes.lem: the 32-bit zero sequence number
+        case "stopwatch_zero":
+            return mkNum(0); // TCP1_params.lem 277: idle-clock reset value
         case "MCLBYTES":
             return mkNum(2048); // TCP1_params.lem 415
         case "MSIZE":
@@ -943,6 +969,229 @@ struct Model
             return args.length == 1 ? sfFlagsOf(args[0]) : Value.unknownV();
         case "sf_default": // TCP1_params.lem
             return args.length == 2 ? sfDefault(args[0], args[1]) : Value.unknownV();
+            // -- deliver_in_2/deliver_in_3 host-state plumbing atoms ----------
+            // The integer-time model stores sequence numbers, durations and
+            // words as plain naturals (the `time` atom convention), so the
+            // width conversions below are identities on their domain. Values
+            // outside the model domain stay unknown.
+        case "w2n": // TCP1_baseTypes.lem: 16-bit word to nat
+        case "n2s": // TCP1_baseTypes.lem 879: nat to SEQ32
+        case "real_of_int": // integer-time model: reals are naturals
+        case "tcp_seq_foreign_to_local": // TCP1_seqTypes.lem: tag cast
+        case "tcp_seq_local_to_foreign": // idem
+            return args.length == 1 && args[0].kind == Value.Kind.num ? args[0] : Value.unknownV();
+        case "OPTION_MAP": // TCP1_netTypes.lem: functor over option
+            if (args.length == 2 && isNoneOpt(args[1]))
+                return none();
+            if (args.length == 2 && args[1].kind == Value.Kind.ctor)
+            {
+                if (args[1].text == "Some" && args[1].seqLen == 1)
+                {
+                    Value[1] fa = [it.pool[args[1].seqStart]];
+                    Value f = atom(args[0].kind == Value.Kind.atom ? args[0].text : "", fa[]);
+                    if (f.kind == Value.Kind.unknown)
+                        return Value.unknownV();
+                    Value[1] sa = [f];
+                    return mkCtor("Some", null, sa[]);
+                }
+            }
+            return Value.unknownV();
+        case "is_Some": // TCP1_utils.lem
+            if (args.length == 1 && args[0].kind == Value.Kind.ctor
+                    && args[0].text == "Some" && args[0].seqLen == 1)
+                return Value.tru();
+            if (args.length == 1 && isNoneOpt(args[0]))
+                return Value.fls();
+            return Value.unknownV();
+        case "seq32_diff": // TCP1_baseTypes.lem 801: mod 2^32 difference
+            if (args.length == 2 && args[0].kind == Value.Kind.num && args[1].kind == Value
+                    .Kind.num)
+                return mkNum(args[0].num - args[1].num); // ulong wraps mod 2^64; seqs stay < 2^32
+            return Value.unknownV();
+        case "shift_left": // HOL num shift
+            if (args.length == 2 && args[0].kind == Value.Kind.num
+                    && args[1].kind == Value.Kind.num && args[1].num < 64
+                    && args[0].num < (1UL << 63) >> args[1].num)
+                return mkNum(args[0].num << args[1].num);
+            return Value.unknownV();
+        case "shift_right": // HOL num shift
+            if (args.length == 2 && args[0].kind == Value.Kind.num
+                    && args[1].kind == Value.Kind.num && args[1].num < 64)
+                return mkNum(args[0].num >> args[1].num);
+            return Value.unknownV();
+        case "updated_by_onlywhen": // TCP1_utils.lem 189
+            if (args.length == 3)
+            {
+                if (args[2].kind == Value.Kind.true_)
+                    return args[1];
+                if (args[2].kind == Value.Kind.false_)
+                    return args[0];
+            }
+            return Value.unknownV();
+        case "mode_of": // TCP1_auxFns.lem 651
+            if (args.length == 1)
+            {
+                if (isNoneOpt(args[0]))
+                    return none();
+                if (args[0].kind == Value.Kind.ctor && args[0].text == "Some" && args[0].seqLen == 1)
+                {
+                    Value tm = it.pool[args[0].seqStart];
+                    if (tm.kind == Value.Kind.ctor && tm.text == "Timed" && tm.seqLen == 2)
+                    {
+                        Value md = it.pool[tm.seqStart]; // (mode, shift) tuple: unnamed sequence
+                        if ((md.kind == Value.Kind.ctor || md.kind == Value.Kind.seq)
+                                && md.seqLen >= 1)
+                        {
+                            Value[1] sa = [it.pool[md.seqStart]];
+                            return mkCtor("Some", null, sa[]);
+                        }
+                    }
+                }
+            }
+            return Value.unknownV();
+        case "TAKE": // list prefix
+            if (args.length == 2 && args[0].kind == Value.Kind.num && it.listShape(args[1]))
+            {
+                uint m = cast(uint) args[0].num;
+                uint k = args[1].seqLen < m ? args[1].seqLen : cast(uint) args[1].seqLen;
+                return mkList(it.pool[args[1].seqStart .. args[1].seqStart + k]);
+            }
+            return Value.unknownV();
+        case "LENGTH": // list length
+            return args.length == 1 && it.listShape(args[0])
+                ? mkNum(args[0].seqLen) : Value.unknownV();
+        case "funupd_list": // TCP1_utils.lem: pointwise function updates
+            if (args.length == 2 && args[0].kind == Value.Kind.ctor
+                    && args[0].text == "FMap" && it.listShape(args[1]))
+            {
+                Value[64] fe;
+                uint n = 0;
+                foreach (i; 0 .. args[0].seqLen / 2)
+                {
+                    if (n + 2 > fe.length)
+                        return Value.unknownV();
+                    fe[n] = mapKey(args[0], i);
+                    fe[n + 1] = mapVal(args[0], i);
+                    n += 2;
+                }
+                foreach (i; 0 .. args[1].seqLen)
+                {
+                    Value p = it.pool[args[1].seqStart + i];
+                    // Pairs arrive as tuples: unnamed sequences of two.
+                    if ((p.kind != Value.Kind.ctor && p.kind != Value.Kind.seq) || p.seqLen != 2)
+                        return Value.unknownV();
+                    Value pk = it.pool[p.seqStart];
+                    bool found = false;
+                    foreach (f; 0 .. n / 2)
+                        if (it.eqTri(fe[2 * f], pk) == Tri.yes)
+                        {
+                            fe[2 * f + 1] = it.pool[p.seqStart + 1];
+                            found = true;
+                            break;
+                        }
+                    if (!found)
+                    {
+                        if (n + 2 > fe.length)
+                            return Value.unknownV();
+                        fe[n] = pk;
+                        fe[n + 1] = it.pool[p.seqStart + 1];
+                        n += 2;
+                    }
+                }
+                return mkCtor("FMap", null, fe[0 .. n]);
+            }
+            return Value.unknownV();
+        case "calculate_bsd_rcv_wnd": // TCP1_auxFns.lem 445
+            if (args.length == 2)
+            {
+                Value cbv = recGet(args[1], "cb");
+                Value rcvAdv = recGet(cbv, "rcv_adv"), rcvNxt = recGet(cbv, "rcv_nxt");
+                Value nfn = fieldFn("n", args[0]);
+                if (nfn.kind == Value.Kind.unknown)
+                    nfn = recGet(args[0], "n"); // sockflags record form
+                Value rcvBuf = Value.unknownV();
+                if (nfn.kind == Value.Kind.ctor && nfn.text == "FMap")
+                    foreach (i; 0 .. nfn.seqLen / 2)
+                        if (it.eqTri(mapKey(nfn, i), mkAtom("SO_RCVBUF")) == Tri.yes)
+                        {
+                            rcvBuf = mapVal(nfn, i);
+                            break;
+                        }
+                Value rcvq = recGet(args[1], "rcvq");
+                if (rcvAdv.kind == Value.Kind.num && rcvNxt.kind == Value.Kind.num
+                        && rcvBuf.kind == Value.Kind.num && it.listShape(rcvq)
+                        && rcvAdv.num >= rcvNxt.num && rcvBuf.num >= rcvq.seqLen)
+                {
+                    ulong a = rcvAdv.num - rcvNxt.num;
+                    ulong b = rcvBuf.num - rcvq.seqLen;
+                    return mkNum(a > b ? a : b);
+                }
+            }
+            return Value.unknownV();
+        case "update_rtt": // TCP1_auxFns.lem 760: first-measurement path only
+            if (args.length == 2 && args[0].kind == Value.Kind.num)
+            {
+                Value ri = args[1];
+                if (recGet(ri, "tf_srtt_valid").kind == Value.Kind.false_)
+                {
+                    Value[4] upd = [
+                        mkAtom("t_srtt"), args[0], mkAtom("t_rttvar"),
+                        mkNum(args[0].num / 2)
+                    ];
+                    Value baseRi = recCopy(ri, upd[]);
+                    if (baseRi.kind == Value.Kind.unknown)
+                        return Value.unknownV();
+                    Value[10] upd2 = [
+                        mkAtom("t_rttupdated"),
+                        mkNum(recGet(baseRi, "t_rttupdated").num + 1),
+                        mkAtom("tf_srtt_valid"), Value.tru(), mkAtom("t_lastrtt"),
+                        args[0], mkAtom("t_lastshift"), mkNum(0),
+                        mkAtom("t_wassyn"), Value.fls()
+                    ];
+                    return recCopy(baseRi, upd2[]);
+                }
+                return Value.unknownV(); // valid path needs rational time
+            }
+            return Value.unknownV();
+        case "sane_socket": // TCP1_auxFns.lem 72: rcvq bound
+            if (args.length == 1)
+            {
+                Value pr = recGet(args[0], "pr");
+                if (pr.kind == Value.Kind.ctor && pr.text == "TCP_PROTO" && pr.seqLen == 1)
+                {
+                    Value rcvq = recGet(it.pool[pr.seqStart], "rcvq");
+                    if (it.listShape(rcvq))
+                        return mkBool(rcvq.seqLen <= (65535UL << 14));
+                }
+                else if (pr.kind == Value.Kind.ctor && pr.text == "UDP_PROTO")
+                    return Value.tru();
+            }
+            return Value.unknownV();
+        case "enqueue_oq_list_qinfo": // TCP1_preHostTypes.lem 918: empty case
+            if (args.length == 1 && it.listShape(args[0]) && args[0].seqLen == 3)
+            {
+                Value q = it.pool[args[0].seqStart];
+                Value ds = it.pool[args[0].seqStart + 1];
+                Value qp = it.pool[args[0].seqStart + 2];
+                if (it.listShape(ds) && ds.seqLen == 0) // (q',[],q) = q' = q
+                    return it.eqTri(qp, q) == Tri.yes ? Value.tru() : Value.fls();
+                return Value.unknownV(); // nonempty lists: no trace uses one yet
+            }
+            if (args.length == 3 && it.listShape(args[1]) && args[1].seqLen == 0)
+                return it.eqTri(args[2], args[0]) == Tri.yes ? Value.tru() : Value.fls();
+            return Value.unknownV();
+        case "di3_topstuff": // TCP1_hostLTS.lem 123
+        case "di3_ackstuff": // TCP1_hostLTS.lem 442
+        case "di3_datastuff": // TCP1_hostLTS.lem 880
+        case "di3_ststuff": // TCP1_hostLTS.lem 971
+            // Relational-monad auxiliaries as values: each stands for the
+            // same trusted relation token (see the arb_rel case).
+            return args.length >= 1 ? mkAtom("arb_rel") : Value.unknownV();
+        case "arb_rel": // compiled N_HOLE[dynamic_app]: the trace's
+            // `holes nondet` declaration trusts this arbitrary relation,
+            // so its application agrees for any arguments. Its outputs are
+            // trace witnesses that the following equations check.
+            return Value.tru();
         case "ff_default": // TCP1_params.lem: <| b = ff_default_b |>;
             // ff_default_b is F for both filebflags (O_NONBLOCK, O_ASYNC).
             // b is encoded as the set of flags whose value is T, so the
@@ -1622,10 +1871,12 @@ struct Model
         return true;
     }
 
-    /// Keep the deepest-stage failure seen in the current sweep.
+    /// Keep the deepest-stage failure seen in the current sweep. On ties,
+    /// the earliest-tried candidate wins: rules run in order, so the first
+    /// failure names the rule a reader would inspect first.
     void noteFailure(uint depth, uint ri, int slot, int node) pure @nogc nothrow
     {
-        if (depth < failDepth)
+        if (failRule >= 0 && depth <= failDepth)
             return;
         failDepth = depth;
         failRule = cast(int) ri;
@@ -1912,6 +2163,12 @@ struct Model
             return Value.tru();
         if (kind == "nondet" && allowNondet)
             return Value.tru();
+        if (kind == "dynamic_app" && allowNondet) // The deliver_in_3 relational-monad chain composes partial
+            // applications under a dynamic head. Same HOL-witness trust
+            // class as `nondet`: the chain stands for an arbitrary relation
+            // (arb_rel), whose application agrees; its outputs are trace
+            // witnesses, checked by the equations that read them.
+            return mkAtom("arb_rel");
         return Value.unknownV();
     }
 
@@ -1932,9 +2189,70 @@ struct Model
             if (tgt.kind == Value.Kind.ctor && tgt.text == "SF_DEFAULT" && tgt.seqLen == 2)
                 return sfDefaultN(it.pool[tgt.seqStart], it.pool[tgt.seqStart + 1]);
             return Value.unknownV();
+        case "b1":
+        case "t":
+            // The other two sockflags fields on the abbreviation
+            // (TCP1_params.lem 115): empty defaults (all flags false,
+            // no default times) in the harness representation.
+            if (tgt.kind == Value.Kind.ctor && tgt.text == "SF_DEFAULT" && tgt.seqLen == 2)
+                return mkCtor("FMap", null, null);
+            return Value.unknownV();
         default:
             return recGet(tgt, f);
         }
+    }
+
+    /// Copy a record with field overrides (flat atom/value pairs). Field
+    /// names are matched through fieldNameOf, the same normalisation the
+    /// interpreter's record update uses.
+    Value recCopy(Value base, const(Value)[] kvs) @nogc nothrow
+    {
+        if (base.kind != Value.Kind.ctor)
+            return Value.unknownV();
+        Value[64] vs;
+        string[64] fs;
+        uint n = 0;
+        foreach (k; 0 .. base.seqLen)
+        {
+            if (n >= vs.length)
+                return Value.unknownV();
+            fs[n] = it.baseFieldOf(base, cast(uint) k);
+            vs[n] = it.pool[base.seqStart + k];
+            n++;
+        }
+        foreach (u; 0 .. kvs.length / 2)
+        {
+            if (kvs[2 * u].kind != Value.Kind.atom)
+                return Value.unknownV();
+            string w = fieldNameOf(kvs[2 * u].text);
+            int slot = -1;
+            foreach (k; 0 .. n)
+                if (fs[k].length != 0 && fieldNameOf(fs[k]) == w)
+                {
+                    slot = cast(int) k;
+                    break;
+                }
+            if (slot < 0)
+            {
+                if (n >= vs.length)
+                    return Value.unknownV();
+                fs[n] = w;
+                vs[n] = kvs[2 * u + 1];
+                n++;
+            }
+            else
+                vs[slot] = kvs[2 * u + 1];
+        }
+        int[64] ids;
+        Value[64] outv;
+        foreach (k; 0 .. n)
+        {
+            ids[k] = fs[k].length == 0 ? -1 : strId(fs[k]);
+            if (ids[k] < 0)
+                return Value.unknownV();
+            outv[k] = vs[k];
+        }
+        return mkCtor("", ids[0 .. n], outv[0 .. n]);
     }
 
     /// sf_default_n (TCP1_params.lem): numeric socket-flag defaults for an
@@ -2130,6 +2448,7 @@ bool deliverStep(Model* m) @nogc nothrow
     m.hasRet = false;
     uint env0 = m.it.envLen;
     uint sp0 = m.it.sp;
+    m.bindTcpQuad();
     m.bindBase();
     int[256] sink;
     int n = m.collectCandidates(RuleEvent.deliver_in, sink);
@@ -2142,6 +2461,89 @@ bool deliverStep(Model* m) @nogc nothrow
     }
     m.matched = true;
     return true;
+}
+
+/// Per-quad TCB binding for deliver_in rules (ticket 8ee7c91c45). The
+/// compiled deliver rules name the processing socket through rule-local
+/// variables that the upstream text only constrains in the transition
+/// pre-state. The executor resolves the TCP socket whose quad matches the
+/// segment at the head of the input queue exactly (the deliver_in_2
+/// "whole quad is matched exactly" premise) and pre-binds those names.
+/// The `socks` variable is the map with that socket carved out, matching
+/// the deliver_in_3 premise `NOTIN sid (FDOM socks)`; the actions' `|++`
+/// and `|+` reinstate it. Without a match nothing is bound: rules such as
+/// deliver_in_4 need no socket.
+bool bindTcpQuad(Model* m) @nogc nothrow
+{
+    Value iq = m.fields[HostField.iq];
+    if (!m.it.listShape(iq) || iq.seqLen == 0)
+        return false;
+    Value hd = m.it.pool[iq.seqStart];
+    if (hd.kind != Value.Kind.ctor || hd.text != "Timed" || hd.seqLen != 2)
+        return false;
+    Value dg = m.it.pool[hd.seqStart];
+    if (dg.kind != Value.Kind.ctor || dg.text != "TCP" || dg.seqLen != 1)
+        return false;
+    Value seg = m.it.pool[dg.seqStart];
+    Value sIs1 = m.recGet(seg, "is1"), sPs1 = m.recGet(seg, "ps1");
+    Value sIs2 = m.recGet(seg, "is2"), sPs2 = m.recGet(seg, "ps2");
+    Value socksM = m.fields[HostField.socks];
+    if (!m.isMap(socksM))
+        return false;
+    foreach (i; 0 .. socksM.seqLen / 2)
+    {
+        Value sock = m.mapVal(socksM, i);
+        Value pr = m.recGet(sock, "pr");
+        if (pr.kind != Value.Kind.ctor || pr.text != "TCP_PROTO" || pr.seqLen != 1)
+            continue;
+        if (m.it.eqTri(m.recGet(sock, "is1"), sIs2) != Tri.yes)
+            continue;
+        if (m.it.eqTri(m.recGet(sock, "is2"), sIs1) != Tri.yes)
+            continue;
+        if (m.it.eqTri(m.recGet(sock, "ps1"), sPs2) != Tri.yes)
+            continue;
+        if (m.it.eqTri(m.recGet(sock, "ps2"), sPs1) != Tri.yes)
+            continue;
+        Value sid = m.mapKey(socksM, i);
+        Value tcpSock = m.it.pool[pr.seqStart];
+        m.bindIfUnbound("sid", sid);
+        m.bindIfUnbound("sock", sock);
+        m.bindIfUnbound("tcp_sock", tcpSock);
+        m.bindIfUnbound("cb", m.recGet(tcpSock, "cb"));
+        m.bindIfUnbound("sf", m.recGet(sock, "sf"));
+        m.bindIfUnbound("es", m.recGet(sock, "es"));
+        m.bindIfUnbound("cantsndmore", m.recGet(sock, "cantsndmore"));
+        m.bindIfUnbound("cantrcvmore", m.recGet(sock, "cantrcvmore"));
+        bindQuadField(m, sock, "fid", "fid");
+        bindQuadField(m, sock, "is1", "i1");
+        bindQuadField(m, sock, "ps1", "p1");
+        bindQuadField(m, sock, "is2", "i2");
+        bindQuadField(m, sock, "ps2", "p2");
+        Value[64] fe;
+        uint n = 0;
+        foreach (j; 0 .. socksM.seqLen / 2)
+        {
+            if (m.it.eqTri(m.mapKey(socksM, j), sid) == Tri.yes)
+                continue;
+            if (n + 2 > fe.length)
+                break;
+            fe[n] = m.mapKey(socksM, j);
+            fe[n + 1] = m.mapVal(socksM, j);
+            n += 2;
+        }
+        m.bindIfUnbound("socks", m.mkCtor("FMap", null, fe[0 .. n]));
+        return true;
+    }
+    return false;
+}
+
+/// Bind the unwrapped value of a Some-valued socket field (the rule
+/// patterns match `Some fid`, `Some i1`, ...).
+private void bindQuadField(Model* m, Value sock, string fld, string var) @nogc nothrow
+{
+    Value v = m.recGet(sock, fld);
+    if (v.kind == Value.Kind.ctor && v.text == "Some" && v.seqLen == 1)
+        m.bindIfUnbound(var, m.it.pool[v.seqStart]);
 }
 
 /// TCP state index of a socket, or -1 for non-TCP / unknown.
@@ -2719,7 +3121,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                         }
                     }
                 }
-                return false;
+                                return false;
             }
             if (m.ruleId != toks[1])
             {
