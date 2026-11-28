@@ -108,4 +108,3 @@ make
 ## 6. License
 
 This project is licensed under the terms of the BSD 3-Clause License. See `LICENSE` for details.
-# net-stack
