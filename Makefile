@@ -20,12 +20,15 @@ TESTS := $(shell find tests -name '*.d' | sort)
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
+NETSEM_BIN  := $(BUILD_DIR)/netkraft_trace_replay
+PKT_BIN     := $(BUILD_DIR)/netkraft_packet_replay
+RFC_BIN     := $(BUILD_DIR)/netkraft_rfc_vectors
 
 PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors conformance test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu clean
 
 all: $(LIB_TARGET)
 
@@ -61,10 +64,57 @@ test-spec: test-lem
 test-reference:
 	python3 tools/reference/lemref.py --check
 
+# Packet-replay reference gate: every expected byte in tests/packets is
+# re-derived from the RFC route in tools/reference/pktref.py. A trace
+# edited to past captured D output fails here (ticket 5ecd91629c).
+test-packetref:
+	python3 tools/reference/pktref.py --check
+
+# Netsem transition corpus: the pinned Netsem traces only.
+test-netsem-replay:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/trace_replay.d -of=$(NETSEM_BIN)
+	$(NETSEM_BIN)
+
+# Deterministic packet-level replay: wire frames through the posix
+# SocketTable with a scripted peer; emitted frames compare byte-exact.
+test-packet-replay: test-packetref
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/packet_replay.d -of=$(PKT_BIN)
+	$(PKT_BIN)
+
+# RFC vector unittests: all in-source protocol vectors plus the posix
+# shim loopback suite (the replay harnesses run in their own groups).
+test-rfc-vectors:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/posix_shims.d tests/netkraft/smoke.d -of=$(RFC_BIN)
+	$(RFC_BIN)
+
+# Single conformance-suite entry point: one PASS/FAIL line per group.
+conformance:
+	@fail=0; \
+	echo "NetKraft conformance suite:"; \
+	if $(MAKE) test-hygiene; then echo "PASS hygiene"; else echo "FAIL hygiene"; fail=1; fi; \
+	if $(MAKE) test-meta && $(MAKE) test-spec; then echo "PASS spec-checks"; \
+	else echo "FAIL spec-checks"; fail=1; fi; \
+	if $(MAKE) test-reference; then echo "PASS lemref"; \
+	else echo "FAIL lemref"; fail=1; fi; \
+	if $(MAKE) test-netsem-replay; then echo "PASS netsem-replay"; \
+	else echo "FAIL netsem-replay"; fail=1; fi; \
+	if $(MAKE) test-packet-replay; then echo "PASS packet-replay"; \
+	else echo "FAIL packet-replay"; fail=1; fi; \
+	if $(MAKE) test-rfc-vectors; then echo "PASS rfc-vectors"; \
+	else echo "FAIL rfc-vectors"; fail=1; fi; \
+	if $(MAKE) test-qemu-host; then echo "PASS qemu-host"; \
+	else echo "FAIL qemu-host"; fail=1; fi; \
+	if [ $$fail -eq 0 ]; then echo "CONFORMANCE PASS (7 groups)"; \
+	else echo "CONFORMANCE FAIL"; fi; \
+	exit $$fail
+
 test-qemu-host:
 	python3 -B tests/unikraft/test_qemu_gate.py
 
-test: test-hygiene test-meta test-spec test-reference test-qemu-host $(SRCS) $(TESTS)
+test: test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	$(TEST_BIN)
