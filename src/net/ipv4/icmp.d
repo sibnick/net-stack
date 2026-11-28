@@ -3,9 +3,8 @@ module net.ipv4.icmp;
 
 import net.wire.checksum : internetChecksum, verifyChecksum;
 import net.wire.endian : readU16BE, writeU16BE;
-import net.wire.headers : ICMP_DEST_UNREACH, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST,
-    ICMP_HLEN, ICMP_TIME_EXCEEDED, IPV4_HLEN_MIN, IcmpHeader, Ipv4Header,
-    parseIcmpHeader, parseIpv4Header, writeIcmpHeader;
+import net.wire.headers : ICMP_DEST_UNREACH, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HLEN, ICMP_TIME_EXCEEDED,
+    IPV4_HLEN_MIN, IcmpHeader, Ipv4Header, parseIcmpHeader, parseIpv4Header, writeIcmpHeader;
 import net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow pure:
@@ -46,9 +45,7 @@ struct IcmpProcessResult
 }
 
 /// Processes an incoming ICMP message and builds an Echo Reply in txIcmpBuf if needed.
-IcmpProcessResult processIcmpPacket(
-    const(ubyte)[] icmpPayload,
-    ubyte[] txIcmpBuf)
+IcmpProcessResult processIcmpPacket(const(ubyte)[] icmpPayload, ubyte[] txIcmpBuf)
 {
     IcmpProcessResult res;
     if (icmpPayload.length < ICMP_HLEN)
@@ -127,13 +124,8 @@ IcmpProcessResult processIcmpPacket(
 }
 
 /// Builds an ICMP error message quoting the original IPv4 header and up to 8 payload bytes.
-bool buildIcmpError(
-    ubyte type,
-    ubyte code,
-    ushort nextHopMtu,
-    const(ubyte)[] origIpPacket,
-    ubyte[] txIcmpBuf,
-    out size_t txLen)
+bool buildIcmpError(ubyte type, ubyte code, ushort nextHopMtu,
+        const(ubyte)[] origIpPacket, ubyte[] txIcmpBuf, out size_t txLen)
 {
     txLen = 0;
     if (origIpPacket.length < IPV4_HLEN_MIN)
@@ -179,7 +171,8 @@ bool buildIcmpError(
 /// Returns true when the ICMP type is an error message (never reply with an error to an error).
 bool isIcmpErrorType(ubyte type)
 {
-    return type == ICMP_DEST_UNREACH || type == ICMP_TIME_EXCEEDED || type == 4 || type == 5 || type == 12;
+    return type == ICMP_DEST_UNREACH || type == ICMP_TIME_EXCEEDED || type == 4
+        || type == 5 || type == 12;
 }
 
 private void parseQuotedIpv4(const(ubyte)[] quoted, ref IcmpProcessResult res)
@@ -220,7 +213,8 @@ unittest
     echoReq[5] = 0x34;
     echoReq[6] = 0x00; // seq = 1
     echoReq[7] = 0x01;
-    echoReq[8 .. 16] = [1, 2, 3, 4, 5, 6, 7, 8];
+    ubyte[8] echoPayload = [1, 2, 3, 4, 5, 6, 7, 8];
+    echoReq[8 .. 16] = echoPayload[];
     ushort csum = internetChecksum(echoReq[]);
     writeU16BE(echoReq[2 .. 4], csum);
 
@@ -239,14 +233,17 @@ unittest
     writeU16BE(origIp[2 .. 4], 28);
     origIp[8] = 64;
     origIp[9] = 6; // TCP
-    origIp[12 .. 16] = [10, 0, 2, 15];
-    origIp[16 .. 20] = [93, 184, 216, 34];
+    ubyte[4] ipSrcOctets = [10, 0, 2, 15];
+    ubyte[4] ipDstOctets = [93, 184, 216, 34];
+    origIp[12 .. 16] = ipSrcOctets[];
+    origIp[16 .. 20] = ipDstOctets[];
     writeU16BE(origIp[20 .. 22], 12345); // srcPort
-    writeU16BE(origIp[22 .. 24], 80);    // dstPort
+    writeU16BE(origIp[22 .. 24], 80); // dstPort
 
     ubyte[64] errBuf;
     size_t errLen;
-    assert(buildIcmpError(ICMP_DEST_UNREACH, ICMP_CODE_FRAG_NEEDED, 1400, origIp[], errBuf[], errLen));
+    assert(buildIcmpError(ICMP_DEST_UNREACH, ICMP_CODE_FRAG_NEEDED, 1400,
+            origIp[], errBuf[], errLen));
     assert(errLen == ICMP_HLEN + 28);
     assert(verifyChecksum(errBuf[0 .. errLen]));
 

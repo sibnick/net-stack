@@ -18,6 +18,8 @@ private enum string[] TRACES = [
         import("tests/traces/connect_listening.trace"),
         import("tests/traces/dup_emfile.trace"),
         import("tests/traces/timer_2msl.trace"),
+        import("tests/traces/handshake_timeout.trace"),
+        import("tests/traces/rexmtsyn_exhausted.trace"),
         import("tests/traces/deliver_drop.trace"),
     ];
 

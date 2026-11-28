@@ -451,7 +451,8 @@ private int low(Lower L, ref const Vocab V, const JSONValue e, ref string[] bind
             // is the variable itself: LEAST-style least-element queries can
             // then enumerate the predicate (guarded by its own bounds).
             if ("comp_var" in obj && "comp_pred" in obj
-                    && obj["elems"].array.length == 1 && obj["elems"][0]["kind"].str == "var"
+                    && obj["elems"].array.length == 1
+                    && obj["elems"][0]["kind"].str == "var"
                     && obj["elems"][0]["name"].str == obj["comp_var"].str)
             {
                 string cv = obj["comp_var"].str;
@@ -777,6 +778,13 @@ private string classifyEvent(const JSONValue r)
     return "";
 }
 
+/// Rule-level architecture gating: the symbol must be the guard conjunct
+/// itself (`bsd_arch h.arch`) or joined only by `&&`. A symbol that sits
+/// inside an `if`, a `not`, or any other subterm is a value-level test
+/// that the runtime architecture atoms evaluate; it does not restrict
+/// which architectures the rule applies to. (Before this, the guard scan
+/// found `not (linux_arch h.arch)` inside the `timer_tt_rexmtsyn_1`
+/// retransmit `if` and locked the rule out of the FreeBSD target.)
 private bool archFlag(const JSONValue x, string sym)
 {
     if (x.type == JSONType.array)
@@ -789,13 +797,18 @@ private bool archFlag(const JSONValue x, string sym)
     if (x.type != JSONType.object)
         return false;
     auto obj = x.object;
-    if ("kind" in obj && obj["kind"].str == "var" && "name" in obj && obj["name"].str == sym)
-        return true;
-    foreach (k, val; obj)
+    string kind = "kind" in obj && obj["kind"].type == JSONType.string ? obj["kind"].str : "";
+    if (kind == "app")
     {
-        if (k != "span" && archFlag(val, sym))
-            return true;
+        if ("fn" !in obj || obj["fn"].type != JSONType.object)
+            return false;
+        auto fn = obj["fn"].object;
+        return "kind" in fn && fn["kind"].type == JSONType.string
+            && fn["kind"].str == "var" && "name" in fn
+            && fn["name"].type == JSONType.string && fn["name"].str == sym;
     }
+    if (kind == "binop" && "op" in obj && obj["op"].type == JSONType.string && obj["op"].str == "&&")
+        return archFlag(obj["left"], sym) || archFlag(obj["right"], sym);
     return false;
 }
 

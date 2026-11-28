@@ -576,7 +576,25 @@ struct Model
         case "privs":
             return mkBool(privs == "Privileged");
         case "OPEN_MAX":
-            return mkNum(OPEN_MAX_V); // TCP1_params.lem
+            return mkNum(OPEN_MAX_V); // TCP1_params.lem 340
+        case "SOMAXCONN":
+            return mkNum(128); // TCP1_params.lem 373
+        case "MCLBYTES":
+            return mkNum(2048); // TCP1_params.lem 415
+        case "MSIZE":
+            return mkNum(256); // TCP1_params.lem 419
+        case "SB_MAX":
+            return mkNum(256 * 1024); // TCP1_params.lem 423
+        case "oob_extra_sndbuf":
+            return mkNum(1024); // TCP1_params.lem 427
+        case "TCP_MAXWIN":
+            return mkNum(65535); // TCP1_params.lem 586
+        case "TCP_MAXWINSCALE":
+            return mkNum(14); // TCP1_params.lem 591
+        case "MSSDFLT":
+            return mkNum(512); // TCP1_params.lem 616
+        case "TCP_MAXRXTSHIFT":
+            return mkNum(12); // TCP1_params.lem 760
         case "time":
             return mkNum(now); // integer time model (ticks)
         case "INFINITE_RESOURCES":
@@ -934,6 +952,10 @@ struct Model
             if (args.length == 3)
                 return tcpDropAndClose(args[0], args[1], args[2]);
             return Value.unknownV();
+        case "start_tt_rexmt": // TCP1_auxFns.lem: start_tt_rexmt_gen Rexmt
+            return startTtRexmtGen("Rexmt", args);
+        case "start_tt_rexmtsyn": // TCP1_auxFns.lem: start_tt_rexmt_gen RexmtSyn
+            return startTtRexmtGen("RexmtSyn", args);
         default:
             return Value.unknownV();
         }
@@ -990,11 +1012,22 @@ struct Model
         if (args.length == 1 && it.listShape(args[0]) && !isMap(args[0]))
         {
             Value[16] tmp;
+            int[16] flds;
             if (args[0].seqLen > tmp.length)
                 return Value.unknownV();
             foreach (k; 0 .. args[0].seqLen)
+            {
                 tmp[k] = it.pool[args[0].seqStart + k];
-            return mkCtor(nm, null, tmp[0 .. args[0].seqLen]);
+                // Keep the record field names on the spread constructor so
+                // with-expression results stay field-addressable (a value
+                // rebuilt as `TCP_PROTO(<| tcp_sock with ... |>)` must still
+                // answer recGet on st, cb, and friends).
+                if (args[0].text.length == 0 && args[0].nameStart != uint.max)
+                    flds[k] = strId(fieldNameOf(it.baseFieldOf(args[0], k)));
+            }
+            return args[0].text.length == 0 && args[0].nameStart != uint.max
+                && args[0].seqLen != 0 ? mkCtor(nm, flds[0 .. args[0].seqLen],
+                        tmp[0 .. args[0].seqLen]) : mkCtor(nm, null, tmp[0 .. args[0].seqLen]);
         }
         return mkCtor(nm, null, args);
     }
@@ -1178,8 +1211,24 @@ struct Model
     Value tcpSockOf(Value sock) @nogc nothrow
     {
         Value pr = recGet(sock, "pr");
-        if (pr.kind == Value.Kind.ctor && pr.text == "TCP_PROTO" && pr.seqLen == 1)
-            return it.pool[pr.seqStart];
+        if (pr.kind == Value.Kind.ctor && pr.text == "TCP_PROTO")
+        {
+            if (pr.seqLen == 1)
+                return it.pool[pr.seqStart];
+            // Spread form (field names kept by spCtor): rebuild the named
+            // tcp record from it so field access and updates work.
+            if (pr.nameStart != uint.max && pr.seqLen <= 64)
+            {
+                Value[64] vs;
+                int[64] nm;
+                foreach (k; 0 .. pr.seqLen)
+                {
+                    vs[k] = it.pool[pr.seqStart + k];
+                    nm[k] = strId(fieldNameOf(it.baseFieldOf(pr, k)));
+                }
+                return mkCtor("", nm[0 .. pr.seqLen], vs[0 .. pr.seqLen]);
+            }
+        }
         return Value.unknownV();
     }
 
@@ -1223,6 +1272,7 @@ struct Model
         if (st.kind != Value.Kind.atom || (st.text != "CLOSED"
                 && st.text != "LISTEN" && st.text != "SYN_SENT"))
             return Value.unknownV();
+
         Value outsegs = mkList(null);
         Value es;
         if (err.kind == Value.Kind.ctor && err.text == "Some" && err.seqLen == 1
@@ -1239,8 +1289,65 @@ struct Model
         else
             return Value.unknownV();
         Value sockPrime = tcpClose(archV, recSet(sock, "es", es));
-        Value[2] pair = [sockPrime, outsegs];
-        return mkCtor("", null, pair[]);
+        // The relation's fourth argument is a tuple pattern `(sock',
+        // outsegs)`: the result must be a Value.Kind.seq for matchPat
+        // (N_PTUPLE) to bind it.
+        uint start = it.sp;
+        if (!it.push(sockPrime) || !it.push(outsegs))
+        {
+            it.sp = start;
+            return Value.unknownV();
+        }
+        return Value(Value.Kind.seq, 0, "", start, 2, uint.max);
+    }
+
+    /// start_tt_rexmt_gen (TCP1_auxFns.lem) with the FreeBSD backoff
+    /// lists: returns `Some (Timed ((mode, shift), D))`. The integer
+    /// model keeps the rttinf time fields as the raw nats of
+    /// `initial_cb` and resolves the deadline to `now + rxtcur` ticks
+    /// (the `slow_timer (time rxtcur)` term). The `wantmin` term's
+    /// `real_div 2 HZ` offset (TCP1_params.lem: HZ = 100) truncates to
+    /// zero in the integer model. The rxtcur cap is
+    /// TCPTV_REXMTMAX = 64 (TCP1_params.lem).
+    Value startTtRexmtGen(string mode, const(Value)[] args) @nogc nothrow
+    {
+        if (args.length != 4 || args[1].kind != Value.Kind.num)
+            return Value.unknownV();
+        immutable uint shift = cast(uint) args[1].num;
+        enum uint[12] SYN_BACKOFFS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        enum uint[12] BACKOFFS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        if (shift >= 12)
+        {
+            // HOL `EL` is total: an out-of-range index yields the type
+            // default (nat 0), so the interval multiplier is 0 and the
+            // value stays definite. (Reachable only through the
+            // timer_tt_rexmtsyn_1 drop branch, where the model discards
+            // this timer_update value.)
+        }
+        immutable uint mult = shift < 12 ? (mode == "RexmtSyn" ? SYN_BACKOFFS[shift]
+                : BACKOFFS[shift]) : 0;
+        Value ri = args[3];
+        Value rmin = recGet(ri, "t_rttmin");
+        Value srtt = recGet(ri, "t_srtt");
+        Value rvar = recGet(ri, "t_rttvar");
+        Value lastrtt = recGet(ri, "t_lastrtt");
+        if (rmin.kind != Value.Kind.num || srtt.kind != Value.Kind.num
+                || rvar.kind != Value.Kind.num || lastrtt.kind != Value.Kind.num)
+            return Value.unknownV();
+        immutable bool wantmin = args[2].kind == Value.Kind.true_;
+        ulong a = wantmin && lastrtt.num > rmin.num ? lastrtt.num : rmin.num;
+        ulong base = srtt.num + 4 * rvar.num;
+        if (base < rmin.num)
+            base = rmin.num;
+        enum ulong TCPTV_REXMTMAX_RAW = 64; // TCP1_params.lem
+        ulong rto = mult * base;
+        if (rto > TCPTV_REXMTMAX_RAW)
+            rto = TCPTV_REXMTMAX_RAW;
+        immutable ulong rxtcur = a > rto ? a : rto;
+        Value[2] tup = [mkAtom(mode), mkNum(shift)];
+        Value[2] targs = [mkList(tup[]), mkNum(now + rxtcur)];
+        Value[1] timed = [mkCtor("Timed", null, targs[])];
+        return mkCtor("Some", null, timed[]);
     }
 
     /// initial_cb (TCP1_auxFns.lem): the all-zero TCPCB, integer time and
@@ -2443,7 +2550,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                 return failAt(diag, lineNo, "expect without ev");
             if (!evOk)
             {
-                                diag.putl("mismatch: step did not fire; expected ");
+                diag.putl("mismatch: step did not fire; expected ");
                 diag.putl(toks[1]);
                 diag.put("fail: ");
                 diag.put(m.fail);

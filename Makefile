@@ -8,7 +8,11 @@ UK_ROOT     ?= $(CURDIR)/.unikraft/unikraft
 UK_BUILD    ?= $(abspath $(BUILD_DIR)/unikraft)
 
 DFLAGS      ?= -betterC -O2 -w -Isrc -Jspec/ast
-TEST_DFLAGS ?= -betterC -g -unittest -w -Isrc -Jspec/ast -J.
+# Runtime unit tests need druntime's runner: LDC's -betterC -main emits an
+# empty main, so -betterC would silently skip every unittest block. The
+# library build stays -betterC; the CTFE static asserts still gate it at
+# compile time either way.
+TEST_DFLAGS ?= -g -unittest -w -Isrc -Jspec/ast -J.
 
 SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
