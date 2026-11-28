@@ -1340,10 +1340,10 @@ struct Interpreter
                     return Value(Value.Kind.unknown);
                 if (base.kind != Value.Kind.ctor)
                     return Value(Value.Kind.unknown);
-                if ((SYNTH_N_CL[id] - 1) / 2 > 8)
+                if ((SYNTH_N_CL[id] - 1) / 2 > 48)
                     return Value(Value.Kind.unknown);
-                Value[8] av;
-                int[8] nm;
+                Value[48] av;
+                int[48] nm;
                 uint na = 0;
                 foreach (k; 0 .. (SYNTH_N_CL[id] - 1) / 2)
                 {
@@ -2160,9 +2160,253 @@ struct Interpreter
         return eqTri(args[5], oqOut) == Tri.yes ? Value.tru() : Value.fls();
     }
 
+    /// Membership decision for comprehension right-hand sides of IN/NOTIN.
+    /// v IN { n | P } is decided as P[v/n] whenever the comprehension keeps
+    /// its predicate (N_SETCOMP); union/inter arms are decided pointwise.
+    /// Tri.unknown means undecidable here (holes, unbound values): the IN
+    /// operator then falls through to its ordinary evaluation.
+    private Tri setMembership(int rn, Value v, ref const(RuleContext) rc) @nogc nothrow
+    {
+        switch (nodeOp(rn))
+        {
+        case SynOp.N_SETCOMP:
+            {
+                if (v.kind == Value.Kind.unknown)
+                    return Tri.unknown;
+                string cv = SYNTH_N_A[rn] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[rn]];
+                uint e0 = envLen;
+                Value cur = lookup(cv);
+                bool ok = cur.kind == Value.Kind.unknown ? bind(cv, v) >= 0 : eqTri(cur,
+                        v) == Tri.yes;
+                if (!ok)
+                {
+                    unbindTo(e0);
+                    return Tri.unknown;
+                }
+                Value p = SYNTH_N_CL[rn] == 0 ? evalNode(rn, rc) : evalNode(kid(rn, 0), rc);
+                unbindTo(e0);
+                if (p.kind == Value.Kind.true_)
+                    return Tri.yes;
+                if (p.kind == Value.Kind.false_)
+                    return Tri.no_;
+                return Tri.unknown;
+            }
+        case SynOp.N_SET:
+            {
+                // finite set literal: membership over the evaluated
+                // elements; an unknown element makes the answer unknown.
+                if (v.kind == Value.Kind.unknown)
+                    return Tri.unknown;
+                Tri res = Tri.no_;
+                foreach (k; 0 .. SYNTH_N_CL[rn])
+                {
+                    Value e = evalNode(kid(rn, k), rc);
+                    if (e.kind == Value.Kind.unknown)
+                    {
+                        res = Tri.unknown;
+                        continue;
+                    }
+                    Tri t = eqTri(v, e);
+                    if (t == Tri.yes)
+                        return Tri.yes;
+                    if (t == Tri.unknown)
+                        res = Tri.unknown;
+                }
+                return res;
+            }
+        case SynOp.N_BINOP:
+            {
+                string so = SYNTH_N_S[rn] < 0 ? "" : SYNTH_STRS[SYNTH_N_S[rn]];
+                if (so == "union")
+                {
+                    Tri a = setMembership(kid(rn, 0), v, rc);
+                    Tri b = setMembership(kid(rn, 1), v, rc);
+                    if (a == Tri.yes || b == Tri.yes)
+                        return Tri.yes;
+                    if (a == Tri.no_ && b == Tri.no_)
+                        return Tri.no_;
+                    return Tri.unknown;
+                }
+                if (so == "inter")
+                {
+                    Tri a = setMembership(kid(rn, 0), v, rc);
+                    Tri b = setMembership(kid(rn, 1), v, rc);
+                    if (a == Tri.no_ || b == Tri.no_)
+                        return Tri.no_;
+                    if (a == Tri.yes && b == Tri.yes)
+                        return Tri.yes;
+                    return Tri.unknown;
+                }
+                return Tri.unknown;
+            }
+        default:
+            return Tri.unknown;
+        }
+    }
+
+    /// Solve a record update against a concrete target record:
+    /// `base{f1 = v1 | ...} = target` with a definite target. An unbound base
+    /// binds to the target (the pre-state host agrees with h on every field the
+    /// update overwrites... the update must be idempotent, see below). Every
+    /// field value that is still unknown resolves through its shape: a bare
+    /// name binds to the stored field, an `FUPDATE m (k, v)` or map-union
+    /// operand binds its map from the target (dropping the written keys when
+    /// the idempotent first candidate disagrees). Each field that is already
+    /// definite must equal the stored target field, and the completed update is
+    /// re-checked against the target.
+    private bool solveHostUpdate(int rn, Value target, ref const(RuleContext) rc) @nogc nothrow
+    {
+        int bn = kid(rn, 0);
+        if (nodeOp(bn) == SynOp.N_BOUND && SYNTH_N_A[bn] >= 0)
+        {
+            string bnm = SYNTH_STRS[SYNTH_N_A[bn]];
+            if (lookup(bnm).kind == Value.Kind.unknown && !bind(bnm, target))
+                return false;
+        }
+        if ((SYNTH_N_CL[rn] - 1) / 2 > 48)
+            return false;
+        foreach (k; 0 .. (SYNTH_N_CL[rn] - 1) / 2)
+        {
+            int kn = kid(rn, 1 + 2 * k);
+            int vn = kid(rn, 2 + 2 * k);
+            if (kn < 0 || SYNTH_N_A[kn] < 0 || vn < 0)
+                return false;
+            Value want = recordField(target, SYNTH_STRS[SYNTH_N_A[kn]]);
+            if (want.kind == Value.Kind.unknown)
+                return false;
+            if (!solveUpdateValue(vn, want, rc))
+                return false;
+        }
+        Value chk = evalNode(rn, rc);
+        return chk.kind != Value.Kind.unknown && eqTri(chk, target) == Tri.yes;
+    }
+
+    /// Field-level half of solveHostUpdate.
+    private bool solveUpdateValue(int vn, Value want, ref const(RuleContext) rc) @nogc nothrow
+    {
+        Value v = evalNode(vn, rc);
+        if (v.kind != Value.Kind.unknown)
+            return eqTri(v, want) == Tri.yes;
+        switch (nodeOp(vn))
+        {
+        case SynOp.N_BOUND:
+            {
+                if (SYNTH_N_A[vn] < 0)
+                    return false;
+                string nm = SYNTH_STRS[SYNTH_N_A[vn]];
+                return lookup(nm).kind == Value.Kind.unknown && bind(nm, want);
+            }
+        case SynOp.N_APP:
+            {
+                // FUPDATE m (k, v): pre-image m := want; if the stored key
+                // disagrees, m := delete want k (the HOL checker's two
+                // instantiations of the updated map).
+                if (SYNTH_N_CL[vn] != 3 || !headAtomIs(vn, "FUPDATE"))
+                    return false;
+                int mn = kid(vn, 1);
+                if (nodeOp(mn) != SynOp.N_BOUND || SYNTH_N_A[mn] < 0)
+                    return false;
+                string mnm = SYNTH_STRS[SYNTH_N_A[mn]];
+                if (lookup(mnm).kind != Value.Kind.unknown)
+                    return false;
+                Value pair = evalNode(kid(vn, 2), rc);
+                if (!listShape(pair) || pair.seqLen != 2)
+                    return false;
+                if (!bind(mnm, want))
+                    return false;
+                Value chk = evalNode(vn, rc);
+                if (chk.kind != Value.Kind.unknown && eqTri(chk, want) == Tri.yes)
+                    return true;
+                if (rc.atomFn is null)
+                    return false;
+                Value[2] da = [want, pool[pair.seqStart]];
+                Value d0 = rc.atomFn("DOMSUB", da[], rc.ctx);
+                if (d0.kind == Value.Kind.unknown || !bind(mnm, d0))
+                    return false;
+                chk = evalNode(vn, rc);
+                return chk.kind != Value.Kind.unknown && eqTri(chk, want) == Tri.yes;
+            }
+        case SynOp.N_BINOP:
+            {
+                // Map union: `m |++ entries` / `m |+ entries` (also the
+                // single-pair `m |+ (k, v)` spelling folded to a list).
+                string so = SYNTH_N_S[vn] < 0 ? "" : SYNTH_STRS[SYNTH_N_S[vn]];
+                if (so != "|++" && so != "|+")
+                    return false;
+                int mn = kid(vn, 0);
+                if (nodeOp(mn) != SynOp.N_BOUND || SYNTH_N_A[mn] < 0)
+                    return false;
+                string mnm = SYNTH_STRS[SYNTH_N_A[mn]];
+                if (lookup(mnm).kind != Value.Kind.unknown)
+                    return false;
+                Value entries = evalNode(kid(vn, 1), rc);
+                if (!listShape(entries))
+                    return false;
+                if (!bind(mnm, want))
+                    return false;
+                Value chk = evalNode(vn, rc);
+                if (chk.kind != Value.Kind.unknown && eqTri(chk, want) == Tri.yes)
+                    return true;
+                if (rc.atomFn is null)
+                    return false;
+                Value cur = want;
+                foreach (i; 0 .. entries.seqLen)
+                {
+                    Value e = pool[entries.seqStart + i];
+                    if (!listShape(e) || e.seqLen != 2)
+                        return false;
+                    Value[2] da = [cur, pool[e.seqStart]];
+                    cur = rc.atomFn("DOMSUB", da[], rc.ctx);
+                    if (cur.kind == Value.Kind.unknown)
+                        return false;
+                }
+                if (!bind(mnm, cur))
+                    return false;
+                chk = evalNode(vn, rc);
+                return chk.kind != Value.Kind.unknown && eqTri(chk, want) == Tri.yes;
+            }
+        default:
+            return false;
+        }
+    }
+
+    /// Stored field of a definite record/ctor value by (normalized) name.
+    private Value recordField(Value rec, string fname) pure @nogc nothrow
+    {
+        if (rec.kind != Value.Kind.ctor)
+            return Value(Value.Kind.unknown);
+        foreach (k; 0 .. rec.seqLen)
+            if (fieldNameOf(baseField(rec, k)) == fieldNameOf(fname))
+                return pool[rec.seqStart + k];
+        return Value(Value.Kind.unknown);
+    }
+
+    /// True when the application head is the closed/atomic symbol `nm`.
+    private bool headAtomIs(int aid, string nm) pure @nogc nothrow
+    {
+        int h = kid(aid, 0);
+        if (h < 0)
+            return false;
+        if (nodeOp(h) != SynOp.N_OPAQUE && nodeOp(h) != SynOp.N_CLOSED)
+            return false;
+        return SYNTH_N_A[h] >= 0 && SYNTH_STRS[SYNTH_N_A[h]] == nm;
+    }
+
     private Value evalBinop(int id, ref const(RuleContext) rc) @nogc nothrow
     {
         string op = SYNTH_N_S[id] < 0 ? "" : SYNTH_STRS[SYNTH_N_S[id]];
+        // Bounded set comprehension membership (N_SETCOMP keeps its
+        // predicate): v IN { n | P } holds when P[v/n] holds, exactly the
+        // HOL membership rule. Handled before the eager right-side eval
+        // because the comprehension itself is not a value.
+        if (op == "IN" || op == "NOTIN")
+        {
+            Value lv = evalNode(kid(id, 0), rc);
+            Tri t = setMembership(kid(id, 1), lv, rc);
+            if (t != Tri.unknown)
+                return op == "IN" ? (t == Tri.yes ? Value.tru() : Value.fls()) : (t == Tri.yes
+                        ? Value.fls() : Value.tru());
+        }
         Value l = evalNode(kid(id, 0), rc);
         Value r = evalNode(kid(id, 1), rc);
         if (op == "&&")
@@ -2195,6 +2439,20 @@ struct Interpreter
             // outputs (primed values, block results) from definite sides.
             // Bind the unbound side, then re-check.
             int ln = kid(id, 0), rn = kid(id, 1);
+            // Host reconstruction equation `h = h0{f = v | ...}`: solve the
+            // update against the concrete host. The pre-state base (h0) and
+            // the unbound map operands (ts_, bound, oq') bind from it, and
+            // every definite field value must reproduce the concrete field:
+            // exactly the HOL checker's instantiation of the pre-state host.
+            if (nodeOp(ln) == SynOp.N_BOUND && SYNTH_N_A[ln] >= 0
+                    && SYNTH_STRS[SYNTH_N_A[ln]] == "h" && l.kind != Value.Kind.unknown
+                    && r.kind == Value.Kind.unknown && nodeOp(rn) == SynOp.N_RECUP)
+            {
+                uint e0 = envLen;
+                if (solveHostUpdate(rn, l, rc))
+                    return Value.tru();
+                unbindTo(e0);
+            }
             if (nodeOp(ln) == SynOp.N_BOUND)
             {
                 string wn = SYNTH_N_A[ln] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[ln]];
@@ -2254,7 +2512,23 @@ struct Interpreter
             Tri eq = eqTri(l, r);
             if (eq == Tri.unknown)
                 return Value(Value.Kind.unknown);
-            return eq == Tri.yes ? Value.tru() : Value.fls();
+            if (eq == Tri.yes)
+                return Value.tru();
+            // Post-state carrier rebind: `h' = <post record>` where h' still
+            // holds the bindBase() placeholder (equal to the current host).
+            // The equation defines the post-state carrier instead of
+            // checking it, as the HOL checker instantiates h' from the rule
+            // conclusion. A witness-supplied h' differs from the placeholder
+            // and stays a real check.
+            if (nodeOp(ln) == SynOp.N_BOUND && SYNTH_N_A[ln] >= 0 && r.kind != Value.Kind.unknown)
+            {
+                string nm = SYNTH_STRS[SYNTH_N_A[ln]];
+                Value cur = rc.varFn !is null ? rc.varFn("h", rc.ctx) : Value(Value.Kind.unknown);
+                if (nm != "h" && cur.kind != Value.Kind.unknown && eqTri(l,
+                        cur) == Tri.yes && bind(nm, r))
+                    return Value.tru();
+            }
+            return Value.fls();
         }
         if (op == "!=")
         {
@@ -2301,6 +2575,10 @@ struct Interpreter
                 return r.num == 0 ? Value(Value.Kind.unknown) : Value(Value.Kind.num, l.num / r.num);
             if (op == "mod" || op == "MOD")
                 return r.num == 0 ? Value(Value.Kind.unknown) : Value(Value.Kind.num, l.num % r.num);
+            if (op == "<<" && r.num < 64)
+                return Value(Value.Kind.num, l.num << r.num);
+            if (op == ">>" && r.num < 64)
+                return Value(Value.Kind.num, l.num >> r.num);
             if (op == "<")
                 return l.num < r.num ? Value.tru() : Value.fls();
             if (op == "<=")
@@ -2320,8 +2598,27 @@ struct Interpreter
 
     private Value evalUnop(int id, ref const(RuleContext) rc) @nogc nothrow
     {
-        Value x = evalNode(kid(id, 0), rc);
         string op = SYNTH_N_S[id] < 0 ? "" : SYNTH_STRS[SYNTH_N_S[id]];
+        // Negated existence is the universal clause: `not (exists v. P)`
+        // agrees with `forall v. not P`, so the trace's declared forall hole
+        // (the no-counterexample assumption) decides it. Deciding through
+        // the exists hole instead would return `not true` = false and make
+        // every such rule unreachable.
+        int on = kid(id, 0);
+        if ((op == "not" || op == "!") && nodeOp(on) == SynOp.N_HOLE
+                && SYNTH_N_S[on] >= 0 && SYNTH_STRS[SYNTH_N_S[on]] == "exists" && rc.holeFn !is null)
+        {
+            string[MAX_ENV] buf;
+            uint n = 0;
+            foreach (k; SYNTH_N_A[on] .. SYNTH_N_A[on] + SYNTH_N_B[on])
+            {
+                if (n >= buf.length)
+                    break;
+                buf[n++] = SYNTH_STRS[SYNTH_HV[k]];
+            }
+            return rc.holeFn("forall", buf[0 .. n], rc.ctx);
+        }
+        Value x = evalNode(kid(id, 0), rc);
         if (op == "not" || op == "!")
         {
             if (x.kind == Value.Kind.true_)
@@ -2698,4 +2995,3 @@ unittest
         assert(it2.guardsHold(cast(uint) trivialIdx, yes) == Tri.yes);
     }
 }
-

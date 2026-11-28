@@ -21,6 +21,7 @@ private enum string[] TRACES = [
         import("tests/traces/handshake_timeout.trace"),
         import("tests/traces/rexmtsyn_exhausted.trace"),
         import("tests/traces/deliver_drop.trace"),
+        import("tests/traces/connect_active.trace"),
     ];
 
 unittest
