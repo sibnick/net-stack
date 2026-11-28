@@ -67,7 +67,37 @@ enum : ubyte
     N_PCONS, // kids = [head, tail]
     N_PRECORD, // kids = (name, pat) pairs
     N_PBIND, // kids = [sub] ; A = binder name
+    N_SETCOMP // A = comp var name; kids = [pred]; bounded integer set
 }
+
+/// Record field names the runtime model and the Python reference need
+/// for values built outside the rule text (initial_cb, Timer, host
+/// params, tcpSegment). They must exist in SYNTH_STRS so record
+/// field-name arenas can reference them.
+enum string[] AUX_NAMES = [
+        // tcpcb fields (TCP1_hostTypes.lem; initial_cb in TCP1_auxFns.lem)
+        "t_segq", "tf_needfin", "tf_shouldacknow", "snd_una", "snd_max",
+        "snd_nxt", "snd_wl1", "snd_wl2", "iss", "snd_wnd",
+        "snd_cwnd", "snd_ssthresh", "rcv_wnd", "tf_rxwin0sent", "rcv_nxt",
+        "rcv_up", "irs", "rcv_adv", "snd_recover", "t_maxseg", "t_advmss",
+        "t_rttseg", "t_rttinf", "t_dupacks", "t_idletime", "t_softerror",
+        "snd_scale", "rcv_scale", "request_r_scale", "tf_doing_ws",
+        "ts_recent", "tf_req_tstmp", "tf_doing_tstmp", "last_ack_sent",
+        "bsd_cantconnect", "snd_cwnd_prev", "snd_ssthresh_prev",
+        "t_badrxtwin",
+        // tcp_rttinf fields
+        "t_rttupdated", "tf_srtt_valid", "t_srtt", "t_rttvar", "t_rttmin",
+        "t_lastrtt", "t_lastshift", "t_wassyn",
+        // Timer / Ticker fields (TCP1_timers.lem)
+        "early", "deadline_min", "deadline_max", "remdr", "intvlmin", "intvlmax",
+        // host params fields used by autobind (TCP1_hostTypes.lem)
+        "min_eph_port", "max_eph_port", "params",
+        // tcpSegment fields (TCP1_netTypes.lem)
+        "tcpSegment_ts", "urp", "seq", "ack", "URG", "ACK", "PSH", "RST",
+        "SYN", "FIN",
+        // listener record (listen_1)
+        "q0", "q", "qlimit",
+    ];
 
 // Hole kinds (string pool values in S).
 enum string HOLE_EXISTS = "exists";
@@ -298,6 +328,16 @@ private int low(Lower L, ref const Vocab V, const JSONValue e, ref string[] bind
                 else
                     head = L.node(N_OPAQUE, L.str(hn));
             }
+            else if (fn.type == JSONType.object && "kind" in fn.object
+                    && fn.object["kind"].str == "field")
+            {
+                // Field selection in function position, e.g. ff.b(O_NONBLOCK):
+                // evaluate the field, then apply its value. A set-valued
+                // field applied to an element is set membership (Lem).
+                head = low(L, V, fn, binds, snk);
+                if (!snk.ok)
+                    return -1;
+            }
             else
             {
                 // dynamic head (lambda, partial application): opaque hole
@@ -407,6 +447,21 @@ private int low(Lower L, ref const Vocab V, const JSONValue e, ref string[] bind
         return lowList(L, V, obj["elems"], N_SET, binds, snk);
     case "set_comp":
         {
+            // { v | P } lowers to a decidable comprehension when the body
+            // is the variable itself: LEAST-style least-element queries can
+            // then enumerate the predicate (guarded by its own bounds).
+            if ("comp_var" in obj && "comp_pred" in obj
+                    && obj["elems"].array.length == 1 && obj["elems"][0]["kind"].str == "var"
+                    && obj["elems"][0]["name"].str == obj["comp_var"].str)
+            {
+                string cv = obj["comp_var"].str;
+                addBinder(binds, cv);
+                int p = low(L, V, obj["comp_pred"], binds, snk);
+                if (!snk.ok)
+                    return -1;
+                int[1] kds = [p];
+                return L.node(N_SETCOMP, L.str(cv), -1, -1, kds[]);
+            }
             JSONValue[] parts = obj["elems"].array.dup;
             if ("comp_pred" in obj)
                 parts ~= obj["comp_pred"];
@@ -608,8 +663,6 @@ private int lowPat(Lower L, ref const Vocab V, const JSONValue p, ref Sink snk)
 // Next-state evidence: st' = S or st' = (if cond then S1 else S2)
 // ---------------------------------------------------------------------------
 
-
-
 private int stateIndexOf(const JSONValue[] states, string name)
 {
     foreach (i, s; states)
@@ -617,8 +670,6 @@ private int stateIndexOf(const JSONValue[] states, string name)
             return cast(int) i;
     return -1;
 }
-
-
 
 // ---------------------------------------------------------------------------
 // Event classification
@@ -636,6 +687,8 @@ private string classifyEvent(const JSONValue r)
 
     switch (ev)
     {
+    case "socket":
+    case "return":
     case "connect":
     case "close":
     case "bind":
@@ -781,6 +834,13 @@ private bool ndetScan(const JSONValue x)
 string emitSynthData(const JSONValue synthIr)
 {
     auto L = new Lower();
+    // Auxiliary vocabulary: record field names that the runtime model
+    // (src/net/tcp/package.d) and the Python reference
+    // (tools/reference/lemref.py) read from records they build from the
+    // pinned helper definitions in spec/upstream/support: TCPCB fields of
+    // initial_cb, Timer fields, host params fields, tcpSegment fields.
+    foreach (aux; AUX_NAMES)
+        L.str(aux);
     auto V = makeVocab(synthIr);
     auto rules = synthIr["rules"].array;
     auto states = synthIr["data_model"]["tcp_states"].array;
