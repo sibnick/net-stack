@@ -148,6 +148,7 @@ struct Model
 
     // Witness policy for one step (mirrors HOL checker instantiation).
     bool allowExists;
+    bool allowNondet; // mychoose/ARB holes (trusted witness slots)
     bool allowDynApp;
 
     // Last-step observations.
@@ -197,6 +198,7 @@ struct Model
         now = 0;
         allowExists = false;
         allowForall = false;
+        allowNondet = false;
         nextFid = 1;
         nextSid = 1;
         nextSeq = 1000;
@@ -579,6 +581,10 @@ struct Model
             return mkNum(OPEN_MAX_V); // TCP1_params.lem 340
         case "SOMAXCONN":
             return mkNum(128); // TCP1_params.lem 373
+        case "TCPTV_KEEP_INIT":
+            return mkNum(75); // TCP1_params.lem 716 (75 s, integer seconds)
+        case "word_zero":
+            return mkNum(0); // TCP1_seqTypes.lem: the 32-bit zero sequence number
         case "MCLBYTES":
             return mkNum(2048); // TCP1_params.lem 415
         case "MSIZE":
@@ -842,6 +848,94 @@ struct Model
         case "bound_port_allowed": // TCP1_auxFns.lem
             if (args.length == 6)
                 return mkBool(boundPortAllowed(args));
+            return Value.unknownV();
+        case "auto_outroute": // TCP1_preHostTypes.lem 521
+            // (i2', is1opt, rttab, ifds), written as one tuple argument:
+            // a chosen source address is used unchecked; otherwise route
+            // via the first up interface.
+            if (args.length == 1 && it.listShape(args[0]) && args[0].seqLen == 4)
+            {
+                Value[4] sp4 = [
+                    it.pool[args[0].seqStart], it.pool[args[0].seqStart + 1],
+                    it.pool[args[0].seqStart + 2], it.pool[args[0].seqStart + 3]
+                ];
+                return atom("auto_outroute", sp4[]);
+            }
+            if (args.length == 4 && args[1].kind == Value.Kind.ctor
+                    && args[1].text == "Some" && args[1].seqLen == 1)
+            {
+                Value[1] one = [it.pool[args[1].seqStart]];
+                return mkList(one[]);
+            }
+            if (args.length == 4 && args[1].kind == Value.Kind.atom
+                    && args[1].text == "None" && it.listShape(args[2]))
+            {
+                // outroute: routeable + interface up, first entry wins.
+                for (uint i; i < args[2].seqLen; i++)
+                {
+                    Value rte = it.pool[args[2].seqStart + i];
+                    Value dest = recGet(rte, "destination_ip");
+                    Value mask = recGet(rte, "destination_netmask");
+                    Value ifid = recGet(rte, "ifid");
+                    if (dest.kind != Value.Kind.num || mask.kind != Value.Kind.num)
+                        return Value.unknownV();
+                    if ((args[0].kind == Value.Kind.num && args[0].num & mask.num) != dest
+                            .num & mask.num)
+                        continue;
+                    Value[2] fa = [args[3], ifid];
+                    Value ifd = atom("FAPPLY", fa[]);
+                    if (recGet(ifd, "up").kind != Value.Kind.true_)
+                        continue;
+                    Value pri = recGet(ifd, "primary");
+                    if (pri.kind == Value.Kind.unknown)
+                        return Value.unknownV();
+                    Value[1] one2 = [pri];
+                    return mkList(one2[]);
+                }
+                return mkList(null); // Nothing: no route
+            }
+            return Value.unknownV();
+        case "ticks_of": // integer time model: ticks are the nat itself
+            return args.length == 1 && args[0].kind == Value.Kind.num ? args[0] : Value.unknownV();
+        case "slow_timer": // TCP1_preHostTypes.lem 684
+        case "fast_timer": // TCP1_preHostTypes.lem 686
+            // fuzzy_timer d _ MODEL_INTVL: the integer model keeps timer
+            // deadlines exact (no left fuzz), the standing stack convention.
+            return args.length == 1 && args[0].kind == Value.Kind.num ? args[0] : Value.unknownV();
+        case "word_zero": // TCP1_seqTypes.lem: the 32-bit zero sequence number
+            return mkNum(0);
+        case "tcp_seq_foreign": // TCP1_seqTypes.lem: nat view of a seq
+            if (args.length == 1 && args[0].kind == Value.Kind.num)
+                return args[0];
+            if (args.length == 1 && args[0].kind == Value.Kind.ctor && args[0].seqLen == 1)
+                return it.pool[args[0].seqStart];
+            return Value.unknownV();
+        case "seq32_plus": // TCP1_seqTypes.lem: modular sequence addition
+            if (args.length == 2 && atom("tcp_seq_foreign", args[0 .. 1])
+                    .kind == Value.Kind.num && args[1].kind == Value.Kind.num)
+            {
+                immutable ulong s = atom("tcp_seq_foreign", args[0 .. 1]).num + args[1].num;
+                return mkNum(cast(ulong)(s & 0xFFFF_FFFFUL));
+            }
+            return Value.unknownV();
+        case "option_case": // TCP1_seqTypes.lem: option_case d f (Some x)=f x
+            if (args.length == 1 && it.listShape(args[0]) && args[0].seqLen == 3)
+            {
+                Value[3] sp3 = [
+                    it.pool[args[0].seqStart], it.pool[args[0].seqStart + 1],
+                    it.pool[args[0].seqStart + 2]
+                ];
+                return atom("option_case", sp3[]);
+            }
+            if (args.length == 3)
+            {
+                if (args[2].kind == Value.Kind.atom && args[2].text == "None")
+                    return args[0];
+                if (args[2].kind == Value.Kind.ctor && args[2].text == "Some"
+                        && args[2].seqLen == 1
+                        && args[1].kind == Value.Kind.atom && args[1].text == "I") // identity function
+                    return it.pool[args[2].seqStart];
+            }
             return Value.unknownV();
         case "privileged_ports": // TCP1_hostTypes.lem: { Port n | n < 1024 }
             return mkAtom("PrivilegedPorts");
@@ -1314,8 +1408,10 @@ struct Model
         if (args.length != 4 || args[1].kind != Value.Kind.num)
             return Value.unknownV();
         immutable uint shift = cast(uint) args[1].num;
-        enum uint[12] SYN_BACKOFFS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-        enum uint[12] BACKOFFS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        // TCP_SYN_BSD_BACKOFFS (TCP1_params.lem 770), first twelve entries.
+        enum uint[12] SYN_BACKOFFS = [1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 64];
+        // TCP_BSD_BACKOFFS (TCP1_params.lem 747), first twelve entries.
+        enum uint[12] BACKOFFS = [1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64];
         if (shift >= 12)
         {
             // HOL `EL` is total: an out-of-range index yields the type
@@ -1701,6 +1797,11 @@ struct Model
         {
             if (pos >= toks.length)
                 return Value.unknownV();
+            if (toks[pos] == ")")
+            {
+                pos++; // "()": the unit value (matches the N_LIT spelling)
+                return Value(Value.Kind.atom, 0, "unit");
+            }
             string head = normCtor(toks[pos++]);
             uint fsp = argSp;
             uint n = 0;
@@ -1809,6 +1910,8 @@ struct Model
             return Value.tru();
         if (kind == "forall" && allowForall)
             return Value.tru();
+        if (kind == "nondet" && allowNondet)
+            return Value.tru();
         return Value.unknownV();
     }
 
@@ -1823,9 +1926,50 @@ struct Model
         case "TCP1_preHostTypes":
         case "TCP1_baseTypes":
             return tgt;
+        case "n":
+            // sf.n on the SF_DEFAULT abbreviation: the sf_default_n table
+            // (TCP1_params.lem 461-496), numeric socket flags only.
+            if (tgt.kind == Value.Kind.ctor && tgt.text == "SF_DEFAULT" && tgt.seqLen == 2)
+                return sfDefaultN(it.pool[tgt.seqStart], it.pool[tgt.seqStart + 1]);
+            return Value.unknownV();
         default:
             return recGet(tgt, f);
         }
+    }
+
+    /// sf_default_n (TCP1_params.lem): numeric socket-flag defaults for an
+    /// (arch, socktype) pair, as a flat key/value FMap.
+    private Value sfDefaultN(Value archV, Value socktypeV) @nogc nothrow
+    {
+        if (archV.kind != Value.Kind.atom || socktypeV.kind != Value.Kind.atom)
+            return Value.unknownV();
+        bool stream = socktypeV.text == "SOCK_STREAM";
+        bool dgram = socktypeV.text == "SOCK_DGRAM";
+        long[4] vals; // SO_SNDBUF, SO_RCVBUF, SO_SNDLOWAT, SO_RCVLOWAT
+        if (archV.text == "FreeBSD_4_6_RELEASE" && stream)
+            vals = [32 * 1024, 57_344, 2048, 1];
+        else if (archV.text == "FreeBSD_4_6_RELEASE" && dgram)
+            vals = [9216, 42_080, 2048, 1];
+        else if (archV.text == "Linux_2_4_20_8" && stream)
+            vals = [16_384, 43_689, 1, 1];
+        else if (archV.text == "Linux_2_4_20_8" && dgram)
+            vals = [65_535, 65_535, 1, 1];
+        else if (archV.text == "WinXP_Prof_SP1" && stream)
+            vals = [8192, 8192, 1, 1];
+        else if (archV.text == "WinXP_Prof_SP1" && dgram)
+            vals = [8192, 8192, 1, 1];
+        else
+            return Value.unknownV();
+        enum string[4] KEYS = [
+                "SO_SNDBUF", "SO_RCVBUF", "SO_SNDLOWAT", "SO_RCVLOWAT"
+            ];
+        Value[8] fe;
+        foreach (i, k; KEYS)
+        {
+            fe[2 * i] = mkAtom(k);
+            fe[2 * i + 1] = mkNum(cast(ulong) vals[i]);
+        }
+        return mkCtor("FMap", null, fe[]);
     }
 }
 
@@ -1885,9 +2029,10 @@ bool stepCall(Model* m, Value tid, string callName, const Value[] argv) @nogc no
         Value p2 = argv.length == 3 && argv[2].kind == Value.Kind.ctor
             && argv[2].text == "Some" && argv[2].seqLen == 1
             ? m.it.pool[argv[2].seqStart] : Value.unknownV();
+        // The connect rules name the destination i2/p2; is2/ps2 are the
+        // socket's pre-state peer fields and resolve through witnesses.
         argsOk = argv.length == 3 && m.bindVar("fd", argv[0]) && m.bindVar("i2",
-                argv[1]) && m.bindVar("is2", argv[1]) && m.bindVar("ps2",
-                argv[2]) && (p2.kind == Value.Kind.unknown || m.bindVar("p2", p2));
+                argv[1]) && (p2.kind == Value.Kind.unknown || m.bindVar("p2", p2));
     }
     else if (callName == "socket")
         argsOk = argv.length == 1 && m.bindVar("socktype", argv[0]);
@@ -2373,7 +2518,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
         Value val;
     }
 
-    Wit[16] wits;
+    Wit[48] wits;
     uint nWits;
     bool evDone; // an ev was executed and not yet checked
     bool evOk;
@@ -2463,11 +2608,10 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
             Value wv = m.parseExpr(toks[0 .. nt], pos);
             if (wv.kind == Value.Kind.unknown)
                 return failAt(diag, lineNo, "bad witness value");
-            if (nWits < wits.length)
-            {
-                wits[nWits] = Wit(wname, wv);
-                nWits++;
-            }
+            if (nWits >= wits.length)
+                return failAt(diag, lineNo, "too many witnesses");
+            wits[nWits] = Wit(wname, wv);
+            nWits++;
         }
         else if (kw == "ev")
         {
@@ -2477,12 +2621,15 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                 return failAt(diag, lineNo, "ev without expect");
             m.allowExists = false;
             m.allowForall = false;
+            m.allowNondet = false;
             foreach (h; holes[0 .. nHoles])
             {
                 if (h == "exists")
                     m.allowExists = true;
                 if (h == "forall")
                     m.allowForall = true;
+                if (h == "nondet")
+                    m.allowNondet = true;
             }
             if (pos >= nt)
                 return failAt(diag, lineNo, "ev missing kind");
