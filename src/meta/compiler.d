@@ -1205,11 +1205,29 @@ struct Interpreter
             }
         case SynOp.N_CLOSED:
         case SynOp.N_OPAQUE:
-            return Value(Value.Kind.atom,
-                    0, normCtor(SYNTH_N_A[id] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[id]]));
+            {
+                string nm = normCtor(SYNTH_N_A[id] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[id]]);
+                // A closed atom may be a numeric parameter constant
+                // (TCP1_params.lem); let the model resolve it first.
+                if (rc.varFn !is null)
+                {
+                    Value pv = rc.varFn(nm, rc.ctx);
+                    if (pv.kind != Value.Kind.unknown)
+                        return pv;
+                }
+                return Value(Value.Kind.atom, 0, nm);
+            }
         case SynOp.N_NAME:
-            return Value(Value.Kind.atom, 0, SYNTH_N_A[id] < 0
-                    ? "" : SYNTH_STRS[SYNTH_N_A[id]]);
+            {
+                string nm = SYNTH_N_A[id] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[id]];
+                if (rc.varFn !is null)
+                {
+                    Value pv = rc.varFn(nm, rc.ctx);
+                    if (pv.kind != Value.Kind.unknown)
+                        return pv;
+                }
+                return Value(Value.Kind.atom, 0, nm);
+            }
         case SynOp.N_APP:
             return evalApp(id, rc);
         case SynOp.N_BINOP:
@@ -1564,7 +1582,10 @@ struct Interpreter
             }
         case SynOp.N_PTUPLE:
             {
-                if (v.kind != Value.Kind.seq || v.seqLen != SYNTH_N_CL[pid])
+                // Tuples compare with the same leniency as eqTri's
+                // listShape: interpreter sequences and the unnamed flat
+                // `(L ...)` spelling from trace files alike.
+                if (!listShape(v) || v.seqLen != SYNTH_N_CL[pid])
                     return false;
                 foreach (k; 0 .. v.seqLen)
                     if (!matchPat(kid(pid, k), pool[v.seqStart + k], rc))
@@ -1714,7 +1735,11 @@ struct Interpreter
         case SynOp.N_TUPLE:
         case SynOp.N_LIST:
             {
-                if (v.kind != Value.Kind.seq || v.seqLen != SYNTH_N_CL[pid])
+                // Same leniency as eqTri's listShape: interpreter
+                // sequences and unnamed flat constructors (the trace-file
+                // list/tuple spelling) both compare positionally; named
+                // records never match.
+                if (!listShape(v) || v.seqLen != SYNTH_N_CL[pid])
                     return false;
                 foreach (k; 0 .. v.seqLen)
                     if (!tryBind(kid(pid, k), pool[v.seqStart + k], rc))
@@ -2618,6 +2643,12 @@ unittest
     Interpreter it;
     foreach (id; 0 .. SYNTH_N_OP.length)
     {
+        // Node evaluations share one arena; a fresh interpreter state per
+        // node keeps bindings from earlier nodes from leaking into the
+        // N_BOUND (unresolved) expectation.
+        it.sp = 0;
+        it.nameSp = 0;
+        it.envLen = 0;
         Value v = it.evalNode(cast(int) id, rcx);
         auto op = nodeOp(cast(int) id);
         if (op == SynOp.N_TRUE)
@@ -2625,7 +2656,25 @@ unittest
         else if (op == SynOp.N_FALSE)
             assert(v.kind == Value.Kind.false_);
         else if (op == SynOp.N_LIT)
-            assert(v.kind == Value.Kind.text);
+        {
+            // N_LIT holds the raw lexical: digits evaluate to a num,
+            // "()" evaluates to the unit atom, everything else stays
+            // text (evalNode N_LIT arm).
+            string raw = SYNTH_N_A[id] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[id]];
+            bool digits = raw.length != 0;
+            foreach (c; raw)
+                if (c < '0' || c > '9')
+                {
+                    digits = false;
+                    break;
+                }
+            if (digits)
+                assert(v.kind == Value.Kind.num);
+            else if (raw == "()")
+                assert(v.kind == Value.Kind.atom && v.text == "unit");
+            else
+                assert(v.kind == Value.Kind.text);
+        }
         else if (op == SynOp.N_BOUND)
             assert(v.kind == Value.Kind.unknown);
         else if (op == SynOp.N_HOLE)
@@ -2649,3 +2698,4 @@ unittest
         assert(it2.guardsHold(cast(uint) trivialIdx, yes) == Tri.yes);
     }
 }
+

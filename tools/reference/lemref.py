@@ -144,6 +144,38 @@ must(
     r"dup_2:[\s\S]{0,200}?\(CARD \(FDOM h\.fds\) \+ 1\) >= OPEN_MAX",
     "dup_2 guard",
 )
+# SYN-timeout and SYN-retransmit-exhaustion timer rules (ticket
+# e9c7125610 traces): headers, timer-pattern guards, drop branch, and
+# the exhaustion parameter TCP_MAXRXTSHIFT (TCP1_params.lem 760).
+must(
+    MAIN,
+    r"\ntimer_tt_conn_est_1: forall h socks sid sock oq oq' sock'"
+    r" outsegs d tcp_sock",
+    "timer_tt_conn_est_1 header",
+)
+must(
+    MAIN,
+    r"tcp_sock\.cb\.tt_conn_est = Some \(Timed\(\(\),d\)\)",
+    "timer_tt_conn_est_1 guard",
+)
+must(
+    MAIN,
+    r"timer_tt_rexmtsyn_1: forall h socks sid sock sock' cb cb' cb''",
+    "timer_tt_rexmtsyn_1 header",
+)
+must(
+    MAIN,
+    r"tcp_sock\.cb\.tt_rexmt = Some \(Timed\(\(RexmtSyn,shift\),d\)\)",
+    "timer_tt_rexmtsyn_1 guard",
+)
+must(
+    MAIN,
+    r"if shift\+1 >= TCP_MAXRXTSHIFT then",
+    "timer_tt_rexmtsyn_1 drop branch",
+)
+MAX_RXTSHIFT = checked_constant(
+    PARAMS, r"TCP_MAXRXTSHIFT = \((\d+) : nat\)", 1, why="TCP_MAXRXTSHIFT"
+)
 # dupfd_1 fresh-descriptor equation (LEAST over unused numbers).
 must(
     MAIN,
@@ -792,6 +824,105 @@ def step_timer_2msl(h, tid, t_expiry, lines):
     )
 
 
+def step_timer_conn_est(h, tid, d, lines):
+    """timer_tt_conn_est_1: the connect timer expiry drops and closes."""
+    assert h["arch"][1] == "FreeBSD_4_6_RELEASE", h["arch"]
+    sid, sock = h["socks"][1][0]
+    assert sock[0] == "rec", sock
+    pr = get(sock, "pr")
+    assert pr[0] == "ctor" and pr[1] == "TCP_PROTO" and pr[2][0][0] == "rec", pr
+    tcp = pr[2][0]
+    assert get(tcp, "st")[1] == "SYN_SENT", tcp
+    cb = get(tcp, "cb")
+    tm = get(cb, "tt_conn_est")
+    assert tm[0] == "ctor" and tm[1] == "Some", tm
+    timed = tm[2][0]
+    assert timed[0] == "ctor" and timed[1] == "Timed", timed
+    assert timed[2][0] == atom("unit"), timed
+    assert timed[2][1] == num(d), timed
+    # timer_expires d holds once the tick counter reaches d.
+    lines.append(f"set socks={fmt(h['socks'])}")
+    lines.append(f"ev time {d}")
+    lines.append("expect timer_tt_conn_est_1")
+    # tcp_drop_and_close (TCP1_auxFns.lem): the state is SYN_SENT, so
+    # outsegs = []; t_softerror = None makes es' = Some ETIMEDOUT.
+    # tcp_close (BSD) then yields st = CLOSED, a cleared quad
+    # (is1/ps1 = None), sndq = [], and cb = initial_cb with
+    # bsd_cantconnect = T: every planted timer reads None afterwards.
+    timer_keys = [k for k, _ in sorted(cb[1]) if k.startswith("tt_")]
+    cb_view = rec(**{k: NONE for k in timer_keys}, bsd_cantconnect=boo(True))
+    tcp_view = rec(cb=cb_view, sndq=lst(), st=atom("CLOSED"))
+    fields = [
+        ("cantrcvmore", boo(True)),
+        ("cantsndmore", boo(True)),
+        ("es", some(atom("ETIMEDOUT"))),
+        ("is1", NONE),
+        ("pr", ctor("TCP_PROTO", tcp_view)),
+        ("ps1", NONE),
+    ]
+    lines.append(
+        "snap socks=(M (P "
+        + fmt(sid)
+        + " (R"
+        + "".join(f" ({k} {fmt(v)})" for k, v in fields)
+        + ")))"
+    )
+
+
+def step_timer_rexmtsyn(h, tid, shift, d, lines):
+    """timer_tt_rexmtsyn_1 drop branch: exhaustion of SYN retransmits."""
+    assert h["arch"][1] == "FreeBSD_4_6_RELEASE", h["arch"]
+    assert shift + 1 >= MAX_RXTSHIFT, shift  # the drop branch
+    sid, sock = h["socks"][1][0]
+    assert sock[0] == "rec", sock
+    pr = get(sock, "pr")
+    assert pr[0] == "ctor" and pr[1] == "TCP_PROTO" and pr[2][0][0] == "rec", pr
+    tcp = pr[2][0]
+    assert get(tcp, "st")[1] == "SYN_SENT", tcp
+    cb = get(tcp, "cb")
+    tm = get(cb, "tt_rexmt")
+    assert tm[0] == "ctor" and tm[1] == "Some", tm
+    timed = tm[2][0]
+    assert timed[0] == "ctor" and timed[1] == "Timed", timed
+    mode_shift = timed[2][0]
+    assert mode_shift[0] == "list" and len(mode_shift[1]) == 2, mode_shift
+    assert mode_shift[1][0] == atom("RexmtSyn"), mode_shift
+    assert mode_shift[1][1] == num(shift), mode_shift
+    assert timed[2][1] == num(d), timed
+    lines.append(f"set socks={fmt(h['socks'])}")
+    # Witness lines instantiate the forall witnesses the checker
+    # instantiates at this step: shift and d bind through the timer
+    # pattern, and oq' through oq' = oq (oq is empty: this branch
+    # emits no segment).
+    lines.append(f"wit shift {shift}")
+    lines.append(f"wit d {d}")
+    lines.append(f"wit oq' {fmt(lst())}")
+    lines.append(f"ev time {d}")
+    lines.append("expect timer_tt_rexmtsyn_1")
+    # tcp_drop_and_close, SYN_SENT: outsegs = [] and es' = Some
+    # ETIMEDOUT (t_softerror = None); tcp_close replaces the protocol
+    # record as in step_timer_conn_est. The timers never advance
+    # further: the socket leaves SYN_SENT for CLOSED.
+    timer_keys = [k for k, _ in sorted(cb[1]) if k.startswith("tt_")]
+    cb_view = rec(**{k: NONE for k in timer_keys}, bsd_cantconnect=boo(True))
+    tcp_view = rec(cb=cb_view, sndq=lst(), st=atom("CLOSED"))
+    fields = [
+        ("cantrcvmore", boo(True)),
+        ("cantsndmore", boo(True)),
+        ("es", some(atom("ETIMEDOUT"))),
+        ("is1", NONE),
+        ("pr", ctor("TCP_PROTO", tcp_view)),
+        ("ps1", NONE),
+    ]
+    lines.append(
+        "snap socks=(M (P "
+        + fmt(sid)
+        + " (R"
+        + "".join(f" ({k} {fmt(v)})" for k, v in fields)
+        + ")))"
+    )
+
+
 def step_deliver_martian(h, tid, lines):
     """deliver_in_4: drop a segment whose source address is None."""
     i2 = ctor("IP", num(10))
@@ -983,6 +1114,65 @@ def scenario_timer_2msl():
     return "\n".join(lines) + "\n"
 
 
+def scenario_handshake_timeout():
+    lines = header(
+        "Pinned trace: timer_tt_conn_est_1 closes a SYN_SENT socket at"
+        " expiry (connect timeout)."
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    expiry = 90
+    cb = rec(
+        tt_conn_est=some(ctor("Timed", atom("unit"), num(expiry))),
+        tt_2msl=NONE,
+        tt_delack=NONE,
+        tt_keep=NONE,
+        tt_rexmt=NONE,
+    )
+    sock = rec(
+        pr=ctor("TCP_PROTO", rec(st=atom("SYN_SENT"), cb=cb)),
+        cantrcvmore=boo(False),
+        cantsndmore=boo(False),
+    )
+    h["socks"] = fmap((ctor("SID", num(0)), sock))
+    lines.append(
+        "# A SYN_SENT socket: the connection-establishment timer is planted at tick 90."
+    )
+    step_timer_conn_est(h, tid, expiry, lines)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_rexmtsyn_exhausted():
+    lines = header(
+        "Pinned trace: timer_tt_rexmtsyn_1 gives up after TCP_MAXRXTSHIFT"
+        " SYN retransmits."
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    shift = MAX_RXTSHIFT - 1  # the 12th expiry exhausts the backoff list
+    expiry = 90
+    rttinf = rec(
+        **{**dict(get(initial_cb(), "t_rttinf")[1]), "t_lastshift": num(shift)}
+    )
+    cb = rec(
+        tt_rexmt=some(ctor("Timed", lst(atom("RexmtSyn"), num(shift)), num(expiry))),
+        tt_conn_est=NONE,
+        t_rttinf=rttinf,
+    )
+    sock = rec(
+        pr=ctor("TCP_PROTO", rec(st=atom("SYN_SENT"), cb=cb)),
+        cantrcvmore=boo(False),
+        cantsndmore=boo(False),
+    )
+    h["socks"] = fmap((ctor("SID", num(0)), sock))
+    lines.append(
+        "# A SYN_SENT socket whose tt_rexmt carries shift = 11: the"
+        " expiry reaches TCP_MAXRXTSHIFT and takes the drop branch."
+    )
+    step_timer_rexmtsyn(h, tid, shift, expiry, lines)
+    return "\n".join(lines) + "\n"
+
+
 def scenario_deliver_drop():
     lines = header("Pinned trace: deliver_in_4 drops a segment with a martian source.")
     h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
@@ -1003,6 +1193,8 @@ SCENARIOS = {
     "connect_listening.trace": scenario_connect_listening,
     "dup_emfile.trace": scenario_dup_emfile,
     "timer_2msl.trace": scenario_timer_2msl,
+    "handshake_timeout.trace": scenario_handshake_timeout,
+    "rexmtsyn_exhausted.trace": scenario_rexmtsyn_exhausted,
     "deliver_drop.trace": scenario_deliver_drop,
 }
 
