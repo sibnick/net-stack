@@ -182,7 +182,7 @@ struct Model
         fields[HostField.ifds] = mkCtor("FMap", null, null);
         fields[HostField.rttab] = mkCtor("FMap", null, null);
         fields[HostField.ticks] = mkNum(0);
-        fields[HostField.listen] = mkCtor("FMap", null, null);
+        fields[HostField.listen] = mkList(null); // listen : list sid (hostTypes 447)
         // bound : list sid (TCP1_hostTypes.lem 448), bndlm : bandlim list
         fields[HostField.bound] = mkList(null);
         fields[HostField.bndlm] = mkList(null);
@@ -376,11 +376,15 @@ struct Model
 
     Value mapDom(Value m) @nogc nothrow
     {
-        Value[256] ks;
+        uint fsp = argSp;
+        if (fsp + m.seqLen / 2 > argArena.length)
+            return Value.unknownV();
         uint n = 0;
         foreach (i; 0 .. m.seqLen / 2)
-            ks[n++] = mapKey(m, i);
-        return mkList(ks[0 .. n]);
+            argArena[fsp + n++] = mapKey(m, i);
+        Value r = mkList(argArena[fsp .. fsp + n]);
+        argSp = fsp;
+        return r;
     }
 
     // -- record access ---------------------------------------------------------
@@ -722,16 +726,33 @@ struct Model
             if (args.length == 1 && isMap(args[0]))
                 return mapDom(args[0]);
             return Value.unknownV();
+        case "num_of_int": // TCP1_baseTypes.lem: projection on numbers
+            return args.length == 1 && args[0].kind == Value.Kind.num ? args[0] : Value.unknownV();
+        case "<":
+        case "<=":
+        case ">":
+        case ">=":
+            return orderRel(args, name);
         case "fid_ref_count": // TCP1_hostLTS.lem glue: count fds -> fid
-            if (args.length == 2 && isMap(args[0]))
-            {
-                ulong c = 0;
-                foreach (i; 0 .. args[0].seqLen / 2)
-                    if (it.eqTri(mapVal(args[0], i), args[1]) == Tri.yes)
-                        c++;
-                return mkNum(c);
+        {
+                const(Value)[] a = args;
+                if (args.length == 1 && it.listShape(args[0]) && args[0].seqLen == 2)
+                {
+                    Value[2] t2 = [
+                        it.pool[args[0].seqStart], it.pool[args[0].seqStart + 1]
+                    ];
+                    a = t2[];
+                }
+                if (a.length == 2 && isMap(a[0]))
+                {
+                    ulong c = 0;
+                    foreach (i; 0 .. a[0].seqLen / 2)
+                        if (it.eqTri(mapVal(a[0], i), a[1]) == Tri.yes)
+                            c++;
+                    return mkNum(c);
+                }
+                return Value.unknownV();
             }
-            return Value.unknownV();
         case "timer_expires": // TCP1_timers.lem, integer time model
             if (args.length == 1)
             {
@@ -819,6 +840,18 @@ struct Model
                 Value[1] fv = [mkList(null)];
                 return mkCtor("", nm[], fv[]);
             }
+        case "|+": // map update with a single pair (m |+ (k, v))
+            if (args.length == 2 && isMap(mapOf(args[0]))
+                    && it.listShape(args[1]) && args[1].seqLen == 2)
+            {
+                Value[2] pr = [
+                    it.pool[args[1].seqStart], it.pool[args[1].seqStart + 1]
+                ];
+                Value ins = mkCtor("FMap", null, pr[]);
+                Value[2] both = [mapOf(args[0]), ins];
+                return atom("|++", both[]);
+            }
+            return Value.unknownV();
         case "|++": // map override (right-biased merge)
             if (args.length == 2 && isMap(mapOf(args[0])) && isMap(mapOf(args[1])))
             {
@@ -909,6 +942,49 @@ struct Model
     /// Builds a named constructor; a lone list/tuple argument spreads into
     /// positional arguments (the compiled programs pass n-ary arguments as
     /// one tuple).
+    /// HOL ordering on constructor terms: same single-number tag (or the
+    /// parameterless params atoms OPEN_MAX and OPEN_MAX_FD) orders by number.
+    Value orderRel(const Value[] args, string op) @nogc nothrow
+    {
+        if (args.length != 2)
+            return Value.unknownV();
+        ulong[2] x;
+        string[2] tag;
+        foreach (i; 0 .. 2)
+        {
+            Value w = args[i];
+            if (w.kind == Value.Kind.atom && w.text == "OPEN_MAX_FD")
+            {
+                Value[1] n = [mkNum(OPEN_MAX_V)];
+                w = mkCtor("FD", null, n[]);
+            }
+            else if (w.kind == Value.Kind.atom && w.text == "OPEN_MAX")
+                w = mkNum(OPEN_MAX_V); // TCP1_params.lem 340
+            if (w.kind == Value.Kind.num)
+            {
+                x[i] = w.num;
+                continue;
+            }
+            if (w.kind == Value.Kind.ctor && w.seqLen == 1 && w.text.length != 0
+                    && it.pool[w.seqStart].kind == Value.Kind.num)
+            {
+                x[i] = it.pool[w.seqStart].num;
+                tag[i] = w.text;
+                continue;
+            }
+            return Value.unknownV();
+        }
+        if (tag[0] != tag[1])
+            return Value.unknownV();
+        if (op == "<")
+            return x[0] < x[1] ? Value.tru() : Value.fls();
+        if (op == "<=")
+            return x[0] <= x[1] ? Value.tru() : Value.fls();
+        if (op == ">")
+            return x[0] > x[1] ? Value.tru() : Value.fls();
+        return x[0] >= x[1] ? Value.tru() : Value.fls();
+    }
+
     Value spCtor(string nm, const Value[] args) @nogc nothrow
     {
         if (args.length == 1 && it.listShape(args[0]) && !isMap(args[0]))
@@ -1437,6 +1513,78 @@ struct Model
     }
 
     /// Recursive-descent parser over the canonical prefix grammar.
+    /// Trace snapshot matcher: an expected literal matches a value when every
+    /// expected record field (by name), map pair, and sequence element is
+    /// present in the value. Actual records may carry additional fields, the
+    /// way a HOL snapshot fixes only the fields the scenario asserts.
+    bool patMatch(Value pat, Value val) @nogc nothrow
+    {
+        if (pat.kind == Value.Kind.unknown || val.kind == Value.Kind.unknown)
+            return false;
+        if (pat.kind == Value.Kind.ctor && pat.text.length == 0 && pat.nameStart != uint.max)
+        {
+            if (val.kind != Value.Kind.ctor || val.text.length != 0 || val.nameStart == uint.max)
+                return false;
+            foreach (k; 0 .. pat.seqLen)
+            {
+                string pf = it.baseFieldOf(pat, cast(uint) k);
+                Value pv = it.pool[pat.seqStart + k];
+                bool found = false;
+                foreach (j; 0 .. val.seqLen)
+                    if (it.baseFieldOf(val, cast(uint) j) == pf && patMatch(pv,
+                            it.pool[val.seqStart + j]))
+                    {
+                        found = true;
+                        break;
+                    }
+                if (!found)
+                    return false;
+            }
+            return true;
+        }
+        if (pat.kind == Value.Kind.seq || (pat.kind == Value.Kind.ctor && pat.text.length == 0))
+        {
+            bool vl = val.kind == Value.Kind.seq || (val.kind == Value.Kind.ctor
+                    && val.text.length == 0);
+            if (!vl || pat.seqLen != val.seqLen)
+                return false;
+            foreach (k; 0 .. pat.seqLen)
+                if (!patMatch(it.pool[pat.seqStart + k], it.pool[val.seqStart + k]))
+                    return false;
+            return true;
+        }
+        if (pat.kind == Value.Kind.ctor && pat.text == "FMap")
+        {
+            if (val.kind != Value.Kind.ctor || val.text != "FMap" || pat.seqLen != val.seqLen)
+                return false;
+            foreach (k; 0 .. pat.seqLen / 2)
+            {
+                bool hit = false;
+                foreach (f; 0 .. val.seqLen / 2)
+                    if (patMatch(it.pool[pat.seqStart + 2 * k],
+                            it.pool[val.seqStart + 2 * f]) && patMatch(it.pool[pat.seqStart + 2 * k + 1],
+                            it.pool[val.seqStart + 2 * f + 1]))
+                    {
+                        hit = true;
+                        break;
+                    }
+                if (!hit)
+                    return false;
+            }
+            return true;
+        }
+        if (pat.kind == Value.Kind.ctor)
+        {
+            if (val.kind != Value.Kind.ctor || pat.text != val.text || pat.seqLen != val.seqLen)
+                return false;
+            foreach (k; 0 .. pat.seqLen)
+                if (!patMatch(it.pool[pat.seqStart + k], it.pool[val.seqStart + k]))
+                    return false;
+            return true;
+        }
+        return it.eqTri(pat, val) == Tri.yes;
+    }
+
     Value parseExpr(const(string)[] toks, ref uint pos) @nogc nothrow
     {
         if (pos >= toks.length)
@@ -1447,50 +1595,83 @@ struct Model
             if (pos >= toks.length)
                 return Value.unknownV();
             string head = normCtor(toks[pos++]);
-            Value[64] args;
+            uint fsp = argSp;
             uint n = 0;
             while (pos < toks.length && toks[pos] != ")")
             {
-                if (n >= args.length)
+                if (argSp + 1 > argArena.length)
                     return Value.unknownV();
-                args[n] = parseExpr(toks, pos);
-                if (args[n].kind == Value.Kind.unknown)
+                Value a = parseExpr(toks, pos);
+                if (a.kind == Value.Kind.unknown)
+                {
+                    argSp = fsp;
                     return Value.unknownV();
+                }
+                argArena[argSp++] = a;
                 n++;
             }
             if (pos >= toks.length)
+            {
+                argSp = fsp;
                 return Value.unknownV();
+            }
             pos++; // ")"
             if (head == "L")
-                return mkList(args[0 .. n]);
+            {
+                Value r = mkList(argArena[fsp .. fsp + n]);
+                argSp = fsp;
+                return r;
+            }
             if (head == "M")
             {
-                Value[128] slots;
-                uint s = 0;
-                foreach (a; args[0 .. n])
+                uint bsp = argSp;
+                if (bsp + 2 * n > argArena.length)
                 {
-                    if (a.kind != Value.Kind.ctor || a.text != "P"
-                            || a.seqLen != 2 || s + 2 > slots.length)
-                        return Value.unknownV();
-                    slots[s++] = it.pool[a.seqStart];
-                    slots[s++] = it.pool[a.seqStart + 1];
+                    argSp = fsp;
+                    return Value.unknownV();
                 }
-                return mkCtor("FMap", null, slots[0 .. s]);
+                uint s = 0;
+                foreach (i; 0 .. n)
+                {
+                    Value a = argArena[fsp + i];
+                    if (a.kind != Value.Kind.ctor || a.text != "P" || a.seqLen != 2)
+                    {
+                        argSp = fsp;
+                        return Value.unknownV();
+                    }
+                    argArena[bsp + s++] = it.pool[a.seqStart];
+                    argArena[bsp + s++] = it.pool[a.seqStart + 1];
+                }
+                Value r = mkCtor("FMap", null, argArena[bsp .. bsp + s]);
+                argSp = fsp;
+                return r;
             }
             if (head == "R")
             {
                 int[64] nm;
                 Value[64] vs;
+                if (n > nm.length)
+                {
+                    argSp = fsp;
+                    return Value.unknownV();
+                }
                 foreach (k; 0 .. n)
                 {
-                    if (args[k].kind != Value.Kind.ctor || args[k].seqLen != 1)
+                    if (argArena[fsp + k].kind != Value.Kind.ctor || argArena[fsp + k].seqLen != 1)
+                    {
+                        argSp = fsp;
                         return Value.unknownV();
-                    nm[k] = strId(args[k].text);
-                    vs[k] = it.pool[args[k].seqStart];
+                    }
+                    nm[k] = strId(argArena[fsp + k].text);
+                    vs[k] = it.pool[argArena[fsp + k].seqStart];
                 }
-                return mkCtor("", nm[0 .. n], vs[0 .. n]);
+                Value r = mkCtor("", nm[0 .. n], vs[0 .. n]);
+                argSp = fsp;
+                return r;
             }
-            return mkCtor(head, null, args[0 .. n]);
+            Value r = mkCtor(head, null, argArena[fsp .. fsp + n]);
+            argSp = fsp;
+            return r;
         }
         if (t == ")" || t.length == 0)
             return Value.unknownV();
@@ -1509,6 +1690,11 @@ struct Model
     /// Hole policy: the trace header records which hole kinds the step
     /// trusts (HOL checker witness instantiation analogue).
     bool allowForall;
+
+    // Trace value parser: shared argument stack with nested frames. Each
+    // parse frame owns [frame-start, argSp) and children push above it.
+    Value[8192] argArena;
+    uint argSp;
 
     Value hole(string kind, const(string)[] vars) pure @nogc nothrow
     {
@@ -1584,9 +1770,18 @@ bool stepCall(Model* m, Value tid, string callName, const Value[] argv) @nogc no
                 argv[1]) && m.bindVar("ps1", argv[2]);
     else if (callName == "listen" || callName == "close" || callName == "dup")
         argsOk = argv.length == 1 && m.bindVar("fd", argv[0]);
+    else if (callName == "dupfd")
+        argsOk = argv.length == 2 && m.bindVar("fd", argv[0]) && m.bindVar("n", argv[1]);
     else if (callName == "connect")
-        argsOk = argv.length == 3 && m.bindVar("fd", argv[0]) && m.bindVar("is2",
-                argv[1]) && m.bindVar("ps2", argv[2]);
+    {
+        // Upstream connect rules name the address i2/p2.
+        Value p2 = argv.length == 3 && argv[2].kind == Value.Kind.ctor
+            && argv[2].text == "Some" && argv[2].seqLen == 1
+            ? m.it.pool[argv[2].seqStart] : Value.unknownV();
+        argsOk = argv.length == 3 && m.bindVar("fd", argv[0]) && m.bindVar("i2",
+                argv[1]) && m.bindVar("is2", argv[1]) && m.bindVar("ps2",
+                argv[2]) && (p2.kind == Value.Kind.unknown || m.bindVar("p2", p2));
+    }
     else if (callName == "socket")
         argsOk = argv.length == 1 && m.bindVar("socktype", argv[0]);
     else if (callName == "return")
@@ -2014,7 +2209,7 @@ string numBuf(int x, ref char[12] b) @trusted pure @nogc nothrow
     return cast(string) b[i .. $];
 }
 
-int tokenize(string line, ref string[1024] toks) pure @nogc nothrow
+int tokenize(string line, ref string[20000] toks) pure @nogc nothrow
 {
     uint n = 0;
     size_t i = 0;
@@ -2076,7 +2271,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
     bool evDone; // an ev was executed and not yet checked
     bool evOk;
     uint lineNo;
-    string[1024] toks;
+    string[20000] toks;
 
     foreach (rawLine; agg.lns[0 .. agg.n])
     {
@@ -2138,7 +2333,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                     fi = cast(int) i;
             if (fi < 0)
                 return failAt(diag, lineNo, "unknown set field");
-            string[1024] vt;
+            string[20000] vt;
             int nrt = 0;
             string tail = fv[eq + 1 .. $];
             if (tail.length != 0)
@@ -2248,7 +2443,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                 return failAt(diag, lineNo, "expect without ev");
             if (!evOk)
             {
-                diag.putl("mismatch: step did not fire; expected ");
+                                diag.putl("mismatch: step did not fire; expected ");
                 diag.putl(toks[1]);
                 diag.put("fail: ");
                 diag.put(m.fail);
@@ -2326,7 +2521,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                 return failAt(diag, lineNo, "unknown snap field");
             // The value continues with the rest of the line: reassemble
             // the tail of toks[1] (form `field=(...`) plus toks[2 .. nt].
-            string[1024] vt;
+            string[20000] vt;
             int nrt = 0;
             string tail = fv[eq + 1 .. $];
             if (tail.length != 0)
@@ -2339,7 +2534,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
             Buf wb, gb;
             fmtValue(m, wb, want, 0);
             fmtValue(m, gb, m.fields[fi], 0);
-            if (want.kind == Value.Kind.unknown || wb.s() != gb.s())
+            if (want.kind == Value.Kind.unknown || !m.patMatch(want, m.fields[fi]))
             {
                 diag.put("mismatch snapshot ");
                 diag.put(fname);

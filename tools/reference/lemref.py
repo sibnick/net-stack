@@ -15,6 +15,9 @@ Emitted format (canonical prefix grammar, same as the D reader):
   wit <name> <value>            witness for one rule-local variable
   ev sock <tid> <socktype>      socket-create glue event
   ev call <tid> <name> <arg>... user-level call event
+  ev time <t>                  advance the tick counter (timer tau step)
+  ev deliver                   inbound datagram delivery (tau step)
+  set <field>=<value>          host configuration before the step
   expect <rule_id> [value|-]    expected rule and return value
   snap <field>=<value>          expected host field after the step
 Values: numbers, atoms, true/false, (Name a b), (L x y), (M),
@@ -106,6 +109,68 @@ must(
     "socket_1 header",
 )
 must(MAIN, r"\nbind_1: forall h h' h0 ts socks tid d", "bind_1 header")
+must(MAIN, r"\nlisten_1: forall h ts socks listen0 tid d", "listen_1 header")
+must(MAIN, r"\nreturn_1: forall h ts tid v d", "return_1 header")
+must(MAIN, r"\ndupfd_1: forall h ts tid d", "dupfd_1 header")
+must(MAIN, r"\ndup_2: forall h ts tid d fd", "dup_2 header")
+must(MAIN, r"\nclose_1: forall h ts tid d fds fds'\n     fd fid", "close_1 header")
+must(MAIN, r"\nconnect_5: forall h ts tid d", "connect_5 header")
+must(
+    MAIN,
+    r"\ntimer_tt_2msl_1: forall h socks sid sock sock' d tcp_sock",
+    "timer_tt_2msl_1 header",
+)
+must(MAIN, r"\ndeliver_in_4: forall h iq iq' seg is1 i2", "deliver_in_4 header")
+
+PRE = read("TCP1_preHostTypes.lem")
+must(
+    PRE,
+    r"unix_arch\s+arch = \(arch IN \{Linux_2_4_20_8; FreeBSD_4_6_RELEASE\}\)",
+    "unix_arch definition",
+)
+must(PRE, r"bsd_arch.*FreeBSD_4_6_RELEASE", "bsd_arch definition")
+OPEN_MAX = checked_constant(PARAMS, r"OPEN_MAX = \((\d+):nat\)", 1, why="OPEN_MAX")
+must(PARAMS, r"OPEN_MAX_FD = FD OPEN_MAX", "OPEN_MAX_FD")
+# connect_5 LISTEN arm: WinXP EINVAL, BSD EOPNOTSUPP (TCP1_hostLTS.lem).
+must(
+    MAIN,
+    r"LISTEN\s+->\s+if\s+windows_arch h.arch then err = EINVAL[\s\S]{0,120}?"
+    r"bsd_arch\s+h.arch then err = EOPNOTSUPP",
+    "connect_5 LISTEN arm",
+)
+# dup_2 EMFILE guard.
+must(
+    MAIN,
+    r"dup_2:[\s\S]{0,200}?\(CARD \(FDOM h\.fds\) \+ 1\) >= OPEN_MAX",
+    "dup_2 guard",
+)
+# dupfd_1 fresh-descriptor equation (LEAST over unused numbers).
+must(
+    MAIN,
+    r"fd' = FD \(LEAST \{ n' \| num_of_int n <= n' && FD n' < OPEN_MAX_FD"
+    r" && NOTIN \(FD n'\)  \(FDOM fds\)\}\)",
+    "dupfd_1 LEAST equation",
+)
+# close_1 reference-count guard and DOMSUB action.
+must(MAIN, r"close_1:[\s\S]{0,200}?fid_ref_count\(fds,fid\) > 1", "close_1 guard")
+must(MAIN, r"close_1:[\s\S]{0,250}?fds' = DOMSUB fds  fd", "close_1 DOMSUB")
+# listen_1 backlog queue record and listen-list action.
+must(MAIN, r"listen_1:[\s\S]{0,700}?qlimit  = n \|>", "listen_1 lis record")
+must(MAIN, r"listen  = sid :: listen0;", "listen_1 listen list")
+# return_1 resumes the thread with Run and never_timer.
+must(MAIN, r"return_1:[\s\S]{0,700}?Timed\(Run,never_timer\)", "return_1 action")
+# timer_tt_2msl_1 closes the socket through tcp_close.
+must(
+    MAIN,
+    r"timer_tt_2msl_1:[\s\S]{0,200}?tcp_sock\.cb\.tt_2msl = Some \(Timed\(\(\),d\)\)",
+    "timer_tt_2msl_1 guard",
+)
+must(
+    MAIN,
+    r"timer_tt_2msl_1:[\s\S]{0,300}?sock' = tcp_close h\.arch sock",
+    "timer_tt_2msl_1 close",
+)
+must(AUX, r"tcp_close arch sock =", "tcp_close definition")
 
 # ---------------------------------------------------------------------------
 # Values
@@ -334,7 +399,7 @@ def new_host(arch, privs):
         "ifds": fmap(),
         "rttab": fmap(),
         "ticks": num(0),
-        "listen": fmap(),
+        "listen": lst(),  # listen : list sid (TCP1_hostTypes.lem 447)
         "bound": lst(),
         "bndlm": lst(),
         "params": rec(min_eph_port=num(MIN_EPH), max_eph_port=num(MAX_EPH)),
@@ -479,6 +544,273 @@ def step_bind(h, tid, fd, is1, ps1, chosen_port, lines):
         lines.append(f"snap {field}={fmt(h[field])}")
 
 
+OK_ONE = ctor("OK'_one", atom("unit"))
+SCHED = atom("sched_timer")
+
+
+def timed_ret(v):
+    return ctor("Timed", ctor("Ret", v), SCHED)
+
+
+def sock_parts(sock):
+    """Positional Sock record: fid sf is1 p1 is2 p2 es cantsndmore cr pr."""
+    assert sock[0] == "ctor" and sock[1] == "Sock" and len(sock[2]) == 10, sock
+    fid, sf, is1, p1, is2, p2, es, cs, cr, pr = sock[2]
+    return dict(
+        fid=fid, sf=sf, is1=is1, p1=p1, is2=is2, p2=p2, es=es, cs=cs, cr=cr, pr=pr
+    )
+
+
+def sock_build(p, **over):
+    f = dict(p)
+    f.update(over)
+    return ctor(
+        "Sock",
+        f["fid"],
+        f["sf"],
+        f["is1"],
+        f["p1"],
+        f["is2"],
+        f["p2"],
+        f["es"],
+        f["cs"],
+        f["cr"],
+        f["pr"],
+    )
+
+
+def tcp_sock_parts(pr):
+    """TCP_PROTO(TCP_Sock st cb lis rcvq isn sndq iss oo) positional."""
+    assert pr[0] == "ctor" and pr[1] == "TCP_PROTO" and len(pr[2]) == 1, pr
+    t = pr[2][0]
+    assert t[0] == "ctor" and t[1] == "TCP_Sock" and len(t[2]) == 8, t
+    st, cb, lis, rcvq, isn, sndq, iss, oo = t[2]
+    return dict(st=st, cb=cb, lis=lis, rcvq=rcvq, isn=isn, sndq=sndq, iss=iss, oo=oo)
+
+
+def tcp_sock_build(t, **over):
+    f = dict(t)
+    f.update(over)
+    return ctor(
+        "TCP_PROTO",
+        ctor(
+            "TCP_Sock",
+            f["st"],
+            f["cb"],
+            f["lis"],
+            f["rcvq"],
+            f["isn"],
+            f["sndq"],
+            f["iss"],
+            f["oo"],
+        ),
+    )
+
+
+def sid_of_fd(h, fd):
+    """fd -> (fid, sid, ff) through the host file tables."""
+    fid = map_get(h["fds"], fd)
+    file_ = map_get(h["files"], fid)
+    assert file_[0] == "ctor" and file_[1] == "File", file_
+    sid = file_[2][0][2][0]  # File(FT_Socket(sid), ff)
+    ff = file_[2][1]
+    return fid, sid, ff
+
+
+def step_listen(h, tid, fd, n, p1, lines):
+    """listen_1 from the pinned rule text (BSD architecture)."""
+    fid, sid, _ff = sid_of_fd(h, fd)
+    p = sock_parts(map_get(h["socks"], sid))
+    t = tcp_sock_parts(p["pr"])
+    # p1 IN autobind(ps1, PROTO_TCP, h, DOMSUB socks sid): the socket
+    # itself is removed from the exclusion domain.
+    socks0 = map_del(h["socks"], sid)
+    pool, taken = autobind(p["p1"], p["pr"], socks0)
+    assert in_set(p1, pool, taken), f"witness port {fmt(p1)} not in pool"
+    # if ps1 = None then bound = sid::h.bound else bound = h.bound
+    bound = lst(sid, *h["bound"][1]) if p["p1"][1] == "None" else h["bound"]
+    listen0 = h["listen"]
+    # lis = <| q0 = []; q = []; qlimit = n |>
+    lis = rec(q0=lst(), q=lst(), qlimit=num(n))
+    d = ctor("listen", fd, num(n))
+    # h1/h2 materialisation.
+    h["ts"] = map_set(h["ts"], tid, timed_ret(OK_ONE))
+    h["socks"] = map_set(
+        h["socks"],
+        sid,
+        sock_build(
+            p,
+            p1=some(p1),
+            pr=tcp_sock_build(t, st=atom("LISTEN"), lis=some(lis)),
+        ),
+    )
+    h["listen"] = lst(sid, *listen0[1])
+    h["bound"] = bound
+    for name, val in [
+        ("sid", sid),
+        ("fid", fid),
+        ("sf", p["sf"]),
+        ("es", p["es"]),
+        ("cb", t["cb"]),
+        ("cantrcvmore", p["cr"]),
+        ("is1", p["is1"]),
+        ("is2", p["is2"]),
+        ("ps1", p["p1"]),
+        ("ps2", p["p2"]),
+        ("p1", p1),
+        ("n", num(n)),
+        ("listen0", listen0),
+        ("bound", bound),
+        ("d", d),
+    ]:
+        lines.append(f"wit {name} {fmt(val)}")
+    lines.append(f"ev call {fmt(tid)} listen {fmt(fd)}")
+    lines.append("expect listen_1 (OK'_one unit)")
+    for field in ("ts", "socks", "bound", "listen"):
+        lines.append(f"snap {field}={fmt(h[field])}")
+    return p, t, lis
+
+
+def step_return(h, tid, lines):
+    """return_1: deliver the parked result, resume Run with never_timer."""
+    v, d = map_get(h["ts"], tid)[2][0], map_get(h["ts"], tid)[2][1]
+    assert v[1] == "Ret", v
+    h["ts"] = map_set(h["ts"], tid, ctor("Timed", atom("Run"), atom("never_timer")))
+    lines.append(f"wit v {fmt(v[2][0])}")
+    lines.append(f"wit d {fmt(d)}")
+    lines.append(f"ev call {fmt(tid)} return")
+    lines.append("expect return_1")
+    lines.append(f"snap ts={fmt(h['ts'])}")
+
+
+def least_fd(fds, n):
+    """FD (LEAST { n' | n <= n' && FD n' < OPEN_MAX_FD && NOTIN (FD n')
+    (FDOM fds) }) (dupfd_1, TCP1_hostLTS.lem)."""
+    k = n
+    while k < OPEN_MAX and map_has(fds, ctor("FD", num(k))):
+        k += 1
+    assert k < OPEN_MAX, "no free descriptor below OPEN_MAX_FD"
+    return ctor("FD", num(k))
+
+
+def step_dupfd(h, tid, fd, n, lines):
+    """dupfd_1: duplicate fd to the least free descriptor >= n."""
+    assert h["arch"][1] in ("Linux_2_4_20_8", "FreeBSD_4_6_RELEASE"), h["arch"]
+    fid = map_get(h["fds"], fd)
+    fd2 = least_fd(h["fds"], n)
+    h["fds"] = map_set(h["fds"], fd2, fid)
+    lines.append(f"wit n {n}")
+    lines.append(f"wit fd' {fmt(fd2)}")
+    lines.append(f"wit fds' {fmt(h['fds'])}")
+    lines.append(f"wit d (dupfd {fmt(fd)} {n})")
+    lines.append(f"ev call {fmt(tid)} dupfd {fmt(fd)} {n}")
+    lines.append(f"expect dupfd_1 (OK'_fd {fmt(fd2)})")
+    lines.append(f"snap fds={fmt(h['fds'])}")
+    return fd2
+
+
+def step_close(h, tid, fd, lines):
+    """close_1: close one descriptor of a shared file description."""
+    fid = map_get(h["fds"], fd)
+    refs = sum(1 for _, v in h["fds"][1] if fmt(v) == fmt(fid))
+    assert refs > 1, "close_1 needs fid_ref_count > 1"
+    h["fds"] = map_del(h["fds"], fd)
+    lines.append(f"wit fds' {fmt(h['fds'])}")
+    lines.append(f"wit d (close {fmt(fd)})")
+    lines.append(f"ev call {fmt(tid)} close {fmt(fd)}")
+    lines.append("expect close_1 (OK'_one unit)")
+    lines.append(f"snap fds={fmt(h['fds'])}")
+
+
+def step_connect_listening(h, tid, fd, i2, p2, lines):
+    """connect_5, LISTEN arm: EINVAL on WinXP, EOPNOTSUPP on BSD."""
+    assert h["arch"][1] == "FreeBSD_4_6_RELEASE", h["arch"]
+    _fid, sid, _ff = sid_of_fd(h, fd)
+    p = sock_parts(map_get(h["socks"], sid))
+    t = tcp_sock_parts(p["pr"])
+    assert t["st"][1] == "LISTEN", t["st"]
+    h["ts"] = map_set(h["ts"], tid, timed_ret(ctor("FAIL'", atom("EOPNOTSUPP"))))
+    lines.append(f"wit i2 {fmt(i2)}")
+    lines.append(f"wit p2 {fmt(p2)}")
+    lines.append(f"ev call {fmt(tid)} connect {fmt(fd)} {fmt(i2)} {fmt(some(p2))}")
+    lines.append("expect connect_5 (FAIL' EOPNOTSUPP)")
+    lines.append(f"snap ts={fmt(h['ts'])}")
+
+
+def step_dup_emfile(h, tid, fd, lines):
+    """dup_2: (CARD (FDOM fds) + 1) >= OPEN_MAX fails with EMFILE."""
+    assert h["arch"][1] in ("Linux_2_4_20_8", "FreeBSD_4_6_RELEASE")
+    assert len(h["fds"][1]) + 1 >= OPEN_MAX
+    assert map_has(h["fds"], fd)
+    lines.append(f"set fds={fmt(h['fds'])}")
+    lines.append(f"wit d (dup {fmt(fd)})")
+    lines.append(f"ev call {fmt(tid)} dup {fmt(fd)}")
+    lines.append("expect dup_2 (FAIL' EMFILE)")
+    h["ts"] = map_set(h["ts"], tid, timed_ret(ctor("FAIL'", atom("EMFILE"))))
+    lines.append(f"snap ts={fmt(h['ts'])}")
+
+
+def step_timer_2msl(h, tid, t_expiry, lines):
+    """timer_tt_2msl_1: the 2MSL timer expiry runs tcp_close (BSD)."""
+    assert h["arch"][1] == "FreeBSD_4_6_RELEASE", h["arch"]
+    sid, sock = h["socks"][1][0]
+    assert sock[0] == "rec", sock
+    pr = get(sock, "pr")
+    assert pr[0] == "ctor" and pr[1] == "TCP_PROTO" and pr[2][0][0] == "rec", pr
+    tcp = pr[2][0]
+    assert get(tcp, "st")[1] == "TIME_WAIT", tcp
+    cb = get(tcp, "cb")
+    tm = get(cb, "tt_2msl")
+    assert tm[0] == "ctor" and tm[1] == "Some", tm
+    timed = tm[2][0]
+    assert timed[0] == "ctor" and timed[1] == "Timed", timed
+    d = timed[2][1]
+    assert d == num(t_expiry), (d, t_expiry)
+    # timer_expires d holds once the tick counter reaches d.
+    lines.append(f"set socks={fmt(h['socks'])}")
+    lines.append(f"ev time {t_expiry}")
+    lines.append("expect timer_tt_2msl_1")
+    # tcp_close (TCP1_auxFns.lem, BSD): cantrcvmore and cantsndmore become
+    # T, is1/ps1 clear, and the protocol record becomes st = CLOSED with
+    # sndq = [] and cb = initial_cb (bsd_cantconnect T): every planted
+    # timer reads None afterwards.
+    clear_cb = rec(**{k: NONE for k, _ in sorted(cb[1])})
+    tcp_view = rec(cb=clear_cb, sndq=lst(), st=atom("CLOSED"))
+    fields = [
+        ("cantrcvmore", boo(True)),
+        ("cantsndmore", boo(True)),
+        ("is1", NONE),
+        ("ps1", NONE),
+        ("pr", ctor("TCP_PROTO", tcp_view)),
+    ]
+    lines.append(
+        "snap socks=(M (P "
+        + fmt(sid)
+        + " (R"
+        + "".join(f" ({k} {fmt(v)})" for k, v in sorted(fields, key=lambda p: p[0]))
+        + ")))"
+    )
+
+
+def step_deliver_martian(h, tid, lines):
+    """deliver_in_4: drop a segment whose source address is None."""
+    i2 = ctor("IP", num(10))
+    h["ifds"] = map_set(h["ifds"], i2, NONE)
+    seg = rec(is1=NONE, is2=some(i2))
+    dgram = ctor("TCP", seg)
+    h["iq"] = lst(ctor("Timed", dgram, SCHED))
+    lines.append(f"set ifds={fmt(h['ifds'])}")
+    lines.append(f"set iq={fmt(h['iq'])}")
+    # Guard derivation: dequeue_iq takes the head; is2 = Some i2 with
+    # i2 IN local_ips(h.ifds); the martian disjunct holds because
+    # is1 = None makes `not (is1 = None)` false.
+    assert map_has(h["ifds"], i2)
+    h["iq"] = lst()
+    lines.append("ev deliver")
+    lines.append("expect deliver_in_4")
+    lines.append(f"snap iq={fmt(h['iq'])}")
+
+
 # ---------------------------------------------------------------------------
 # Scenario corpus
 # ---------------------------------------------------------------------------
@@ -515,8 +847,163 @@ def scenario_socket_bind():
     return "\n".join(lines) + "\n"
 
 
+def header(comment):
+    return [
+        f"# {comment}",
+        "# Generated by tools/reference/lemref.py from the pinned Lem sources.",
+        "# The D model replays it through netkraft.net.tcp.runTrace.",
+        "arch FreeBSD_4_6_RELEASE",
+        "privs Unprivileged",
+        "holes forall",
+        "init",
+        "",
+    ]
+
+
+def scenario_socket_listen():
+    lines = header(
+        "Pinned trace: create a stream socket, then listen_1 with backlog 128."
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    lines.append("# socket(SOCK_STREAM) on thread 1: rule socket_1")
+    step_socket(h, tid, atom("SOCK_STREAM"), lines)
+    lines += [
+        "",
+        "# listen(fd 0, 128): rule listen_1. p1 comes from the autobind pool;",
+        "# the fresh socket binds no address, so ps1 = None and bound grows.",
+    ]
+    step_listen(h, tid, ctor("FD", num(0)), 128, ctor("Port", num(MIN_EPH)), lines)
+    lines += ["", "# return(): rule return_1 resumes the thread."]
+    step_return(h, tid, lines)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_thread_return():
+    lines = header(
+        "Pinned trace: create a stream socket, then return_1 resumes the thread."
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    lines.append("# socket(SOCK_STREAM) on thread 1: rule socket_1")
+    step_socket(h, tid, atom("SOCK_STREAM"), lines)
+    lines += [
+        "",
+        "# return(): rule return_1. The parked value (OK'_fd fd) moves the",
+        "# thread from Ret back to Run with never_timer.",
+    ]
+    step_return(h, tid, lines)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_dupfd_close():
+    lines = header(
+        "Pinned trace: dupfd_1 duplicates a descriptor; close_1 closes one of them."
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    lines.append("# socket(SOCK_STREAM) on thread 1: rule socket_1")
+    step_socket(h, tid, atom("SOCK_STREAM"), lines)
+    lines += [
+        "",
+        "# dupfd(fd 0, 0): rule dupfd_1. fd' is the least free number >= 0",
+        "# below OPEN_MAX_FD; both descriptors now share file description 0.",
+    ]
+    step_dupfd(h, tid, ctor("FD", num(0)), 0, lines)
+    lines += [
+        "",
+        "# close(fd 0): rule close_1. fid_ref_count(fds, FID 0) = 2 > 1, so",
+        "# the call succeeds and only removes the fd 0 entry (DOMSUB).",
+    ]
+    step_close(h, tid, ctor("FD", num(0)), lines)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_connect_listening():
+    lines = header(
+        "Pinned trace: connect_5 on a LISTEN socket fails EOPNOTSUPP (BSD arm)."
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    lines.append("# socket(SOCK_STREAM) on thread 1: rule socket_1")
+    step_socket(h, tid, atom("SOCK_STREAM"), lines)
+    lines += ["", "# listen(fd 0, 128): rule listen_1 puts the socket in LISTEN."]
+    step_listen(h, tid, ctor("FD", num(0)), 128, ctor("Port", num(MIN_EPH)), lines)
+    lines += [
+        "",
+        "# connect(fd 0, None, Some (Port 9999)): rule connect_5, LISTEN arm.",
+        "# FreeBSD maps LISTEN to EOPNOTSUPP (WinXP would give EINVAL).",
+    ]
+    step_connect_listening(
+        h, tid, ctor("FD", num(0)), NONE, ctor("Port", num(9999)), lines
+    )
+    return "\n".join(lines) + "\n"
+
+
+def scenario_dup_emfile():
+    lines = header(
+        "Pinned trace: dup_2 fails EMFILE once the descriptor table is full."
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    # Fill FD 0 .. OPEN_MAX - 2: CARD (FDOM fds) + 1 = OPEN_MAX >= OPEN_MAX.
+    # dupfd_1 cannot fire here because its fresh-fd equation relies on the
+    # unvendored nextfd relation for the table-full case, and dup_2's guard
+    # holds outright.
+    h["fds"] = fmap(
+        *[(ctor("FD", num(k)), ctor("FID", num(0))) for k in range(OPEN_MAX - 1)]
+    )
+    assert len(h["fds"][1]) + 1 == OPEN_MAX
+    lines.append(
+        f"# fds holds OPEN_MAX - 1 = {OPEN_MAX - 1} descriptors (all -> FID 0)."
+    )
+    step_dup_emfile(h, tid, ctor("FD", num(0)), lines)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_timer_2msl():
+    lines = header("Pinned trace: timer_tt_2msl_1 closes a TIME_WAIT socket at expiry.")
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    expiry = 300
+    cb = rec(
+        tt_2msl=some(ctor("Timed", atom("unit"), num(expiry))),
+        tt_delack=NONE,
+        tt_keep=NONE,
+        tt_rexmt=NONE,
+    )
+    sock = rec(
+        pr=ctor("TCP_PROTO", rec(st=atom("TIME_WAIT"), cb=cb)),
+        cantrcvmore=boo(False),
+        cantsndmore=boo(False),
+    )
+    h["socks"] = fmap((ctor("SID", num(0)), sock))
+    lines.append("# A TIME_WAIT socket with the 2MSL timer planted at tick 300.")
+    step_timer_2msl(h, tid, expiry, lines)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_deliver_drop():
+    lines = header("Pinned trace: deliver_in_4 drops a segment with a martian source.")
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    lines.append(
+        "# One inbound TCP segment addressed to local IP 10 whose source"
+        " address is None."
+    )
+    step_deliver_martian(h, tid, lines)
+    return "\n".join(lines) + "\n"
+
+
 SCENARIOS = {
     "socket_bind.trace": scenario_socket_bind,
+    "socket_listen.trace": scenario_socket_listen,
+    "thread_return.trace": scenario_thread_return,
+    "dupfd_close.trace": scenario_dupfd_close,
+    "connect_listening.trace": scenario_connect_listening,
+    "dup_emfile.trace": scenario_dup_emfile,
+    "timer_2msl.trace": scenario_timer_2msl,
+    "deliver_drop.trace": scenario_deliver_drop,
 }
 
 

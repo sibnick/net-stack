@@ -175,7 +175,8 @@ enum SynOp : uint
     N_PTUPLE,
     N_PCONS,
     N_PRECORD,
-    N_PBIND
+    N_PBIND,
+    N_SETCOMP // A = comp var name; kids = [pred] (bounded set comprehension)
 }
 
 enum : uint
@@ -1368,9 +1369,10 @@ struct Interpreter
                     bool m = matchPat(kid(arm, 0), v, rc);
                     if (m)
                     {
-                        Value r = evalNode(kid(arm, 1), rc);
-                        unbindTo(e0);
-                        return r;
+                        // Arm bindings persist: the HOL checker keeps guard
+                        // instantiations for the actions. A non-true result
+                        // fails the rule, and the candidate sweep rolls back.
+                        return evalNode(kid(arm, 1), rc);
                     }
                     unbindTo(e0);
                 }
@@ -1480,6 +1482,19 @@ struct Interpreter
     /// Matches a compiled pattern node against a value, binding pattern
     /// variables into the environment. Returns false on definite or
     /// conservative mismatch (the caller skips the candidate).
+    /// A capitalised single-token pattern denotes a nullary constructor:
+    /// the value must be that atom (or parameterless constructor).
+    static bool ctorPatOk(string name, Value v) pure @nogc nothrow
+    {
+        if (v.kind == Value.Kind.unknown)
+            return false;
+        if (v.kind == Value.Kind.atom)
+            return v.text == normCtor(name);
+        if (v.kind == Value.Kind.ctor)
+            return v.seqLen == 0 && v.text == normCtor(name);
+        return false;
+    }
+
     bool matchPat(int pid, Value v, ref const(RuleContext) rc) @nogc nothrow
     {
         if (pid < 0)
@@ -1488,9 +1503,25 @@ struct Interpreter
         {
         case SynOp.N_PWILD:
             return true;
+        case SynOp.N_APP:
+        case SynOp.N_TUPLE:
+        case SynOp.N_LIST:
+        case SynOp.N_SET:
+            // Constructor patterns written inside expressions compile to
+            // application nodes; tryBind matches and binds them.
+            return tryBind(pid, v, rc);
         case SynOp.N_PBOUND:
-            bind(SYNTH_N_A[pid] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[pid]], v);
-            return true;
+            {
+                string n = SYNTH_N_A[pid] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[pid]];
+                // The Lem parser has no constructor table: it lowers every
+                // single-token pattern to a binder. A capitalised token is a
+                // nullary constructor in upstream Lem (variables are lower
+                // case), so require the value to be that atom.
+                if (n.length != 0 && n[0] >= 'A' && n[0] <= 'Z' && !ctorPatOk(n, v))
+                    return false;
+                bind(n, v);
+                return true;
+            }
         case SynOp.N_PBIND:
             if (!matchPat(kid(pid, 0), v, rc))
                 return false;
@@ -1596,7 +1627,12 @@ struct Interpreter
         if (v.kind == Value.Kind.text)
             return v.text == lit.text;
         if (v.kind == Value.Kind.atom)
+        {
+            // HOL writes unit as (); trace literals write it as unit.
+            if (v.text == "unit")
+                return lit.text == "()" || lit.text == "unit";
             return v.text == lit.text;
+        }
         return false;
     }
 
@@ -1704,6 +1740,36 @@ struct Interpreter
                 }
                 return true;
             }
+        case SynOp.N_PBOUND:
+            {
+                string n = SYNTH_N_A[pid] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[pid]];
+                if (n.length != 0 && n[0] >= 'A' && n[0] <= 'Z' && !ctorPatOk(n, v))
+                    return false;
+                Value cur = lookup(n);
+                if (cur.kind == Value.Kind.unknown)
+                    return bind(n, v) >= 0;
+                return eqTri(cur, v) == Tri.yes;
+            }
+        case SynOp.N_PWILD:
+            return true;
+        case SynOp.N_PCON:
+            {
+                // Constructor pattern written directly (match-arm shape).
+                string name = normCtor(SYNTH_N_S[pid] < 0 ? "" : SYNTH_STRS[SYNTH_N_S[pid]]);
+                uint nargs = cast(uint) SYNTH_N_CL[pid];
+                if (nargs == 0)
+                {
+                    if (v.kind == Value.Kind.atom && v.text == name)
+                        return true;
+                    return litMatch(Value(Value.Kind.text, 0, name), v);
+                }
+                if (v.kind != Value.Kind.ctor || v.text != name || v.seqLen != nargs)
+                    return false;
+                foreach (k; 0 .. nargs)
+                    if (!tryBind(kid(pid, k), pool[v.seqStart + k], rc))
+                        return false;
+                return true;
+            }
         default:
             return false;
         }
@@ -1796,6 +1862,42 @@ struct Interpreter
         }
     }
 
+    /// Like isPurePattern but also accepts pattern binders (PBOUND/PWILD):
+    /// the shape of a constructor pattern written on the left of `=`.
+    private bool isMatchPattern(int pid) pure @nogc nothrow
+    {
+        if (pid < 0)
+            return false;
+        switch (nodeOp(pid))
+        {
+        case SynOp.N_PBOUND:
+        case SynOp.N_PWILD:
+            return true;
+        case SynOp.N_APP:
+        case SynOp.N_TUPLE:
+        case SynOp.N_LIST:
+        case SynOp.N_SET:
+            {
+                foreach (k; 0 .. SYNTH_N_CL[pid])
+                {
+                    if (nodeOp(pid) == SynOp.N_APP && k == 0)
+                        continue; // head checked separately
+                    if (!isMatchPattern(kid(pid, k)))
+                        return false;
+                }
+                if (nodeOp(pid) == SynOp.N_APP)
+                {
+                    int h = kid(pid, 0);
+                    return h >= 0 && (nodeOp(h) == SynOp.N_CLOSED
+                            || nodeOp(h) == SynOp.N_OPAQUE || nodeOp(h) == SynOp.N_BOUND);
+                }
+                return true;
+            }
+        default:
+            return isPurePattern(pid);
+        }
+    }
+
     private Value evalApp(int id, ref const(RuleContext) rc) @nogc nothrow
     {
         if (SYNTH_N_CL[id] == 0)
@@ -1807,6 +1909,9 @@ struct Interpreter
             return Value(Value.Kind.unknown);
         foreach (k; 0 .. n)
             args[k] = evalNode(kid(id, k + 1), rc);
+        if (head.kind == Value.Kind.atom && head.text == "LEAST" && n == 1
+                && nodeOp(kid(id, 1)) == SynOp.N_SETCOMP)
+            return evalLeast(kid(id, 1), rc);
         if (head.kind == Value.Kind.ctor && head.text == "FMap" && n == 1)
         {
             // fmap application: lookup (the Lem `m x` notation). FMap args
@@ -1835,17 +1940,48 @@ struct Interpreter
         {
             // Witness relations from TCP1_preHostTypes.lem: the outputs
             // (iq', oq', block results) are bound from the concrete data,
-            // mirroring HOL checker witness instantiation.
-            if (head.text == "dequeue_iq" && n == 3)
-                return evalDequeueIq(id, args, rc);
-            if (head.text == "enqueue_and_ignore_fail" && n == 6)
-                return evalEnqueueOq(id, args);
-            if (head.text == "tcp_drop_and_close" && n == 4 && rc.atomFn !is null)
+            // mirroring HOL checker witness instantiation. Lem applies
+            // these to one tuple argument (f (a,b,c)): spread it into
+            // positional arguments and take pattern nodes from the same
+            // tuple positions.
+            if (head.text == "dequeue_iq" || head.text == "enqueue_and_ignore_fail"
+                    || head.text == "tcp_drop_and_close")
             {
-                Value r = rc.atomFn("tcp_drop_and_close", args[0 .. 3], rc.ctx);
-                if (r.kind == Value.Kind.unknown)
-                    return Value(Value.Kind.unknown);
-                return matchPat(kid(id, 3), r, rc) ? Value.tru() : Value.fls();
+                uint sn = n;
+                int argBase = id;
+                Value[16] sargs;
+                if (n == 1 && nodeOp(kid(id, 1)) == SynOp.N_TUPLE)
+                {
+                    argBase = kid(id, 1);
+                    sn = cast(uint) SYNTH_N_CL[argBase];
+                    if (sn > sargs.length)
+                        return Value(Value.Kind.unknown);
+                    if (args[0].kind == Value.Kind.seq && args[0].seqLen == sn)
+                        foreach (k; 0 .. sn)
+                            sargs[k] = pool[args[0].seqStart + k];
+                    else // Pattern slots inside the tuple may be unbound
+                            // (iq', the datagram pattern): evaluate each slot
+                            // separately so unknown slots stay unknown.
+                            foreach (k; 0 .. sn)
+                                sargs[k] = evalNode(kid(argBase, cast(int) k), rc);
+                }
+                const(Value)[] a = sn == n ? args[0 .. n] : sargs[0 .. sn];
+                int posNode(uint i) @nogc nothrow
+                {
+                    return argBase == id ? kid(id, cast(int) i + 1) : kid(argBase, cast(int) i);
+                }
+
+                if (head.text == "dequeue_iq" && sn == 3)
+                    return evalDequeueIq(posNode(1), posNode(2), a, rc);
+                if (head.text == "enqueue_and_ignore_fail" && sn == 6)
+                    return evalEnqueueOq(posNode(5), a);
+                if (head.text == "tcp_drop_and_close" && sn == 4 && rc.atomFn !is null)
+                {
+                    Value r = rc.atomFn("tcp_drop_and_close", a[0 .. 3], rc.ctx);
+                    if (r.kind == Value.Kind.unknown)
+                        return Value(Value.Kind.unknown);
+                    return matchPat(posNode(3), r, rc) ? Value.tru() : Value.fls();
+                }
             }
         }
         if (head.kind != Value.Kind.atom || rc.atomFn is null)
@@ -1853,10 +1989,44 @@ struct Interpreter
         return rc.atomFn(head.text, args[0 .. n], rc.ctx);
     }
 
+    /// Least element of a bounded integer comprehension (LEAST { v | P }):
+    /// enumerate v = 0, 1, ... and take the first value that satisfies the
+    /// predicate. The predicate itself bounds the set (for example
+    /// `FD v < OPEN_MAX_FD`); the enumeration cap is conservative and the
+    /// result stays unknown above it.
+    private Value evalLeast(int setnode, ref const(RuleContext) rc) @nogc nothrow
+    {
+        string vname = SYNTH_N_A[setnode] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[setnode]];
+        int pred = kid(setnode, 0);
+        enum uint LEAST_ENUM_CAP = 4096; // above OPEN_MAX = 957 (TCP1_params.lem 340)
+        uint e0 = envLen;
+        for (uint k = 0; k < LEAST_ENUM_CAP; k++)
+        {
+            unbindTo(e0);
+            if (!bind(vname, Value(Value.Kind.num, k, "")))
+                return Value(Value.Kind.unknown);
+            Value r = evalNode(pred, rc);
+            if (r.kind == Value.Kind.true_)
+            {
+                unbindTo(e0);
+                return Value(Value.Kind.num, k, "");
+            }
+            if (r.kind == Value.Kind.unknown)
+            {
+                unbindTo(e0);
+                return Value(Value.Kind.unknown);
+            }
+        }
+        unbindTo(e0);
+        return Value(Value.Kind.unknown);
+    }
+
     /// dequeue_iq (iq, iq', some datagram): queue relation over Timed
     /// entries (TCP1_preHostTypes.lem). Binds an unbound iq' and matches
-    /// the datagram pattern.
-    private Value evalDequeueIq(int id, const Value[] args, ref const(RuleContext) rc) @nogc nothrow
+    /// the datagram pattern. iqNode is the iq' argument node, segNode the
+    /// Some/TCP pattern node (spread from the tuple when needed).
+    private Value evalDequeueIq(int iqNode, int segNode, const Value[] args,
+            ref const(RuleContext) rc) @nogc nothrow
     {
         Value iq = args[0];
         if (!listShape(iq))
@@ -1888,7 +2058,6 @@ struct Interpreter
             }
             expected = Value(Value.Kind.ctor, 0, "Some", ds, 1);
         }
-        int iqNode = kid(id, 2);
         if (nodeOp(iqNode) == SynOp.N_BOUND)
         {
             string nm = SYNTH_N_A[iqNode] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[iqNode]];
@@ -1905,13 +2074,13 @@ struct Interpreter
         }
         else if (eqTri(args[1], tail) != Tri.yes)
             return Value.fls();
-        return matchPat(kid(id, 3), expected, rc) ? Value.tru() : Value.fls();
+        return matchPat(segNode, expected, rc) ? Value.tru() : Value.fls();
     }
 
     /// enqueue_and_ignore_fail (arch, rttab, ifds, segs, oq, oq'): under
     /// INFINITE_RESOURCES the enqueue always succeeds and oq' = oq ++
     /// map (\s. Timed (TCP s, duration_zero)) segs.
-    private Value evalEnqueueOq(int id, const Value[] args) @nogc nothrow
+    private Value evalEnqueueOq(int patNode, const Value[] args) @nogc nothrow
     {
         Value segs = args[3];
         Value oq = args[4];
@@ -1949,7 +2118,7 @@ struct Interpreter
         uint nOut = oq.seqLen + segs.seqLen;
         Value oqOut = nOut == 0 ? Value(Value.Kind.ctor, 0, "", 0, 0, uint.max) : Value(
                 Value.Kind.seq, 0, "", start, nOut, uint.max);
-        int node = kid(id, 5);
+        int node = patNode;
         if (nodeOp(node) == SynOp.N_BOUND)
         {
             string nm = SYNTH_N_A[node] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[node]];
@@ -2047,6 +2216,14 @@ struct Interpreter
             if (l.kind != Value.Kind.unknown && isPurePattern(rn))
             {
                 if (bindEq(rn, l, rc))
+                    return Value.tru();
+            }
+            // Pattern on the left: `TCP_PROTO(tcp_sock) = expr` binds the
+            // pattern variables from the evaluated right side, as the HOL
+            // checker instantiates from either side.
+            if (r.kind != Value.Kind.unknown && nodeOp(ln) != SynOp.N_BOUND && isMatchPattern(ln))
+            {
+                if (bindEq(ln, r, rc))
                     return Value.tru();
             }
             Tri eq = eqTri(l, r);

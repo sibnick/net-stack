@@ -10,7 +10,16 @@ import netkraft.net.tcp;
 
 @safe @nogc nothrow:
 
-private enum string[] TRACES = [import("tests/traces/socket_bind.trace"),];
+private enum string[] TRACES = [
+        import("tests/traces/socket_bind.trace"),
+        import("tests/traces/socket_listen.trace"),
+        import("tests/traces/thread_return.trace"),
+        import("tests/traces/dupfd_close.trace"),
+        import("tests/traces/connect_listening.trace"),
+        import("tests/traces/dup_emfile.trace"),
+        import("tests/traces/timer_2msl.trace"),
+        import("tests/traces/deliver_drop.trace"),
+    ];
 
 unittest
 {

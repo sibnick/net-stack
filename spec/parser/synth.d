@@ -67,6 +67,7 @@ enum : ubyte
     N_PCONS, // kids = [head, tail]
     N_PRECORD, // kids = (name, pat) pairs
     N_PBIND, // kids = [sub] ; A = binder name
+    N_SETCOMP // A = comp var name; kids = [pred]; bounded integer set
 }
 
 /// Record field names the runtime model and the Python reference need
@@ -446,6 +447,21 @@ private int low(Lower L, ref const Vocab V, const JSONValue e, ref string[] bind
         return lowList(L, V, obj["elems"], N_SET, binds, snk);
     case "set_comp":
         {
+            // { v | P } lowers to a decidable comprehension when the body
+            // is the variable itself: LEAST-style least-element queries can
+            // then enumerate the predicate (guarded by its own bounds).
+            if ("comp_var" in obj && "comp_pred" in obj
+                    && obj["elems"].array.length == 1 && obj["elems"][0]["kind"].str == "var"
+                    && obj["elems"][0]["name"].str == obj["comp_var"].str)
+            {
+                string cv = obj["comp_var"].str;
+                addBinder(binds, cv);
+                int p = low(L, V, obj["comp_pred"], binds, snk);
+                if (!snk.ok)
+                    return -1;
+                int[1] kds = [p];
+                return L.node(N_SETCOMP, L.str(cv), -1, -1, kds[]);
+            }
             JSONValue[] parts = obj["elems"].array.dup;
             if ("comp_pred" in obj)
                 parts ~= obj["comp_pred"];
