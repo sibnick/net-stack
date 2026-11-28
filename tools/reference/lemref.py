@@ -1429,6 +1429,714 @@ def step_connect_active(h, tid, fd, i2, p2, iss, lines):
         lines.append(f"snap {field}={fmt(h[field])}")
 
 
+# ---------------------------------------------------------------------------
+# deliver_in_2 / deliver_in_3: complete the active open, then deliver data.
+#
+# Source pin checks (TCP1_hostLTS.lem 14999 deliver_in_2, 15516 deliver_in_3).
+# ---------------------------------------------------------------------------
+
+must(
+    MAIN,
+    r"deliver_in_2: forall h socks iq iq' oq oq' seg sid fid sf i1 p1 i2 p2 cb",
+    "deliver_in_2 header",
+)
+must(
+    MAIN,
+    r"ACK --> \(cb\.iss < ack && ack <= cb\.snd_max\)",
+    "deliver_in_2 acceptable-ack premise",
+)
+must(
+    MAIN,
+    r"rcv_scale' = rs &&\s+snd_scale' = ss &&\s+tf_doing_ws' = T",
+    "deliver_in_2 window-scale negotiation",
+)
+must(
+    MAIN,
+    r"tf_rcvd_tstmp' = is_Some ts &&\s+tf_doing_tstmp' = \(tf_rcvd_tstmp' && cb\.tf_req_tstmp\)",
+    "deliver_in_2 timestamp negotiation",
+)
+must(
+    MAIN,
+    r"\(rcvbufsize',sndbufsize',t_maxseg'',snd_cwnd'\) =\s+if mss <> None \|\| not \(bsd_arch h\.arch\)",
+    "deliver_in_2 buffer-size branch",
+)
+must(
+    MAIN,
+    r"\(sf\.n\(SO_RCVBUF\),sf\.n\(SO_SNDBUF\),cb\.t_maxseg,cb\.snd_cwnd\)",
+    "deliver_in_2 BSD buffer-size arm",
+)
+must(
+    MAIN,
+    r"sf' = <\| sf with  n  = funupd_list sf\.n \[\(SO_RCVBUF,rcvbufsize'\);\s+"
+    r"\(SO_SNDBUF,sndbufsize'\)\]",
+    "deliver_in_2 socket-flag update",
+)
+must(
+    MAIN,
+    r"rcv_window = calculate_bsd_rcv_wnd sf' tcp_sock",
+    "deliver_in_2 advertised window",
+)
+must(MAIN, r"if ack = cb\.snd_max then", "deliver_in_2 retransmit stop")
+must(
+    MAIN,
+    r"update_rtt \(real_of_int \(seq32_diff \(ticks_of h\.ticks\) \(THE emission_time\)\) / HZ\)",
+    "deliver_in_2 RTT sample",
+)
+must(
+    MAIN,
+    r"rcv_up' = seq \+ 1 \(\* pull along with window \*\)",
+    "deliver_in_2 non-urgent rcv_up",
+)
+must(
+    MAIN,
+    r"rcv_nxt' = seq \+ \(n2s 1\) \(\* for SYN \*\)",
+    "deliver_in_2 rcv_nxt advance",
+)
+must(MAIN, r"rcv_wnd' = rcv_window - LENGTH data'", "deliver_in_2 rcv_wnd")
+must(MAIN, r"irs          = seq;", "deliver_in_2 irs")
+must(MAIN, r"snd_wl1      = if ACK then seq \+ 1 else seq;", "deliver_in_2 snd_wl1")
+must(MAIN, r"snd_wnd      = win", "deliver_in_2 snd_wnd")
+must(
+    MAIN,
+    r"rcv_adv      = rcv_nxt' \+ \(n2s\(shift_left \(shift_right rcv_wnd' rcv_scale'\) rcv_scale'\)\)",
+    "deliver_in_2 rcv_adv",
+)
+must(MAIN, r"last_ack_sent  = rcv_nxt'", "deliver_in_2 last_ack_sent")
+must(
+    MAIN,
+    r"make_ack_segment cb''' F\(\* do not emit FIN yet\*\) \(i1,i2,p1,p2\) \(ticks_of h\.ticks\)",
+    "deliver_in_2 BSD ACK emission",
+)
+must(
+    MAIN,
+    r"enqueue_or_fail T h\.arch h\.rttab h\.ifds \[TCP seg'\] oq",
+    "deliver_in_2 enqueue",
+)
+must(
+    MAIN,
+    r"deliver_in_3: forall h socks socks' iq iq' oq oq' seg sid sock sock' outsegs bndlm bndlm'",
+    "deliver_in_3 header",
+)
+must(
+    MAIN,
+    r"let seq  = tcp_seq_local_to_foreign seg\.seq \+ \(\(\*i2f\*\)\(if seg\.SYN then 1 else 0\)\) in",
+    "deliver_in_3 segment seq",
+)
+must(
+    MAIN,
+    r"let win  = shift_left \(w2n seg\.win\) \(tcp_sock_0\)\.cb\.snd_scale in",
+    "deliver_in_3 window scaling",
+)
+must(
+    MAIN,
+    r"let update_send_window = \(not bsd_fast_path && seg\.ACK",
+    "deliver_in_3 window update",
+)
+must(
+    MAIN,
+    r"let rcv_wnd' = cb\.rcv_wnd - LENGTH data_reass",
+    "di3_datastuff in-order rcv_wnd",
+)
+must(MAIN, r"let rcvq' = APPEND tcp_sock\.rcvq data_reass", "di3_datastuff rcvq append")
+must(MAIN, r"let rcv_nxt' = seq32_plus cb\.rcv_nxt len_reass", "di3_datastuff rcv_nxt")
+must(
+    MAIN,
+    r"tt_delack = updated_by_onlywhen s\.cb\.tt_delack \(SOME \(Timed\(\(\),fast_timer TCPTV_DELACK\)\)\) delay_ack",
+    "di3_datastuff delayed ACK timer",
+)
+must(
+    MAIN,
+    r"tf_shouldacknow = updated_by_onlywhen s\.cb\.tf_shouldacknow \(not delay_ack\) have_stuff_to_ack",
+    "di3_datastuff tf_shouldacknow",
+)
+must(
+    MAIN,
+    r"let delay_ack = \(tcp_sock\.st IN \{ESTABLISHED;",
+    "di3_datastuff delay_ack guard",
+)
+must(
+    MAIN, r"enqueue_oq_list_qinfo\(oq,outsegs,oq'\)", "deliver_in_3 output queue append"
+)
+must(AUX, r"update_rtt \(rtt:duration\) \(ri:rttinf\)", "update_rtt header")
+must(
+    AUX,
+    r"let t_srtt' = rtt\s+in let t_rttvar' = rtt / 2\s+in\s+\(t_srtt',t_rttvar'\)",
+    "update_rtt first measurement",
+)
+must(
+    AUX,
+    r"t_rttupdated  = ri\.t_rttupdated \+ 1;\s+tf_srtt_valid = T;",
+    "update_rtt bookkeeping",
+)
+must(
+    AUX,
+    r"calculate_bsd_rcv_wnd sf tcp_sock =\s+num_MAX \(num_of_int \(seq32_diff tcp_sock\.cb\.rcv_adv tcp_sock\.cb\.rcv_nxt\)\)\s+"
+    r"\(sf\.n\(SO_RCVBUF\) - LENGTH tcp_sock\.rcvq\)",
+    "calculate_bsd_rcv_wnd",
+)
+must(
+    AUX,
+    r"make_ack_segment cb FIN \(i1,i2,p1,p2\) ts_val' seg'",
+    "make_ack_segment header",
+)
+must(
+    AUX, r"let win = n2w16 \(cb\.rcv_wnd >> cb\.rcv_scale\)", "make_ack_segment window"
+)
+must(
+    AUX,
+    r"TCP1_netTypes\.seq  = \(if FIN then cb\.snd_una else cb\.snd_nxt\);",
+    "make_ack_segment sequence",
+)
+must(AUX, r"TCP1_netTypes\.ack  = cb\.rcv_nxt;", "make_ack_segment acknowledgement")
+must(
+    AUX,
+    r"do_tcp_options cb_tf_doing_tstmp cb_ts_recent cb_ts_val\s+=\s+if cb_tf_doing_tstmp then",
+    "do_tcp_options gate",
+)
+must(
+    AUX,
+    r"update_idle tcp_sock =\s+let t_idletime' = stopwatch_zero",
+    "update_idle header",
+)
+must(
+    AUX,
+    r"tt_keep' = \(if not \(tcp_sock\.st = SYN_RECEIVED && tcp_sock\.cb\.tf_needfin\) then\s+"
+    r"\(\*: reset keepalive timer to 2 hours\. :\*\)\s+Some \(Timed\(\(\),slow_timer TCPTV_KEEP_IDLE\)\)",
+    "update_idle keepalive restart",
+)
+must(
+    PARAMS,
+    r"TCPTV_DELACK = time \(real_div \(real_of_num 1\) \(real_of_num 10\)\)",
+    "TCPTV_DELACK",
+)
+must(PARAMS, r"TCPTV_KEEP_IDLE = time \(real_of_num \(120\*60\)\)", "TCPTV_KEEP_IDLE")
+must(PARAMS, r"HZ = \(real_of_num 100\)", "HZ")
+must(PARAMS, r"doqmax = time \(real_div 1000 1000\)", "doqmax")
+must(PARAMS, r"stopwatch_zero = Stopwatch\(real_zero", "stopwatch_zero")
+must(PRE, r"outqueue_timer  = upper_timer doqmax", "outqueue_timer")
+must(PRE, r"enqueue_oq = enqueue outqueue_timer", "enqueue_oq")
+must(
+    PRE,
+    r"enqueue_oq_list_qinfo = enqueue_list_qinfo outqueue_timer",
+    "enqueue_oq_list_qinfo",
+)
+
+TCPTV_KEEP_IDLE_V = 120 * 60  # TCP1_params.lem 720
+TCPTV_DELACK_V = 0  # TCP1_params.lem 673: 1/10 s; the model clock is integral
+DOQMAX_V = 1  # TCP1_params.lem 218: 1000/1000 s -> output deadline ticks + 1
+HZ_V = 100  # TCP1_params.lem 250
+
+
+def seq32(x):
+    return num(int(x) & 0xFFFFFFFF)
+
+
+def uwo(cur, new, cond):
+    """updated_by_onlywhen (TCP1_utils.lem 189)."""
+    return new if cond else cur
+
+
+def update_rtt_ref(rtt, ri):
+    """update_rtt (TCP1_auxFns.lem 760) on the integral clock: the first
+    measurement sets t_srtt' = rtt and t_rttvar' = rtt / 2."""
+    ri_d = dict(ri[1])
+    assert ri_d["tf_srtt_valid"] == boo(False), "first measurement only"
+    out = dict(ri_d)
+    out["t_srtt"] = num(rtt[1])
+    out["t_rttvar"] = num(rtt[1] // 2)
+    out["t_rttupdated"] = num(ri_d["t_rttupdated"][1] + 1)
+    out["tf_srtt_valid"] = boo(True)
+    out["t_lastrtt"] = rtt
+    out["t_lastshift"] = num(0)
+    out["t_wassyn"] = boo(False)
+    return rec(**out)
+
+
+def calculate_bsd_rcv_wnd_ref(sf_n, cb, rcvq_len):
+    """calculate_bsd_rcv_wnd (TCP1_auxFns.lem 445)."""
+    cbd = dict(cb[1])
+    adv = (cbd["rcv_adv"][1] - cbd["rcv_nxt"][1]) & 0xFFFFFFFF
+    return num(max(adv, sf_n["SO_RCVBUF"] - rcvq_len))
+
+
+def sf_n_defaults(arch):
+    st = atom("SOCK_STREAM")
+    return {
+        "SO_SNDBUF": sf_default_n(arch, st, "SO_SNDBUF"),
+        "SO_RCVBUF": sf_default_n(arch, st, "SO_RCVBUF"),
+        "SO_SNDLOWAT": sf_default_n(arch, st, "SO_SNDLOWAT"),
+        "SO_RCVLOWAT": sf_default_n(arch, st, "SO_RCVLOWAT"),
+    }
+
+
+def sf_expanded(arch):
+    """SF_DEFAULT as a record, matching the deliver_in_2 funupd_list rewrite
+    of the sockflags defaults (TCP1_params.lem 115)."""
+    n = sf_n_defaults(arch)
+    return rec(
+        b1=fmap(),
+        n=fmap(*[(atom(k), num(v)) for k, v in sorted(n.items())]),
+        t=fmap(),
+    )
+
+
+def do_tcp_options_ref(tf_doing_tstmp):
+    """do_tcp_options (TCP1_auxFns.lem 356): Nothing unless negotiating."""
+    assert tf_doing_tstmp == boo(False), "no timestamp option in this trace"
+    return NONE
+
+
+def make_ack_segment_ref(cb, fin, quad):
+    """make_ack_segment (TCP1_auxFns.lem 1385). The urp_garbage mychoose is
+    pinned to 0, the HOL-checker witness style used across this corpus."""
+    cbd = dict(cb[1])
+    win = (cbd["rcv_wnd"][1] >> cbd["rcv_scale"][1]) & 0xFFFF  # n2w16
+    i1, i2, p1, p2 = quad
+    ts = do_tcp_options_ref(cbd["tf_doing_tstmp"])
+    return rec(
+        is1=some(i1),
+        is2=some(i2),
+        ps1=some(p1),
+        ps2=some(p2),
+        seq=cbd["snd_una"] if fin else cbd["snd_nxt"],
+        ack=cbd["rcv_nxt"],
+        URG=boo(False),
+        ACK=boo(True),
+        PSH=boo(False),
+        RST=boo(False),
+        SYN=boo(False),
+        FIN=boo(bool(fin)),
+        win=num(win),
+        ws=NONE,
+        urp=num(0),
+        mss=NONE,
+        tcpSegment_ts=ts,
+        data=lst(),
+    )
+
+
+def step_deliver_in2(h, tid, peer_iss, peer_win, lines):
+    """deliver_in_2 (TCP1_hostLTS.lem 14999): the SYN,ACK completing an
+    active open. Every value below is evaluated from the pinned rule text."""
+    sid = h["socks"][1][0][0]
+    p = sock_parts(map_get(h["socks"], sid))
+    t = tcp_sock_parts(p["pr"])
+    cb = t["cb"]
+    cbd = dict(cb[1])
+    assert t["st"] == atom("SYN_SENT"), "active open completion only"
+    ticks = h["ticks"][1]
+
+    # Segment premise: the quad is matched exactly (hostLTS 15038 note);
+    # RST = F; ack is acceptable, iss < ack <= snd_max (15008).
+    i1, p1, i2, p2 = p["is1"][2][0], p["p1"][2][0], p["is2"][2][0], p["p2"][2][0]
+    seg = rec(
+        is1=some(i2),
+        is2=some(i1),
+        ps1=some(p2),
+        ps2=some(p1),
+        seq=peer_iss,
+        ack=cbd["snd_max"],
+        URG=boo(False),
+        ACK=boo(True),
+        PSH=boo(False),
+        RST=boo(False),
+        SYN=boo(True),
+        FIN=boo(False),
+        win=num(peer_win),
+        ws=NONE,
+        urp=num(0),
+        mss=NONE,
+        tcpSegment_ts=NONE,
+        data=lst(),
+    )
+    h["iq"] = lst(ctor("Timed", ctor("TCP", seg), SCHED))
+    lines.append(f"set iq={fmt(h['iq'])}")
+
+    seq_, ack = peer_iss, cbd["snd_max"]
+    assert cbd["iss"][1] < ack[1] and ack[1] <= cbd["snd_max"][1], "acceptable ack"
+    win_ = peer_win  # w2n seg.win
+    win = win_ << cbd["snd_scale"][1]  # snd_scale resolves to 0 below
+
+    # Scale/timestamp resolution (15045-15055): request_r_scale is None and
+    # the segment carries neither option, so both negotiations take the
+    # zero arm: rcv_scale' = snd_scale' = 0, tf_doing_ws' = F, and
+    # tf_doing_tstmp' = (is_Some ts && cb.tf_req_tstmp) = F.
+    assert cbd["request_r_scale"] == NONE
+    rcv_scale_, snd_scale_, doing_ws_ = num(0), num(0), boo(False)
+    doing_tstmp_ = boo(False)
+
+    # Buffer sizes (15061-15071): mss = None on a BSD architecture takes
+    # the else arm (SO_RCVBUF, SO_SNDBUF, cb.t_maxseg, cb.snd_cwnd).
+    assert seg_mss(seg) == NONE
+    sfn = sf_n_defaults(h["arch"])
+    rcvbufsize_, sndbufsize_ = sfn["SO_RCVBUF"], sfn["SO_SNDBUF"]
+    t_maxseg__, snd_cwnd_ = cbd["t_maxseg"][1], cbd["snd_cwnd"][1]
+    sf_ = sf_expanded(h["arch"])  # funupd_list writes the same numbers back
+
+    # Advertised window: rcv_window = calculate_bsd_rcv_wnd sf' tcp_sock
+    # (15129, auxFns 445). The receive queue is empty.
+    rcv_window = calculate_bsd_rcv_wnd_ref(sfn, cb, 0)
+
+    # Urgent block (15201-15229): URG = F takes the else arm in full.
+    rcv_up_ = seq32(seq_[1] + 1)
+    rcvurp_, iobc_, data_deoobed = NONE, atom("NO_OOBDATA"), lst()
+
+    # Data processing (15235-15241): no payload rides on the SYN,ACK.
+    data_ = lst()
+    rcv_nxt_ = seq32(seq_[1] + 1 + len(data_[1]))  # +1 for the SYN
+    rcv_wnd_ = num(rcv_window[1] - len(data_[1]))
+
+    # RTT sample and timers (15131-15197): connect_1 stamped
+    # t_rttseg = Some (L ts0 seq0). ack > seq0 selects the sample branch:
+    # emission_time = Some ts0, t_rttseg' = None, and
+    # t_rttinf' = update_rtt (real_of_int (ticks - ts0) / HZ). The ack
+    # covers snd_max, so tt_rexmt' = None.
+    tr = cbd["t_rttseg"]
+    assert tr[0] == "ctor" and tr[1] == "Some", "connect_1 stamped t_rttseg"
+    ts0, seq0 = tr[2][0][1][0], tr[2][0][1][1]
+    assert ack[1] > seq0[1], "emission_time = Some ts0"
+    rtt = num((ticks - ts0[1]) // HZ_V)  # real_of_int truncates
+    t_rttinf_ = update_rtt_ref(rtt, cbd["t_rttinf"])
+    t_rttseg_, t_softerror_ = NONE, NONE
+    assert ack[1] == cbd["snd_max"][1], "acked everything"
+    tt_rexmt_ = NONE
+
+    # Conclusion record update (15243-15287), field by field.
+    c2 = dict(cb[1])
+    c2.update(
+        tt_rexmt=tt_rexmt_,
+        t_idletime=num(0),  # stopwatch_zero (params 277): real part 0
+        tt_keep=some(ctor("Timed", atom("unit"), num(ticks + TCPTV_KEEP_IDLE_V))),
+        tt_conn_est=NONE,
+        tt_delack=NONE,
+        snd_una=uwo(cbd["snd_una"], ack, True),
+        snd_nxt=uwo(cbd["snd_nxt"], ack, p["cs"] == boo(True)),
+        snd_max=uwo(
+            cbd["snd_max"], ack, p["cs"] == boo(True) and ack[1] > cbd["snd_max"][1]
+        ),
+        snd_wl1=seq32(seq_[1] + 1),  # ACK holds (15255)
+        snd_wl2=uwo(cbd["snd_wl2"], ack, True),
+        snd_wnd=num(win),  # 15257: scaling ignored on a SYN segment
+        rcv_scale=rcv_scale_,
+        snd_scale=snd_scale_,
+        tf_doing_ws=doing_ws_,
+        irs=seq_,
+        rcv_nxt=rcv_nxt_,
+        rcv_wnd=rcv_wnd_,
+        tf_rxwin0sent=boo(rcv_wnd_[1] == 0),
+        rcv_adv=seq32(rcv_nxt_[1] + (((rcv_wnd_[1] >> 0) << 0) & 0xFFFFFFFF)),
+        rcv_up=rcv_up_,
+        t_maxseg=num(t_maxseg__),
+        ts_recent=cbd["ts_recent"],  # ts = None arm (15276-15278)
+        last_ack_sent=rcv_nxt_,
+        t_softerror=t_softerror_,
+        t_rttseg=t_rttseg_,
+        t_rttinf=t_rttinf_,
+        tf_req_tstmp=doing_tstmp_,
+        tf_doing_tstmp=doing_tstmp_,
+    )
+    # snd_cwnd (15259-15264): the clamp applies only when ack > iss + 1.
+    c2["snd_cwnd"] = (
+        num(min(snd_cwnd_, (65535 << snd_scale_[1])))
+        if ack[1] > cbd["iss"][1] + 1
+        else num(snd_cwnd_)
+    )
+    cb_ = rec(**c2)
+
+    # seg' and oq': make_ack_segment cb''' F on the BSD arm (15318; the
+    # cb''' rewrite at 15306-15311 only fires on Linux), then
+    # enqueue_or_fail (15333) appends Timed (TCP seg') (ticks + 1): the
+    # outqueue_timer deadline (PRE 694/845, doqmax = 1 s, params 218).
+    # The success branch is the pinned witness: es' = es, cb'' = cb'''.
+    seg_ = make_ack_segment_ref(cb_, False, (i1, i2, p1, p2))
+    oq_ = lst(ctor("Timed", ctor("TCP", seg_), num(ticks + DOQMAX_V)))
+    cb__ = cb_
+
+    # SYN_SENT + SYN,ACK: the state moves to ESTABLISHED (state transition
+    # diagram encoding in di3_ststuff/deliver_in_2); cantrcvmore' follows
+    # FIN_discard = F; es' = es (no error).
+    st_ = atom("ESTABLISHED")
+    cantrcvmore_ = boo(False)
+
+    lines += [
+        f"wit win_ {fmt(num(win_))}",
+        f"wit ws_ {fmt(NONE)}",
+        f"wit urp_ {fmt(num(0))}",
+        f"wit mss_ {fmt(NONE)}",
+        f"wit PSH_discard {fmt(boo(False))}",
+        f"wit win {fmt(num(win))}",
+        f"wit ws {fmt(NONE)}",
+        f"wit urp {fmt(num(0))}",
+        f"wit mss {fmt(NONE)}",
+        f"wit seq {fmt(seq_)}",
+        f"wit ack {fmt(ack)}",
+        f"wit URG {fmt(boo(False))}",
+        f"wit ACK {fmt(boo(True))}",
+        f"wit FIN {fmt(boo(False))}",
+        f"wit ts {fmt(NONE)}",
+        f"wit data {fmt(lst())}",
+        f"wit rcv_up' {fmt(rcv_up_)}",
+        f"wit rcvurp' {fmt(NONE)}",
+        f"wit iobc' {fmt(iobc_)}",
+        f"wit data_deoobed {fmt(data_deoobed)}",
+        f"wit seg' {fmt(seg_)}",
+        f"wit cb'' {fmt(cb__)}",
+        f"wit oq' {fmt(oq_)}",
+        f"wit tt_rexmt' {fmt(tt_rexmt_)}",
+        f"wit st' {fmt(st_)}",
+        f"wit cantrcvmore' {fmt(cantrcvmore_)}",
+    ]
+    lines.append("ev deliver")
+    lines.append("expect deliver_in_2")
+
+    # Post-state: socks' = socks |++ (sid, sock'); iq' is the dequeued
+    # tail; the action rebuilds the socket from the bound names.
+    sock2 = sock_build(
+        p,
+        sf=sf_,
+        cs=p["cs"],
+        cr=cantrcvmore_,
+        es=p["es"],
+        pr=tcp_sock_build(t, st=st_, cb=cb__, rcvq=data_),
+    )
+    h["socks"] = map_set(h["socks"], sid, sock2)
+    h["iq"] = lst()
+    h["oq"] = oq_
+    for field in ("socks", "iq", "oq"):
+        lines.append(f"snap {field}={fmt(h[field])}")
+
+
+def seg_mss(seg):
+    for k, v in seg[1]:
+        if k == "mss":
+            return v
+    raise KeyError("mss")
+
+
+def step_deliver_in3(h, tid, lines):
+    """deliver_in_3 (TCP1_hostLTS.lem 15516): one in-order in-window data
+    segment in ESTABLISHED. The relational-monad chain di3_topstuff **>
+    di3_ackstuff **> di3_datastuff **> di3_ststuff composes under a
+    dynamic head; the trace's holes line trusts it, in the HOL-witness
+    class used for the nondet holes elsewhere, and this reference derives
+    the chain output from the helper definitions themselves."""
+    sid = h["socks"][1][0][0]
+    p = sock_parts(map_get(h["socks"], sid))
+    t = tcp_sock_parts(p["pr"])
+    cb = t["cb"]
+    cbd = dict(cb[1])
+    ticks = h["ticks"][1]
+    assert t["st"] == atom("ESTABLISHED")
+
+    # The segment: in-order payload (65 66) at rcv_nxt, acknowledging
+    # nothing new, window open, no options, URG and FIN clear.
+    i1, p1, i2, p2 = p["is1"][2][0], p["p1"][2][0], p["is2"][2][0], p["p2"][2][0]
+    data = lst(num(65), num(66))
+    seq_ = cbd["rcv_nxt"]  # seq = seg.seq (+0, SYN = F) per hostLTS 889
+    ack = cbd["snd_una"]
+    win_ = cbd["rcv_wnd"][1]  # the peer advertises our full window back
+    seg = rec(
+        is1=some(i2),
+        is2=some(i1),
+        ps1=some(p2),
+        ps2=some(p1),
+        seq=seq_,
+        ack=ack,
+        URG=boo(False),
+        ACK=boo(True),
+        PSH=boo(True),
+        RST=boo(False),
+        SYN=boo(False),
+        FIN=boo(False),
+        win=num(win_),
+        ws=NONE,
+        urp=num(0),
+        mss=NONE,
+        tcpSegment_ts=NONE,
+        data=data,
+    )
+    h["iq"] = lst(ctor("Timed", ctor("TCP", seg), SCHED))
+    lines.append(f"set iq={fmt(h['iq'])}")
+
+    win = win_ << cbd["snd_scale"][1]  # hostLTS 892: scaled by snd_scale = 0
+
+    # di3_ackstuff: ack = snd_una acknowledges nothing new, so snd_una,
+    # snd_cwnd, tt_rexmt and t_dupacks are unchanged (hostLTS 442+ only
+    # moves them when snd_una < ack <= snd_max).
+
+    # di3_datastuff header (hostLTS 905-941):
+    # bsd_fast_path needs cb.snd_wnd = win; the peer window differs, so the
+    # fast path is not taken and the window-update premise is examined.
+    fast_path = cbd["snd_wnd"] == num(win)
+    seq_trimmed = seq32(
+        max(seq_[1], min(cbd["rcv_nxt"][1], (seq_[1] + len(data[1])) & 0xFFFFFFFF))
+    )
+    update_send_window = (
+        not fast_path
+        and True  # seg.ACK
+        and seq_[1] <= ((cbd["rcv_nxt"][1] + cbd["rcv_wnd"][1]) & 0xFFFFFFFF)
+        and (
+            cbd["snd_wl1"][1] < seq_[1]
+            or (
+                cbd["snd_wl1"][1] == seq_[1]
+                and (
+                    cbd["snd_wl2"][1] < ack[1]
+                    or (cbd["snd_wl2"][1] == ack[1] and win > cbd["snd_wnd"][1])
+                )
+            )
+        )
+    )
+
+    # Case (1) in di3_datastuff_really (hostLTS 705-770): in-order,
+    # in-window, window open.
+    assert seq_trimmed == cbd["rcv_nxt"]
+    assert (seq_[1] + len(data[1])) > cbd["rcv_nxt"][1]
+    assert cbd["rcv_wnd"][1] > 0
+    have_stuff = len(data[1]) > 0
+    delay_ack = (
+        t["st"] == atom("ESTABLISHED")  # ESTABLISHED is in the delay set
+        and have_stuff
+        and True  # not FIN_trimmed
+        and cbd["t_segq"] == lst()
+        and cbd["tf_rxwin0sent"] == boo(False)
+        and cbd["tt_delack"] == NONE
+    )
+    assert delay_ack, "connected, new data, no FIN, empty reassembly queue"
+    rcvq3 = lst(*[*t["rcvq"][1], *data[1]])  # APPEND tcp_sock.rcvq data_reass
+    rcv_nxt3 = seq32(cbd["rcv_nxt"][1] + len(data[1]))  # len_reass = 2
+    rcv_wnd3 = num(cbd["rcv_wnd"][1] - len(data[1]))  # rcv_wnd - LENGTH data_reass
+
+    c3 = dict(cb[1])
+    # The window write-back (hostLTS 953-955) with updated_by_onlywhen:
+    c3["snd_wnd"] = uwo(cbd["snd_wnd"], num(win), update_send_window)
+    c3["snd_wl1"] = uwo(cbd["snd_wl1"], seq_trimmed, update_send_window)
+    c3["snd_wl2"] = uwo(cbd["snd_wl2"], ack, update_send_window)
+    # No urgent data: rcv_up, rcvurp and iobc are pulled along unchanged
+    # (hostLTS 629-706 fast-path arm requires bsd_fast_path or URG).
+    c3["rcv_nxt"] = rcv_nxt3
+    c3["rcv_wnd"] = rcv_wnd3
+    c3["t_segq"] = lst()  # tcp_reass_prune leaves nothing (hostLTS 748)
+    c3["tt_delack"] = uwo(
+        cbd["tt_delack"],
+        some(ctor("Timed", atom("unit"), num(ticks + TCPTV_DELACK_V))),
+        delay_ack,
+    )
+    c3["tf_shouldacknow"] = uwo(cbd["tf_shouldacknow"], boo(False), have_stuff)
+    # update_idle (auxFns 2133) in di3_topstuff: the idle clock resets to
+    # stopwatch_zero and the keep-alive restarts for ESTABLISHED.
+    c3["t_idletime"] = num(0)
+    c3["tt_keep"] = some(ctor("Timed", atom("unit"), num(ticks + TCPTV_KEEP_IDLE_V)))
+    # di3_ststuff: ESTABLISHED with FIN_reass = F and ourfinisacked = F
+    # leaves the state alone (hostLTS 971+).
+
+    sock3 = sock_build(
+        p, pr=tcp_sock_build(t, st=atom("ESTABLISHED"), cb=rec(**c3), rcvq=rcvq3)
+    )
+    outsegs = lst()  # delay_ack holds, so the chain emits no segment
+    bndlm_ = h["bndlm"]  # nothing binds
+    oq2 = lst(*[*h["oq"][1], *outsegs[1]])  # enqueue_oq_list_qinfo (15666)
+    lines += [
+        f"wit win_ {fmt(num(win_))}",
+        f"wit ws_discard {fmt(NONE)}",
+        f"wit mss_discard {fmt(NONE)}",
+        f"wit urp_ {fmt(num(0))}",
+        f"wit win {fmt(num(win))}",
+        f"wit urp {fmt(num(0))}",
+        f"wit seq {fmt(seq_)}",
+        f"wit ack {fmt(ack)}",
+        f"wit SYN {fmt(boo(False))}",
+        f"wit URG {fmt(boo(False))}",
+        f"wit ACK {fmt(boo(True))}",
+        f"wit PSH {fmt(boo(True))}",
+        f"wit FIN {fmt(boo(False))}",
+        f"wit ts {fmt(NONE)}",
+        f"wit data {fmt(data)}",
+        f"wit sock' {fmt(sock3)}",
+        f"wit outsegs {fmt(outsegs)}",
+        f"wit bndlm' {fmt(bndlm_)}",
+        f"wit oq' {fmt(oq2)}",
+    ]
+    lines.append("ev deliver")
+    lines.append("expect deliver_in_3")
+    h["socks"] = map_set(h["socks"], sid, sock3)
+    h["iq"] = lst()
+    h["oq"] = oq2
+    for field in ("socks", "iq", "oq"):
+        lines.append(f"snap {field}={fmt(h[field])}")
+
+
+def scenario_data_transfer():
+    lines = header(
+        "Pinned trace: data transfer over an established connection. The"
+        " connect_1 prefix opens the connection; deliver_in_2 completes it"
+        " on the SYN,ACK; deliver_in_3 delivers one in-window data segment"
+        " on the delay-ACK arm. deliver_in_2's exists holes (segment"
+        " destructuring, urgent block) and its nondet make_ack_segment/"
+        " enqueue_or_fail block are trusted HOL-style: the trace pins their"
+        " witnesses, each derived from the pinned rule text here. The"
+        " deliver_in_3 relational-monad chain (di3_topstuff, di3_ackstuff,"
+        " di3_datastuff, di3_ststuff) composes under a dynamic head; the"
+        " nondet trust covers it, and its output sock' is derived from the"
+        " helper definitions. The integral clock model truncates"
+        " TCPTV_DELACK (1/10 s) to 0 and reads outqueue_timer as ticks + 1"
+        " (doqmax = 1 s). The ticket title names this scenario"
+        " deliver_in_1; in the pinned Lem the completing step is"
+        " deliver_in_2 (SYN,ACK in SYN_SENT) and the data step is"
+        " deliver_in_3.",
+        holes="forall exists nondet",
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    lines.append("# socket(SOCK_STREAM) on thread 1: rule socket_1")
+    step_socket(h, tid, atom("SOCK_STREAM"), lines)
+    lines += ["", "# bind(fd 0, Some (IP 10), Some (Port 2000)): rule bind_1."]
+    step_bind(
+        h,
+        tid,
+        ctor("FD", num(0)),
+        some(ctor("IP", num(10))),
+        some(ctor("Port", num(2000))),
+        ctor("Port", num(2000)),
+        lines,
+    )
+    lines += ["", "# return(): rule return_1 resumes the thread."]
+    step_return(h, tid, lines)
+    lines += [
+        "",
+        "# connect(fd 0, Some (IP 9), Some (Port 80)): rule connect_1,",
+        "# blocking branch. iss = 1000 is the pinned nondeterministic choice.",
+    ]
+    step_connect_active(
+        h,
+        tid,
+        ctor("FD", num(0)),
+        ctor("IP", num(9)),
+        ctor("Port", num(80)),
+        num(1000),
+        lines,
+    )
+    lines += [
+        "",
+        "# deliver_in_2: the peer answers with SYN,ACK from ISN 0 and window",
+        "# 2048, carrying neither the window-scale nor the timestamp option.",
+        "# The rule destructures the segment inside an exists hole and its",
+        "# make_ack_segment/enqueue_or_fail block is the nondet hole whose",
+        "# output witnesses seg', cb'' and oq' the trace pins.",
+    ]
+    step_deliver_in2(h, tid, num(0), 2048, lines)
+    lines += [
+        "",
+        "# deliver_in_3: one in-order in-window data segment (65 66) at seq",
+        "# 1, acknowledging nothing new. The chain is trusted; the reference",
+        "# derives sock' from di3_datastuff case (1) and update_idle:",
+        "# rcv_nxt 3, rcv_wnd 57344 - 2, snd_wnd 57344 through the",
+        "# window-update premise, tt_delack on, tf_shouldacknow off, and a",
+        "# restarted tt_keep at TCPTV_KEEP_IDLE.",
+    ]
+    step_deliver_in3(h, tid, lines)
+    return "\n".join(lines) + "\n"
+
+
 def scenario_connect_active():
     lines = header(
         "Pinned trace: connect_1 opens an active connection: socket_1, bind_1,"
@@ -1489,6 +2197,7 @@ SCENARIOS = {
     "rexmtsyn_exhausted.trace": scenario_rexmtsyn_exhausted,
     "deliver_drop.trace": scenario_deliver_drop,
     "connect_active.trace": scenario_connect_active,
+    "data_transfer.trace": scenario_data_transfer,
 }
 
 

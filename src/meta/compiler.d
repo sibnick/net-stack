@@ -1338,6 +1338,44 @@ struct Interpreter
                 Value base = evalNode(kid(id, 0), rc);
                 if (base.kind == Value.Kind.unknown)
                     return Value(Value.Kind.unknown);
+                // The harness abbreviates the default sockflags record
+                // (TCP1_params.lem sockflags: b1, n, t) as the atom
+                // SF_DEFAULT arch socktype. `<| SF_DEFAULT ... with f = v |>`
+                // expands the abbreviation through the model field hook
+                // before the copy-on-write update applies.
+                if (base.kind == Value.Kind.ctor && base.text == "SF_DEFAULT"
+                        && base.seqLen == 2 && rc.fieldFn !is null)
+                {
+                    Value[3] fv;
+                    foreach (i, f; ["b1", "n", "t"])
+                    {
+                        fv[i] = rc.fieldFn(f, base, rc.ctx);
+                        if (fv[i].kind == Value.Kind.unknown)
+                            return Value(Value.Kind.unknown);
+                    }
+                    uint fs0 = sp;
+                    foreach (k; 0 .. 3)
+                        if (!push(fv[k]))
+                        {
+                            sp = fs0;
+                            return Value(Value.Kind.unknown);
+                        }
+                    uint fns0 = nameSp;
+                    static string[3] SF_FIELDS = ["b1", "n", "t"];
+                    int[3] sfids;
+                    foreach (i, f; SF_FIELDS)
+                    {
+                        sfids[i] = fieldId(f);
+                        if (sfids[i] < 0)
+                        {
+                            sp = fs0;
+                            nameSp = fns0;
+                            return Value(Value.Kind.unknown);
+                        }
+                        fnames[nameSp++] = sfids[i];
+                    }
+                    base = Value(Value.Kind.ctor, 0, "", fs0, 3, fns0);
+                }
                 if (base.kind != Value.Kind.ctor)
                     return Value(Value.Kind.unknown);
                 if ((SYNTH_N_CL[id] - 1) / 2 > 48)
@@ -1370,7 +1408,13 @@ struct Interpreter
                     return Value(Value.Kind.unknown);
                 }
                 Value r = evalNode(kid(id, 2), rc);
-                unbindTo(e0);
+                // A let whose body is a proposition that held is a scope of
+                // the rule's pre-condition, not a term: the upstream rule
+                // binds those names for the whole transition, so the later
+                // guards and the conclusion read them. Term-valued lets keep
+                // their bindings local.
+                if (r.kind != Value.Kind.true_)
+                    unbindTo(e0);
                 return r;
             }
         case SynOp.N_MATCH:
@@ -2530,8 +2574,10 @@ struct Interpreter
             }
             return Value.fls();
         }
-        if (op == "!=")
+        if (op == "!=" || op == "<>")
         {
+            // HOL writes inequality two ways; both are the negation of the
+            // three-valued equality so unknown operands stay unknown.
             Tri eq = eqTri(l, r);
             if (eq == Tri.unknown)
                 return Value(Value.Kind.unknown);
