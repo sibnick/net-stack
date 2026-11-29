@@ -274,9 +274,8 @@ struct Model
                 it.sp = start;
                 return Value.unknownV();
             }
-        immutable uint len = cast(uint) (a.length + b.length);
-        return len == 0 ? mkList(null)
-            : Value(Value.Kind.ctor, 0, "", start, len, uint.max);
+        immutable uint len = cast(uint)(a.length + b.length);
+        return len == 0 ? mkList(null) : Value(Value.Kind.ctor, 0, "", start, len, uint.max);
     }
 
     /// List of n octet zeros pushed straight into the pool; unknown
@@ -290,8 +289,7 @@ struct Model
                 it.sp = start;
                 return Value.unknownV();
             }
-        return n == 0 ? mkList(null)
-            : Value(Value.Kind.ctor, 0, "", start, cast(uint) n, uint.max);
+        return n == 0 ? mkList(null) : Value(Value.Kind.ctor, 0, "", start, cast(uint) n, uint.max);
     }
 
     Value mkCtor(string name, const int[] names, const Value[] args) @trusted @nogc nothrow
@@ -332,8 +330,7 @@ struct Model
             it.sp = start;
             return Value.unknownV();
         }
-        return len == 0 ? mkList(null)
-            : Value(Value.Kind.ctor, 0, "", start, len, uint.max);
+        return len == 0 ? mkList(null) : Value(Value.Kind.ctor, 0, "", start, len, uint.max);
     }
 
     Value listDrop(Value l, uint n) @nogc nothrow
@@ -350,8 +347,7 @@ struct Model
                 it.sp = start;
                 return Value.unknownV();
             }
-        return m == 0 ? mkList(null)
-            : Value(Value.Kind.ctor, 0, "", start, m, uint.max);
+        return m == 0 ? mkList(null) : Value(Value.Kind.ctor, 0, "", start, m, uint.max);
     }
 
     // -- functional maps: FMap ctors with flat key/value slots ----------------
@@ -976,8 +972,8 @@ struct Model
                     Value ifid = recGet(rte, "ifid");
                     if (dest.kind != Value.Kind.num || mask.kind != Value.Kind.num)
                         return Value.unknownV();
-                    if ((args[0].kind == Value.Kind.num && args[0].num & mask.num) != dest
-                            .num & mask.num)
+                    if ((args[0].kind == Value.Kind.num && (args[0].num & mask.num)) != (
+                            dest.num & mask.num))
                         continue;
                     Value[2] fa = [args[3], ifid];
                     Value ifd = atom("FAPPLY", fa[]);

@@ -265,7 +265,7 @@ struct TcpEndpoint
     /// Receive-reassembly buffer and RFC state for local socket `sid`,
     /// created on first use at rcv_nxt = 0, or null when the slots are
     /// full.
-    ReassemblyBuf* reassemblyFor(uint sid)
+    ReassemblyBuf* reassemblyFor(uint sid) return
     {
         foreach (ref s; slots)
             if (s.used && s.sid == sid)
@@ -283,7 +283,7 @@ struct TcpEndpoint
 
     /// RFC 1323/2018/congestion state for local socket `sid`, created
     /// on first use, or null when the slots are full.
-    EndpointRfc* rfcFor(uint sid)
+    EndpointRfc* rfcFor(uint sid) return
     {
         foreach (ref s; slots)
             if (s.used && s.sid == sid)
