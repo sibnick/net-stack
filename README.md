@@ -108,7 +108,7 @@ script remembers the mirror path and the push URL.
 
 ## 5. Development & Toolchain Prerequisites
 
-* **D Compiler:** LDC (`ldc2`) >= 1.35.0 (recommended for optimized LLVM code generation and complete BetterC support). Verified with 1.36.0 and 1.43.0.
+* **D Compiler:** LDC (`ldc2`) >= 1.35.0 (recommended for optimized LLVM code generation and complete BetterC support). Verified with 1.36.0 and 1.43.0. When installed with the dlang.org installer, activate the compiler before building, for example `source ~/dlang/ldc-1.43.0/activate`.
 * **Unikraft Toolchain:** `kraft` CLI or manual Unikraft build architecture with GNU Make.
 * **Version Control:** Fossil SCM (`fossil` >= 2.20).
 * **Host Tooling:** QEMU/KVM for local guest execution; standard POSIX build utilities.
