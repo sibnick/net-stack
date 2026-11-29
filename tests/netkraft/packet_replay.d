@@ -28,6 +28,9 @@ import netkraft.posix.socket;
 
 private enum string[] PACKET_TRACES = [
         import("tests/packets/tcp_wire.pkt"), import("tests/packets/tcp_rst.pkt"),
+        import("tests/packets/tcp_rexmt.pkt"),
+        import("tests/packets/tcp_persist.pkt"),
+        import("tests/packets/tcp_keepalive.pkt"),
         import("tests/packets/udp_wire.pkt"),
     ];
 
@@ -383,11 +386,11 @@ private struct Replay
         }
         else if (cmd == "seed")
         {
-            expect(n == 3, "seed wants ip mac");
+            expect(n == 3 || n == 4, "seed wants ip mac [ms]");
             ubyte[4] ip;
             ubyte[6] mac;
             expect(parseIp(tok[1], ip) && parseMac(tok[2], mac), "bad seed");
-            stack.arp.update(ip, mac, 1);
+            stack.arp.update(ip, mac, n == 4 ? parseMs(tok[3]) : 1);
         }
         else if (cmd == "socket")
         {
@@ -483,6 +486,13 @@ private struct Replay
             size_t got = tbl.connectTimeout(parseMs(tok[1]), parseMs(tok[2]));
             long want = parseLong(tok[3]);
             expect(want >= 0 && got == cast(size_t) want, "timeout sweep count");
+        }
+        else if (cmd == "tick")
+        {
+            expect(n == 3, "tick wants ms want-fired");
+            size_t fired = tbl.tickTimers(parseMs(tok[1]), lastTx[], lastTxLen);
+            long want = parseLong(tok[2]);
+            expect(want >= 0 && fired == cast(size_t) want, "timer firing count");
         }
         // -- checks ---------------------------------------------------
         else if (cmd == "err")

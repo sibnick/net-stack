@@ -19,9 +19,14 @@
 /// the same wire codec and sequence relations the model verifies, and
 /// keeps transition conformance with the 12 pinned traces. Replacing
 /// the shim sequencer with model-driven segments is Phase 5
-/// integration work. Reliability and congestion control (the model's
-/// retransmit, persist, and keep-alive timers) also stay with the
-/// trace path; the host loopback and QEMU LAN gates are lossless.
+/// integration work. Reliability timers (ticket 30c78c23e2): the
+/// socket layer now runs its own retransmit, persist, and keep-alive
+/// clock through tickTimers. It reuses the timer records, BSD backoff
+/// lists, and pinned constants from netkraft.net.tcp.tcb, so the
+/// model trace path and the interactive path share one timer
+/// arithmetic. Host tests drive tickTimers from the virtual clock;
+/// the Unikraft glue drives it from plat.unikraft.clock. Congestion
+/// control stays with the trace path.
 ///
 /// Descriptor layout: UDP descriptors use fd 0 to
 /// POSIX_MAX_UDP_SOCKETS minus 1; TCP descriptors use the following
@@ -41,12 +46,15 @@ import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
+import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCP_MAXRXTSHIFT,
+    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UdpEndpoint, UdpPacket, UDP_MAX_DATAGRAM;
 import netkraft.net.wire.checksum : tcpChecksum, transportChecksum;
 import netkraft.net.wire.endian : writeU16BE;
 import netkraft.net.wire.headers : IPPROTO_TCP, Ipv4Header, TCP_ACK, TCP_FIN,
     TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
+import netkraft.proto.types : RexmtMode;
 
 @safe @nogc nothrow:
 
@@ -74,6 +82,28 @@ enum uint POSIX_TCP_MSS = 1460;
 /// Ephemeral client ports, same private-use range as UDP (RFC 6335).
 enum ushort POSIX_TCP_EPHEMERAL_FIRST = 49152;
 enum ushort POSIX_TCP_EPHEMERAL_LAST = 65535;
+
+/// Zero-window persist probe base interval. The probe interval
+/// doubles per probe and caps at POSIX_PERSIST_MAX_MS, as BSD does
+/// with the retransmit ceiling.
+enum ulong POSIX_PERSIST_BASE_MS = 6_000;
+
+/// Persist probe backoff cap: TCPTV_REXMTMAX = 64 s (TCP1_params.lem,
+/// pinned in netkraft.net.tcp.tcb).
+enum ulong POSIX_PERSIST_MAX_MS = 64_000;
+
+/// Idle time before the first keep-alive probe. BSD uses
+/// TCPTV_KEEPINIT (75 s) for the initial keep period; this layer
+/// pins the same value.
+enum ulong POSIX_KEEP_IDLE_MS = 75_000;
+
+/// Keep-alive probe interval (BSD TCPTV_KEEPINTVL, 75 s; the same
+/// pinned value as TCPTV_KEEP_INIT in netkraft.net.tcp.tcb).
+enum ulong POSIX_KEEP_INTVL_MS = 75_000;
+
+/// Keep-alive probes without a peer answer before the connection
+/// dies with a timeout (BSD TCP_KEEPCNT = 8).
+enum ulong POSIX_KEEP_PROBES_MAX = 8;
 
 /// Result or error code of one socket call. The shim never blocks: a
 /// call that cannot complete now returns wouldBlock and the caller
@@ -174,6 +204,47 @@ private struct TcpSlot
     size_t blCount;
     size_t backlogLimit; // listen backlog capped at POSIX_LISTEN_BACKLOG_MAX
     ulong sinceMs; // connect start, for connectTimeout
+    RexmtTimer tt_rexmt; // RTO timer (tcpcb field 1, tcb.d)
+    UnitTimer tt_persist; // zero-window persist timer (tcb.d record)
+    UnitTimer tt_keep; // keep-alive timer (tcpcb field 2, tcb.d)
+    ulong persistIntvlMs; // current persist probe interval
+    ubyte keepProbes; // keep-alive probes sent since the last peer answer
+}
+
+/// Timer snapshot of one TCP descriptor, for tests and glue. A
+/// deadline is absolute virtual time in milliseconds.
+struct ShimTimers
+{
+@safe @nogc nothrow:
+    bool rexmtArmed;
+    RexmtMode rexmtMode;
+    ubyte rexmtShift;
+    ulong rexmtDeadline;
+    bool persistArmed;
+    ulong persistDeadline;
+    bool keepArmed;
+    ulong keepDeadline;
+    ubyte keepProbes;
+}
+
+/// The pinned RTT estimator for the shim sequencer: no measured
+/// samples exist at this layer, so computed_rto starts from
+/// TCPTV_RTOBASE (3 s) and floors at TCPTV_MIN (1 s), exactly as
+/// initial_cb programs the model cb (TCP1_auxFns.lem).
+private RttInf shimRttInf() pure @nogc nothrow
+{
+    RttInf ri;
+    ri.t_srtt = TCPTV_RTOBASE_TICKS;
+    ri.t_rttmin = TCPTV_MIN_TICKS;
+    return ri;
+}
+
+/// Arm one shim retransmit timer through the pinned tcb arithmetic
+/// (startRexmtTimer with the shim RttInf).
+private void armShimRexmt(ref RexmtTimer tt, RexmtMode mode, uint shift, ulong nowMs)
+{
+    RttInf ri = shimRttInf();
+    startRexmtTimer(tt, ri, mode, shift, nowMs);
 }
 
 /// Remembered address quad of a closed TCP descriptor (a TIME_WAIT
@@ -411,6 +482,9 @@ struct SocketTable
             s.hasPeer = false;
             return SocketError.invalid;
         }
+        // The SYN is outstanding: arm the retransmit timer (connect_1
+        // arms tt_rexmt with the RexmtSyn mode in the model).
+        armShimRexmt(s.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
         return SocketError.wouldBlock; // EINPROGRESS: poll writable
     }
 
@@ -532,6 +606,8 @@ struct SocketTable
         size_t flen;
         flushSegment(tidx, nowMs, txFrameBuf, flen);
         txLen = flen;
+        if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
+            armPersist(*s, nowMs); // window closed: schedule a persist probe
         return SocketError.ok;
     }
 
@@ -784,6 +860,26 @@ struct SocketTable
         return true;
     }
 
+    /// Timer state of an open TCP descriptor, for tests and glue
+    /// diagnostics. Returns false for a non-TCP or closed descriptor.
+    bool timersOf(int fd, out ShimTimers t) const
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return false;
+        const TcpSlot* s = &tslots[tidx];
+        t.rexmtArmed = s.tt_rexmt.armed;
+        t.rexmtMode = s.tt_rexmt.mode;
+        t.rexmtShift = s.tt_rexmt.shift;
+        t.rexmtDeadline = s.tt_rexmt.deadline;
+        t.persistArmed = s.tt_persist.armed;
+        t.persistDeadline = s.tt_persist.deadline;
+        t.keepArmed = s.tt_keep.armed;
+        t.keepDeadline = s.tt_keep.deadline;
+        t.keepProbes = s.keepProbes;
+        return true;
+    }
+
     /// Number of completed connections waiting on a listener.
     size_t backlogWaiting(int fd) const
     {
@@ -797,7 +893,7 @@ struct SocketTable
     /// expired SYN-SENT slot latches SocketError.timeout, reports
     /// readable plus error readiness, and recv reports timeout.
     /// Returns the number of expired slots. (The model's tt_rexmtsyn
-    /// timer stays with the trace path; this is the socket-level
+    /// timer stays with the trace path; tickTimers is the socket-level
     /// counterpart for interactive callers.)
     size_t connectTimeout(ulong nowMs, ulong timeoutMs)
     {
@@ -807,9 +903,42 @@ struct SocketTable
             {
                 s.state = ShimTcpState.closed;
                 s.softError = SocketError.timeout;
+                s.tt_rexmt.clear();
+                s.tt_persist.clear();
+                s.tt_keep.clear();
                 expired += 1;
             }
         return expired;
+    }
+
+    /// Timer tick entry point (ticket 30c78c23e2): advance every armed
+    /// socket timer whose deadline has reached the virtual clock at
+    /// nowMs, in descriptor order. One firing per timer per call: each
+    /// re-arms its timer in the future or tears the connection down.
+    /// The three timer arms, per open TCP descriptor:
+    ///   * RTO retransmit: resends the oldest unacked octets (SYN,
+    ///     data) with the pinned BSD backoff list; retries exhausted
+    ///     past TCP_MAXRXTSHIFT drops the connection with a latched
+    ///     SocketError.timeout (timer_tt_rexmtsyn_1).
+    ///   * Zero-window persist: probes with an ACK while the peer
+    ///     window stays closed; the interval doubles up to
+    ///     POSIX_PERSIST_MAX_MS; an open window clears the timer and
+    ///     flushes queued bytes.
+    ///   * Keep-alive: probes an ESTABLISHED descriptor idle since
+    ///     the last peer segment; POSIX_KEEP_PROBES_MAX unanswered
+    ///     probes drop the connection with a latched timeout.
+    /// Writes the last frame any firing emitted into txFrameBuf and
+    /// reports its length in txLen (0 when none wrote a frame).
+    /// Returns the number of timer firings handled. Host tests pass
+    /// the trace virtual clock; the Unikraft glue passes
+    /// plat.unikraft.clock milliseconds.
+    size_t tickTimers(ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        size_t fired;
+        foreach (idx; 0 .. POSIX_MAX_TCP_SOCKETS)
+            fired += tickSlot(cast(int) idx, nowMs, txFrameBuf, txLen);
+        return fired;
     }
 
     /// Consume one received Ethernet frame: dispatch it through
@@ -989,14 +1118,166 @@ struct SocketTable
             return false;
         s.sndNxt = s.sndNxt.add(cast(uint) n);
         s.txSent += n;
+        // Unacked octets are on the wire: start the RTO clock (the
+        // model arms tt_rexmt with start_tt_rexmt_gen on output).
+        if (!s.tt_rexmt.armed)
+            armShimRexmt(s.tt_rexmt, RexmtMode.Rexmt, 0, nowMs);
         frameLen = flen;
         return true;
     }
 
+    /// Arm (or re-baseline) the zero-window persist timer.
+    private static void armPersist(ref TcpSlot s, ulong nowMs) pure @nogc nothrow
+    {
+        s.persistIntvlMs = POSIX_PERSIST_BASE_MS;
+        s.tt_persist.arm(nowMs + s.persistIntvlMs);
+    }
+
+    /// Timer expired with retries exhausted (timer_tt_rexmtsyn_1) or
+    /// keep-alive probes unanswered: drop the connection with a
+    /// latched timeout. The descriptor stays open so recv and
+    /// readiness report the cause, as on the RST arm.
+    private static void dropTimedOut(ref TcpSlot s) pure @nogc nothrow
+    {
+        s.tt_rexmt.clear();
+        s.tt_persist.clear();
+        s.tt_keep.clear();
+        s.keepProbes = 0;
+        s.persistIntvlMs = 0;
+        s.state = ShimTcpState.closed;
+        s.softError = SocketError.timeout;
+        s.rxCount = 0;
+        s.txCount = 0;
+        s.txSent = 0;
+    }
+
+    /// Retransmit the oldest outstanding octets once: the SYN while
+    /// unacked, else the first in-flight data chunk. The bytes stay
+    /// queued (advanceAck owns removal), so the retransmit repeats
+    /// the original sequence numbers without moving sndNxt.
+    private void rexmitSlot(ref TcpSlot s, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    {
+        frameLen = 0;
+        if (!s.synAcked)
+        {
+            if (s.state == ShimTcpState.synRcvd)
+            {
+                // Child: the SYN,ACK is outstanding; repeat it.
+                sendSlotSegment(s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
+                        s.rcvNxt.raw, true, null, nowMs, txFrameBuf, frameLen);
+                return;
+            }
+            sendSlotSegment(s, TCP_SYN, s.sndNxt.raw - 1, 0, true, null,
+                    nowMs, txFrameBuf, frameLen);
+            return;
+        }
+        if (s.txSent > 0)
+        {
+            immutable size_t n = s.txSent < POSIX_TCP_MSS ? s.txSent : POSIX_TCP_MSS;
+            ubyte[POSIX_TCP_MSS] chunk;
+            size_t pos = s.txHead % POSIX_TX_RING_BYTES;
+            foreach (k; 0 .. n)
+            {
+                chunk[k] = s.txRing[pos];
+                pos = (pos + 1) % POSIX_TX_RING_BYTES;
+            }
+            sendSlotSegment(s, TCP_PSH | TCP_ACK, s.sndUna.raw, s.rcvNxt.raw,
+                    false, chunk[0 .. n], nowMs, txFrameBuf, frameLen);
+            return;
+        }
+    }
+
+    /// Drive one descriptor's timers at nowMs. See tickTimers. txLen is
+    /// ref, not out: a slot with no firing must leave the frame written
+    /// by an earlier slot untouched (out would zero it on entry).
+    private size_t tickSlot(int idx, ulong nowMs, ubyte[] txFrameBuf, ref size_t txLen)
+    {
+        TcpSlot* s = &tslots[idx];
+        if (!s.used || s.state == ShimTcpState.closed)
+            return 0;
+        size_t fired;
+        RttInf ri = shimRttInf();
+        size_t flen;
+
+        // RTO retransmit: retransmit, then back off through the
+        // pinned BSD list; a shift past TCP_MAXRXTSHIFT drops the
+        // connection.
+        if (s.tt_rexmt.armed && s.tt_rexmt.expires(nowMs))
+        {
+            fired += 1;
+            if (s.tt_rexmt.shift > TCP_MAXRXTSHIFT)
+            {
+                dropTimedOut(*s);
+                return fired;
+            }
+            rexmitSlot(*s, nowMs, txFrameBuf, flen);
+            txLen = flen;
+            startRexmtTimer(s.tt_rexmt, ri, s.tt_rexmt.mode,
+                    cast(ubyte)(s.tt_rexmt.shift + 1), nowMs);
+        }
+        if (s.state == ShimTcpState.closed)
+            return fired;
+
+        // Zero-window persist: probe while the peer window stays
+        // closed; an open window stops the timer and flushes.
+        if (s.tt_persist.armed && s.tt_persist.expires(nowMs))
+        {
+            fired += 1;
+            if (s.sndWnd > 0)
+            {
+                s.tt_persist.clear();
+                s.persistIntvlMs = 0;
+                flushSegment(idx, nowMs, txFrameBuf, flen);
+                txLen = flen;
+                return fired;
+            }
+            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
+                    null, nowMs, txFrameBuf, flen);
+            txLen = flen;
+            immutable ulong next = s.persistIntvlMs * 2;
+            s.persistIntvlMs = next > POSIX_PERSIST_MAX_MS ? POSIX_PERSIST_MAX_MS : next;
+            s.tt_persist.arm(nowMs + s.persistIntvlMs);
+        }
+        if (s.state == ShimTcpState.closed)
+            return fired;
+
+        // Keep-alive: probe an idle ESTABLISHED descriptor; a reply
+        // from the peer (any matched segment) resets the probe count.
+        if (s.tt_keep.armed && s.tt_keep.expires(nowMs))
+        {
+            if (s.state != ShimTcpState.established)
+            {
+                s.tt_keep.clear();
+                return fired;
+            }
+            if (s.tt_rexmt.armed || s.tt_persist.armed || s.txCount != s.txSent)
+            {
+                // Not idle: defer the probe one interval.
+                s.tt_keep.arm(nowMs + POSIX_KEEP_INTVL_MS);
+                return fired;
+            }
+            fired += 1;
+            s.keepProbes += 1;
+            if (s.keepProbes > POSIX_KEEP_PROBES_MAX)
+            {
+                dropTimedOut(*s);
+                return fired;
+            }
+            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
+                    null, nowMs, txFrameBuf, flen);
+            txLen = flen;
+            s.tt_keep.arm(nowMs + POSIX_KEEP_INTVL_MS);
+        }
+        return fired;
+    }
+
     /// Apply one acknowledgement: advance sndUna, drop acknowledged
-    /// bytes from the transmit ring, and promote a fully acknowledged
-    /// SYN-RECEIVED socket to ESTABLISHED (RFC 793 Section 3.3).
-    private static void advanceAck(ref TcpSlot s, uint ackRaw)
+    /// bytes from the transmit ring, restart the RTO clock on new
+    /// unacked octets (RFC 6298: a new ack re-arms the timer at the
+    /// current shift; a full ack stops it), and promote a fully
+    /// acknowledged SYN-RECEIVED socket to ESTABLISHED (RFC 793
+    /// Section 3.3).
+    private static void advanceAck(ref TcpSlot s, uint ackRaw, ulong nowMs)
     {
         immutable SeqLocal ack = SeqLocal(ackRaw);
         if (!ack.gt(s.sndUna) || ack.gt(s.sndNxt))
@@ -1014,6 +1295,10 @@ struct SocketTable
         s.txCount -= ackedData;
         s.txSent -= ackedData;
         s.sndUna = ack;
+        if (s.sndUna == s.sndNxt)
+            s.tt_rexmt.clear();
+        else if (s.tt_rexmt.armed)
+            armShimRexmt(s.tt_rexmt, s.tt_rexmt.mode, s.tt_rexmt.shift, nowMs);
         if (s.synAcked && s.state == ShimTcpState.synRcvd)
             s.state = ShimTcpState.established;
     }
@@ -1093,6 +1378,11 @@ struct SocketTable
                 s.rxCount = 0;
                 s.txCount = 0;
                 s.txSent = 0;
+                s.tt_rexmt.clear();
+                s.tt_persist.clear();
+                s.tt_keep.clear();
+                s.keepProbes = 0;
+                s.persistIntvlMs = 0;
             }
             return 0;
         }
@@ -1136,10 +1426,19 @@ struct SocketTable
             size_t flen;
             sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw, true,
                     null, nowMs, txFrameBuf, flen);
+            // The SYN,ACK is outstanding until the final ACK (the
+            // model's accept path arms tt_rexmt with RexmtSyn).
+            armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
             s.backlog[(s.blHead + s.blCount) % POSIX_LISTEN_BACKLOG_MAX] = childIdx;
             s.blCount += 1;
             return flen;
         }
+
+        // Any peer segment on a live quad counts as peer activity: restart
+        // the keep-alive idle timer and clear the probe count (BSD
+        // keep-alive input reset).
+        s.keepProbes = 0;
+        s.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
 
         // SYN,ACK completes an active connect.
         if (s.state == ShimTcpState.synSent && th.isSyn() && th.isAck())
@@ -1151,7 +1450,7 @@ struct SocketTable
             if (rb !is null)
                 rb.reset(s.rcvNxt);
             s.sndWnd = th.window();
-            advanceAck(*s, th.ackNum());
+            advanceAck(*s, th.ackNum(), nowMs);
             s.state = ShimTcpState.established;
             size_t flen;
             sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
@@ -1162,9 +1461,21 @@ struct SocketTable
         // Acknowledgements advance sndUna and refresh the window.
         if (th.isAck())
         {
-            advanceAck(*s, th.ackNum());
+            advanceAck(*s, th.ackNum(), nowMs);
             if (th.ackNum() == s.sndNxt.raw)
                 s.sndWnd = th.window();
+            if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
+                armPersist(*s, nowMs); // peer closed the window: probe later
+            else if (s.tt_persist.armed && s.sndWnd > 0)
+            {
+                // Peer reopened the window: stop probing and release
+                // the queued bytes.
+                s.tt_persist.clear();
+                s.persistIntvlMs = 0;
+                size_t flen;
+                if (flushSegment(idx, nowMs, txFrameBuf, flen))
+                    return flen;
+            }
             if (s.finSent && th.ackNum() == s.sndNxt.raw)
             {
                 if (s.state == ShimTcpState.finWait1)

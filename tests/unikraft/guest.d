@@ -85,6 +85,15 @@ extern (C) int netkraft_guest_poll() @trusted
         if (!flush(txLen))
             return -4;
     }
+
+    // Drive the shim timer clock (retransmit, persist, keep-alive)
+    // from the platform clock (plat/unikraft/clock.d). One call
+    // handles each armed timer at most once, so a second pass with
+    // the same stamp returns zero and the loop ends.
+    while (table.tickTimers(nowMs, txBuffer[], len) > 0)
+        if (!flush(len))
+            return -4;
+
     serviceUdp(nowMs);
     serviceTcp(nowMs);
     return 0;

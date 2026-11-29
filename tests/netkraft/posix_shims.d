@@ -2,7 +2,8 @@
 /// drives real frames through Ipv4Stack loopback: socket, bind,
 /// listen, accept, connect, send, and recv round trips for UDP and
 /// TCP; non-blocking wouldBlock paths; readiness transitions; the
-/// accept backlog; and close semantics.
+/// accept backlog; close semantics; and the retransmit, persist, and
+/// keep-alive timer clock (ticket 30c78c23e2).
 module netkraft.posix_shims;
 
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
@@ -10,11 +11,13 @@ import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint, UDP_RX_QUEUE_LEN;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP,
-    Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP, Ipv4Header,
+    TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_SYN, TcpHeader, writeEthHeader,
+    writeIpv4Header, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice;
 import netkraft.posix.epoll;
 import netkraft.posix.socket;
+import netkraft.proto.types : RexmtMode;
 
 @safe @nogc nothrow:
 
@@ -495,4 +498,319 @@ unittest
     ubyte[8] buf;
     assert(e.tbl.recv(srv, buf[], n) == SocketError.ok);
     assert(n == 4 && buf[0 .. 4] == cast(const(ubyte)[]) "keep");
+}
+
+// ---------------------------------------------------------------------------
+// Timer clock (ticket 30c78c23e2)
+// ---------------------------------------------------------------------------
+
+/// Re-stamp both ARP entries at virtual time ms. The cache TTL is
+/// 300 s (arp.d), so timer traces that run past it must refresh the
+/// peer mapping to keep emitting TCP frames instead of ARP requests.
+private void reseed(ref ShimEnv e, ulong ms)
+{
+    e.stack.arp.update(e.localIp, e.localMac, ms);
+    e.stack.arp.update(e.peerIp, e.localMac, ms);
+}
+
+/// Read seq, ack, and flags from an emitted Ethernet/IPv4/TCP frame
+/// (offsets: Ethernet 14 + IPv4 20 + TCP field positions).
+private void tcpOf(const(ubyte)[] f, out uint seq, out uint ack, out ubyte flags)
+{
+    seq = (cast(uint) f[38] << 24) | (cast(uint) f[39] << 16) | (cast(uint) f[40] << 8) | f[41];
+    ack = (cast(uint) f[42] << 24) | (cast(uint) f[43] << 16) | (cast(uint) f[44] << 8) | f[45];
+    flags = f[47];
+}
+
+/// Handshake to ESTABLISHED by manual frames (no listener): connect to
+/// port 8099 and answer with a SYN,ACK that carries `window`.
+private void handshakePeer(ref ShimEnv e, int cli, ulong t0, ushort window, ref uint iss)
+{
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.connect(cli, e.localIp, 8099, t0, txBuf[], txLen) == SocketError.wouldBlock);
+    uint sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40000, iss + 1, TCP_SYN | TCP_ACK, window, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], t0 + 10, txBuf[]) > 0);
+    ShimTcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.established);
+}
+
+/// One pure ACK from the peer with sequence `peerSeq` and window `wnd`.
+private void ingestAck(ref ShimEnv e, int cli, uint peerSeq, uint ack, ushort wnd, ulong ms)
+{
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), peerSeq, ack, TCP_ACK, wnd, null, frame[]);
+    assert(flen > 0);
+    ubyte[1514] reply;
+    e.tbl.ingest(frame[0 .. flen], ms, reply[]);
+}
+
+@("TCP: connect arms the RTO timer; the SYN,ACK full ack stops it")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+
+    // connect arms tt_rexmt in RexmtSyn mode at the base RTO:
+    // 1000 + 3000 ms * BSD multiplier 2 = 7000.
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t));
+    assert(t.rexmtArmed && t.rexmtMode == RexmtMode.RexmtSyn && t.rexmtShift == 0);
+    assert(t.rexmtDeadline == 7000);
+    assert(!t.persistArmed && !t.keepArmed);
+
+    // The SYN,ACK acknowledges the SYN octet fully: the timer stops.
+    uint iss, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40000, iss + 1, TCP_SYN | TCP_ACK, 16384, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1010, txBuf[]) > 0);
+    ShimTcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.established);
+    assert(e.tbl.timersOf(cli, t));
+    assert(!t.rexmtArmed);
+    // The established descriptor starts the keep-alive idle clock at
+    // the last peer segment: 1010 + 75000 ms.
+    assert(t.keepArmed && t.keepDeadline == 1010 + POSIX_KEEP_IDLE_MS);
+    assert(t.keepProbes == 0);
+}
+
+@("TCP: each RTO fire retransmits and arms the next pinned BSD shift")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+
+    // Nothing fires one ms early.
+    assert(e.tbl.tickTimers(6999, txBuf[], txLen) == 0 && txLen == 0);
+
+    // shift 0 -> 1: deadline 7000 + 3000 * 3 = 16000.
+    assert(e.tbl.tickTimers(7000, txBuf[], txLen) == 1);
+    assert(txLen == 58); // the repeated SYN carries the MSS option
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert((flags & TCP_SYN) != 0 && ack == 0);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t));
+    assert(t.rexmtArmed && t.rexmtShift == 1 && t.rexmtDeadline == 16000);
+
+    // shift 1 -> 2: deadline 16000 + 3000 * 4 = 28000.
+    assert(e.tbl.tickTimers(16000, txBuf[], txLen) == 1);
+    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 2 && t.rexmtDeadline == 28000);
+
+    // shift 2 -> 3: deadline 28000 + 3000 * 5 = 43000.
+    assert(e.tbl.tickTimers(28000, txBuf[], txLen) == 1);
+    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 3 && t.rexmtDeadline == 43000);
+}
+
+@("TCP: a partial ack restarts the RTO at the current shift; a full ack stops it")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "hello", 2000, txBuf[], wrote,
+            txLen) == SocketError.ok);
+    assert(wrote == 5 && txLen == 59); // 54-byte header + 5 payload bytes
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t));
+    assert(t.rexmtMode == RexmtMode.Rexmt && t.rexmtShift == 0);
+    assert(t.rexmtDeadline == 2000 + 6000);
+
+    // The ACK never arrives: the RTO retransmits the whole segment
+    // and arms shift 1.
+    assert(e.tbl.tickTimers(7999, txBuf[], txLen) == 0);
+    assert(e.tbl.tickTimers(8000, txBuf[], txLen) == 1);
+    assert(txLen == 59);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 1);
+    assert(t.rexmtDeadline == 8000 + 9000);
+
+    // A partial ack (3 of 5 octets) restarts the timer at shift 1.
+    ingestAck(e, cli, 40001, iss + 4, 16384, 9000);
+    assert(e.tbl.timersOf(cli, t) && t.rexmtArmed && t.rexmtShift == 1);
+    assert(t.rexmtDeadline == 9000 + 9000);
+
+    // The full ack stops the timer.
+    ingestAck(e, cli, 40001, iss + 6, 16384, 9500);
+    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed);
+}
+
+@("TCP: persist probes a closed window, doubles, and a reopen flushes the bytes")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 500, 16384, iss);
+    ingestAck(e, cli, 40001, iss + 1, 0, 600); // peer closes its window
+
+    // The bytes buffer in the ring; nothing goes on the wire and the
+    // persist timer arms at 700 + 6000.
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "stuck", 700, txBuf[], wrote,
+            txLen) == SocketError.ok);
+    assert(wrote == 5 && txLen == 0);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t));
+    assert(t.persistArmed && t.persistDeadline == 6700);
+
+    // Bare ACK probes at 6700, 18700, and 42700: the interval
+    // doubles (6000, 12000, 24000 ms).
+    assert(e.tbl.tickTimers(6699, txBuf[], txLen) == 0);
+    assert(e.tbl.tickTimers(6700, txBuf[], txLen) == 1);
+    assert(txLen == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == TCP_ACK && seq == iss + 1 && ack == 40001);
+    assert(e.tbl.timersOf(cli, t) && t.persistDeadline == 18700);
+    assert(e.tbl.tickTimers(18700, txBuf[], txLen) == 1);
+    assert(e.tbl.timersOf(cli, t) && t.persistDeadline == 42700);
+    assert(e.tbl.tickTimers(42700, txBuf[], txLen) == 1);
+    assert(e.tbl.timersOf(cli, t) && t.persistDeadline == 90700);
+
+    // The peer reopens the window: the timer stops and the queued
+    // bytes flush with this segment.
+    ingestAck(e, cli, 40001, iss + 1, 8192, 95000);
+    assert(e.tbl.timersOf(cli, t));
+    assert(!t.persistArmed);
+    assert(t.rexmtArmed && t.rexmtShift == 0 && t.rexmtDeadline == 101000);
+
+    // The data send armed the RTO; one fire repeats the segment.
+    assert(e.tbl.tickTimers(101000, txBuf[], txLen) == 1);
+    assert(txLen == 59);
+    assert(txBuf[54 .. 59] == cast(const(ubyte)[]) "stuck");
+}
+
+@("TCP: keep-alive probes, an answer resets the count, expiry latches a timeout")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && t.keepDeadline == 76010);
+
+    // Probes 1 and 2 at the 75000 ms deadlines.
+    assert(e.tbl.tickTimers(76010, txBuf[], txLen) == 1);
+    assert(txLen == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == TCP_ACK && seq == iss + 1 && ack == 40001);
+    assert(e.tbl.tickTimers(151010, txBuf[], txLen) == 1);
+    assert(e.tbl.timersOf(cli, t) && t.keepProbes == 2);
+
+    // The peer answers: the probe count resets and the idle clock
+    // restarts at 151010 + 75000; the same-ms tick no longer fires.
+    ingestAck(e, cli, 40001, iss + 1, 16384, 151010);
+    assert(e.tbl.timersOf(cli, t) && t.keepProbes == 0);
+    assert(t.keepDeadline == 226010);
+    assert(e.tbl.tickTimers(151010, txBuf[], txLen) == 0);
+
+    // Silence: probes 1..8 at every deadline, past the ARP TTL
+    // refreshes.
+    reseed(e, 250000);
+    enum ulong[6] due1 = [226010, 301010, 376010, 451010, 526010, 601010];
+    foreach (ms; due1)
+    {
+        if (ms == 601010)
+            reseed(e, 560000);
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 54);
+    }
+    enum ulong[2] due2 = [676010, 751010];
+    foreach (ms; due2)
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 54);
+    assert(e.tbl.timersOf(cli, t) && t.keepProbes == 8);
+
+    // The ninth expiry is past the cap: the connection dies with a
+    // latched timeout and no frame.
+    assert(e.tbl.tickTimers(826010, txBuf[], txLen) == 1);
+    assert(txLen == 0);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    assert(e.tbl.ready(cli) == (READY_READABLE | READY_ERROR));
+    ShimTcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.closed);
+    ubyte[8] buf;
+    size_t n;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.timeout);
+    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed && !t.persistArmed && !t.keepArmed);
+    assert(e.tbl.isOpen(cli)); // the descriptor stays open until close
+    assert(e.tbl.close(cli, 826200, txBuf[], txLen) == SocketError.ok);
+    assert(!e.tbl.isOpen(cli));
+}
+
+@("TCP: retry exhaustion past TCP_MAXRXTSHIFT drops the connection with a timeout")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+
+    // Thirteen fires retransmit the SYN through the whole pinned
+    // BSD backoff list: shift 0..12. Past index 11 the multiplier
+    // stays 13 (computedRto), so the last two intervals are 39000 ms.
+    enum ulong[13] fires = [
+            7000, 16000, 28000, 43000, 61000, 82000, 106000, 133000, 163000,
+            196000, 232000, 271000, 310000
+        ];
+    ShimTimers t;
+    foreach (i, ms; fires)
+    {
+        if (ms == 310000)
+            reseed(e, 300000);
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 58);
+        assert(e.tbl.timersOf(cli, t));
+        assert(t.rexmtArmed && t.rexmtShift == cast(ubyte)(i + 1));
+        assert(t.rexmtDeadline == (i + 1 < 13 ? fires[i + 1] : 349000));
+    }
+
+    // The fourteenth fire finds shift 13 > TCP_MAXRXTSHIFT: the
+    // connection drops with a latched timeout and no frame.
+    assert(e.tbl.tickTimers(349000, txBuf[], txLen) == 1);
+    assert(txLen == 0);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    assert((e.tbl.ready(cli) & READY_ERROR) != 0);
+    ShimTcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.closed);
+    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed && !t.keepArmed);
+    ubyte[8] buf;
+    size_t n;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.timeout);
 }

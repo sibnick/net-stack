@@ -22,6 +22,17 @@ hand-written translation:
   RFC 1122 Port errors answer unicast datagrams to a local address only.
   RFC 1071 The Internet checksum, padded right at an odd length.
   RFC 6335 Private-use ports 49152..65535 for ephemeral binds.
+  RFC 6298 RTO clock: a new acknowledgement restarts the retransmit
+               timer; a full acknowledgement stops it. The shim keeps
+               the backoff shift between restarts.
+  BSD timers  the shim retransmits through the pinned Netsem backoff
+               lists (startRexmtTimer, TCPTV_REXMTMAX cap), probes a
+               zero window at POSIX_PERSIST_BASE_MS doubling up to
+               POSIX_PERSIST_MAX_MS, and keeps an idle connection alive
+               with POSIX_KEEP_INTVL_MS probes, dropping it after
+               POSIX_KEEP_PROBES_MAX unanswered ones. Retry shifts past
+               TCP_MAXRXTSHIFT close the connection with a timeout
+               (timer_tt_rexmtsyn_1).
 
 The implementation under test is the BSD sequencer in
 src/netkraft/posix/socket.d. It is not the Netsem model: the pinned Lem
@@ -43,10 +54,20 @@ Pinned constants (source -> meaning):
   net/wire/checksum.d  a UDP zero checksum maps to 0xFFFF.
   net/ipv4/icmp.d     error quote length = original IHL + 8 bytes.
   net/wire/headers.d  flag and protocol byte values, header lengths.
+  net/tcp/tcb.d       RTO base TCPTV_RTOBASE 3 s, floor TCPTV_MIN 1 s,
+                      BSD backoff list 2..13, TCPTV_REXMTMAX 64 s,
+                      TCP_MAXRXTSHIFT 12.
+  posix/socket.d timers  shim RttInf pins TCPTV_RTOBASE/TCPTV_MIN;
+                      persist base 6000 ms doubling to the 64 s cap;
+                      keep-alive idle and interval 75000 ms, 8 probes
+                      max; a full ack stops the RTO timer, a partial
+                      ack restarts it at the current shift.
 
 Emitted format (the D reader in tests/netkraft/packet_replay.d):
   host <ip> <netmask> <gw> <mac>    interface setup, once before steps
-  seed <ip> <mac>                   pre-resolved ARP entry
+  seed <ip> <mac> [ms]            pre-resolved ARP entry (age stamp ms,
+                                  default 1; the D cache TTL is 300 s,
+                                  so long timer traces re-seed mid-run)
   socket <stream|dgram>             socket(2)
   bind <fd> <ip> <port>             bind(2)
   listen <fd> <backlog>             listen(2)
@@ -59,6 +80,9 @@ Emitted format (the D reader in tests/netkraft/packet_replay.d):
   close <fd> <ms>                   close(2)
   accept <fd>                       accept(2)
   timeout <ms> <limit>              connect timeout sweep
+  tick <ms> <want-fired>            advance the timer clock; fired timers
+                                    act in descriptor order (this is the
+                                    socket shim tickTimers entry point)
   ingest <ms> <hex>                 inbound peer frame (tag: in)
   err <name>            check: last call result
   written <n>           check: last send byte count
@@ -78,6 +102,7 @@ data := "text" | x:hex ; hex := lowercase hex digits.
 
 Usage:
   python3 tools/reference/pktref.py emit     # print derived traces
+  python3 tools/reference/pktref.py write    # write derived trace files
   python3 tools/reference/pktref.py --check  # committed traces are exact
 """
 
@@ -101,6 +126,7 @@ UDP_SRC = read(SRC / "net" / "udp" / "endpoint.d")
 ICMP_SRC = read(SRC / "net" / "ipv4" / "icmp.d")
 WIRE_SRC = read(SRC / "net" / "wire" / "headers.d")
 CSUM_SRC = read(SRC / "net" / "wire" / "checksum.d")
+TCB_SRC = read(SRC / "net" / "tcp" / "tcb.d")
 
 
 def must(text, pattern, why):
@@ -128,6 +154,42 @@ must(
 must(
     SOCKET_SRC, r"th\.isAck\(\) \? th\.ackNum\(\) : 0", "RST reply seq = peer ack or 0"
 )
+# Timer clock (ticket 30c78c23e2): the shim drives tcb.d arithmetic.
+must(TCB_SRC, r"TCPTV_RTOBASE_TICKS = 3_000;", "RTO base 3 s")
+must(TCB_SRC, r"TCPTV_MIN_TICKS = 1_000;", "RTO floor 1 s")
+must(TCB_SRC, r"TCP_MAXRXTSHIFT = 12;", "max retransmit shift 12")
+must(
+    TCB_SRC,
+    r"enum ulong TCPTV_REXMTMAX_TICKS = 64_000;",
+    "retransmit cap 64 s",
+)
+must(
+    TCB_SRC,
+    r"BSD_TCP_BACKOFFS = \[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13\];",
+    "BSD backoff list",
+)
+must(
+    TCB_SRC,
+    r"BSD_TCP_SYN_BACKOFFS = \[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13\];",
+    "BSD SYN backoff list",
+)
+must(SOCKET_SRC, r"ri\.t_srtt = TCPTV_RTOBASE_TICKS;", "shim RttInf pins RTO base")
+must(SOCKET_SRC, r"ri\.t_rttmin = TCPTV_MIN_TICKS;", "shim RttInf pins RTO floor")
+must(SOCKET_SRC, r"POSIX_PERSIST_BASE_MS = 6_000;", "persist base 6 s")
+must(SOCKET_SRC, r"POSIX_PERSIST_MAX_MS = 64_000;", "persist cap 64 s")
+must(SOCKET_SRC, r"POSIX_KEEP_IDLE_MS = 75_000;", "keep-alive idle 75 s")
+must(SOCKET_SRC, r"POSIX_KEEP_INTVL_MS = 75_000;", "keep-alive interval 75 s")
+must(SOCKET_SRC, r"POSIX_KEEP_PROBES_MAX = 8;", "keep-alive probe cap 8")
+must(
+    SOCKET_SRC,
+    r"if \(s\.sndUna == s\.sndNxt\)\s*\n\s*s\.tt_rexmt\.clear\(\);",
+    "full ack stops the RTO timer",
+)
+must(
+    SOCKET_SRC,
+    r"else if \(s\.tt_rexmt\.armed\)\s*\n\s*armShimRexmt\(s\.tt_rexmt, s\.tt_rexmt\.mode, s\.tt_rexmt\.shift, nowMs\);",
+    "partial ack restarts the RTO timer at the current shift",
+)
 must(DISPATCH_SRC, r"ushort nextIpId = 1;", "ip id starts at 1")
 must(DISPATCH_SRC, r"nextIpId \+= 1;", "ip id steps by 1")
 must(DISPATCH_SRC, r"ubyte defaultTtl = 64;", "default TTL 64")
@@ -152,6 +214,19 @@ must(WIRE_SRC, r"ICMP_DEST_UNREACH = 3;", "type 3")
 must(WIRE_SRC, r"ETH_P_IP = 0x0800;", "ethertype IP")
 
 FIN, SYN, RST, PSH, ACK = 0x01, 0x02, 0x04, 0x08, 0x10
+
+# Timer constants (pinned above): the shim RttInf starts at
+# TCPTV_RTOBASE with TCPTV_MIN as floor, so computed_rto = 3000 *
+# backoffs[shift], capped at TCPTV_REXMTMAX.
+RTO_BASE = 3000
+REXMTMAX = 64000
+MAXRXTSHIFT = 12
+BSD_BACKOFFS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+PERSIST_BASE = 6000
+PERSIST_MAX = 64000
+KEEP_IDLE = 75000
+KEEP_INTVL = 75000
+KEEP_MAX = 8
 # ---------------------------------------------------------------------------
 # RFC 1071 checksum (one's complement, right-padded odd tail)
 # ---------------------------------------------------------------------------
@@ -276,6 +351,12 @@ class Ref:
     def out_none(self):
         self.lines.append("out none")
 
+    def seed(self, ip, mac, ms):
+        """Re-stamp the ARP entry at virtual time ms. The D cache
+        entry ages from the stamp (TTL 300 s pinned in arp.d), so
+        traces that run past it re-seed to keep the peer resolvable."""
+        self.c("seed", ip, mac, ms)
+
     def peer_frame(self, proto, seg, ipid=9001):
         """Build one peer->host frame for an 'ingest' step."""
         total = 20 + len(seg)
@@ -335,6 +416,11 @@ class Ref:
             "endSlot": None,
             "udpPeer": None,
             "iss": 0,
+            "rexmt": None,
+            "persist": None,
+            "persistIntvl": 0,
+            "keep": None,
+            "keepProbes": 0,
         }
         self.tcp_ghost[idx] = None
         fd = fam + idx
@@ -382,6 +468,175 @@ class Ref:
         self.tcp_eph += 1
         return p
 
+    # -- timer mirror (socket.d tickTimers, ticket 30c78c23e2) ----------
+
+    def _rto(self, shift):
+        """computed_rto with the shim RttInf: 3000 ms base times the
+        pinned BSD backoff entry, capped at TCPTV_REXMTMAX."""
+        mult = BSD_BACKOFFS[shift] if shift < len(BSD_BACKOFFS) else 13
+        iv = RTO_BASE * mult
+        return min(iv, REXMTMAX)
+
+    def _flush_seg(self, s, ms):
+        """Mirror flushSegment: move one un-sent ring segment onto the
+        wire, capped by the peer window and MSS. Returns the raw TCP
+        segment or None. Arming the RTO timer follows the send."""
+        if s["state"] != "established" or len(s["tx"]) == s["txSent"]:
+            return None
+        inflight = s["sndNxt"] - s["sndUna"] - (0 if s["synAcked"] else 1)
+        room = max(s["sndWnd"] - inflight, 0)
+        n = min(len(s["tx"]) - s["txSent"], 1460, room)
+        if n == 0:
+            return None
+        chunk = bytes(s["tx"][s["txSent"] : s["txSent"] + n])
+        seg = self.tcp_seg(
+            s["lport"],
+            s["peer"][1],
+            s["sndNxt"],
+            s["rcvNxt"],
+            PSH | ACK,
+            2048 - len(s["rx"]),
+            self.LOCAL,
+            s["peer"][0],
+            payload=chunk,
+        )
+        s["sndNxt"] = (s["sndNxt"] + n) & 0xFFFFFFFF
+        s["txSent"] += n
+        if s["rexmt"] is None:
+            s["rexmt"] = {"shift": 0, "deadline": ms + self._rto(0), "mode": "data"}
+        return seg
+
+    def _rexmit_seg(self, s):
+        """Mirror rexmitSlot: repeat the oldest outstanding octets."""
+        if not s["synAcked"]:
+            if s["state"] == "synRcvd":
+                return self.tcp_seg(
+                    s["lport"],
+                    s["peer"][1],
+                    (s["sndNxt"] - 1) & 0xFFFFFFFF,
+                    s["rcvNxt"],
+                    SYN | ACK,
+                    2048 - len(s["rx"]),
+                    self.LOCAL,
+                    s["peer"][0],
+                    opts=self.mss_opt(),
+                )
+            return self.tcp_seg(
+                s["lport"],
+                s["peer"][1],
+                (s["sndNxt"] - 1) & 0xFFFFFFFF,
+                0,
+                SYN,
+                2048 - len(s["rx"]),
+                self.LOCAL,
+                s["peer"][0],
+                opts=self.mss_opt(),
+            )
+        if s["txSent"] > 0:
+            chunk = bytes(s["tx"][: min(s["txSent"], 1460)])
+            return self.tcp_seg(
+                s["lport"],
+                s["peer"][1],
+                s["sndUna"],
+                s["rcvNxt"],
+                PSH | ACK,
+                2048 - len(s["rx"]),
+                self.LOCAL,
+                s["peer"][0],
+                payload=chunk,
+            )
+        return None
+
+    def _ack_seg(self, s):
+        """Mirror the bare ACK the persist and keep-alive arms send."""
+        return self.tcp_seg(
+            s["lport"],
+            s["peer"][1],
+            s["sndNxt"],
+            s["rcvNxt"],
+            ACK,
+            2048 - len(s["rx"]),
+            self.LOCAL,
+            s["peer"][0],
+        )
+
+    def _drop_timeout(self, s):
+        """Mirror dropTimedOut: latched timeout, rings cleared."""
+        s["rexmt"] = None
+        s["persist"] = None
+        s["persistIntvl"] = 0
+        s["keep"] = None
+        s["keepProbes"] = 0
+        s["state"] = "closed"
+        s["soft"] = "timeout"
+        s["rx"] = bytearray()
+        s["tx"] = bytearray()
+        s["txSent"] = 0
+
+    def tick(self, ms):
+        """Advance the timer clock to ms: mirror SocketTable.tickTimers.
+        Each armed timer fires at most once per tick, in descriptor
+        order. txLen (the frame the out check reads) follows D exactly:
+        it starts empty and only the retransmit, persist, and keep-alive
+        probe arms assign it; drop and defer arms leave it alone."""
+        fired = 0
+        last_tx = None  # frame bytes the last assigning arm wrote
+        for s in self.tcp:
+            if s is None or s["state"] == "closed":
+                continue
+            if s["rexmt"] is not None and s["rexmt"]["deadline"] <= ms:
+                fired += 1
+                if s["rexmt"]["shift"] > MAXRXTSHIFT:
+                    self._drop_timeout(s)
+                    continue
+                seg = self._rexmit_seg(s)
+                last_tx = self.wrap(seg) if seg is not None else None
+                s["rexmt"]["shift"] += 1
+                s["rexmt"]["deadline"] = ms + self._rto(s["rexmt"]["shift"])
+            if s["state"] == "closed":
+                continue
+            if s["persist"] is not None and s["persist"]["deadline"] <= ms:
+                fired += 1
+                if s["sndWnd"] > 0:
+                    s["persist"] = None
+                    s["persistIntvl"] = 0
+                    seg = self._flush_seg(s, ms)
+                    last_tx = self.wrap(seg) if seg is not None else None
+                    continue
+                last_tx = self.wrap(self._ack_seg(s))
+                s["persistIntvl"] = min(s["persistIntvl"] * 2, PERSIST_MAX)
+                s["persist"]["deadline"] = ms + s["persistIntvl"]
+            if s["state"] == "closed":
+                continue
+            if s["keep"] is not None and s["keep"]["deadline"] <= ms:
+                if s["state"] != "established":
+                    s["keep"] = None
+                    continue
+                if (
+                    s["rexmt"] is not None
+                    or s["persist"] is not None
+                    or len(s["tx"]) != s["txSent"]
+                ):
+                    s["keep"]["deadline"] = ms + KEEP_INTVL
+                    continue
+                fired += 1
+                s["keepProbes"] += 1
+                if s["keepProbes"] > KEEP_MAX:
+                    self._drop_timeout(s)
+                    continue
+                last_tx = self.wrap(self._ack_seg(s))
+                s["keep"]["deadline"] = ms + KEEP_INTVL
+        self.c("tick", ms, fired)
+        if last_tx is not None:
+            self.lines.append(f"out {hexs(last_tx)}")
+        else:
+            self.out_none()
+
+    def wrap(self, seg):
+        """Wrap one TCP segment into a frame (steps the ip id counter)
+        without recording an out check."""
+        return self.frame(mac_bytes(self.PEER_MAC), 6, seg)
+
     def connect(self, fd, ip, port, ms):
         s = self.slot(fd)
         self.tcp_ghost[fd - 8] = None  # reuse clears the ghost (pinned)
@@ -395,6 +650,8 @@ class Ref:
         s["rcvNxt"] = 0
         s["state"] = "synSent"
         s["since"] = ms
+        # connect arms tt_rexmt with the RexmtSyn mode (pinned).
+        s["rexmt"] = {"shift": 0, "deadline": ms + self._rto(0), "mode": "syn"}
         seg = self.tcp_seg(
             s["lport"],
             port,
@@ -434,25 +691,10 @@ class Ref:
         space = 2048 - len(s["tx"])  # pinned TX ring size
         n = min(len(data), space)
         s["tx"] += data[:n]
-        inflight = s["sndNxt"] - s["sndUna"] - (0 if s["synAcked"] else 1)
-        room = max(s["sndWnd"] - inflight, 0)
-        m = min(len(s["tx"]) - s["txSent"], 1460, room)  # pinned MSS cap
-        seg = None
-        if m > 0:
-            chunk = bytes(s["tx"][s["txSent"] : s["txSent"] + m])
-            seg = self.tcp_seg(
-                s["lport"],
-                s["peer"][1],
-                s["sndNxt"],
-                s["rcvNxt"],
-                PSH | ACK,
-                2048 - len(s["rx"]),
-                self.LOCAL,
-                s["peer"][0],
-                payload=chunk,
-            )
-            s["sndNxt"] = (s["sndNxt"] + m) & 0xFFFFFFFF
-            s["txSent"] += m
+        seg = self._flush_seg(s, ms)
+        if s["sndWnd"] == 0 and len(s["tx"]) > s["txSent"] and s["persist"] is None:
+            s["persistIntvl"] = PERSIST_BASE
+            s["persist"] = {"deadline": ms + PERSIST_BASE}
         self.c("send", fd, text, ms)
         self.c("err ok")
         self.c("written", n)
@@ -631,6 +873,11 @@ class Ref:
                 s["rx"] = bytearray()
                 s["tx"] = bytearray()
                 s["txSent"] = 0
+                s["rexmt"] = None
+                s["persist"] = None
+                s["persistIntvl"] = 0
+                s["keep"] = None
+                s["keepProbes"] = 0
             return None
 
         if lidx is not None:
@@ -663,12 +910,19 @@ class Ref:
                 "didBind": True,
                 "endSlot": None,
                 "udpPeer": None,
+                "rexmt": None,
+                "persist": None,
+                "persistIntvl": 0,
+                "keep": None,
+                "keepProbes": 0,
             }
             child["sndUna"] = child["iss"]
             child["sndNxt"] = (child["iss"] + 1) & 0xFFFFFFFF
             self.tcp[cidx] = child
             self.tcp_ghost[cidx] = None
             s["backlog"].append(cidx)
+            # The child arms tt_rexmt (RexmtSyn) for its SYN,ACK.
+            child["rexmt"] = {"shift": 0, "deadline": ms + self._rto(0), "mode": "syn"}
             return self.tcp_seg(
                 child["lport"],
                 sp,
@@ -681,6 +935,11 @@ class Ref:
                 opts=self.mss_opt(),
             )
 
+        # Any peer segment on a live quad restarts the keep-alive idle
+        # timer and clears the probe count (pinned input reset).
+        s["keepProbes"] = 0
+        s["keep"] = {"deadline": ms + KEEP_IDLE}
+
         if s["state"] == "synSent" and (flags & SYN) and (flags & ACK):
             if ack != (s["sndUna"] + 1) & 0xFFFFFFFF:
                 return None
@@ -688,6 +947,7 @@ class Ref:
             s["sndWnd"] = wnd
             s["synAcked"] = True
             s["sndUna"] = ack
+            s["rexmt"] = None  # full ack: the RTO timer stops
             s["state"] = "established"
             return self.tcp_seg(
                 s["lport"],
@@ -701,9 +961,19 @@ class Ref:
             )
 
         if flags & ACK:
-            self._advance_ack(s, ack)
+            self._advance_ack(s, ack, ms)
             if ack == s["sndNxt"]:
                 s["sndWnd"] = wnd
+            if s["sndWnd"] == 0 and len(s["tx"]) > s["txSent"] and s["persist"] is None:
+                s["persistIntvl"] = PERSIST_BASE
+                s["persist"] = {"deadline": ms + PERSIST_BASE}
+            elif s["persist"] is not None and s["sndWnd"] > 0:
+                # Peer reopened the window: stop probing, release bytes.
+                s["persist"] = None
+                s["persistIntvl"] = 0
+                seg = self._flush_seg(s, ms)
+                if seg is not None:
+                    return seg
             if s["finSent"] and ack == s["sndNxt"]:
                 if s["state"] == "lastAck":
                     self.tcp_ghost[idx] = (s["lport"], s["peer"])
@@ -761,7 +1031,7 @@ class Ref:
                 return self.tcp_seg(0, 0, 0, 0, ACK, 0, self.LOCAL, self.PEER)
         return None
 
-    def _advance_ack(self, s, ack):
+    def _advance_ack(self, s, ack, ms):
         if not (
             s["sndUna"] < ack <= s["sndNxt"]
             or (s["sndNxt"] < s["sndUna"] and ack > s["sndUna"])
@@ -776,6 +1046,12 @@ class Ref:
         s["tx"] = s["tx"][acked:]
         s["txSent"] -= acked
         s["sndUna"] = ack
+        # RFC 6298: a full ack stops the RTO timer, a partial ack
+        # restarts it at the current shift (pinned advanceAck).
+        if s["sndUna"] == s["sndNxt"]:
+            s["rexmt"] = None
+        elif s["rexmt"] is not None:
+            s["rexmt"]["deadline"] = ms + self._rto(s["rexmt"]["shift"])
         if s["synAcked"] and s["state"] == "synRcvd":
             s["state"] = "established"
 
@@ -1097,9 +1373,190 @@ def scenario_tcp_rst():
     return "\n".join(lines) + "\n"
 
 
+def scenario_tcp_rexmt():
+    lines = header(
+        "TCP packet-loss recovery on the shim timer clock (ticket"
+        " 30c78c23e2): a lost SYN retransmits with the pinned BSD"
+        " backoff until the late SYN,ACK lands, and lost data"
+        " retransmits until the recovering ACK stops the RTO timer.",
+        "# Direction tags: 'ingest' frames travel peer->host; each 'out' is",
+        "# the byte-exact host->peer frame. 'tick <ms> <fired>' advances",
+        "# the timer clock; RTO deadlines follow the pinned arithmetic",
+        "# (RTO base 3000 ms, BSD backoff multipliers 2, 3, 4, ...).",
+    )
+    lines += [
+        "host 10.0.2.15 255.255.255.0 10.0.2.2 52:54:00:12:34:56",
+        "seed 10.0.2.2 52:54:00:aa:bb:cc",
+    ]
+    r = Ref(lines)
+    lines.append("")
+    lines.append(
+        "# -- SYN loss: connect at 1000 arms the RTO at 1000 + 3000 * 2 = 7000."
+    )
+    fd = r.socket("stream")
+    r.connect(fd, "10.0.2.2", 8099, 1000)
+    r.state(fd, "synSent")
+    r.tick(6999)
+    lines.append("")
+    lines.append(
+        "# First RTO repeats the SYN octet (same seq, same MSS"
+        " option); the shift backs off to 3."
+    )
+    r.tick(7000)
+    r.state(fd, "synSent")
+    r.tick(16000)
+    lines.append("")
+    lines.append(
+        "# The late SYN,ACK completes the handshake and stops the RTO timer (full ack)."
+    )
+    r.ingest_tcp(16500, 8099, 49152, 40000, 2001, SYN | ACK, 16384)
+    r.state(fd, "established")
+    r.softerr(fd, "ok")
+    r.tick(28000)
+    lines.append("")
+    lines.append(
+        "# -- Data loss: the ACK never arrives; the RTO"
+        " retransmits the unacked octets at 22600 and 31600."
+    )
+    r.send(fd, b"hi", 16600, '"hi"')
+    r.tick(22600)
+    r.tick(31600)
+    r.state(fd, "established")
+    lines.append("")
+    lines.append(
+        "# The recovering ACK stops the timer; the orderly close"
+        " follows, and the ghost absorbs the peer ACK."
+    )
+    r.ingest_tcp(32000, 8099, 49152, 40001, 2003, ACK, 16384)
+    r.tick(40000)
+    r.close(fd, 40100)
+    r.opened(fd, 0)
+    r.ingest_tcp(40200, 8099, 49152, 40006, 2005, ACK, 16384)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_tcp_persist():
+    lines = header(
+        "TCP zero-window persist probing on the shim timer clock"
+        " (ticket 30c78c23e2): a closed peer window parks queued bytes",
+        "# and the persist timer probes with bare ACKs, doubling its",
+        "# interval (6000, 12000, 24000, 48000 ms, capped at 64000).",
+        "# An open window clears the timer and flushes the queued bytes.",
+    )
+    lines += [
+        "host 10.0.2.15 255.255.255.0 10.0.2.2 52:54:00:12:34:56",
+        "seed 10.0.2.2 52:54:00:aa:bb:cc",
+    ]
+    r = Ref(lines)
+    lines.append("")
+    lines.append("# Handshake at 500; the peer then closes its window.")
+    fd = r.socket("stream")
+    r.connect(fd, "10.0.2.2", 7, 500)
+    r.ingest_tcp(510, 7, 49152, 9000, 2001, SYN | ACK, 16384)
+    r.state(fd, "established")
+    r.ingest_tcp(600, 7, 49152, 9001, 2001, ACK, 0)
+    lines.append("")
+    lines.append(
+        "# Five octets buffer in the ring: the zero window leaves"
+        " nothing on the wire, and the persist timer arms at 6700."
+    )
+    r.send(fd, b"stuck", 700, '"stuck"')
+    r.ready(fd, 2)
+    r.tick(6699)
+    r.tick(6700)
+    r.tick(18700)
+    r.tick(42700)
+    r.tick(90700)
+    lines.append("")
+    lines.append(
+        "# The peer reopens the window (8192): the persist timer"
+        " stops and the queued bytes flush with this ACK; the data"
+        " send arms the RTO at 101000."
+    )
+    r.ingest_tcp(95000, 7, 49152, 9001, 2001, ACK, 8192)
+    r.ingest_tcp(95100, 7, 49152, 9001, 2006, ACK, 8192)
+    r.tick(101000)
+    r.close(fd, 95200)
+    r.opened(fd, 0)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_tcp_keepalive():
+    lines = header(
+        "TCP keep-alive expiry on the shim timer clock (ticket"
+        " 30c78c23e2): an idle established descriptor probes every"
+        " 75000 ms after the last peer segment; one answer resets the"
+        " probe count; eight unanswered probes then a ninth expiry"
+        " drops the connection with a latched SocketError.timeout.",
+        "# Direction tags: 'ingest' frames travel peer->host; each 'out' is",
+        "# the byte-exact host->peer frame. A keep-alive probe is a bare",
+        "# ACK at snd_nxt/rcv_nxt; the drop arm writes no frame.",
+    )
+    lines += [
+        "host 10.0.2.15 255.255.255.0 10.0.2.2 52:54:00:12:34:56",
+        "seed 10.0.2.2 52:54:00:aa:bb:cc",
+    ]
+    r = Ref(lines)
+    lines.append("")
+    lines.append(
+        "# Handshake at 1010 restarts the idle clock: the first"
+        " probe is due at 1010 + 75000 = 76010."
+    )
+    fd = r.socket("stream")
+    r.connect(fd, "10.0.2.2", 7, 1000)
+    r.ingest_tcp(1010, 7, 49152, 40000, 2001, SYN | ACK, 16384)
+    r.state(fd, "established")
+    r.tick(40000)
+    r.tick(76010)
+    lines.append("")
+    lines.append(
+        "# The peer answers the second probe's deadline: the"
+        " answer resets the probe count and restarts the idle"
+        " clock at 226010, so the same-ms tick no longer fires."
+    )
+    r.tick(151010)
+    r.ingest_tcp(151010, 7, 49152, 40001, 2001, ACK, 16384)
+    r.tick(151010)
+    r.softerr(fd, "ok")
+    lines.append("")
+    lines.append(
+        "# Silence: probes 1..8 at every 75000 ms deadline."
+        " The ARP entry ages at 300 s (pinned TTL), so the trace"
+        " re-seeds it before deadlines past the age."
+    )
+    r.tick(226010)
+    r.seed(r.PEER, r.PEER_MAC, 301010)
+    r.tick(301010)
+    r.tick(376010)
+    r.tick(451010)
+    r.tick(526010)
+    r.seed(r.PEER, r.PEER_MAC, 601010)
+    r.tick(601010)
+    r.tick(676010)
+    r.tick(751010)
+    lines.append("")
+    lines.append(
+        "# Ninth expiry: nine is past the eight-probe cap, so"
+        " the connection dies with a latched timeout and no"
+        " frame. recv reports the timeout until close."
+    )
+    r.tick(826010)
+    r.softerr(fd, "timeout")
+    r.ready(fd, 5)
+    r.state(fd, "closed")
+    r.recv_err(fd, "timeout")
+    r.opened(fd, 1)
+    r.close(fd, 826200)
+    r.opened(fd, 0)
+    return "\n".join(lines) + "\n"
+
+
 SCENARIOS = {
     "tcp_wire.pkt": scenario_tcp_wire,
     "tcp_rst.pkt": scenario_tcp_rst,
+    "tcp_rexmt.pkt": scenario_tcp_rexmt,
+    "tcp_persist.pkt": scenario_tcp_persist,
+    "tcp_keepalive.pkt": scenario_tcp_keepalive,
     "udp_wire.pkt": scenario_udp_wire,
 }
 
@@ -1120,6 +1577,12 @@ def main(argv):
     if argv and argv[0] == "emit":
         for name, fn in sorted(SCENARIOS.items()):
             sys.stdout.write(fn())
+        return 0
+    if argv and argv[0] == "write":
+        for name, fn in sorted(SCENARIOS.items()):
+            path = PACKETS / name
+            path.write_text(fn(), encoding="utf-8")
+            print(f"wrote {path}")
         return 0
     print(__doc__)
     return 2
