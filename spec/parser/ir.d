@@ -625,11 +625,9 @@ private void collectActions(const Expr h2, const Expr premise, ref JSONValue[] a
             foreach (ref f; er.fields)
             {
                 if (f.name == "oq" || f.name == "iq" || f.name == "ts"
-                        || f.name == "fds" || f.name == "files"
-                        || f.name == "socks" || f.name == "ifds"
-                        || f.name == "rttab" || f.name == "listen"
-                        || f.name == "bound" || f.name == "bndlm"
-                        || TIMER_FIELDS.canFind(f.name))
+                        || f.name == "fds" || f.name == "files" || f.name == "socks"
+                        || f.name == "ifds" || f.name == "rttab" || f.name == "listen"
+                        || f.name == "bound" || f.name == "bndlm" || TIMER_FIELDS.canFind(f.name))
                 {
                     JSONValue a = JSONValue.emptyObject;
                     a["kind"] = TIMER_FIELDS.canFind(f.name) ? "timer_update" : "host_field_update";
@@ -748,7 +746,6 @@ private size_t lastIndexOf(string s, char ch) pure nothrow @safe @nogc
     return s.length;
 }
 
-
 /// Serializes a JSON tree as compact canonical JSON (sorted keys, no
 /// whitespace). Used only for the synthesis slice, which is embedded into
 /// the CTFE compiler with `import()`; minification keeps the compile-time
@@ -765,51 +762,53 @@ private void writeCompact(ref Appender!string buf, const JSONValue val)
 {
     final switch (val.type)
     {
-        case JSONType.null_:
-            buf.put("null");
-            break;
-        case JSONType.true_:
-            buf.put("true");
-            break;
-        case JSONType.false_:
-            buf.put("false");
-            break;
-        case JSONType.integer:
-            buf.put(to!string(val.integer));
-            break;
-        case JSONType.uinteger:
-            buf.put(to!string(val.uinteger));
-            break;
-        case JSONType.float_:
-            buf.put(to!string(val.floating));
-            break;
-        case JSONType.string:
-            writeJsonString(buf, val.str);
-            break;
-        case JSONType.array:
-            auto arr = val.array;
-            buf.put('[');
-            foreach (i, ref item; arr)
-            {
-                if (i != 0) buf.put(',');
-                writeCompact(buf, item);
-            }
-            buf.put(']');
-            break;
-        case JSONType.object:
-            auto obj = val.object;
-            string[] keys = obj.keys;
-            keys.sort();
-            buf.put('{');
-            foreach (i, k; keys)
-            {
-                if (i != 0) buf.put(',');
-                writeJsonString(buf, k);
-                buf.put(':');
-                writeCompact(buf, obj[k]);
-            }
-            buf.put('}');
-            break;
+    case JSONType.null_:
+        buf.put("null");
+        break;
+    case JSONType.true_:
+        buf.put("true");
+        break;
+    case JSONType.false_:
+        buf.put("false");
+        break;
+    case JSONType.integer:
+        buf.put(to!string(val.integer));
+        break;
+    case JSONType.uinteger:
+        buf.put(to!string(val.uinteger));
+        break;
+    case JSONType.float_:
+        buf.put(to!string(val.floating));
+        break;
+    case JSONType.string:
+        writeJsonString(buf, val.str);
+        break;
+    case JSONType.array:
+        auto arr = val.array;
+        buf.put('[');
+        foreach (i, ref item; arr)
+        {
+            if (i != 0)
+                buf.put(',');
+            writeCompact(buf, item);
+        }
+        buf.put(']');
+        break;
+    case JSONType.object:
+        auto obj = val.object;
+        string[] keys = obj.keys;
+        keys.sort();
+        buf.put('{');
+        foreach (i, k; keys)
+        {
+            if (i != 0)
+                buf.put(',');
+            writeJsonString(buf, k);
+            buf.put(':');
+            writeCompact(buf, obj[k]);
+        }
+        buf.put('}');
+        break;
     }
 }
 
@@ -875,6 +874,10 @@ private immutable string[][string] LEM_BASIS_VOCAB = [
     "num_MAX": ["0"], "num_MIN": ["0"], "word_zero": ["0"], "word_one": ["0"],
     "word16_zero": ["0"], "word32_zero": ["0"], "time_zero": ["0"],
     "time_infty": ["0"], "stopwatch_zero": ["0"],
+    // Initial control block: TCP1_auxFns.lem 1008 is not a vendored
+    // synthesis module; the model resolves the name to the closed initial
+    // tcpcb (Model.initialCb).
+    "initial_cb": ["0"],
     // Lem sort coercions
     "ORD": ["1"], "CARD": ["1"],
     // Host labelled-transition-system labels (TCP1_hostTypes port)
@@ -1203,11 +1206,11 @@ JSONValue buildSynthesisIr(ModuleAst[] modules, const TypeChecker tc)
 
         // Flatten rp/rc to their constructor or category names.
         JSONValue rp = sr["rp"];
-        sr["rp"] = (rp.type == JSONType.object && "name" in rp.object)
-            ? rp["name"] : JSONValue("dynamic");
+        sr["rp"] = (rp.type == JSONType.object && "name" in rp.object) ? rp["name"] : JSONValue(
+                "dynamic");
         JSONValue rc = sr["rc"];
-        sr["rc"] = (rc.type == JSONType.object && "name" in rc.object)
-            ? rc["name"] : JSONValue("dynamic");
+        sr["rc"] = (rc.type == JSONType.object && "name" in rc.object) ? rc["name"] : JSONValue(
+                "dynamic");
 
         synthRules ~= sr;
     }

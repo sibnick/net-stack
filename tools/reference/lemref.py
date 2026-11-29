@@ -203,6 +203,74 @@ must(
     "timer_tt_2msl_1 close",
 )
 must(AUX, r"tcp_close arch sock =", "tcp_close definition")
+# Model-driven output rules (ticket 531cc82d4b traces): the delayed-ACK
+# timer runs the BSD output function and the router; the keep-alive timer
+# builds its probe segment from the rule text.
+must(
+    MAIN,
+    r"\ntimer_tt_delack_1: forall h socks sid sock sock' sock'' oq outsegs' oq'",
+    "timer_tt_delack_1 header",
+)
+must(
+    MAIN,
+    r"tcp_sock\.cb\.tt_delack = Some \(Timed\(\(\),d\)\)",
+    "timer_tt_delack_1 timer guard",
+)
+must(
+    MAIN,
+    r"let sock0 = <\| sock with  pr  = TCP_PROTO\(<\| tcp_sock with  cb  ="
+    r" <\| tcp_sock\.cb with  tt_delack  = None",
+    "timer_tt_delack_1 sock0 pre-state",
+)
+must(
+    MAIN,
+    r"tcp_output_really h\.arch F \(ticks_of h\.ticks\) h\.ifds sock0 \(sock',outsegs'\)",
+    "timer_tt_delack_1 output premise",
+)
+must(
+    MAIN,
+    r"enqueue_or_fail_sock \(tcp_sock'\.st IN \{CLOSED;LISTEN;SYN_SENT\}\) h\.arch"
+    r" h\.rttab h\.ifds\n +outsegs' oq sock0 sock' \(sock'',oq'\)",
+    "timer_tt_delack_1 enqueue premise",
+)
+must(
+    MAIN,
+    r"\ntimer_tt_keep_1: forall h socks oq oq' seg d",
+    "timer_tt_keep_1 header",
+)
+must(MAIN, r"cb\.tt_keep = Some \(Timed\(\(\),d\)\)", "timer_tt_keep_1 timer guard")
+must(
+    MAIN,
+    r"w2n win_ = \(shift_right cb\.rcv_wnd cb\.rcv_scale\)",
+    "timer_tt_keep_1 window field",
+)
+must(
+    MAIN,
+    r"seq   = cb\.snd_una - 1\)",
+    "timer_tt_keep_1 probe sequence number",
+)
+must(
+    MAIN,
+    r"enqueue_and_ignore_fail h\.arch h\.rttab h\.ifds \[TCP seg\] oq oq'",
+    "timer_tt_keep_1 enqueue premise",
+)
+must(
+    MAIN,
+    r"tt_keep  = Some \(Timed\(\(\),slow_timer TCPTV_KEEPINTVL\)\)",
+    "timer_tt_keep_1 timer rearm",
+)
+must(
+    AUX,
+    r"tcp_output_really arch window_probe ts_val' ifds0 sock \(sock',outsegs'\)",
+    "tcp_output_really definition",
+)
+must(
+    AUX,
+    r"enqueue_or_fail_sock rcvdsyn arch rttab ifds outsegs oq sock0 sock \(sock',oq'\)",
+    "enqueue_or_fail_sock definition",
+)
+must(AUX, r"calculate_bsd_rcv_wnd sf tcp_sock =", "calculate_bsd_rcv_wnd definition")
+must(AUX, r"computed_rxtcur \(ri:rttinf\) \(arch: arch\)", "computed_rxtcur definition")
 
 # ---------------------------------------------------------------------------
 # Values
@@ -614,12 +682,22 @@ def sock_build(p, **over):
 
 
 def tcp_sock_parts(pr):
-    """TCP_PROTO(TCP_Sock st cb lis rcvq isn sndq iss oo) positional."""
+    """TCP_PROTO(TCP_Sock st cb lis sndq sndurp rcvq rcvurp iobc) positional
+    (TCP1_hostLTS.lem 2817)."""
     assert pr[0] == "ctor" and pr[1] == "TCP_PROTO" and len(pr[2]) == 1, pr
     t = pr[2][0]
     assert t[0] == "ctor" and t[1] == "TCP_Sock" and len(t[2]) == 8, t
-    st, cb, lis, rcvq, isn, sndq, iss, oo = t[2]
-    return dict(st=st, cb=cb, lis=lis, rcvq=rcvq, isn=isn, sndq=sndq, iss=iss, oo=oo)
+    st, cb, lis, sndq, sndurp, rcvq, rcvurp, iobc = t[2]
+    return dict(
+        st=st,
+        cb=cb,
+        lis=lis,
+        sndq=sndq,
+        sndurp=sndurp,
+        rcvq=rcvq,
+        rcvurp=rcvurp,
+        iobc=iobc,
+    )
 
 
 def tcp_sock_build(t, **over):
@@ -632,11 +710,11 @@ def tcp_sock_build(t, **over):
             f["st"],
             f["cb"],
             f["lis"],
-            f["rcvq"],
-            f["isn"],
             f["sndq"],
-            f["iss"],
-            f["oo"],
+            f["sndurp"],
+            f["rcvq"],
+            f["rcvurp"],
+            f["iobc"],
         ),
     )
 
@@ -923,6 +1001,298 @@ def step_timer_rexmtsyn(h, tid, shift, d, lines):
         + "".join(f" ({k} {fmt(v)})" for k, v in fields)
         + ")))"
     )
+
+
+def raw_fields(r):
+    """Record value -> dict. Numbers and booleans unwrap to Python values;
+    composites keep their value spelling."""
+    return {k: (v[1] if v[0] in ("num", "bool") else v) for k, v in r[1]}
+
+
+def computed_rxtcur(ri):
+    """computed_rxtcur (TCP1_auxFns.lem 676) in the integer-time model:
+    max(t_rttmin, min TCPTV_REXMTMAX (backoff t_lastshift * max(t_rttmin,
+    t_srtt + 4 t_rttvar))). The FreeBSD pin uses the BSD lists
+    (TCP1_params.lem 746 and 765); TCPTV_REXMTMAX is 64 (line 697)."""
+    d = raw_fields(ri)
+    backoffs = SYN_FULL_BACKOFFS if d["t_wassyn"] else BSD_BACKOFFS
+    shift = d["t_lastshift"]
+    mult = backoffs[shift] if shift < len(backoffs) else 0
+    base = max(d["t_rttmin"], d["t_srtt"] + 4 * d["t_rttvar"])
+    return max(d["t_rttmin"], min(TCPTV_REXMTMAX, mult * base))
+
+
+def rto_at(ri, shift):
+    """computed_rto with the BSD backoff list (TCP1_auxFns.lem 670) in the
+    integer clock: max(t_rttmin, min TCPTV_REXMTMAX (backoff * (srtt + 4 var)))."""
+    d = raw_fields(ri)
+    base = max(d["t_rttmin"], d["t_srtt"] + 4 * d["t_rttvar"])
+    return max(d["t_rttmin"], min(TCPTV_REXMTMAX, BSD_BACKOFFS[shift] * base))
+
+
+def start_tt_rexmt(ri, ticks):
+    """start_tt_rexmt arch 0 F ri (TCP1_auxFns.lem 705) in the integer clock:
+    the retransmit timer armed at ticks + rxtcur with shift 0."""
+    return some(
+        ctor("Timed", lst(atom("RexmtData"), num(0)), num(ticks + rto_at(ri, 0)))
+    )
+
+
+def timer_mode(t):
+    """mode_of (TCP1_timers.lem): the payload of Some (Timed (x,d)).
+    Returns None for None and the payload value otherwise."""
+    if t == NONE:
+        return None
+    assert t[0] == "ctor" and t[1] == "Some", t
+    return t[2][0][2][0]
+
+
+def is_localnet(ifds, ip):
+    """is_localnet (TCP1_preHostTypes.lem 421): the address shares a masked
+    subnet with some interface's primary address."""
+    a = ip[2][0][1]
+    for _, ifd in ifds[1]:
+        nm = get(ifd, "netmask")[2][0][1]
+        pri = get(ifd, "primary")[2][0][1]
+        if (a & nm) == (pri & nm):
+            return True
+    return False
+
+
+def step_timer_delack(h, lines):
+    """timer_tt_delack_1: the delayed-ACK timer runs tcp_output_really and
+    queues the emitted acknowledgement."""
+    assert h["arch"][1] == "FreeBSD_4_6_RELEASE", h["arch"]
+    sid, sock = h["socks"][1][0]
+    p = sock_parts(sock)
+    t = tcp_sock_parts(p["pr"])
+    cbd = raw_fields(t["cb"])
+    tm = cbd["tt_delack"]
+    assert tm[0] == "ctor" and tm[1] == "Some" and tm[2][0][1] == "Timed", tm
+    d = tm[2][0][2][1][1]
+    ticks = h["ticks"][1]
+    assert d == ticks, (d, ticks)  # TCPTV_DELACK truncates to 0
+    # test_outroute (TCP1_preHostTypes.lem 539) needs one route and one up
+    # interface, so the segment can actually leave the host.
+    ifid = ctor("ETH", num(0))
+    i1 = p["is1"][2][0]
+    i2 = p["is2"][2][0]
+    h["ifds"] = fmap(
+        (
+            ifid,
+            rec(
+                ipset=lst(i1),
+                primary=i1,
+                netmask=ctor("NETMASK", num(0xFF000000)),
+                up=boo(True),
+            ),
+        )
+    )
+    h["rttab"] = lst(
+        rec(
+            destination_ip=i2,
+            destination_netmask=ctor("NETMASK", num(0xFFFFFFFF)),
+            ifid=ifid,
+        )
+    )
+    lines += [
+        f"set ifds={fmt(h['ifds'])}",
+        f"set rttab={fmt(h['rttab'])}",
+        f"ev time {d}",
+        "expect timer_tt_delack_1",
+    ]
+    # sock0 (hostLTS 17255): the rule clears tt_delack before it calls the
+    # output function.
+    cb0 = {**cbd, "tt_delack": NONE}
+    # --- tcp_output_really (TCP1_auxFns.lem 1718), window_probe = F ------
+    probe = False
+    st = t["st"]
+    sndq = t["sndq"][1]
+    sndurp = t["sndurp"]
+    una, mx, nxt, iss = cb0["snd_una"], cb0["snd_max"], cb0["snd_nxt"], cb0["iss"]
+    # Idle slow start (lines 1729-1737).
+    if mx == una and cb0["t_idletime"] >= computed_rxtcur(cb0["t_rttinf"]):
+        cwnd = cb0["t_maxseg"] * (
+            SS_FLTSZ_LOCAL_V if is_localnet(h["ifds"], i2) else SS_FLTSZ_V
+        )
+    else:
+        cwnd = cb0["snd_cwnd"]
+    win0 = min(cb0["snd_wnd"], cwnd)
+    win = 1 if probe and win0 == 0 else win0
+    diff = (nxt - una) & 0xFFFFFFFF  # seq32_diff snd_nxt snd_una
+    unused = win - diff
+    drop_n = diff if diff < len(sndq) else len(sndq)
+    data_p = sndq[drop_n:]
+    take = min(max(unused, 0), cb0["t_maxseg"])  # clip_int_to_num
+    data = data_p[:take]
+    last_seq = (una + len(sndq)) & 0xFFFFFFFF  # last_sndq_data_seq (line 1748)
+    fin_req = p["cs"][1] and st not in (atom("FIN_WAIT_2"), atom("TIME_WAIT"))
+    fin = fin_req and ((nxt + len(data)) & 0xFFFFFFFF) >= last_seq
+    ack_flag = not (fin and st == atom("SYN_SENT"))  # BSD quirk (line 1759)
+    nxt_p = nxt
+    if fin and (
+        (
+            ((nxt + len(data)) & 0xFFFFFFFF) == ((last_seq + 1) & 0xFFFFFFFF)
+            and una != iss
+        )
+        or ((nxt - iss) & 0xFFFFFFFF) == 2
+    ):
+        nxt_p = (nxt - 1) & 0xFFFFFFFF  # retransmit the FIN (line 1767)
+    psh = len(data) > 0 and ((nxt + len(data)) & 0xFFFFFFFF) == last_seq
+    urg, urp = False, 0
+    if sndurp[0] == "ctor" and sndurp[1] == "Some":
+        urp_n = (una + sndurp[2][0][1] - nxt - 1) & 0xFFFFFFFF
+        if urp_n >= 1:
+            urg = True
+            urp = urp_n if urp_n < 65536 else 65535
+    # Receive-window advertisement (lines 1786-1803).
+    rcvq = t["rcvq"][1]
+    rcv_buf = sf_default_n(h["arch"], atom("SOCK_STREAM"), "SO_RCVBUF")
+    rcv_wnd_pp = max(
+        (cb0["rcv_adv"] - cb0["rcv_nxt"]) & 0xFFFFFFFF, rcv_buf - len(rcvq)
+    )  # calculate_bsd_rcv_wnd (auxFns 445)
+    avoid = (
+        0 if rcv_wnd_pp < rcv_buf // 4 and rcv_wnd_pp < cb0["t_maxseg"] else rcv_wnd_pp
+    )
+    rcv_wnd_p = max(
+        (cb0["rcv_adv"] - cb0["rcv_nxt"]) & 0xFFFFFFFF,
+        min(TCP_MAXWIN_V << cb0["rcv_scale"], avoid),
+    )
+    adv_win = rcv_wnd_p >> cb0["rcv_scale"]
+    assert adv_win <= 0xFFFF, adv_win  # w2n assertion (line 1804)
+    ts = NONE  # tf_doing_tstmp = F here (do_tcp_options, auxFns 356)
+    seg = rec(
+        is1=p["is1"],
+        is2=p["is2"],
+        ps1=p["p1"],
+        ps2=p["p2"],
+        seq=num(nxt_p),
+        ack=num(cb0["rcv_nxt"]),
+        URG=boo(urg),
+        ACK=boo(ack_flag),
+        PSH=boo(psh),
+        RST=boo(False),
+        SYN=boo(False),
+        FIN=boo(fin),
+        win=num(adv_win),
+        ws=NONE,
+        urp=num(urp),
+        mss=NONE,
+        tcpSegment_ts=ts,
+        data=lst(*data),
+    )
+    # Post-output bookkeeping (lines 1845-1895).
+    nxt_pp = (nxt_p + len(data) + (1 if fin else 0)) & 0xFFFFFFFF
+    mx_p = max(cb0["snd_max"], nxt_pp)
+    tt_rexmt = cb0["tt_rexmt"]
+    mode = timer_mode(tt_rexmt)
+    persist = lst(atom("Persist"), num(0))
+    if (mode is None or (mode == persist and not probe)) and nxt_pp > una:
+        tt_rexmt = start_tt_rexmt(cb0["t_rttinf"], ticks)
+    elif (probe or sndurp != NONE) and win0 != 0 and mode == persist:
+        tt_rexmt = NONE
+    t_rttseg_p = cb0["t_rttseg"]
+    if (
+        cb0["t_rttseg"] == NONE
+        and (len(data) > 0 or fin)
+        and nxt_pp > cb0["snd_max"]
+        and not probe
+    ):
+        t_rttseg_p = some(lst(num(ticks), num(nxt_p)))
+    st_p = st
+    if fin and st == atom("ESTABLISHED"):
+        st_p = atom("FIN_WAIT_1")
+    elif fin and st == atom("CLOSE_WAIT"):
+        st_p = atom("LAST_ACK")
+    cb_p = rec(
+        **{
+            **dict(t["cb"][1]),  # value spelling; cb0 differs only in tt_delack
+            "tt_rexmt": tt_rexmt,
+            "snd_cwnd": num(cwnd),
+            "rcv_wnd": num(rcv_wnd_p),
+            "tf_rxwin0sent": boo(rcv_wnd_p == 0),
+            "tf_shouldacknow": boo(False),
+            "t_rttseg": t_rttseg_p,
+            "snd_max": num(mx_p),
+            "snd_nxt": num(nxt_pp),
+            "tt_delack": NONE,
+            "last_ack_sent": num(cb0["rcv_nxt"]),
+            "rcv_adv": num((cb0["rcv_nxt"] + rcv_wnd_p) & 0xFFFFFFFF),
+        }
+    )
+    sock_p = sock_build(p, pr=tcp_sock_build(t, st=st_p, cb=cb_p))
+    outsegs = lst(ctor("TCP", seg))
+    # --- enqueue_or_fail_sock (TCP1_auxFns.lem 2074) ---------------------
+    # The segment routes (one host route, one up interface) and is not a
+    # loopback frame on the wire, so INFINITE_RESOURCES queues it with the
+    # flag T: cb'' = cb_in and oq' = oq ++ [Timed (msg, ticks + doqmax)].
+    oq_p = lst(*[*h["oq"][1], ctor("Timed", ctor("TCP", seg), num(ticks + 1))])
+    lines.append(f"snap socks={fmt(map_set(h['socks'], sid, sock_p))}")
+    lines.append(f"snap oq={fmt(oq_p)}")
+    h["socks"] = map_set(h["socks"], sid, sock_p)
+    h["oq"] = oq_p
+
+
+def step_timer_keep(h, lines):
+    """timer_tt_keep_1: the keep-alive timer probes an idle connection and
+    rearms itself at TCPTV_KEEPINTVL."""
+    assert h["arch"][1] == "FreeBSD_4_6_RELEASE", h["arch"]
+    sid, sock = h["socks"][1][0]
+    p = sock_parts(sock)
+    t = tcp_sock_parts(p["pr"])
+    cbd = raw_fields(t["cb"])
+    tm = cbd["tt_keep"]
+    assert tm[0] == "ctor" and tm[1] == "Some" and tm[2][0][1] == "Timed", tm
+    d = tm[2][0][2][1][1]
+    ticks = h["ticks"][1]
+    assert d > ticks, (d, ticks)
+    # The probe segment is the rule's exists witness (hostLTS 17163-17186):
+    # its window is the scaled receive window, its sequence number sits one
+    # below snd_una on purpose, and it carries no data. The witness lines
+    # precede the step: the trace reader binds them as the step starts.
+    win_ = cbd["rcv_wnd"] >> cbd["rcv_scale"]
+    assert win_ <= 0xFFFF, win_  # w2n win_ = shift_right rcv_wnd rcv_scale
+    ts = NONE  # tf_doing_tstmp = F: the else arm of the ts let-binding
+    seg = rec(
+        is1=p["is2"],
+        is2=p["is1"],
+        ps1=p["p2"],
+        ps2=p["p1"],
+        seq=num((cbd["snd_una"] - 1) & 0xFFFFFFFF),
+        ack=num(cbd["rcv_nxt"]),
+        URG=boo(False),
+        ACK=boo(True),
+        PSH=boo(False),
+        RST=boo(False),
+        SYN=boo(False),
+        FIN=boo(False),
+        win=num(win_),
+        ws=NONE,
+        urp=num(0),
+        mss=NONE,
+        tcpSegment_ts=ts,
+        data=lst(),
+    )
+    lines += [f"wit win_ {fmt(num(win_))}", f"wit ts {fmt(ts)}", f"wit seg {fmt(seg)}"]
+    lines.append(f"ev time {d}")
+    lines.append("expect timer_tt_keep_1")
+    h["ticks"] = num(d)
+    ticks = d
+    # cb' (hostLTS 17188): the timer rearms at slow_timer TCPTV_KEEPINTVL
+    # and last_ack_sent follows the probe's acknowledgement number.
+    cb_p = rec(
+        **{
+            **dict(t["cb"][1]),
+            "tt_keep": some(ctor("Timed", atom("unit"), num(TCPTV_KEEPINTVL_V))),
+            "last_ack_sent": num(cbd["rcv_nxt"]),
+        }
+    )
+    sock_p = sock_build(p, pr=tcp_sock_build(t, cb=cb_p))
+    oq_p = lst(*[*h["oq"][1], ctor("Timed", ctor("TCP", seg), num(ticks + 1))])
+    lines.append(f"snap socks={fmt(map_set(h['socks'], sid, sock_p))}")
+    lines.append(f"snap oq={fmt(oq_p)}")
+    h["socks"] = map_set(h["socks"], sid, sock_p)
+    h["oq"] = oq_p
 
 
 def step_deliver_martian(h, tid, lines):
@@ -1257,6 +1627,22 @@ TCPTV_REXMTMAX = checked_constant(
     why="TCPTV_REXMTMAX",
 )
 SYN_BACKOFFS = (1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 64)  # first twelve
+# Full BSD backoff lists for the output-function timers.
+BSD_BACKOFFS = (1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64, 64)  # params 746
+SYN_FULL_BACKOFFS = (1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 64, 64)  # params 765
+SS_FLTSZ_V = checked_constant(PARAMS, r"SS_FLTSZ = \((\d+) : nat\)", 1, why="SS_FLTSZ")
+SS_FLTSZ_LOCAL_V = checked_constant(
+    PARAMS, r"SS_FLTSZ_LOCAL = \((\d+) : nat\)", 1, why="SS_FLTSZ_LOCAL"
+)
+TCP_MAXWIN_V = checked_constant(
+    PARAMS, r"TCP_MAXWIN = \((\d+):nat\)", 1, why="TCP_MAXWIN"
+)
+TCPTV_KEEPINTVL_V = checked_constant(
+    PARAMS,
+    r"TCPTV_KEEPINTVL = time \(real_of_num (\d+)\)",
+    1,
+    why="TCPTV_KEEPINTVL",
+)
 
 
 def sf_default_n(arch, socktype, flag):
@@ -2185,6 +2571,109 @@ def scenario_connect_active():
     return "\n".join(lines) + "\n"
 
 
+def _prefix_established(h, tid, lines):
+    """The connect_1 / deliver_in_2 / deliver_in_3 prefix shared by the timer
+    scenarios: it ends in ESTABLISHED with one queued acknowledgement."""
+    lines.append("# socket(SOCK_STREAM) on thread 1: rule socket_1")
+    step_socket(h, tid, atom("SOCK_STREAM"), lines)
+    lines += ["", "# bind(fd 0, Some (IP 10), Some (Port 2000)): rule bind_1."]
+    step_bind(
+        h,
+        tid,
+        ctor("FD", num(0)),
+        some(ctor("IP", num(10))),
+        some(ctor("Port", num(2000))),
+        ctor("Port", num(2000)),
+        lines,
+    )
+    lines += ["", "# return(): rule return_1 resumes the thread."]
+    step_return(h, tid, lines)
+    lines += [
+        "",
+        "# connect(fd 0, Some (IP 9), Some (Port 80)): rule connect_1,",
+        "# blocking branch. iss = 1000 is the pinned nondeterministic choice.",
+    ]
+    step_connect_active(
+        h,
+        tid,
+        ctor("FD", num(0)),
+        ctor("IP", num(9)),
+        ctor("Port", num(80)),
+        num(1000),
+        lines,
+    )
+    lines += [
+        "",
+        "# deliver_in_2: the peer answers with SYN,ACK from ISN 0 and window",
+        "# 2048. Its exists holes are trusted and its witnesses pinned.",
+    ]
+    step_deliver_in2(h, tid, num(0), 2048, lines)
+    lines += [
+        "",
+        "# deliver_in_3: one in-order in-window data segment (65 66) at seq 1.",
+        "# The chain is trusted; sock' comes from di3_datastuff case (1) and",
+        "# update_idle. The arm takes the delayed-ACK path, so tt_delack and",
+        "# tt_keep are planted and no segment is emitted here.",
+    ]
+    step_deliver_in3(h, tid, lines)
+
+
+def scenario_timer_delack():
+    lines = header(
+        "Pinned trace: the delayed-ACK timer emits its acknowledgement from"
+        " the model. The connect/deliver prefix ends in ESTABLISHED with"
+        " tt_delack planted; timer_tt_delack_1 then calls tcp_output_really"
+        " (TCP1_auxFns.lem 1718), which derives the segment and the post-state"
+        " control block inside the rule, and enqueue_or_fail_sock routes it"
+        " through test_outroute and queue it. No output witness is pinned:"
+        " the D model computes the segment itself. The host gets one up"
+        " interface and one host route so the routing test succeeds.",
+        holes="forall exists nondet",
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    _prefix_established(h, tid, lines)
+    lines += [
+        "",
+        "# timer_tt_delack_1: the delayed-ACK timer expires at tick 0",
+        "# (TCPTV_DELACK truncates to 0). The model derives the ACK segment:",
+        "# seq = snd_nxt 1001, ack = rcv_nxt 3, win = 57342, no data.",
+    ]
+    step_timer_delack(h, lines)
+    return "\n".join(lines) + "\n"
+
+
+def scenario_timer_keep():
+    lines = header(
+        "Pinned trace: the keep-alive timer probes an idle connection. The"
+        " delayed-ACK step first clears tt_delack, which would otherwise win"
+        " the same tick; then timer_tt_keep_1 fires at TCPTV_KEEP_IDLE and"
+        " rearms tt_keep at TCPTV_KEEPINTVL. The probe segment is the rule's"
+        " exists witness: the trace pins it with the fields the rule text"
+        " fixes (seq = snd_una - 1, ack = rcv_nxt, ACK only, win = rcv_wnd >>"
+        " rcv_scale, no data, no timestamp option), and the model derives the"
+        " queue entry from enqueue_and_ignore_fail.",
+        holes="forall exists nondet",
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    tid = ctor("TID", num(1))
+    _prefix_established(h, tid, lines)
+    lines += [
+        "",
+        "# timer_tt_delack_1 first: it clears tt_delack, which is armed at",
+        "# tick 0 and would win the dispatch at this tick.",
+    ]
+    step_timer_delack(h, lines)
+    lines += [
+        "",
+        "# timer_tt_keep_1: the keep-alive timer expires at tick 7200",
+        "# (TCPTV_KEEP_IDLE). The probe carries no data; tt_keep rearms at",
+        "# slow_timer TCPTV_KEEPINTVL = 75 and last_ack_sent follows the probe.",
+    ]
+    step_timer_keep(h, lines)
+    return "\n".join(lines) + "\n"
+
+
 SCENARIOS = {
     "socket_bind.trace": scenario_socket_bind,
     "socket_listen.trace": scenario_socket_listen,
@@ -2198,6 +2687,8 @@ SCENARIOS = {
     "deliver_drop.trace": scenario_deliver_drop,
     "connect_active.trace": scenario_connect_active,
     "data_transfer.trace": scenario_data_transfer,
+    "timer_delack.trace": scenario_timer_delack,
+    "timer_keep.trace": scenario_timer_keep,
 }
 
 

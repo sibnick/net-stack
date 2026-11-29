@@ -342,19 +342,12 @@ public int synthRuleIndex(string ruleId) pure @nogc nothrow
 /// direction (a rule excluded without a reason here, or an exclusion here
 /// that the parser no longer computes).
 enum string[] ACCEPTED_EXCLUSIONS = [
-        "connect_4:unbound_free_variable:initial_cb", // upstream Lem defect
         // send_13 maps over an autobind port set via the HOL library
         // constant Set.map, which no vendored upstream module defines.
         "send_13:unbound_free_variable:Set", // HOL Set.map not vendored
         "getfileflags_1:event_unclassifiable", // host-level, not per-conn
         "getifaddrs_1:event_unclassifiable", // host-level, not per-conn
         "setfileflags_1:event_unclassifiable", // host-level, not per-conn
-        // socket_1 and connect_4 share one defect: the upstream Lem text
-        // embeds `initial_cb`, whose definition sits in an unvendored
-        // module, so no executable form can close over it. socket_2 and
-        // return_1 became executable once socket/return events were
-        // classified (ticket 6c6a1ebeee).
-        "socket_1:unbound_free_variable:initial_cb", // upstream Lem defect
         "badf_1:event_unclassifiable", // synthetic bad-fd failure
         "notsock_1:event_unclassifiable", // synthetic not-sock failure
         "intr_1:event_unclassifiable", // synthetic signal failure
@@ -2001,8 +1994,8 @@ struct Interpreter
             // these to one tuple argument (f (a,b,c)): spread it into
             // positional arguments and take pattern nodes from the same
             // tuple positions.
-            if (head.text == "dequeue_iq" || head.text == "enqueue_and_ignore_fail"
-                    || head.text == "tcp_drop_and_close")
+            if (head.text == "dequeue_iq" || head.text == "enqueue_and_ignore_fail" || head.text == "tcp_drop_and_close"
+                    || head.text == "tcp_output_really" || head.text == "enqueue_or_fail_sock")
             {
                 uint sn = n;
                 int argBase = id;
@@ -2031,13 +2024,33 @@ struct Interpreter
                 if (head.text == "dequeue_iq" && sn == 3)
                     return evalDequeueIq(posNode(1), posNode(2), a, rc);
                 if (head.text == "enqueue_and_ignore_fail" && sn == 6)
-                    return evalEnqueueOq(posNode(5), a);
+                    return evalEnqueueOq(posNode(5), a, rc);
                 if (head.text == "tcp_drop_and_close" && sn == 4 && rc.atomFn !is null)
                 {
                     Value r = rc.atomFn("tcp_drop_and_close", a[0 .. 3], rc.ctx);
                     if (r.kind == Value.Kind.unknown)
                         return Value(Value.Kind.unknown);
                     return matchPat(posNode(3), r, rc) ? Value.tru() : Value.fls();
+                }
+                // tcp_output_really (TCP1_auxFns.lem 1718) is a relation over
+                // the socket and the produced segment list: the model runs the
+                // BSD output function and the conclusion pattern binds the
+                // outputs, mirroring the HOL witness instantiation.
+                if (head.text == "tcp_output_really" && sn == 6 && rc.atomFn !is null)
+                {
+                    Value r = rc.atomFn("tcp_output_really", a[0 .. 5], rc.ctx);
+                    if (r.kind == Value.Kind.unknown)
+                        return Value(Value.Kind.unknown);
+                    return matchPat(posNode(5), r, rc) ? Value.tru() : Value.fls();
+                }
+                // enqueue_or_fail_sock (TCP1_auxFns.lem 2074): the routed
+                // output queue and the rolled-back socket are witnesses.
+                if (head.text == "enqueue_or_fail_sock" && sn == 9 && rc.atomFn !is null)
+                {
+                    Value r = rc.atomFn("enqueue_or_fail_sock", a[0 .. 8], rc.ctx);
+                    if (r.kind == Value.Kind.unknown)
+                        return Value(Value.Kind.unknown);
+                    return matchPat(posNode(8), r, rc) ? Value.tru() : Value.fls();
                 }
             }
         }
@@ -2137,12 +2150,41 @@ struct Interpreter
     /// enqueue_and_ignore_fail (arch, rttab, ifds, segs, oq, oq'): under
     /// INFINITE_RESOURCES the enqueue always succeeds and oq' = oq ++
     /// map (\s. Timed (TCP s, duration_zero)) segs.
-    private Value evalEnqueueOq(int patNode, const Value[] args) @nogc nothrow
+    private Value evalEnqueueOq(int patNode, const Value[] args, ref const(RuleContext) rc) @nogc nothrow
     {
         Value segs = args[3];
         Value oq = args[4];
         if (!listShape(segs) || !listShape(oq))
             return Value(Value.Kind.unknown);
+        // enqueue (TCP1_preHostTypes.lem 835) restamps the queue timer to
+        // `dq` = outqueue_timer = upper_timer doqmax: the queued message
+        // carries the deadline ticks + doqmax.
+        ulong deadline = 0;
+        if (rc.varFn !is null)
+        {
+            Value tv = rc.varFn("ticks", rc.ctx);
+            Value dv = rc.varFn("doqmax", rc.ctx);
+            if (tv.kind != Value.Kind.num || dv.kind != Value.Kind.num)
+                return Value(Value.Kind.unknown);
+            deadline = tv.num + dv.num;
+        }
+        // Materialise each Timed element first: its argument slots
+        // (message struct, deadline) live below the element run, and
+        // only the Timed struct itself joins the contiguous queue slots
+        // (same postorder shape as the trace parser). The elements of
+        // `segs` are messages already (enqueue appends msg as-is,
+        // TCP1_preHostTypes.lem 835).
+        Value[16] elems;
+        if (segs.seqLen > elems.length)
+            return Value(Value.Kind.unknown);
+        foreach (k; 0 .. segs.seqLen)
+        {
+            Value s = pool[segs.seqStart + k];
+            uint ts0 = sp;
+            if (!push(s) || !push(Value(Value.Kind.num, deadline)))
+                return Value(Value.Kind.unknown);
+            elems[k] = Value(Value.Kind.ctor, 0, "Timed", ts0, 2);
+        }
         uint start = sp;
         foreach (k; 0 .. oq.seqLen)
             if (!push(pool[oq.seqStart + k]))
@@ -2151,27 +2193,11 @@ struct Interpreter
                 return Value(Value.Kind.unknown);
             }
         foreach (k; 0 .. segs.seqLen)
-        {
-            Value s = pool[segs.seqStart + k];
-            uint ts0 = sp;
-            if (!push(s))
+            if (!push(elems[k]))
             {
                 sp = start;
                 return Value(Value.Kind.unknown);
             }
-            Value tcp = Value(Value.Kind.ctor, 0, "TCP", ts0, 1);
-            uint ts1 = sp;
-            if (!push(tcp) || !push(Value(Value.Kind.num, 0)))
-            {
-                sp = start;
-                return Value(Value.Kind.unknown);
-            }
-            if (!push(Value(Value.Kind.ctor, 0, "Timed", ts1, 2)))
-            {
-                sp = start;
-                return Value(Value.Kind.unknown);
-            }
-        }
         uint nOut = oq.seqLen + segs.seqLen;
         Value oqOut = nOut == 0 ? Value(Value.Kind.ctor, 0, "", 0, 0, uint.max) : Value(
                 Value.Kind.seq, 0, "", start, nOut, uint.max);
@@ -2849,14 +2875,17 @@ static assert(synthesizedJumpTableVerifies(), "jump-table verification failed");
 // send_13 became excluded when the synthesizer began descending into
 // field-position applications, exposing the unvendored HOL constant
 // `Set.map` in its guards (ticket 6c6a1ebeee).
-static assert(defaultJump.report.executableRules == 177);
-static assert(defaultJump.report.excludedRules == 15);
+// socket_1 and connect_4 became executable once `initial_cb` joined the
+// synthesis basis vocabulary: the name is a closed initial control block,
+// resolved by the model (Model.initialCb) [Ticket 531cc82d4b].
+static assert(defaultJump.report.executableRules == 179);
+static assert(defaultJump.report.excludedRules == 13);
 static assert(
         defaultJump.report.executableRules + defaultJump.report.excludedRules == SYNTH_RULE_COUNT);
 static assert(defaultJump.report.missingSemantics == 0);
 static assert(defaultJump.report.unresolvedConflicts == 0);
 static assert(defaultJump.report.candidateOverflow == 0);
-static assert(ACCEPTED_EXCLUSIONS.length == 15);
+static assert(ACCEPTED_EXCLUSIONS.length == 13);
 
 // 2. The audit regression: ESTABLISHED + deliver_in must not route to
 //    deliver_in_2. Its only in-state is SYN_SENT.

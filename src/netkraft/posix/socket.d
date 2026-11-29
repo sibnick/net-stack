@@ -44,6 +44,7 @@ module netkraft.posix.socket;
 
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
+import netkraft.net.tcp.model_output : ModelSegment, ModelSockState, modelOutputSegment;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
 import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCP_MAXRXTSHIFT,
@@ -1024,6 +1025,49 @@ struct SocketTable
         return issCounter;
     }
 
+    /// Compute the segment the synthesized model output relations
+    /// produce for this slot (ticket 531cc82d4b). The snapshot exposes
+    /// the slot's send sequence numbers and both rings;
+    /// tcp_output_really picks the header and payload and
+    /// enqueue_or_fail_sock routes the result. The model only
+    /// computes: the shim's sendSlotSegment puts the computed segment
+    /// on the wire, so ARP and transmit bookkeeping stay single-shot.
+    /// Returns false when the model drops the segment or a premise
+    /// cannot resolve, so the caller can fall back.
+    private bool modelSegment(ref TcpSlot s, ulong nowMs, bool probe, out ModelSegment ms)
+    {
+        ubyte[4] srcIp = s.localIp;
+        if (isWildcardIp(srcIp))
+            srcIp = stack_.config.localIp;
+        ModelSockState q;
+        q.localIp = srcIp;
+        q.peerIp = s.peerIp;
+        q.netmask = stack_.config.netmask;
+        q.localPort = s.localPort;
+        q.peerPort = s.peerPort;
+        q.iss = s.iss;
+        q.sndUna = s.sndUna.raw;
+        q.sndNxt = s.sndNxt.raw;
+        q.sndWnd = s.sndWnd;
+        q.rcvNxt = s.rcvNxt.raw;
+        q.rcvBuf = POSIX_RX_RING_BYTES;
+        q.rcvWnd = cast(uint)(POSIX_RX_RING_BYTES - s.rxCount);
+        q.tMaxseg = POSIX_TCP_MSS;
+        q.nowMs = nowMs;
+        // The ring content from snd_una on: octets in flight plus
+        // unsent octets (advanceAck moves the ring head with sndUna).
+        ubyte[POSIX_TX_RING_BYTES] snap;
+        size_t pos = s.txHead;
+        foreach (k; 0 .. s.txCount)
+        {
+            snap[k] = s.txRing[pos];
+            pos = (pos + 1) % POSIX_TX_RING_BYTES;
+        }
+        q.sndq = snap[0 .. s.txCount];
+        q.probe = probe;
+        return modelOutputSegment(q, ms);
+    }
+
     /// Build and send one segment from slot state. The source is the
     /// slot's bound address; the wildcard resolves to the stack's
     /// configured address. The advertised window is the free receive
@@ -1105,19 +1149,45 @@ struct SocketTable
             n = room;
         if (n == 0)
             return false;
+        // Model-driven output: tcp_output_really computes this flush's
+        // header and payload; the transport below carries whichever
+        // segment results (ticket 531cc82d4b).
+        ModelSegment ms;
+        immutable bool useModel = modelSegment(*s, nowMs, false, ms)
+            && ms.dataLen > 0 && ms.dataLen <= n;
         ubyte[POSIX_TCP_MSS] chunk;
-        size_t pos = (s.txHead + s.txSent) % POSIX_TX_RING_BYTES;
-        foreach (k; 0 .. n)
+        size_t sendLen;
+        ubyte sendFlags;
+        uint sendSeq, sendAck;
+        if (useModel)
         {
-            chunk[k] = s.txRing[pos];
-            pos = (pos + 1) % POSIX_TX_RING_BYTES;
+            chunk[0 .. ms.dataLen] = ms.data[0 .. ms.dataLen];
+            sendLen = ms.dataLen;
+            sendFlags = ms.flags;
+            sendSeq = ms.seq;
+            sendAck = ms.ack;
+        }
+        else if (n == 0)
+            return false; // nothing to flush
+        else
+        {
+            sendLen = n;
+            sendFlags = cast(ubyte)(TCP_PSH | TCP_ACK);
+            sendSeq = s.sndNxt.raw;
+            sendAck = s.rcvNxt.raw;
+            size_t pos = (s.txHead + s.txSent) % POSIX_TX_RING_BYTES;
+            foreach (k; 0 .. n)
+            {
+                chunk[k] = s.txRing[pos];
+                pos = (pos + 1) % POSIX_TX_RING_BYTES;
+            }
         }
         size_t flen;
-        if (sendSlotSegment(*s, TCP_PSH | TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
-                false, chunk[0 .. n], nowMs, txFrameBuf, flen) != SegSend.sent)
+        if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false,
+                chunk[0 .. sendLen], nowMs, txFrameBuf, flen) != SegSend.sent)
             return false;
-        s.sndNxt = s.sndNxt.add(cast(uint) n);
-        s.txSent += n;
+        s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
+        s.txSent += sendLen;
         // Unacked octets are on the wire: start the RTO clock (the
         // model arms tt_rexmt with start_tt_rexmt_gen on output).
         if (!s.tt_rexmt.armed)
@@ -1231,9 +1301,24 @@ struct SocketTable
                 txLen = flen;
                 return fired;
             }
-            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
-                    null, nowMs, txFrameBuf, flen);
-            txLen = flen;
+            // Model-driven probe: the same synthesized output relations
+            // the timer arms dispatch compute this segment
+            // (ticket 531cc82d4b). The dispatch runs the plain
+            // tcp_output call path (window_probe false), which on a
+            // closed window yields the bare ACK at snd_nxt that the
+            // pinned trace expects; the Netsem window-probe flag
+            // instead emits a one-octet data probe. The legacy
+            // builder covers a model drop.
+            size_t plen;
+            ModelSegment ms;
+            if (modelSegment(*s, nowMs, false, ms) && ms.flags != 0
+                    && ms.dataLen == 0)
+                sendSlotSegment(*s, ms.flags, ms.seq, ms.ack, false, null,
+                        nowMs, txFrameBuf, plen);
+            else
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                        false, null, nowMs, txFrameBuf, plen);
+            txLen = plen;
             immutable ulong next = s.persistIntvlMs * 2;
             s.persistIntvlMs = next > POSIX_PERSIST_MAX_MS ? POSIX_PERSIST_MAX_MS : next;
             s.tt_persist.arm(nowMs + s.persistIntvlMs);
@@ -1263,9 +1348,18 @@ struct SocketTable
                 dropTimedOut(*s);
                 return fired;
             }
-            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
-                    null, nowMs, txFrameBuf, flen);
-            txLen = flen;
+            // Model-driven probe: the synthesized output relations build the
+            // keep-alive ACK at snd_nxt (ticket 531cc82d4b); the
+            // legacy builder covers a model drop.
+            size_t klen;
+            ModelSegment kms;
+            if (modelSegment(*s, nowMs, true, kms) && kms.flags != 0 && kms.dataLen == 0)
+                sendSlotSegment(*s, kms.flags, kms.seq, kms.ack, false, null,
+                        nowMs, txFrameBuf, klen);
+            else
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                        false, null, nowMs, txFrameBuf, klen);
+            txLen = klen;
             s.tt_keep.arm(nowMs + POSIX_KEEP_INTVL_MS);
         }
         return fired;

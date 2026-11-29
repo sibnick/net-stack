@@ -97,6 +97,11 @@ enum string[] AUX_NAMES = [
         "SYN", "FIN",
         // listener record (listen_1)
         "q0", "q", "qlimit",
+        // routing table + interface descriptor fields
+        // (TCP1_preHostTypes.lem 132-142) and the control-block clock
+        // fields, needed by the timer output rules (ticket 531cc82d4b).
+        "destination_ip", "destination_netmask", "ipset", "primary", "netmask",
+        "t_rttclock", "t_rcvtime",
     ];
 
 // Hole kinds (string pool values in S).
