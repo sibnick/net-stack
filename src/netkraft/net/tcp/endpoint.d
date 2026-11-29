@@ -339,6 +339,25 @@ struct TcpEndpoint
             onTimeout(cb, r.cc, policy.ccAlgo, mss, priorFlight, nowTicks());
     }
 
+    /// True when the pacing schedule of socket `sid` (ticket
+    /// 76650adc30) allows releasing one segment at the endpoint
+    /// clock. Hold burst sends while this reports false.
+    bool ccPacingReady(uint sid)
+    {
+        EndpointRfc* r = rfcFor(sid);
+        return r is null || r.cc.pacingAllows(policy.ccAlgo, nowTicks());
+    }
+
+    /// Book one `bytes`-sized release into the pacing schedule of
+    /// socket `sid` at the endpoint clock. Returns the earliest tick
+    /// at which the release is allowed: nowTicks() for an unpaced
+    /// controller or a missing slot, else the schedule's next tick.
+    ulong ccPaceSegment(uint sid, const uint bytes)
+    {
+        EndpointRfc* r = rfcFor(sid);
+        return r is null ? nowTicks() : r.cc.paceSegment(policy.ccAlgo, bytes, nowTicks());
+    }
+
     // -- value construction ------------------------------------------
 
     /// Largest payload one delivered segment may carry: one full 1500-byte
@@ -574,6 +593,36 @@ unittest
     assert(!ep.tickTimers()); // fresh endpoint: no armed timers
     assert(ep.model.now == 90);
     assert(ep.model.fail == "no_timer_expiry");
+}
+
+@("the pacing schedule reads the endpoint clock")
+unittest
+{
+    static ulong fakeNs = 0;
+    static ulong readNs() @nogc nothrow
+    {
+        return fakeNs;
+    }
+
+    PlatformClock clk;
+    clk.setHooks(&readNs, &readNs);
+    TcpEndpoint ep;
+    ep.setup("FreeBSD_4_6_RELEASE");
+    ep.attachClock(clk);
+    ep.policy.ccAlgo = CongestionAlgo.bbr;
+    EndpointRfc* r = ep.rfcFor(4);
+    r.cc.bbr.btlBwBps = 375_000; // ProbeBW phase 0: gain 20/16
+    r.cc.bbr.mode = BbrMode.probeBw;
+    fakeNs = 1_000_000UL; // tick 1
+    assert(ep.ccPacingReady(4));
+    assert(ep.ccPaceSegment(4, 1500) == 1); // idle credit: release now
+    assert(ep.ccPaceSegment(4, 1500) == 5); // ceil(1_500_000 / 468_750)
+    assert(!ep.ccPacingReady(4)); // ticks 2..4 are held back
+    fakeNs = 5_000_000UL; // tick 5
+    assert(ep.ccPacingReady(4));
+    // A NewReno sender on the same endpoint stays unpaced.
+    ep.policy.ccAlgo = CongestionAlgo.newReno;
+    assert(ep.ccPaceSegment(4, 1500) == 5 && ep.ccPacingReady(4));
 }
 
 @("reassembly slots are stable per socket id")

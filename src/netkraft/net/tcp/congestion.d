@@ -26,7 +26,12 @@
 ///   * CUBIC recomputes its target at RTT boundaries, not per ACK;
 ///   * BBR rate samples arrive per acknowledgement and the BtlBw
 ///     window holds the last ten samples (BBRv1 filters per
-///     transmission round).
+///     transmission round);
+///   * BBR pacing (ticket 76650adc30) schedules releases on whole
+///     1 ms ticks, matching plat.unikraft.clock. The release budget
+///     accrues at the pacing rate in milli-byte units, so release
+///     ticks follow pacing_gain * BtlBw exactly over time; a sender
+///     banks at most one segment of credit while idle.
 module netkraft.net.tcp.congestion;
 
 import netkraft.meta.config : CongestionAlgo;
@@ -67,6 +72,45 @@ struct CcState
         wmaxMss = 0;
         lossTick = 0;
         bbr = Bbr.init;
+    }
+
+    // -- pacing schedule (ticket 76650adc30) -------------------------
+    // The helpers let TcpEndpoint and SocketTable delay burst sends
+    // until the platform clock (plat.unikraft.clock, 1 tick = 1 ms)
+    // reaches the next release tick. NewReno and CUBIC are not paced:
+    // their helpers report no schedule and allow every release.
+
+    /// Pacing rate in bytes/sec for `algo` (pacing_gain * BtlBw for
+    /// BBR). Zero means the controller has no pacing model yet.
+    ulong pacingRateBps(const CongestionAlgo algo) const pure @nogc nothrow
+    {
+        return algo == CongestionAlgo.bbr ? bbrPacingRate(bbr) : 0;
+    }
+
+    /// Earliest model tick at which the next paced release may go; 0
+    /// when the schedule is open. Compare against the caller's clock.
+    ulong pacingNextSendTick(const CongestionAlgo algo) const pure @nogc nothrow
+    {
+        return algo == CongestionAlgo.bbr ? bbr.pacingNextTick : 0;
+    }
+
+    /// True when the clock has reached the schedule, so the caller
+    /// may release one segment now. Hold burst sends while false.
+    bool pacingAllows(const CongestionAlgo algo, const ulong nowTicks) const pure @nogc nothrow
+    {
+        return algo != CongestionAlgo.bbr || nowTicks >= bbr.pacingNextTick;
+    }
+
+    /// Book one `bytes`-sized release into the pacing schedule at
+    /// model tick `nowTicks` (1 tick = 1 ms). Returns the earliest
+    /// tick the release is allowed: `nowTicks` when the schedule is
+    /// open, else a future tick. After the call the next release
+    /// cannot precede the returned tick.
+    ulong paceSegment(const CongestionAlgo algo, const uint bytes, const ulong nowTicks) pure @nogc nothrow
+    {
+        if (algo != CongestionAlgo.bbr)
+            return nowTicks;
+        return bbr.scheduleNextSend(bytes, nowTicks);
     }
 }
 
@@ -334,6 +378,62 @@ struct Bbr
     ulong probeRttStart;
     ulong probeRttUntil;
     ulong lastProbeRtt;
+    // Pacing schedule (ticket 76650adc30), in 1 ms model ticks.
+    ulong pacingNextTick; // earliest tick for the next release
+    ulong pacingBudget; // release budget in milli-bytes (1 byte = 1000)
+    ulong pacingStamp; // tick the budget was accrued through
+    bool pacingIdle = true; // no release scheduled yet: bank one segment
+
+    /// Earliest model tick at which releasing `bytes` is allowed at
+    /// the current pacing rate (pacing_gain * BtlBw), and advance the
+    /// schedule. Ticks are 1 ms each, matching plat.unikraft.clock.
+    /// A sender with no bandwidth model (BtlBw 0) releases at
+    /// `nowTicks`. The first release banks one segment of credit, so
+    /// an idle sender starts without delay; later releases accrue the
+    /// budget at the pacing rate, so their ticks follow the rate
+    /// exactly (rounding to whole ticks only shifts a release early
+    /// by less than one tick of credit).
+    ulong scheduleNextSend(const uint bytes, const ulong nowTicks) pure @nogc nothrow
+    {
+        immutable ulong rate = bbrPacingRate(this);
+        immutable ulong need = cast(ulong) bytes * 1000UL; // milli-bytes
+        if (rate == 0 || need == 0)
+        {
+            pacingNextTick = nowTicks;
+            pacingStamp = nowTicks;
+            pacingBudget = 0;
+            return nowTicks;
+        }
+        immutable ulong t = pacingNextTick > nowTicks ? pacingNextTick : nowTicks;
+        if (pacingIdle)
+        {
+            // Bank exactly one segment of credit and spend it now.
+            pacingIdle = false;
+            pacingBudget = 0;
+            pacingStamp = t;
+            pacingNextTick = t;
+            return t;
+        }
+        // Accrue the budget at the pacing rate; credit caps at one
+        // segment so an idle sender does not bank a large burst.
+        pacingBudget += rate * (t > pacingStamp ? t - pacingStamp : 0);
+        if (pacingBudget > need)
+            pacingBudget = need;
+        if (pacingBudget >= need)
+        {
+            pacingBudget -= need;
+            pacingStamp = t;
+            pacingNextTick = t;
+            return t;
+        }
+        // Wait for the deficit: one tick credits `rate` milli-bytes.
+        immutable ulong deficit = need - pacingBudget;
+        immutable ulong wait = (deficit + rate - 1) / rate;
+        pacingBudget += wait * rate - need;
+        pacingStamp = t + wait;
+        pacingNextTick = t + wait;
+        return t + wait;
+    }
 }
 
 /// Bytes/sec delivered over the current ACK grouping (BBR's delivery
@@ -380,8 +480,8 @@ uint bbrGain16(const Bbr b) pure @nogc nothrow
     }
 }
 
-/// The pacing rate in bytes/sec. Pacing itself belongs to the sender
-/// scheduler; this stack exposes the value (documented in the header).
+/// The pacing rate in bytes/sec. `Bbr.scheduleNextSend` turns this
+/// rate into release ticks on the 1 ms model clock.
 ulong bbrPacingRate(const Bbr b) pure @nogc nothrow
 {
     return b.btlBwBps * bbrGain16(b) / 16;
@@ -621,4 +721,105 @@ unittest
     st.inRecovery = true;
     onTimeout(cb, st, CongestionAlgo.newReno, 500, 4000, 0);
     assert(!st.inRecovery && cb.snd_cwnd == 500 && cb.snd_ssthresh == 2000);
+}
+
+// Pacing schedule (ticket 76650adc30). All models below use the
+// sample 15000 bytes acked over one srtt of 40 ticks: BtlBw
+// 375000 B/s, so one 1500-byte segment needs 1_500_000 milli-bytes
+// of budget and each 1 ms tick credits pacing_rate milli-bytes.
+
+/// A BBR model with BtlBw 375 kB/s and RTprop 40 ticks, still in
+/// STARTUP (15000 delivered is below the 2.89 * BDP drain point).
+private CcState pacedState() pure @nogc nothrow
+{
+    TcpCb cb = rtestCb(50_000, 1500);
+    CcState st;
+    onAck(cb, st, CongestionAlgo.bbr, CcAck(15_000, 60_000, 45_000, 1500, 40, 1));
+    assert(st.bbr.btlBwBps == 375_000 && st.bbr.mode == BbrMode.startup);
+    return st;
+}
+
+@("BBR STARTUP pacing releases follow 2.875 * BtlBw on 1 ms ticks")
+unittest
+{
+    CcState st = pacedState();
+    assert(st.pacingRateBps(CongestionAlgo.bbr) == 1_078_125); // 375000 * 46/16
+    // Burst of seven segments offered at tick 0. The first release
+    // banks one segment of idle credit; the rest follow the rate:
+    // segment k releases at ceil(k * 1_500_000 / 1_078_125).
+    immutable ulong[7] want = [0, 2, 3, 5, 6, 7, 9];
+    foreach (k; 0 .. 7)
+        assert(st.paceSegment(CongestionAlgo.bbr, 1500, 0) == want[k]);
+    assert(st.pacingNextSendTick(CongestionAlgo.bbr) == 9);
+    // Between releases the schedule blocks: hold burst sends.
+    st = pacedState();
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, 0) == 0);
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, 0) == 2);
+    assert(!st.pacingAllows(CongestionAlgo.bbr, 1));
+    assert(st.pacingAllows(CongestionAlgo.bbr, 2));
+    // After an idle gap the sender banks one segment of credit and
+    // releases immediately, then resumes the paced interval.
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, 10_000) == 10_000);
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, 10_000) == 10_002);
+}
+
+@("BBR DRAIN pacing releases follow 0.75 * BtlBw on 1 ms ticks")
+unittest
+{
+    CcState st = pacedState();
+    st.bbr.mode = BbrMode.drain;
+    assert(st.pacingRateBps(CongestionAlgo.bbr) == 281_250); // 375000 * 12/16
+    // need / rate = 1_500_000 / 281_250 = 16/3 ticks per segment.
+    immutable ulong[5] want = [0, 6, 11, 16, 22];
+    foreach (k; 0 .. 5)
+        assert(st.paceSegment(CongestionAlgo.bbr, 1500, 0) == want[k]);
+}
+
+@("BBR ProbeBW pacing releases follow the gain cycle on 1 ms ticks")
+unittest
+{
+    CcState st = pacedState();
+    st.bbr.mode = BbrMode.probeBw;
+    st.bbr.probePhase = 0;
+    assert(st.pacingRateBps(CongestionAlgo.bbr) == 468_750); // 375000 * 20/16
+    // need / rate = 3.2 ticks per segment at the 1.25 gain phase:
+    // segment k releases at ceil(k * 3.2), so 4, then every 3 ticks.
+    immutable ulong[5] want = [0, 4, 7, 10, 13];
+    foreach (k; 0 .. 5)
+        assert(st.paceSegment(CongestionAlgo.bbr, 1500, 0) == want[k]);
+    // The 0.75 phase (gain 12) matches the DRAIN interval exactly:
+    // 1_500_000 / 281_250 = 16/3, releasing every 6, 5, 5 ticks.
+    st.bbr.probePhase = 4;
+    assert(st.pacingRateBps(CongestionAlgo.bbr) == 281_250);
+}
+
+@("BBR ProbeRTT pacing releases follow 0.25 * BtlBw on 1 ms ticks")
+unittest
+{
+    CcState st = pacedState();
+    st.bbr.mode = BbrMode.probeRtt;
+    assert(st.pacingRateBps(CongestionAlgo.bbr) == 93_750); // 375000 * 4/16
+    // need / rate = 16 exactly: one 1500-byte segment per 16 ms.
+    immutable ulong[4] want = [0, 16, 32, 48];
+    foreach (k; 0 .. 4)
+        assert(st.paceSegment(CongestionAlgo.bbr, 1500, 0) == want[k]);
+    // No bandwidth model yet: releases are unpaced.
+    st.reset();
+    assert(st.pacingRateBps(CongestionAlgo.bbr) == 0);
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, 7) == 7);
+    assert(st.pacingAllows(CongestionAlgo.bbr, 7));
+    assert(st.pacingNextSendTick(CongestionAlgo.bbr) == 7);
+}
+
+@("NewReno and CUBIC senders are unpaced")
+unittest
+{
+    CcState st;
+    foreach (algo; [CongestionAlgo.newReno, CongestionAlgo.cubic])
+    {
+        assert(st.pacingRateBps(algo) == 0);
+        assert(st.pacingAllows(algo, 0));
+        assert(st.paceSegment(algo, 1500, 42) == 42);
+        assert(st.pacingNextSendTick(algo) == 0);
+    }
 }
