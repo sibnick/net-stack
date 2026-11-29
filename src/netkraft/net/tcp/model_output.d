@@ -62,7 +62,8 @@ struct ModelSockState
     uint rcvWnd; /// advertised free receive space (rcv_adv - rcv_nxt)
     uint tMaxseg; /// cb.t_maxseg
     ulong nowMs; /// model ticks (the shim clock is one tick per ms)
-    const(ubyte)[] sndq; /// queued octets from snd_una: in flight + unsent
+    const(ubyte)[] sndq; /// queued octets from snd_una: ring head part
+    const(ubyte)[] sndq2; /// ring wrap part of sndq (empty when unwrapped)
     bool probe; /// BSD window_probe: a closed send window still probes
 }
 
@@ -131,18 +132,16 @@ bool modelOutputSegment(ref const ModelSockState q, out ModelSegment seg)
     // snd_una on (TCP1_auxFns.lem 1751: data' = DROP flight sndq);
     // the receiveq stands for the bytes pending in the ring, and
     // only its length is read (calculate_bsd_rcv_wnd, auxFns 445).
-    Value[2048] elems; // the shim rings are 2048 bytes
-    if (q.sndq.length > elems.length)
-        return false;
-    foreach (k, b; q.sndq)
-        elems[k] = m.mkNum(b);
-    Value sndqV = m.mkList(elems[0 .. cast(uint) q.sndq.length]);
+    // The octets push straight into the model pool: a staging array
+    // here would put ~100 KB on the caller stack, and the Unikraft
+    // thread stacks are 64 KB.
+    Value sndqV = m.mkOctets(q.sndq, q.sndq2);
+    if (sndqV.kind == Value.Kind.unknown)
+        return false; // the model pool is exhausted
     uint held = q.rcvBuf - q.rcvWnd;
-    if (held > elems.length)
-        return false;
-    foreach (k; 0 .. held)
-        elems[k] = m.mkNum(0);
-    Value rcvqV = m.mkList(elems[0 .. held]);
+    Value rcvqV = m.mkZeroOctets(held);
+    if (rcvqV.kind == Value.Kind.unknown)
+        return false; // the model pool is exhausted
 
     enum string[8] tcpFields = [
             "st", "cb", "lis", "sndq", "sndurp", "rcvq", "rcvurp", "iobc"

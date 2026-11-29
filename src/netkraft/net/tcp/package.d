@@ -254,6 +254,46 @@ struct Model
         return mkCtor("", null, xs);
     }
 
+    /// List of octet values pushed straight into the pool, over two
+    /// ranges (a wrapped ring layout). No staging array: the Unikraft
+    /// thread stacks are far smaller than host thread stacks, so the
+    /// bridge never keeps element arrays on the stack. Returns unknown
+    /// when the pool is exhausted.
+    Value mkOctets(const(ubyte)[] a, const(ubyte)[] b) @trusted @nogc nothrow
+    {
+        immutable uint start = it.sp;
+        foreach (x; a)
+            if (!it.push(mkNum(x)))
+            {
+                it.sp = start;
+                return Value.unknownV();
+            }
+        foreach (x; b)
+            if (!it.push(mkNum(x)))
+            {
+                it.sp = start;
+                return Value.unknownV();
+            }
+        immutable uint len = cast(uint) (a.length + b.length);
+        return len == 0 ? mkList(null)
+            : Value(Value.Kind.ctor, 0, "", start, len, uint.max);
+    }
+
+    /// List of n octet zeros pushed straight into the pool; unknown
+    /// when the pool is exhausted.
+    Value mkZeroOctets(size_t n) @trusted @nogc nothrow
+    {
+        immutable uint start = it.sp;
+        foreach (k; 0 .. n)
+            if (!it.push(mkNum(0)))
+            {
+                it.sp = start;
+                return Value.unknownV();
+            }
+        return n == 0 ? mkList(null)
+            : Value(Value.Kind.ctor, 0, "", start, cast(uint) n, uint.max);
+    }
+
     Value mkCtor(string name, const int[] names, const Value[] args) @trusted @nogc nothrow
     {
         return it.ctorV(name, names, args);
@@ -273,26 +313,45 @@ struct Model
 
     Value listAppend(Value l, Value x) @nogc nothrow
     {
-        Value[1024] tmp;
-        if (l.seqLen + 1 > tmp.length)
+        // Elements push straight into the pool: a staging array puts
+        // ~48 KB on the caller stack, and the Unikraft thread stacks
+        // are far smaller than the host thread stacks (ticket
+        // 531cc82d4b).
+        if (!it.listShape(l))
             return Value.unknownV();
+        immutable uint start = it.sp;
+        immutable uint len = l.seqLen + 1;
         foreach (i; 0 .. l.seqLen)
-            tmp[i] = listAt(l, i);
-        tmp[l.seqLen] = x;
-        return mkList(tmp[0 .. l.seqLen + 1]);
+            if (!it.push(it.pool[l.seqStart + i]))
+            {
+                it.sp = start;
+                return Value.unknownV();
+            }
+        if (!it.push(x))
+        {
+            it.sp = start;
+            return Value.unknownV();
+        }
+        return len == 0 ? mkList(null)
+            : Value(Value.Kind.ctor, 0, "", start, len, uint.max);
     }
 
     Value listDrop(Value l, uint n) @nogc nothrow
     {
-        Value[1024] tmp;
-        if (l.seqLen < n)
+        // No staging array: push straight into the pool (see
+        // listAppend).
+        if (!it.listShape(l) || l.seqLen < n)
             return Value.unknownV();
-        uint m = l.seqLen - n;
-        if (m > tmp.length)
-            return Value.unknownV();
+        immutable uint start = it.sp;
+        immutable uint m = l.seqLen - n;
         foreach (i; 0 .. m)
-            tmp[i] = listAt(l, n + i);
-        return mkList(tmp[0 .. m]);
+            if (!it.push(it.pool[l.seqStart + n + i]))
+            {
+                it.sp = start;
+                return Value.unknownV();
+            }
+        return m == 0 ? mkList(null)
+            : Value(Value.Kind.ctor, 0, "", start, m, uint.max);
     }
 
     // -- functional maps: FMap ctors with flat key/value slots ----------------
