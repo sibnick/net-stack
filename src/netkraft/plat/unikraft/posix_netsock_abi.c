@@ -8,13 +8,16 @@
  * come from the same D bridge, so the socket, poll, and epoll views of
  * a descriptor agree.
  *
- * The driver data of a posix socket is the netkraft descriptor number,
- * stored directly as the sock_data pointer. */
+ * The driver data of a posix socket is the netkraft descriptor number
+ * plus one, stored as the sock_data pointer. The plus-one offset keeps
+ * descriptor 0, the first UDP slot, a non-NULL pointer: the posix
+ * layer reads a NULL sock_data as a creation failure. */
 #include <uk/config.h>
 
 #if defined(CONFIG_LIBPOSIX_SOCKET)
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -53,14 +56,16 @@ extern int uk_posix_fcntl_setfl(int fd, int flags);
 extern short uk_posix_poll_one(int fd);
 extern unsigned int uk_posix_epoll_events(int fd);
 
-/* F_SETFL, as passed by fcntl(2). */
+/* F_SETFL, as passed by fcntl(2): 4 on Linux and Unikraft libc.
+ * fcntl.h defines it; the fallback only covers a header-less libc. */
 #ifndef F_SETFL
-#define F_SETFL 2
+#define F_SETFL 4
 #endif
 
+/* Decode the driver data back to the netkraft descriptor number. */
 static int nk_fd(posix_sock *sock)
 {
-	return (int) (intptr_t) posix_sock_get_data(sock);
+	return (int) (intptr_t) posix_sock_get_data(sock) - 1;
 }
 
 static int nk_ipv4(const struct sockaddr *addr, socklen_t len,
@@ -89,7 +94,7 @@ static void nk_fill(struct sockaddr *addr, socklen_t *len,
 		return;
 	memset(&sin, 0, sizeof(sin));
 	sin.sin_family = AF_INET;
-	sin.sin_port = htons((uint16_t) port);
+	sin.sin_port = nk_htons((uint16_t) port);
 	memcpy(&sin.sin_addr.s_addr, ip, 4);
 	if (*len < sizeof(sin))
 		memcpy(addr, &sin, *len);
@@ -108,7 +113,7 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 	fd = netkraft_posix_create(type);
 	if (fd < 0)
 		return ERR2PTR(fd);
-	return (void *) (intptr_t) fd;
+	return (void *) (intptr_t) (fd + 1);
 }
 
 static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
@@ -138,7 +143,7 @@ static void *nk_accept4(posix_sock *sock, struct sockaddr *restrict addr,
 	if (child < 0)
 		return ERR2PTR(child);
 	nk_fill(addr, addr_len, ip, port);
-	return (void *) (intptr_t) child;
+	return (void *) (intptr_t) (child + 1);
 }
 
 static int nk_connect(posix_sock *sock, const struct sockaddr *addr,
@@ -253,6 +258,11 @@ static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
 		if (n < 0)
 			return total ? total : n;
 		total += n;
+		/* A short read or EOF (0) drains the stream: stop here so
+		 * read(2) reports what arrived instead of spinning over
+		 * the remaining buffers. */
+		if ((size_t) n < iov[i].iov_len)
+			break;
 	}
 	return total;
 }
@@ -300,7 +310,12 @@ static int nk_getsockopt(posix_sock *sock, int level, int optname,
 	int value;
 
 	if (level == SOL_SOCKET && optname == SO_ERROR) {
+		/* The bridge returns the SO_ERROR value as a positive
+		 * errno, or a negative errno when the descriptor is
+		 * gone. SO_ERROR itself must never read as negative. */
 		value = netkraft_posix_getsockopt_error(nk_fd(sock));
+		if (value < 0)
+			return value;
 		if (optval && optlen && *optlen >= sizeof(int)) {
 			memcpy(optval, &value, sizeof(int));
 			*optlen = sizeof(int);

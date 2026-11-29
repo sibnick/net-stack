@@ -88,12 +88,12 @@ bool isWouldBlock(in SocketError err) pure @nogc nothrow
 
 /// fcntl(F_SETFL, flags) mapping. The shim core is permanently in
 /// non-blocking mode, so O_NONBLOCK needs no state: the call is
-/// accepted for open descriptors and rejected with -1 (the glue
-/// reports EBADF) for closed ones.
+/// accepted for open descriptors and rejected with -EBADF for closed
+/// ones, matching what fcntl(2) reports for a gone descriptor.
 int fcntlSetFl(const SocketTable* table, int fd, int flags) @nogc nothrow
 {
     if (table is null || !table.isOpen(fd))
-        return -1;
+        return -E_BADF;
     return 0; // O_NONBLOCK is already the behavior; other flags unused
 }
 
@@ -136,40 +136,62 @@ int pollArray(const SocketTable* table, const int[] fds, short[] reventsOut) @no
 // Unikraft posix_netsock glue (thin; logic is host-tested above)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// posix_netsock glue binding (host-tested; one table for every view)
+// ---------------------------------------------------------------------------
+
+// The posix_netsock library calls through one bound table. The stack
+// owner binds it once at init, through netkraft_posix_register, so the
+// socket, poll, epoll, and fcntl views always agree. The extern(C)
+// entry points below are two-line mappings onto these functions, so
+// the host tests cover all of the logic.
+
+private SocketTable* glueTable;
+
+/// Bind the descriptor table the C entry points drive. Passing null
+/// unbinds; every query then reports the descriptor as gone.
+void bindGlueTable(SocketTable* table)
+{
+    glueTable = table;
+}
+
+/// fcntl(fd, F_SETFL, flags) for the bound table: accept non-blocking
+/// mode, -EBADF for a descriptor the table does not hold open.
+int glueFcntlSetFl(int fd, int flags) @nogc nothrow
+{
+    return fcntlSetFl(glueTable, fd, flags);
+}
+
+/// poll/pollout readiness for the bound table (POLL* bits).
+short gluePollOne(int fd) @nogc nothrow
+{
+    return pollOne(glueTable, fd);
+}
+
+/// epoll readiness for the bound table (EPOLL* bits).
+uint glueEpollEvents(int fd) @nogc nothrow
+{
+    return epollOf(glueTable, fd);
+}
+
 version (Unikraft)
 {
-    // The posix_netsock library calls through one bound table. The
-    // stack owner binds it once at init. These entry points carry the
-    // C ABI names a glue layer registers; each is a two-line mapping
-    // onto the host-tested functions above, so no logic is unikraft-
-    // specific and the host tests cover all of it.
-
-    private SocketTable* glueTable;
-
-    /// Bind the descriptor table the C entry points drive.
-    void bindGlueTable(SocketTable* table)
-    {
-        glueTable = table;
-    }
-
     /// fcntl(fd, F_SETFL, flags): accept non-blocking mode.
     extern (C) int uk_posix_fcntl_setfl(int fd, int flags)
     {
-        return fcntlSetFl(glueTable, fd, flags);
+        return glueFcntlSetFl(fd, flags);
     }
 
     /// poll/pollout readiness for one descriptor (POLL* bits).
     extern (C) short uk_posix_poll_one(int fd)
     {
-        return pollOne(glueTable, fd);
+        return gluePollOne(fd);
     }
 
     /// epoll readiness for one descriptor (EPOLL* bits).
     extern (C) uint uk_posix_epoll_events(int fd)
     {
-        if (glueTable is null)
-            return 0;
-        return epollEvents(glueTable.ready(fd), glueTable.isOpen(fd), glueTable.atEof(fd));
+        return glueEpollEvents(fd);
     }
 }
 
@@ -211,8 +233,8 @@ unittest
     static SocketTable t;
     int fd = t.socket(SocketType.stream);
     assert(fcntlSetFl(&t, fd, 0) == 0);
-    assert(fcntlSetFl(&t, fd + 40, 0) == -1); // not open
-    assert(fcntlSetFl(null, fd, 0) == -1);
+    assert(fcntlSetFl(&t, fd + 40, 0) == -E_BADF); // not open
+    assert(fcntlSetFl(null, fd, 0) == -E_BADF);
 
     short[2] revents;
     int[2] fds = [fd, 99];
@@ -220,4 +242,25 @@ unittest
     assert(revents[1] == POLL_NVAL);
     assert(pollOne(&t, fd) == 0); // open but no readiness yet
     assert(pollOne(null, fd) == POLL_NVAL);
+}
+
+@("bindGlueTable wires poll, epoll, and fcntl to one table")
+unittest
+{
+    static SocketTable t;
+    int fd = t.socket(SocketType.dgram);
+    bindGlueTable(&t);
+    assert(glueFcntlSetFl(fd, 0) == 0); // bound: open descriptor accepted
+    assert(gluePollOne(fd) == POLL_OUT); // UDP always has send room
+    assert(glueEpollEvents(fd) == EPOLL_OUT);
+    assert(glueFcntlSetFl(fd + 40, 0) == -E_BADF); // not open
+    assert(gluePollOne(fd + 40) == POLL_NVAL);
+    assert(glueEpollEvents(fd + 40) == 0);
+
+    // Unbound glue reports every descriptor as gone, never crashes.
+    bindGlueTable(null);
+    assert(glueFcntlSetFl(fd, 0) == -E_BADF);
+    assert(gluePollOne(fd) == POLL_NVAL);
+    assert(glueEpollEvents(fd) == 0);
+    bindGlueTable(&t); // leave the table bound for later calls
 }

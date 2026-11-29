@@ -1313,8 +1313,7 @@ struct SocketTable
             // builder covers a model drop.
             size_t plen;
             ModelSegment ms;
-            if (modelSegment(*s, nowMs, false, ms) && ms.flags != 0
-                    && ms.dataLen == 0)
+            if (modelSegment(*s, nowMs, false, ms) && ms.flags != 0 && ms.dataLen == 0)
                 sendSlotSegment(*s, ms.flags, ms.seq, ms.ack, false, null,
                         nowMs, txFrameBuf, plen);
             else
@@ -1791,34 +1790,93 @@ unittest
 }
 
 // ---------------------------------------------------------------------------
-// Unikraft posix_netsock glue (thin; logic is host-tested above)
+// Unikraft posix_netsock glue (thin; logic is host-tested below)
 // ---------------------------------------------------------------------------
+
+// Negative-errno returns for the C socket driver. Values match the
+// newlib/POSIX numbers Unikraft's libc uses. The bridge entry points
+// use them, and host tests cover the mappings they feed.
+enum : int
+{
+    E_IO = 5,
+    E_BADF = 9,
+    E_AGAIN = 11,
+    E_NOMEM = 12,
+    E_INVAL = 22,
+    E_NOBUFS = 105,
+    E_NOTSOCK = 88,
+    E_MSGSIZE = 90,
+    E_NOTSUP = 95,
+    E_AFNOSUPPORT = 97,
+    E_ADDRINUSE = 98,
+    E_CONNABORTED = 103,
+    E_CONNRESET = 104,
+    E_NOTCONN = 107,
+    E_TIMEDOUT = 110,
+    E_CONNREFUSED = 111,
+    E_INPROGRESS = 115,
+}
+
+/// Map a SocketError to the positive errno a posix call reports in
+/// errno. SO_ERROR carries this value directly.
+int errnoOf(in SocketError e) pure @nogc nothrow
+{
+    final switch (e)
+    {
+    case SocketError.ok:
+        return 0;
+    case SocketError.wouldBlock:
+        return E_AGAIN;
+    case SocketError.closed:
+        return E_NOTCONN;
+    case SocketError.connRefused:
+        return E_CONNREFUSED;
+    case SocketError.timeout:
+        return E_TIMEDOUT;
+    case SocketError.invalid:
+        return E_INVAL;
+    case SocketError.full:
+        return E_NOBUFS;
+    }
+}
+
+/// Map a SocketError to the errno a posix call returns.
+int errOf(in SocketError e) pure @nogc nothrow
+{
+    return -errnoOf(e);
+}
+
+/// Non-blocking connect(2) mapping: an in-progress handshake reports
+/// EINPROGRESS, not EAGAIN. Every other result maps like errOf.
+int connectErrOf(in SocketError e) pure @nogc nothrow
+{
+    return e == SocketError.wouldBlock ? -E_INPROGRESS : errOf(e);
+}
+
+/// Decode the socket(2) type argument. The low nibble (SOCK_TYPE_MASK)
+/// selects the type; SOCK_NONBLOCK (0x800) and SOCK_CLOEXEC (0x80000)
+/// ride in the high bits and need no state here: the shim is always
+/// non-blocking and never execs. Only SOCK_STREAM (1) and SOCK_DGRAM
+/// (2) exist in this table; every other type is rejected.
+bool socketTypeOf(int type, out SocketType kind) pure @nogc nothrow
+{
+    immutable int bits = type & 0xf;
+    if (bits == 1)
+    {
+        kind = SocketType.stream;
+        return true;
+    }
+    if (bits == 2)
+    {
+        kind = SocketType.dgram;
+        return true;
+    }
+    return false;
+}
 
 version (Unikraft)
 {
     extern (C) @nogc nothrow ulong ukplat_monotonic_clock();
-
-    // Negative-errno returns for the C socket driver. Values match the
-    // newlib/POSIX numbers Unikraft's libc uses.
-    private enum : int
-    {
-        E_IO = 5,
-        E_BADF = 9,
-        E_AGAIN = 11,
-        E_NOMEM = 12,
-        E_INVAL = 22,
-        E_NOBUFS = 105,
-        E_NOTSOCK = 88,
-        E_MSGSIZE = 90,
-        E_NOTSUP = 95,
-        E_AFNOSUPPORT = 97,
-        E_ADDRINUSE = 98,
-        E_CONNABORTED = 103,
-        E_CONNRESET = 104,
-        E_NOTCONN = 107,
-        E_CONNREFUSED = 111,
-        E_TIMEDOUT = 110,
-    }
 
     private SocketTable* glueTable;
     private ubyte[2048] glueTx;
@@ -1827,28 +1885,6 @@ version (Unikraft)
     /// guest installs it at init, so connect/send/close reach the wire.
     alias GlueFlush = int function(const(ubyte)* data, size_t len);
     private GlueFlush glueFlush;
-
-    /// Map a SocketError to the errno a posix call returns.
-    private int errOf(SocketError e)
-    {
-        final switch (e)
-        {
-        case SocketError.ok:
-            return 0;
-        case SocketError.wouldBlock:
-            return -E_AGAIN;
-        case SocketError.closed:
-            return -E_NOTCONN;
-        case SocketError.connRefused:
-            return -E_CONNREFUSED;
-        case SocketError.timeout:
-            return -E_TIMEDOUT;
-        case SocketError.invalid:
-            return -E_INVAL;
-        case SocketError.full:
-            return -E_NOBUFS;
-        }
-    }
 
     private ulong nowMs() @trusted
     {
@@ -1862,11 +1898,16 @@ version (Unikraft)
     }
 
     /// Register the descriptor table and frame sink that the C socket
-    /// driver drives. The stack owner calls this once at init.
+    /// driver drives. The stack owner calls this once at init. One
+    /// registration binds every view: socket calls here, plus the
+    /// poll, epoll, and fcntl entry points in netkraft.posix.epoll.
     extern (C) void netkraft_posix_register(SocketTable* table, GlueFlush flush) @trusted
     {
+        import netkraft.posix.epoll : bindGlueTable;
+
         glueTable = table;
         glueFlush = flush;
+        bindGlueTable(table);
     }
 
     private ubyte[4] fromPtr(const(ubyte)* p) @trusted
@@ -1887,8 +1928,12 @@ version (Unikraft)
     {
         if (glueTable is null)
             return -E_AFNOSUPPORT;
-        // SOCK_STREAM == 1, SOCK_DGRAM == 2.
-        immutable SocketType kind = type == 1 ? SocketType.stream : SocketType.dgram;
+        // Decode the low nibble so SOCK_STREAM with SOCK_NONBLOCK or
+        // SOCK_CLOEXEC still creates a stream socket; reject every
+        // type this table does not implement.
+        SocketType kind;
+        if (!socketTypeOf(type, kind))
+            return -E_NOTSUP;
         int fd = glueTable.socket(kind);
         return fd < 0 ? -E_NOBUFS : fd;
     }
@@ -1934,7 +1979,9 @@ version (Unikraft)
         immutable SocketError e = glueTable.connect(fd, a, cast(ushort) port,
                 nowMs(), glueTx[], txLen);
         push(txLen);
-        return errOf(e);
+        // The shim is non-blocking: a handshake in flight reads as
+        // EINPROGRESS, as POSIX requires for connect(2).
+        return connectErrOf(e);
     }
 
     extern (C) long netkraft_posix_sendto(int fd, const(ubyte)* ip, int port,
@@ -2011,10 +2058,16 @@ version (Unikraft)
         return 0;
     }
 
+    /// SO_ERROR channel for getsockopt(2). Returns the sticky error as
+    /// a positive errno (0 when none), because SO_ERROR carries a
+    /// value, not a call status. A missing or closed descriptor returns
+    /// a negative errno the C driver reports instead.
     extern (C) int netkraft_posix_getsockopt_error(int fd) @trusted
     {
         if (glueTable is null)
             return -E_BADF;
-        return errOf(glueTable.softError(fd));
+        if (!glueTable.isOpen(fd))
+            return -E_BADF;
+        return errnoOf(glueTable.softError(fd));
     }
 }
