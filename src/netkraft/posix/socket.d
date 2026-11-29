@@ -912,11 +912,16 @@ struct SocketTable
         return expired;
     }
 
-    /// Timer tick entry point (ticket 30c78c23e2): advance every armed
-    /// socket timer whose deadline has reached the virtual clock at
-    /// nowMs, in descriptor order. One firing per timer per call: each
-    /// re-arms its timer in the future or tears the connection down.
-    /// The three timer arms, per open TCP descriptor:
+    /// Timer tick entry point (ticket 30c78c23e2): advance the first
+    /// armed socket timer whose deadline has reached the virtual clock at
+    /// nowMs, scanning slots in descriptor order, and return after that
+    /// one firing (ticket 56c8220c08). Every later firing waits for the
+    /// next call, so concurrent expiries across slots never share one
+    /// txFrameBuf and every emitted frame reaches the caller intact. Each
+    /// firing either re-arms its timer in the future or tears the
+    /// connection down, so a caller that loops on the same stamp drains
+    /// all firings and then sees zero. The three timer arms, per open TCP
+    /// descriptor:
     ///   * RTO retransmit: resends the oldest unacked octets (SYN,
     ///     data) with the pinned BSD backoff list; retries exhausted
     ///     past TCP_MAXRXTSHIFT drops the connection with a latched
@@ -928,18 +933,18 @@ struct SocketTable
     ///   * Keep-alive: probes an ESTABLISHED descriptor idle since
     ///     the last peer segment; POSIX_KEEP_PROBES_MAX unanswered
     ///     probes drop the connection with a latched timeout.
-    /// Writes the last frame any firing emitted into txFrameBuf and
-    /// reports its length in txLen (0 when none wrote a frame).
-    /// Returns the number of timer firings handled. Host tests pass
+    /// Writes the frame the firing emitted into txFrameBuf and reports
+    /// its length in txLen (0 when the firing wrote no frame). Returns 1
+    /// when one firing was handled, 0 when none was due. Host tests pass
     /// the trace virtual clock; the Unikraft glue passes
     /// plat.unikraft.clock milliseconds.
     size_t tickTimers(ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
     {
         txLen = 0;
-        size_t fired;
         foreach (idx; 0 .. POSIX_MAX_TCP_SOCKETS)
-            fired += tickSlot(cast(int) idx, nowMs, txFrameBuf, txLen);
-        return fired;
+            if (tickSlot(cast(int) idx, nowMs, txFrameBuf, txLen) != 0)
+                return 1;
+        return 0;
     }
 
     /// Consume one received Ethernet frame: dispatch it through
@@ -1267,41 +1272,38 @@ struct SocketTable
         TcpSlot* s = &tslots[idx];
         if (!s.used || s.state == ShimTcpState.closed)
             return 0;
-        size_t fired;
         RttInf ri = shimRttInf();
         size_t flen;
 
         // RTO retransmit: retransmit, then back off through the
         // pinned BSD list; a shift past TCP_MAXRXTSHIFT drops the
-        // connection.
+        // connection. One firing per call (ticket 56c8220c08): after
+        // this branch the slot's other timers wait for a later tick.
         if (s.tt_rexmt.armed && s.tt_rexmt.expires(nowMs))
         {
-            fired += 1;
             if (s.tt_rexmt.shift > TCP_MAXRXTSHIFT)
             {
                 dropTimedOut(*s);
-                return fired;
+                return 1;
             }
             rexmitSlot(*s, nowMs, txFrameBuf, flen);
             txLen = flen;
             startRexmtTimer(s.tt_rexmt, ri, s.tt_rexmt.mode,
                     cast(ubyte)(s.tt_rexmt.shift + 1), nowMs);
+            return 1;
         }
-        if (s.state == ShimTcpState.closed)
-            return fired;
 
         // Zero-window persist: probe while the peer window stays
         // closed; an open window stops the timer and flushes.
         if (s.tt_persist.armed && s.tt_persist.expires(nowMs))
         {
-            fired += 1;
             if (s.sndWnd > 0)
             {
                 s.tt_persist.clear();
                 s.persistIntvlMs = 0;
                 flushSegment(idx, nowMs, txFrameBuf, flen);
                 txLen = flen;
-                return fired;
+                return 1;
             }
             // Model-driven probe: the same synthesized output relations
             // the timer arms dispatch compute this segment
@@ -1323,9 +1325,8 @@ struct SocketTable
             immutable ulong next = s.persistIntvlMs * 2;
             s.persistIntvlMs = next > POSIX_PERSIST_MAX_MS ? POSIX_PERSIST_MAX_MS : next;
             s.tt_persist.arm(nowMs + s.persistIntvlMs);
+            return 1;
         }
-        if (s.state == ShimTcpState.closed)
-            return fired;
 
         // Keep-alive: probe an idle ESTABLISHED descriptor; a reply
         // from the peer (any matched segment) resets the probe count.
@@ -1334,20 +1335,19 @@ struct SocketTable
             if (s.state != ShimTcpState.established)
             {
                 s.tt_keep.clear();
-                return fired;
+                return 1;
             }
             if (s.tt_rexmt.armed || s.tt_persist.armed || s.txCount != s.txSent)
             {
                 // Not idle: defer the probe one interval.
                 s.tt_keep.arm(nowMs + POSIX_KEEP_INTVL_MS);
-                return fired;
+                return 1;
             }
-            fired += 1;
             s.keepProbes += 1;
             if (s.keepProbes > POSIX_KEEP_PROBES_MAX)
             {
                 dropTimedOut(*s);
-                return fired;
+                return 1;
             }
             // Model-driven probe: the synthesized output relations build the
             // keep-alive ACK at snd_nxt (ticket 531cc82d4b); the
@@ -1362,8 +1362,9 @@ struct SocketTable
                         false, null, nowMs, txFrameBuf, klen);
             txLen = klen;
             s.tt_keep.arm(nowMs + POSIX_KEEP_INTVL_MS);
+            return 1;
         }
-        return fired;
+        return 0;
     }
 
     /// Apply one acknowledgement: advance sndUna, drop acknowledged
