@@ -10,7 +10,7 @@ port 7 and registers an AF_INET driver with the posix-socket layer.
 - Linux x86-64, Python 3, Git, GNU Make, LDC, and a C toolchain.
 - `qemu-system-x86_64` with TCG and the `virtio-net-pci` device.
 - A clean Unikraft Git checkout at commit
-  `d44259d7a91c44946ef193db1ca7cb3f6a1ff148` (Ijiraq 0.21.0).
+  `2785a6cc391717a68a88b6e3820a0f50bff951ab` (Ijiraq 0.21.0, `fix/mca-network-stall` tip).
 
 The build checks the commit and rejects tracked changes. Untracked files do not
 change the check. The test uses TCG. It does not need KVM, root, a TAP device,
