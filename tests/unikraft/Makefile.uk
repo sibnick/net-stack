@@ -1,6 +1,7 @@
 $(eval $(call addlib,appnetkraft_test))
 
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/main.c
+APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/posix_selftest.c
 APPNETKRAFT_TEST_OBJS-y += $(APPNETKRAFT_TEST_BUILD)/guest.o
 
 $(APPNETKRAFT_TEST_BUILD)/guest.o: $(APPNETKRAFT_TEST_BASE)/guest.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')

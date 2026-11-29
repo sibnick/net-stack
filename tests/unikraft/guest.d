@@ -6,9 +6,19 @@ import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.plat.unikraft.alloc : UkAllocator;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
+import netkraft.posix.epoll : EPOLL_OUT, POLL_NVAL, POLL_OUT;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:
+
+// posix_netsock driver self-test (tests/unikraft/posix_selftest.c):
+// drives the registered AF_INET driver through the real posix calls.
+extern (C) int netkraft_posix_selftest();
+
+// D-side poll/epoll/fcntl entries the C glue calls (epoll.d).
+extern (C) int uk_posix_fcntl_setfl(int fd, int flags);
+extern (C) short uk_posix_poll_one(int fd);
+extern (C) uint uk_posix_epoll_events(int fd);
 
 private __gshared NetdevShim device;
 private __gshared PlatformClock clock;
@@ -51,9 +61,32 @@ extern (C) int netkraft_guest_init() @trusted
     if (!table.link(&stack, &udp, &tcp))
         return -4;
     // Wire the posix_netsock AF_INET driver to this descriptor table so
-    // socket(2)/poll(2) calls reach netkraft. The listeners below drive
-    // the table directly, which keeps the gate deterministic.
+    // socket(2)/bind(2)/poll(2)/epoll(7)/fcntl(2) calls reach netkraft.
     netkraft_posix_register(&table, &glueFlush);
+
+    // Exercise the registered driver before opening the listeners.
+    // The self-test's first socket(2) is netkraft descriptor 0, the
+    // slot the driver data encoding used to read as a creation
+    // failure, and every call crosses the C glue into the D bridge.
+    if (netkraft_posix_selftest() != 0)
+        return -8;
+
+    // Confirm the poll, epoll, and fcntl entries read the one bound
+    // table: an open UDP descriptor reports writable, an unheld
+    // descriptor reports gone, and fcntl accepts the open one.
+    int probe = table.socket(SocketType.dgram);
+    if (probe < 0)
+        return -9;
+    if (uk_posix_fcntl_setfl(probe, 0) != 0)
+        return -10;
+    if (uk_posix_poll_one(probe) != POLL_OUT)
+        return -11;
+    if (uk_posix_epoll_events(probe) != EPOLL_OUT)
+        return -12;
+    if (uk_posix_poll_one(64) != POLL_NVAL)
+        return -13;
+    size_t probeTx;
+    table.close(probe, clock.monotonicMs(), txBuffer[], probeTx);
 
     // UDP echo listener on port 7.
     udpEchoFd = table.socket(SocketType.dgram);

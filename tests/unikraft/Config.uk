@@ -2,3 +2,10 @@ config APPNETKRAFT_TEST
 	bool "NetKraft Unikraft integration test"
 	default y
 	select LIBNETKRAFT
+	select LIBPOSIX_SOCKET
+	select LIBPOSIX_POLL
+	# Hidden symbol: it gives posix socket files a polled event
+	# queue, so poll(2) and epoll(7) query the driver's poll hook
+	# on demand. A defconfig line cannot enable a hidden symbol;
+	# select is the supported route.
+	select LIBPOSIX_SOCKET_POLLED

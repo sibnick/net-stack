@@ -814,3 +814,40 @@ unittest
     size_t n;
     assert(e.tbl.recv(cli, buf[], n) == SocketError.timeout);
 }
+
+@("posix_netsock bridge: type flags, SO_ERROR sign, and EINPROGRESS")
+unittest
+{
+    // socket(2) type decode (ticket aa8a280569): the low nibble
+    // selects the type; SOCK_NONBLOCK (0x800) and SOCK_CLOEXEC
+    // (0x80000) must not flip a stream socket into the UDP table.
+    SocketType kind;
+    assert(socketTypeOf(1, kind) && kind == SocketType.stream);
+    assert(socketTypeOf(2, kind) && kind == SocketType.dgram);
+    assert(socketTypeOf(1 | 0x800, kind) && kind == SocketType.stream);
+    assert(socketTypeOf(2 | 0x80000, kind) && kind == SocketType.dgram);
+    assert(socketTypeOf((1 | 0x800) | 0x80000, kind) && kind == SocketType.stream);
+    assert(!socketTypeOf(0, kind)); // UNSPEC
+    assert(!socketTypeOf(3, kind)); // RAW
+    assert(!socketTypeOf(4, kind)); // RDM
+    assert(!socketTypeOf(5, kind)); // SEQPACKET
+    assert(socketTypeOf(1 | 0xf0, kind) && kind == SocketType.stream); // high garbage masked
+
+    // The SO_ERROR channel carries a positive errno value, never a
+    // negated one; the call-status channel keeps the negative form.
+    assert(errnoOf(SocketError.ok) == 0);
+    assert(errnoOf(SocketError.wouldBlock) == 11); // EAGAIN
+    assert(errnoOf(SocketError.connRefused) == 111);
+    assert(errnoOf(SocketError.timeout) == 110);
+    assert(errnoOf(SocketError.closed) == 107); // ENOTCONN
+    assert(errOf(SocketError.ok) == 0);
+    assert(errOf(SocketError.connRefused) == -111);
+    assert(errOf(SocketError.wouldBlock) == -11);
+
+    // Non-blocking connect(2): an in-flight handshake reports
+    // EINPROGRESS, every other outcome keeps the call-status sign.
+    assert(connectErrOf(SocketError.wouldBlock) == -115);
+    assert(connectErrOf(SocketError.ok) == 0);
+    assert(connectErrOf(SocketError.connRefused) == -111);
+    assert(connectErrOf(SocketError.timeout) == -110);
+}

@@ -35,6 +35,12 @@ The guest uses `10.0.2.15` and MAC `52:54:00:12:34:56`. The host peer uses
 The guest uses the header-backed netdev adapters and the NetKraft IPv4 stack.
 It does not use a second network stack to produce replies.
 
+Before the listeners open, the guest runs a driver self-test
+(`posix_selftest.c`). It calls the real posix entry points, socket, bind,
+getsockname, getsockopt, fcntl, read, poll, epoll, listen, and close, so
+every gate run crosses the `posix_netsock_abi.c` glue into the D bridge.
+A self-test failure stops the boot and the gate fails.
+
 After a run, inspect `build/qemu/guest.log` and `build/qemu/test.log`. The test
 log contains the QEMU command, frame bytes, and the result. `make clean` removes
 these files. Copy them elsewhere before cleaning if they are needed as evidence.
