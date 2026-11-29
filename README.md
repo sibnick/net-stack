@@ -85,6 +85,25 @@ fossil open ../netkraft.fossil
 * Commit changes: `fossil commit -m "feat(tcp): synthesize deliver_in_1 ingress rule"`
 * Launch embedded web interface (tickets, timeline, wiki): `fossil ui`
 
+### Optional: Publish a Git Mirror to GitHub
+Fossil is the source of truth. The Git mirror is a one-way export for
+GitHub publishing. Never commit into the mirror.
+
+Run the helper script from the repository root:
+```bash
+# Sync Fossil, export new check-ins, push, and repair mirror state
+scripts/git_export.sh
+```
+The script runs `fossil sync`, then `fossil git export ../git-mirror
+--mainbranch main --autopush git@github.com:sibnick/net-stack.git`.
+Fossil trunk becomes the Git `main` branch. The export does not update
+the mirror index or `refs/remotes/origin/*`, so the script repairs them
+with `git reset` and `git fetch` after the push. It ends with
+`fossil git status`.
+
+For a later incremental export, plain `fossil git export` is enough. The
+script remembers the mirror path and the push URL.
+
 ---
 
 ## 5. Development & Toolchain Prerequisites
