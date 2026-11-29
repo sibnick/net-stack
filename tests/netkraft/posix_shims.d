@@ -851,3 +851,57 @@ unittest
     assert(connectErrOf(SocketError.connRefused) == -111);
     assert(connectErrOf(SocketError.timeout) == -110);
 }
+
+@("TCP: two slots expiring at the same ms deliver two frames, not one overwrite")
+unittest
+{
+    // Ticket 56c8220c08: tickTimers must return after one emitted
+    // frame so a concurrent expiry in another slot cannot overwrite
+    // a frame the caller has not transmitted yet.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli1 = e.tbl.socket(SocketType.stream);
+    int cli2 = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    // Both connects start at 1000: both arm the SYN retransmit at
+    // the same 7000 deadline, so one tick sees two due slots.
+    assert(e.tbl.connect(cli1, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(e.tbl.connect(cli2, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli1, t) && t.rexmtDeadline == 7000);
+    assert(e.tbl.timersOf(cli2, t) && t.rexmtDeadline == 7000);
+
+    // First call: the earlier descriptor retransmits its SYN.
+    assert(e.tbl.tickTimers(7000, txBuf[], txLen) == 1);
+    assert(txLen == 58);
+    ubyte[1514] f1;
+    f1[0 .. txLen] = txBuf[0 .. txLen];
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(f1[], seq, ack, flags);
+    assert((flags & TCP_SYN) != 0);
+    immutable ushort p1 = cast(ushort) ((cast(uint) f1[34] << 8) | f1[35]);
+    assert(p1 == e.tbl.localPortOf(cli1));
+
+    // Second call: the later descriptor's frame is intact, not a
+    // copy of the first. The buffers must differ (distinct source
+    // ports and checksums).
+    assert(e.tbl.tickTimers(7000, txBuf[], txLen) == 1);
+    assert(txLen == 58);
+    ubyte[1514] f2;
+    f2[0 .. txLen] = txBuf[0 .. txLen];
+    tcpOf(f2[], seq, ack, flags);
+    assert((flags & TCP_SYN) != 0);
+    immutable ushort p2 = cast(ushort) ((cast(uint) f2[34] << 8) | f2[35]);
+    assert(p2 == e.tbl.localPortOf(cli2) && p2 != p1);
+    assert(f1[0 .. 58] != f2[0 .. 58]);
+
+    // Each slot backed off its own timer from its own retransmit.
+    assert(e.tbl.timersOf(cli1, t) && t.rexmtShift == 1 && t.rexmtDeadline == 16000);
+    assert(e.tbl.timersOf(cli2, t) && t.rexmtShift == 1 && t.rexmtDeadline == 16000);
+
+    // Both firings done: the same stamp now reports nothing due.
+    assert(e.tbl.tickTimers(7000, txBuf[], txLen) == 0 && txLen == 0);
+}
