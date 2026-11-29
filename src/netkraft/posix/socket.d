@@ -26,7 +26,10 @@
 /// model trace path and the interactive path share one timer
 /// arithmetic. Host tests drive tickTimers from the virtual clock;
 /// the Unikraft glue drives it from plat.unikraft.clock. Congestion
-/// control stays with the trace path.
+/// control keeps its window logic with the trace path; the transmit
+/// path books every data segment in the bbr pacing schedule when
+/// bbr is selected (ticket e8a828d3b3), so bursts spread at the
+/// pacing rate while NewReno and CUBIC stay unpaced.
 ///
 /// Descriptor layout: UDP descriptors use fd 0 to
 /// POSIX_MAX_UDP_SOCKETS minus 1; TCP descriptors use the following
@@ -46,6 +49,8 @@ import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.tcp.model_output : ModelSegment, ModelSockState, modelOutputSegment;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
+import netkraft.net.tcp.congestion : CcState;
+import netkraft.meta.config : CongestionAlgo;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
 import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCP_MAXRXTSHIFT,
     TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, UnitTimer, startRexmtTimer;
@@ -210,6 +215,7 @@ private struct TcpSlot
     UnitTimer tt_keep; // keep-alive timer (tcpcb field 2, tcb.d)
     ulong persistIntvlMs; // current persist probe interval
     ubyte keepProbes; // keep-alive probes sent since the last peer answer
+    CcState cc; // pacing schedule (ticket e8a828d3b3)
 }
 
 /// Timer snapshot of one TCP descriptor, for tests and glue. A
@@ -310,6 +316,7 @@ struct SocketTable
     private TcpGhost[POSIX_MAX_TCP_SOCKETS] ghosts;
     private ushort nextEphemeral = POSIX_TCP_EPHEMERAL_FIRST;
     private uint issCounter = 1000;
+    private CongestionAlgo ccAlgo = CongestionAlgo.newReno;
 
     /// Total descriptor capacity.
     enum int NDESCRIPTORS = POSIX_MAX_UDP_SOCKETS + POSIX_MAX_TCP_SOCKETS;
@@ -323,6 +330,50 @@ struct SocketTable
         udp_ = udp;
         tcp_ = tcp;
         return true;
+    }
+
+    /// Set the runtime congestion algorithm (ticket e8a828d3b3). With
+    /// bbr the transmit path books each data segment in the pacing
+    /// schedule and holds a flush until the virtual clock reaches the
+    /// next release tick, so a burst spreads at the pacing rate. The
+    /// window-based controllers (NewReno, CUBIC) run unpaced: their
+    /// flushes carry whatever the peer window admits, exactly as
+    /// before. Set this before any handshake whose trace must stay
+    /// byte-exact; the shipped traces all default to NewReno.
+    void congestion(CongestionAlgo algo)
+    {
+        ccAlgo = algo;
+    }
+
+    /// The active runtime congestion algorithm.
+    CongestionAlgo congestionAlgo() const
+    {
+        return ccAlgo;
+    }
+
+    /// Seed the pacing bandwidth estimate (bytes/second) for the
+    /// descriptor (ticket e8a828d3b3). A bbr sender with no bandwidth
+    /// model releases immediately, so a paced test or the platform glue
+    /// sets this estimate first; every data flush then spreads against
+    /// it. Returns false for a UDP or unknown descriptor.
+    bool pacingBtlBw(int fd, ulong bps)
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return false;
+        tslots[tidx].cc.bbr.btlBwBps = bps;
+        return true;
+    }
+
+    /// The next release tick booked in the descriptor's pacing
+    /// schedule (0 when the schedule is open). Model ticks are 1 ms,
+    /// so callers compare against their virtual clock.
+    ulong pacingNextTickOf(int fd) const
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return 0;
+        return tslots[tidx].cc.pacingNextSendTick(ccAlgo);
     }
 
     /// socket(2): allocate a descriptor. Returns the fd, or -1 when
@@ -1156,6 +1207,13 @@ struct SocketTable
             n = room;
         if (n == 0)
             return false;
+        // BBR pacing (ticket e8a828d3b3): hold the release until the
+        // virtual clock (1 ms per model tick, as in
+        // plat.unikraft.clock) reaches the next scheduled tick. The
+        // bytes stay queued for the next flush. NewReno and CUBIC
+        // report an open schedule, so their releases never wait here.
+        if (!s.cc.pacingAllows(ccAlgo, nowMs))
+            return false;
         // Model-driven output: tcp_output_really computes this flush's
         // header and payload; the transport below carries whichever
         // segment results (ticket 531cc82d4b).
@@ -1195,6 +1253,10 @@ struct SocketTable
             return false;
         s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
         s.txSent += sendLen;
+        // Book this release in the pacing schedule: the next data
+        // flush cannot precede the returned tick (ticket e8a828d3b3).
+        // The call is inert for the unpaced window controllers.
+        s.cc.paceSegment(ccAlgo, cast(uint) sendLen, nowMs);
         // Unacked octets are on the wire: start the RTO clock (the
         // model arms tt_rexmt with start_tt_rexmt_gen on output).
         if (!s.tt_rexmt.armed)
