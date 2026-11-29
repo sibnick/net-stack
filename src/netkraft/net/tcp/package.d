@@ -162,6 +162,8 @@ struct Model
     int failGuard = -1; // guard slot, or -2/-3/-4 for action stages
     int failNode = -1; // guard node that failed, when known
     uint failDepth; // internal: stage rank of the stored failure
+    char[16384] failLog; // every failed candidate of the last sweep
+    uint failLogLen;
 
     // -------------------------------------------------------------------------
 
@@ -603,6 +605,16 @@ struct Model
             // clock is integral (the `time` atom convention), so the delay
             // ACK deadline lands on the current tick: 0 s.
             return mkNum(0);
+        case "TCPTV_KEEPINTVL":
+            return mkNum(75); // TCP1_params.lem 724 (75 s between keep-alive probes)
+        case "TCPTV_KEEPCNT":
+            return mkNum(8); // TCP1_params.lem 728 (keep-alive probe cap)
+        case "SS_FLTSZ":
+            return mkNum(1); // TCP1_params.lem 626 (slow-start flight size)
+        case "SS_FLTSZ_LOCAL":
+            return mkNum(4); // TCP1_params.lem 621 (local-network flight size)
+        case "initial_cb":
+            return initialCb(); // TCP1_auxFns.lem 1008 (initial control block)
         case "doqmax":
             return mkNum(1); // TCP1_params.lem 218: output-queue drop limit
         case "HZ":
@@ -713,10 +725,10 @@ struct Model
             return spCtor("FAIL'", args);
         case "ERROR":
             return spCtor("ERROR", args);
-        case "TCP":
-            return spCtor("TCP", args);
-        case "UDP":
-            return spCtor("UDP", args);
+        case "TCP": // msg wrapper: one segment, never spread
+            return args.length == 1 ? mkCtor("TCP", null, args) : Value.unknownV();
+        case "UDP": // msg wrapper: one segment, never spread
+            return args.length == 1 ? mkCtor("UDP", null, args) : Value.unknownV();
         case "ICMP":
             return spCtor("ICMP", args);
         case "Port":
@@ -1128,6 +1140,165 @@ struct Model
                 }
             }
             return Value.unknownV();
+        case "stopwatch_val_of": // TCP1_baseTypes.lem: Stopwatch n -> n
+            if (args.length == 1 && args[0].kind == Value.Kind.ctor
+                    && args[0].text == "Stopwatch" && args[0].seqLen == 1
+                    && it.pool[args[0].seqStart].kind == Value.Kind.num)
+                return it.pool[args[0].seqStart];
+            if (args.length == 1 && args[0].kind == Value.Kind.num)
+                return args[0]; // raw nat in the integer-time model
+            return Value.unknownV();
+        case "n2w16": // TCP1_baseTypes.lem: wrap a nat into a 16-bit word
+            return args.length == 1 && args[0].kind == Value.Kind.num
+                ? mkNum(args[0].num & 0xFFFFUL) : Value.unknownV();
+        case "seq32_minus": // TCP1_seqTypes.lem: modular sequence subtraction
+            if (args.length == 2 && atom("tcp_seq_foreign", args[0 .. 1])
+                    .kind == Value.Kind.num && args[1].kind == Value.Kind.num)
+            {
+                immutable ulong d = (atom("tcp_seq_foreign", args[0 .. 1])
+                        .num + 0x1_0000_0000UL - args[1].num) & 0xFFFF_FFFFUL;
+                return mkNum(d);
+            }
+            return Value.unknownV();
+        case "num_MIN": // HOL num minimum
+        case "MIN": // HOL num minimum (num model)
+            if (args.length == 2 && args[0].kind == Value.Kind.num && args[1].kind == Value
+                    .Kind.num)
+                return mkNum(args[0].num < args[1].num ? args[0].num : args[1].num);
+            return Value.unknownV();
+        case "num_MAX": // HOL num maximum
+        case "MAX": // HOL num maximum (num model)
+            if (args.length == 2 && args[0].kind == Value.Kind.num && args[1].kind == Value
+                    .Kind.num)
+                return mkNum(args[0].num > args[1].num ? args[0].num : args[1].num);
+            return Value.unknownV();
+        case "DIV": // HOL num integer division
+            if (args.length == 2 && args[0].kind == Value.Kind.num
+                    && args[1].kind == Value.Kind.num && args[1].num != 0)
+                return mkNum(args[0].num / args[1].num);
+            return Value.unknownV();
+        case "clip_int_to_num": // TCP1_baseTypes.lem: negatives clip to 0
+            return args.length == 1 && args[0].kind == Value.Kind.num ? args[0] : Value.unknownV();
+        case "DROP": // HOL total list drop
+            if (args.length == 2 && args[0].kind == Value.Kind.num && it.listShape(args[1]))
+            {
+                immutable uint k = args[0].num >= args[1].seqLen
+                    ? cast(uint) args[1].seqLen : cast(uint) args[0].num;
+                return mkList(it.pool[args[1].seqStart + k .. args[1].seqStart + args[1].seqLen]);
+            }
+            return Value.unknownV();
+        case "ts_seq": // TCP1_baseTypes.lem 946: seq32-timestamp coercion, identity here
+            return args.length == 1 ? args[0] : Value.unknownV();
+        case "timewindow_val_of": // TCP1_timers.lem 278: TimeWindow x -> Some x
+            if (args.length == 1 && args[0].kind == Value.Kind.atom
+                    && args[0].text == "TimeWindowClosed")
+                return none();
+            if (args.length == 1 && args[0].kind == Value.Kind.ctor
+                    && args[0].text == "TimeWindow" && args[0].seqLen >= 1)
+                return some(it.pool[args[0].seqStart]);
+            return Value.unknownV();
+        case "msg_is1": // TCP1_netTypes.lem: source address of a msg
+            if (args.length == 1 && args[0].kind == Value.Kind.ctor && args[0].seqLen == 1)
+            {
+                if (args[0].text == "TCP")
+                    return recGet(it.pool[args[0].seqStart], "is1");
+                if (args[0].text == "UDP")
+                    return recGet(it.pool[args[0].seqStart], "udp_is1");
+            }
+            return Value.unknownV();
+        case "msg_is2": // TCP1_netTypes.lem: destination address of a msg
+            if (args.length == 1 && args[0].kind == Value.Kind.ctor && args[0].seqLen == 1)
+            {
+                if (args[0].text == "TCP")
+                    return recGet(it.pool[args[0].seqStart], "is2");
+                if (args[0].text == "UDP")
+                    return recGet(it.pool[args[0].seqStart], "udp_is2");
+            }
+            return Value.unknownV();
+        case "in_loopback": // TCP1_preHostTypes.lem 393: i IN LOOPBACK_ADDRS (127/8)
+            return args.length == 1 && ipNum(args[0]) != ulong.max
+                ? mkBool(ipNum(args[0]) >> 24 == 127) : Value.unknownV();
+        case "in_local": // TCP1_preHostTypes.lem 401: loopback or an interface subnet
+        {
+                if (args.length != 2 || ipNum(args[1]) == ulong.max)
+                    return Value.unknownV();
+                immutable ulong addr = ipNum(args[1]);
+                Value lb = atom("in_loopback", args[1 .. 2]);
+                if (lb.kind == Value.Kind.true_)
+                    return lb;
+                if (!isMap(args[0]))
+                    return Value.unknownV();
+                for (uint i = 0; i < args[0].seqLen / 2; i++)
+                {
+                    Value ifd = mapVal(args[0], i);
+                    Value nm = recGet(ifd, "netmask"), pri = recGet(ifd, "primary");
+                    immutable ulong pmask = ipNum(pri), nmask = maskNum(nm);
+                    if (nmask == ulong.max || pmask == ulong.max)
+                        return Value.unknownV();
+                    if ((addr & nmask) == (pmask & nmask))
+                        return Value.tru();
+                }
+                return Value.fls();
+            }
+        case "is_localnet": // TCP1_preHostTypes.lem 421: same masked subnet as an interface
+            if (args.length == 2 && isMap(args[0]) && ipNum(args[1]) != ulong.max)
+            {
+                immutable ulong addr = ipNum(args[1]);
+                for (uint i = 0; i < args[0].seqLen / 2; i++)
+                {
+                    Value ifd = mapVal(args[0], i);
+                    Value nm = recGet(ifd, "netmask"), pri = recGet(ifd, "primary");
+                    immutable ulong pmask = ipNum(pri), nmask = maskNum(nm);
+                    if (nmask == ulong.max || pmask == ulong.max)
+                        return Value.unknownV();
+                    if ((addr & nmask) == (pmask & nmask))
+                        return Value.tru();
+                }
+                return Value.fls();
+            }
+            return Value.unknownV();
+        case "computed_rxtcur": // TCP1_auxFns.lem 676: idle-detection RTO estimate
+            if (args.length == 2 && it.listShape(args[0]))
+                return computedRxtcur(args[0]);
+            return Value.unknownV();
+        case "test_outroute": // TCP1_preHostTypes.lem 552: routing test (error option option)
+            if (args.length == 4)
+                return routeCheck(args[0], args[1], args[2], args[3]);
+            return Value.unknownV();
+        case "loopback_on_wire": // TCP1_preHostTypes.lem 589: RFC 1122 wire check
+            if (args.length == 2)
+            {
+                Value i1 = atom("msg_is1", args[0 .. 1]);
+                Value i2 = atom("msg_is2", args[0 .. 1]);
+                if (i1.kind == Value.Kind.ctor && i1.text == "Some"
+                        && i1.seqLen == 1 && i2.kind == Value.Kind.ctor
+                        && i2.text == "Some" && i2.seqLen == 1)
+                {
+                    Value[1] one = [it.pool[i1.seqStart]];
+                    Value lb = atom("in_loopback", one[]);
+                    if (lb.kind == Value.Kind.false_)
+                        return lb; // non-loopback source: never on-wire illegal
+                    if (lb.kind != Value.Kind.true_)
+                        return Value.unknownV();
+                    Value[2] la = [args[1], it.pool[i2.seqStart]];
+                    Value loc = atom("in_local", la[]);
+                    if (loc.kind == Value.Kind.unknown)
+                        return Value.unknownV();
+                    return loc.kind == Value.Kind.false_ ? Value.tru() : Value.fls();
+                }
+                if (i1.kind == Value.Kind.unknown || i2.kind == Value.Kind.unknown)
+                    return Value.unknownV();
+                return Value.fls(); // some quad side unspecified: F per Lem
+            }
+            return Value.unknownV();
+        case "tcp_output_really": // TCP1_auxFns.lem 1718: the BSD output function
+            if (args.length == 5)
+                return tcpOutputReally(args);
+            return Value.unknownV();
+        case "enqueue_or_fail_sock": // TCP1_auxFns.lem 2074: route, enqueue, roll back
+            if (args.length == 8)
+                return enqueueOrFailSock(args);
+            return Value.unknownV();
         case "update_rtt": // TCP1_auxFns.lem 760: first-measurement path only
             if (args.length == 2 && args[0].kind == Value.Kind.num)
             {
@@ -1390,6 +1561,30 @@ struct Model
         return false;
     }
 
+    /// Nat view of an address value: `ip = (IP w)` (TCP1_netTypes.lem).
+    /// Returns ulong.max for anything that is not an address.
+    ulong ipNum(Value ip) pure @nogc nothrow
+    {
+        if (ip.kind == Value.Kind.num)
+            return ip.num; // the integer-address spelling
+        if (ip.kind == Value.Kind.ctor && ip.text == "IP" && ip.seqLen == 1
+                && it.pool[ip.seqStart].kind == Value.Kind.num)
+            return it.pool[ip.seqStart].num;
+        return ulong.max;
+    }
+
+    /// Nat view of a netmask value: `netmask = (NETMASK n)`
+    /// (TCP1_baseTypes.lem 74). Returns ulong.max when not a netmask.
+    ulong maskNum(Value m) pure @nogc nothrow
+    {
+        if (m.kind == Value.Kind.num)
+            return m.num; // the integer-netmask spelling
+        if (m.kind == Value.Kind.ctor && m.text == "NETMASK" && m.seqLen == 1
+                && it.pool[m.seqStart].kind == Value.Kind.num)
+            return it.pool[m.seqStart].num;
+        return ulong.max;
+    }
+
     bool isBroadOrMulticast(Value ip) pure @nogc nothrow
     {
         // ip = (IP w) with a 32-bit word
@@ -1644,7 +1839,526 @@ struct Model
         return Value(Value.Kind.seq, 0, "", start, 2, uint.max);
     }
 
-    /// start_tt_rexmt_gen (TCP1_auxFns.lem) with the FreeBSD backoff
+    /// tcpcb of a socket value (TCP1_preHostTypes.lem: sock.pr =
+    /// TCP_PROTO(tcp_sock); the model spells tcp_sock.cb).
+    Value cbOf(Value sock) @nogc nothrow
+    {
+        Value tcp = tcpSockOf(sock);
+        return tcp.kind == Value.Kind.unknown ? Value.unknownV() : recGet(tcp, "cb");
+    }
+
+    /// `sock with pr = TCP_PROTO(<| tcp_sock_of sock with cb = cb |>)`
+    /// (the socket-level wrapper used by enqueue_or_fail_sock).
+    Value withCb(Value sock, Value cb) @nogc nothrow
+    {
+        Value tcp = tcpSockOf(sock);
+        if (tcp.kind == Value.Kind.unknown || cb.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value t2 = recSet(tcp, "cb", cb);
+        if (t2.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value[1] pa = [t2];
+        return recSet(sock, "pr", mkCtor("TCP_PROTO", null, pa[]));
+    }
+
+    /// Pair value (a, b) for a tuple relation result (matchPat N_PTUPLE).
+    private Value tuplePair(Value x, Value y) @nogc nothrow
+    {
+        uint start = it.sp;
+        if (!it.push(x) || !it.push(y))
+        {
+            it.sp = start;
+            return Value.unknownV();
+        }
+        return Value(Value.Kind.seq, 0, "", start, 2, uint.max);
+    }
+
+    /// do_tcp_options (TCP1_auxFns.lem 356): the RFC 1323 timestamp
+    /// option pair Some(ts_val, ts_ecr), the echoed value taken from
+    /// ts_recent (default zero when the window is closed).
+    Value doTcpOptions(bool want, Value tsRecent, Value tsVal) @nogc nothrow
+    {
+        if (!want)
+            return none();
+        Value[1] twa = [tsRecent];
+        Value tw = atom("timewindow_val_of", twa[]);
+        Value ecr;
+        if (tw.kind == Value.Kind.ctor && tw.text == "Some" && tw.seqLen == 1)
+            ecr = it.pool[tw.seqStart];
+        else if (tw.kind == Value.Kind.atom && tw.text == "None")
+            ecr = mkNum(0); // option_case (ts_seq word_zero) I None
+        else
+            return Value.unknownV();
+        Value pair = tuplePair(tsVal, ecr);
+        if (pair.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value[1] sa = [pair];
+        return mkCtor("Some", null, sa[]);
+    }
+
+    /// computed_rxtcur (TCP1_auxFns.lem 676) in the integer-time model:
+    /// max(t_rttmin, min TCPTV_REXMTMAX (backoff t_lastshift * max
+    /// (t_rttmin, t_srtt + 4 t_rttvar))). The FreeBSD pin uses the BSD
+    /// lists (TCP1_params.lem 747/770); TCPTV_REXMTMAX = 64.
+    Value computedRxtcur(Value ri) @nogc nothrow
+    {
+        Value rmin = recGet(ri, "t_rttmin"), srtt = recGet(ri, "t_srtt");
+        Value rvar = recGet(ri, "t_rttvar"), shiftV = recGet(ri, "t_lastshift");
+        Value wassyn = recGet(ri, "t_wassyn");
+        if (rmin.kind != Value.Kind.num || srtt.kind != Value.Kind.num
+                || rvar.kind != Value.Kind.num || shiftV.kind != Value.Kind.num)
+            return Value.unknownV();
+        enum uint[13] SYN_BACKOFFS = [
+                1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 64, 64
+            ]; // TCP1_params.lem 765
+        enum uint[13] BACKOFFS = [
+                1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64, 64
+            ]; // 746
+        immutable uint shift = cast(uint) shiftV.num;
+        immutable uint mult = shift < 13 ? (wassyn.kind == Value.Kind.true_
+                ? SYN_BACKOFFS[shift] : BACKOFFS[shift]) : 0;
+        ulong base = srtt.num + 4 * rvar.num;
+        if (base < rmin.num)
+            base = rmin.num;
+        ulong rto = mult * base;
+        if (rto > 64) // TCPTV_REXMTMAX (TCP1_params.lem 757)
+            rto = 64;
+        return mkNum(rto > rmin.num ? rto : rmin.num);
+    }
+
+    /// test_outroute (TCP1_preHostTypes.lem 539-556) as a value: the
+    /// error-option-option routing verdict for a msg.
+    Value routeCheck(Value msg, Value rttab, Value ifds, Value archV) @nogc nothrow
+    {
+        Value[1] ma = [msg];
+        Value i2 = atom("msg_is2", ma[]);
+        if (i2.kind == Value.Kind.atom && i2.text == "None")
+            return none(); // Nothing: msg destination unspecified
+        if (i2.kind != Value.Kind.ctor || i2.text != "Some" || i2.seqLen != 1
+                || ipNum(it.pool[i2.seqStart]) == ulong.max)
+            return Value.unknownV();
+        immutable ulong dest = ipNum(it.pool[i2.seqStart]);
+        uint nent = 0;
+        uint entBase = 0;
+        if (it.listShape(rttab))
+        {
+            nent = rttab.seqLen;
+            entBase = rttab.seqStart;
+        }
+        else if (isMap(rttab) && rttab.seqLen == 0)
+        {
+            nent = 0; // the model's empty-routing-table placeholder
+        }
+        else
+            return Value.unknownV();
+        bool anyMatch = false, anyUp = false;
+        foreach (k; 0 .. nent)
+        {
+            Value rte = it.pool[entBase + k];
+            Value d = recGet(rte, "destination_ip"), nm = recGet(rte, "destination_netmask");
+            Value ifid = recGet(rte, "ifid");
+            immutable ulong dm = ipNum(d), nm2 = maskNum(nm);
+            if (dm == ulong.max || nm2 == ulong.max)
+                return Value.unknownV();
+            if ((dest & nm2) != (dm & nm2))
+                continue;
+            anyMatch = true;
+            Value[2] fa = [ifds, ifid];
+            Value ifd = atom("FAPPLY", fa[]);
+            Value up = recGet(ifd, "up");
+            if (up.kind == Value.Kind.unknown)
+                return Value.unknownV();
+            if (up.kind == Value.Kind.true_)
+                anyUp = true;
+        }
+        if (!anyMatch)
+        {
+            Value[1] aa = [archV];
+            Value lin = atom("linux_arch", aa[]);
+            if (lin.kind == Value.Kind.unknown)
+                return Value.unknownV();
+            Value[1] ea = [
+                mkAtom(lin.kind == Value.Kind.true_ ? "ENETUNREACH" : "EHOSTUNREACH")
+            ];
+            Value[1] ia = [mkCtor("Some", null, ea[])];
+            return mkCtor("Some", null, ia[]);
+        }
+        if (!anyUp)
+        {
+            Value[1] ea = [mkAtom("ENETDOWN")];
+            Value[1] ia = [mkCtor("Some", null, ea[])];
+            return mkCtor("Some", null, ia[]);
+        }
+        Value[1] nn = [none()];
+        return mkCtor("Some", null, nn[]); // Some None: routable, no error
+    }
+
+    /// f0 of rollback_tcp_output (TCP1_auxFns.lem 1978): revert the
+    /// four send-window fields to their pre-output values.
+    private Value rollbackF0(Value cb, Value cb0) @nogc nothrow
+    {
+        Value r = cb;
+        foreach (f; ["snd_nxt", "tt_delack", "last_ack_sent", "rcv_adv"])
+        {
+            r = recSet(r, f, recGet(cb0, f));
+            if (r.kind == Value.Kind.unknown)
+                return Value.unknownV();
+        }
+        return r;
+    }
+
+    /// tcp_output_really (TCP1_auxFns.lem 1718-1898): the BSD output
+    /// function, transcribed for the model's integer-time world.
+    /// Returns the relation pair (sock', outsegs').
+    Value tcpOutputReally(const Value[] a) @nogc nothrow
+    {
+        Value archV = a[0], probeV = a[1], tsValV = a[2], ifds0 = a[3], sock = a[4];
+        if (probeV.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        // Assert the socket is fully bound and connected (lines 1723-1726).
+        foreach (f; ["is1", "is2", "ps1", "ps2"])
+            if (isNoneOpt(recGet(sock, f)))
+                return Value.unknownV();
+        Value tcp = tcpSockOf(sock);
+        if (tcp.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value cb = recGet(tcp, "cb"), st = recGet(tcp, "st");
+        Value sndq = recGet(tcp, "sndq"), sndurp = recGet(tcp, "sndurp");
+        if (cb.kind == Value.Kind.unknown || st.kind == Value.Kind.unknown || !it.listShape(sndq))
+            return Value.unknownV();
+        Value sndUna = recGet(cb, "snd_una"), sndMax = recGet(cb, "snd_max");
+        Value sndNxt = recGet(cb, "snd_nxt"), iss = recGet(cb, "iss");
+        Value sndWnd = recGet(cb, "snd_wnd"), sndCwnd = recGet(cb, "snd_cwnd");
+        Value tMaxseg = recGet(cb, "t_maxseg"), tIdle = recGet(cb, "t_idletime");
+        Value rttinf = recGet(cb, "t_rttinf"), rcvNxt = recGet(cb, "rcv_nxt");
+        Value rcvAdv = recGet(cb, "rcv_adv"), rcvScale = recGet(cb, "rcv_scale");
+        if (sndUna.kind != Value.Kind.num || sndMax.kind != Value.Kind.num
+                || sndNxt.kind != Value.Kind.num || iss.kind != Value.Kind.num
+                || sndWnd.kind != Value.Kind.num || sndCwnd.kind != Value.Kind.num
+                || tMaxseg.kind != Value.Kind.num || rcvNxt.kind != Value.Kind.num
+                || rcvAdv.kind != Value.Kind.num
+                || rcvScale.kind != Value.Kind.num || tsValV.kind != Value.Kind.num)
+            return Value.unknownV();
+        immutable bool probe = probeV.kind == Value.Kind.true_;
+
+        // Idle slow-start clause (lines 1729-1737): reset snd_cwnd to
+        // t_maxseg * flight size when nothing is outstanding and the
+        // idle clock reached one RTO.
+        ulong cwnd = sndCwnd.num;
+        if (sndMax.num == sndUna.num)
+        {
+            Value[1] idla = [tIdle];
+            Value idle = atom("stopwatch_val_of", idla[]);
+            Value rxtcur = computedRxtcur(rttinf);
+            if (idle.kind != Value.Kind.num || rxtcur.kind != Value.Kind.num)
+                return Value.unknownV();
+            if (idle.num >= rxtcur.num)
+            {
+                Value is2 = recGet(sock, "is2");
+                if (is2.kind != Value.Kind.ctor || is2.text != "Some" || is2.seqLen != 1)
+                    return Value.unknownV();
+                Value[2] la = [ifds0, it.pool[is2.seqStart]];
+                Value localnet = atom("is_localnet", la[]);
+                if (localnet.kind == Value.Kind.unknown)
+                    return Value.unknownV();
+                ulong flt = localnet.kind == Value.Kind.true_ ? 4 : 1; // SS_FLTSZ(_LOCAL)
+                cwnd = tMaxseg.num * flt;
+            }
+        }
+
+        // Unused send window (lines 1739-1742), as an int.
+        immutable ulong win0 = sndWnd.num < cwnd ? sndWnd.num : cwnd;
+        immutable long win = probe && win0 == 0 ? 1 : cast(long) win0;
+        immutable long sndWndUnused = win - cast(long)(
+                (sndNxt.num + 0x1_0000_0000UL - sndUna.num) & 0xFFFF_FFFFUL);
+        immutable long flight = cast(long)((sndNxt.num + 0x1_0000_0000UL - sndUna.num) & 0xFFFF_FFFFUL);
+
+        // FIN decision (lines 1744-1755).
+        Value cantsnd = recGet(sock, "cantsndmore");
+        if (cantsnd.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        immutable bool finReq = cantsnd.kind == Value.Kind.true_
+            && st.kind == Value.Kind.atom && st.text != "FIN_WAIT_2" && st.text != "TIME_WAIT";
+        immutable ulong lastSeq = (sndUna.num + sndq.seqLen) & 0xFFFF_FFFFUL;
+
+        // Data to send (lines 1750-1752): drop the in-flight prefix, then
+        // take the window-limited amount (clip_int_to_num floors at 0).
+        immutable uint dropN = flight >= 0 && flight < cast(long) sndq.seqLen
+            ? cast(uint) flight : cast(uint) sndq.seqLen;
+        Value dataPrime = mkList(it.pool[sndq.seqStart + dropN .. sndq.seqStart + sndq.seqLen]);
+        ulong takeN = sndWndUnused <= 0 ? 0UL : (sndWndUnused < cast(long) tMaxseg.num
+                ? cast(ulong) sndWndUnused : tMaxseg.num);
+        if (takeN > dataPrime.seqLen)
+            takeN = dataPrime.seqLen;
+        Value data = mkList(it.pool[dataPrime.seqStart .. dataPrime.seqStart + cast(uint) takeN]);
+        immutable bool finSet = finReq && (((sndNxt.num + takeN) & 0xFFFF_FFFFUL) >= lastSeq);
+
+        // snd_nxt (lines 1761-1769): retransmit the FIN sequence when the
+        // queue is exhausted past a live FIN.
+        Value[1] bsda = [archV];
+        immutable bool bsd = atom("bsd_arch", bsda[]).kind == Value.Kind.true_;
+        ulong sndNxtPrime = sndNxt.num;
+        if (finSet && (((sndNxt.num + takeN) & 0xFFFF_FFFFUL) == (lastSeq + 1) % 0x1_0000_0000UL
+                && sndUna.num != iss.num
+                || ((sndNxt.num + 0x1_0000_0000UL - iss.num) & 0xFFFF_FFFFUL) == 2))
+            sndNxtPrime = (sndNxt.num + 0xFFFF_FFFFUL) & 0xFFFF_FFFFUL;
+        immutable bool psh = takeN > 0 && (sndNxt.num + takeN) % 0x1_0000_0000UL == lastSeq;
+
+        // Urgent pointer (lines 1773-1785).
+        bool urg = false;
+        ulong urp = 0;
+        if (sndurp.kind == Value.Kind.ctor && sndurp.text == "Some"
+                && sndurp.seqLen == 1 && it.pool[sndurp.seqStart].kind == Value.Kind.num)
+        {
+            long urpN = cast(long)(
+                    (sndUna.num + it.pool[sndurp.seqStart].num + 0x1_0000_0000UL - sndNxt.num - 1) & 0xFFFF_FFFFUL);
+            if (urpN >= 1)
+            {
+                urg = true;
+                urp = urpN < 65536 ? cast(ulong) urpN : 65535;
+            }
+        }
+        else if (isNoneOpt(sndurp))
+        {
+        }
+        else
+            return Value.unknownV();
+
+        // Receive-window advertisement (lines 1786-1803).
+        Value[2] cw = [recGet(sock, "sf"), tcp];
+        Value rcvWnd2 = atom("calculate_bsd_rcv_wnd", cw[]);
+        if (rcvWnd2.kind != Value.Kind.num)
+            return Value.unknownV();
+        Value sfN = fieldFn("n", recGet(sock, "sf"));
+        ulong rcvBuf;
+        bool haveBuf = false;
+        if (isMap(sfN))
+            foreach (i; 0 .. sfN.seqLen / 2)
+                if (it.eqTri(mapKey(sfN, i), mkAtom("SO_RCVBUF")) == Tri.yes)
+                {
+                    rcvBuf = mapVal(sfN, i).num;
+                    haveBuf = true;
+                    break;
+                }
+        if (!haveBuf)
+            return Value.unknownV();
+        ulong avoid = rcvWnd2.num < rcvBuf / 4 && rcvWnd2.num < tMaxseg.num ? 0UL : rcvWnd2.num;
+        ulong maxAdv = 65535UL; // TCP_MAXWIN, unscaled shift below
+        if (rcvScale.num < 16)
+            maxAdv = maxAdv << rcvScale.num;
+        ulong scaled = avoid < maxAdv ? avoid : maxAdv;
+        ulong ahead = rcvAdv.num >= rcvNxt.num ? rcvAdv.num - rcvNxt.num : 0UL;
+        ulong rcvWnd1 = ahead > scaled ? ahead : scaled;
+        immutable ulong adv = rcvScale.num < 16 ? (rcvWnd1 >> rcvScale.num) : 0;
+        if (adv > 0xFFFFUL)
+            return Value.unknownV();
+        immutable ulong urp16 = urp;
+        if (urp16 > 0xFFFFUL)
+            return Value.unknownV();
+
+        // Timestamp option (lines 1793-1799).
+        Value stSent = mkAtom("SYN_SENT");
+        bool wantTs;
+        if (bsd && it.eqTri(st, stSent) == Tri.yes)
+            wantTs = recGet(cb, "tf_req_tstmp").kind == Value.Kind.true_;
+        else
+            wantTs = recGet(cb, "tf_doing_tstmp").kind == Value.Kind.true_;
+        Value ts = doTcpOptions(wantTs, recGet(cb, "ts_recent"), tsValV);
+        if (ts.kind == Value.Kind.unknown)
+            return Value.unknownV();
+
+        // The segment record (lines 1810-1828).
+        enum string[18] SF = [
+                "is1", "is2", "ps1", "ps2", "seq", "ack", "URG", "ACK", "PSH",
+                "RST", "SYN", "FIN", "win", "ws", "urp", "mss", "tcpSegment_ts",
+                "data"
+            ];
+        int[18] snm;
+        Value[18] sv;
+        foreach (k, f; SF)
+            snm[k] = strId(f);
+        sv[0] = recGet(sock, "is1");
+        sv[1] = recGet(sock, "is2");
+        sv[2] = recGet(sock, "ps1");
+        sv[3] = recGet(sock, "ps2");
+        sv[4] = mkNum(sndNxtPrime);
+        sv[5] = rcvNxt;
+        sv[6] = mkBool(urg);
+        bool ackFlag = true;
+        if (bsd && finSet && st.kind == Value.Kind.atom && st.text == "SYN_SENT")
+            ackFlag = false; // BSD drops the ACK on a SYN_SENT FIN (line 1759)
+        sv[7] = mkBool(ackFlag);
+        sv[8] = mkBool(psh);
+        sv[9] = Value.fls();
+        sv[10] = Value.fls();
+        sv[11] = mkBool(finSet);
+        sv[12] = mkNum(adv);
+        sv[13] = none();
+        sv[14] = mkNum(urp16);
+        sv[15] = none();
+        sv[16] = ts;
+        sv[17] = data;
+        Value seg = mkCtor("", snm[], sv[]);
+
+        // State transition on a first FIN (lines 1830-1843).
+        Value stPrime = st;
+        if (finSet && st.kind == Value.Kind.atom)
+        {
+            if (st.text == "ESTABLISHED")
+                stPrime = mkAtom("FIN_WAIT_1");
+            else if (st.text == "CLOSE_WAIT")
+                stPrime = mkAtom("LAST_ACK");
+        }
+
+        // Post-output bookkeeping (lines 1845-1895).
+        immutable ulong sndNxt2 = (sndNxtPrime + takeN + (finSet ? 1 : 0)) & 0xFFFF_FFFFUL;
+        immutable ulong sndMaxP = sndNxt2 > sndMax.num ? sndNxt2 : sndMax.num;
+
+        // tt_rexmt decision (lines 1850-1869).
+        Value ttRexmt = recGet(cb, "tt_rexmt");
+        Value[1] moa = [ttRexmt];
+        Value mo = atom("mode_of", moa[]);
+        Value persist = mkAtom("Persist");
+        bool modeNone = mo.kind == Value.Kind.atom && mo.text == "None";
+        bool modePersist = mo.kind == Value.Kind.ctor && mo.text == "Some"
+            && mo.seqLen == 1 && it.eqTri(it.pool[mo.seqStart], persist) == Tri.yes;
+        if (mo.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value ttRexmtPrime;
+        if ((modeNone || (modePersist && !probe)) && sndNxt2 > sndUna.num)
+        {
+            Value[4] sa4 = [archV, mkNum(0), Value.fls(), rttinf];
+            ttRexmtPrime = atom("start_tt_rexmt", sa4[]);
+        }
+        else if ((probe || sndurp.kind == Value.Kind.ctor
+                && sndurp.text == "Some") && win0 != 0 && modePersist)
+            ttRexmtPrime = none(); // stop persisting
+        else
+            ttRexmtPrime = ttRexmt;
+
+        // RTT segment timing (lines 1871-1879).
+        Value tRttseg = recGet(cb, "t_rttseg");
+        Value tRttsegPrime = tRttseg;
+        Value[1] isa = [tRttseg];
+        Value isNone = atom("IS_None", isa[]);
+        if (isNone.kind == Value.Kind.true_ && (takeN > 0 || finSet)
+                && sndNxt2 > sndMax.num && !probe)
+        {
+            Value pair = tuplePair(tsValV, mkNum(sndNxtPrime));
+            if (pair.kind == Value.Kind.unknown)
+                return Value.unknownV();
+            tRttsegPrime = some(pair);
+        }
+        else if (isNone.kind == Value.Kind.unknown)
+            return Value.unknownV();
+
+        Value cbc = cb;
+        enum string[11] PF = [
+                "tt_rexmt", "snd_cwnd", "rcv_wnd", "tf_rxwin0sent",
+                "tf_shouldacknow", "t_rttseg", "snd_max", "snd_nxt",
+                "tt_delack", "last_ack_sent", "rcv_adv"
+            ];
+        Value[11] PV = [
+            ttRexmtPrime, mkNum(cwnd), mkNum(rcvWnd1), mkBool(rcvWnd1 == 0),
+            Value.fls(), tRttsegPrime, mkNum(sndMaxP), mkNum(sndNxt2),
+            none(), rcvNxt, mkNum((rcvNxt.num + rcvWnd1) & 0xFFFF_FFFFUL)
+        ];
+        foreach (k, f; PF)
+        {
+            cbc = recSet(cbc, f, PV[k]);
+            if (cbc.kind == Value.Kind.unknown)
+                return Value.unknownV();
+        }
+        Value t2 = recSet(tcp, "st", stPrime);
+        t2 = recSet(t2, "cb", cbc);
+        if (t2.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value[1] pa = [t2];
+        Value sockPrime = recSet(sock, "pr", mkCtor("TCP_PROTO", null, pa[]));
+
+        Value[1] sega = [seg];
+        Value[1] outs = [mkCtor("TCP", null, sega[])];
+        return tuplePair(sockPrime, mkList(outs[]));
+    }
+
+    /// enqueue_or_fail_sock (TCP1_auxFns.lem 2074) via rollback_tcp_output
+    /// (TCP1_auxFns.lem 1970) and enqueue_oq_list_qinfo: route the msg,
+    /// revert the tcpcb on failure, enqueue (msg, T) on success under
+    /// INFINITE_RESOURCES. Returns the pair (sock', oq').
+    Value enqueueOrFailSock(const Value[] a) @nogc nothrow
+    {
+        Value rcvdsyn = a[0], archV = a[1], rttab = a[2], ifds = a[3];
+        Value outsegs = a[4], oq = a[5], sock0 = a[6], sock = a[7];
+        if (!it.listShape(outsegs) || !it.listShape(oq))
+            return Value.unknownV();
+        if (outsegs.seqLen == 0)
+            return tuplePair(withCb(sock, cbOf(sock0)), oq); // cb' = cb0
+        if (outsegs.seqLen != 1)
+            return Value.unknownV();
+        Value msg = it.pool[outsegs.seqStart];
+        Value cbIn = cbOf(sock), cb0 = cbOf(sock0);
+        if (cbIn.kind == Value.Kind.unknown || cb0.kind == Value.Kind.unknown)
+            return Value.unknownV();
+
+        Value[4] ra = [msg, rttab, ifds, archV];
+        Value route = atom("test_outroute", ra[]);
+        if (route.kind == Value.Kind.atom && route.text == "None")
+            return Value.unknownV();
+        if (route.kind != Value.Kind.ctor || route.text != "Some" || route.seqLen != 1)
+            return Value.unknownV();
+        Value inner = it.pool[route.seqStart];
+        if (!(inner.kind == Value.Kind.atom && inner.text == "None"))
+        {
+            // Routing failure: f0 revert, then the soft-error update of
+            // f1 when a SYN was received (lines 1978-1989, 2007-2008).
+            if (inner.kind != Value.Kind.ctor || inner.text != "Some" || inner.seqLen != 1)
+                return Value.unknownV();
+            Value cbp = rollbackF0(cbIn, cb0);
+            if (rcvdsyn.kind == Value.Kind.true_)
+                cbp = recSet(cbp, "t_softerror", some(it.pool[inner.seqStart]));
+            else if (rcvdsyn.kind != Value.Kind.false_)
+                return Value.unknownV();
+            return tuplePair(withCb(sock, cbp), oq); // no segment enqueued
+        }
+
+        Value[2] la = [msg, ifds];
+        Value lb = atom("loopback_on_wire", la[]);
+        if (lb.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        if (lb.kind == Value.Kind.true_)
+        {
+            Value[1] ba = [archV];
+            if (atom("bsd_arch", ba[]).kind != Value.Kind.true_)
+                return Value.unknownV();
+            Value cbp = rollbackF0(cbIn, cb0); // EADDRNOTAVAIL revert (lines 2012-2013)
+            return tuplePair(withCb(sock, cbp), oq);
+        }
+
+        // Success: cb' = cb_in and oq' = oq ++ [Timed (msg, upper_timer
+        // doqmax)] (enqueue TCP1_preHostTypes.lem 835 with the queueing flag
+        // T: the new deadline is the out-queue timer, ticks + doqmax).
+        // The Timed element is materialised first (argument slots below
+        // the element run), then the queue slots are pushed contiguously.
+        immutable ulong deadline = fields[HostField.ticks].num + 1; // doqmax = 1
+        uint msgSp = it.sp;
+        if (!it.push(msg) || !it.push(mkNum(deadline)))
+            return Value.unknownV();
+        Value timed = Value(Value.Kind.ctor, 0, "Timed", msgSp, 2);
+        uint start = it.sp;
+        foreach (k; 0 .. oq.seqLen)
+            if (!it.push(it.pool[oq.seqStart + k]))
+            {
+                it.sp = start;
+                return Value.unknownV();
+            }
+        if (!it.push(timed))
+        {
+            it.sp = start;
+            return Value.unknownV();
+        }
+        Value oqPrime = Value(Value.Kind.seq, 0, "", start, oq.seqLen + 1, uint.max);
+        return tuplePair(withCb(sock, cbIn), oqPrime);
+    }
     /// lists: returns `Some (Timed ((mode, shift), D))`. The integer
     /// model keeps the rttinf time fields as the raw nats of
     /// `initial_cb` and resolves the deadline to `now + rxtcur` ticks
@@ -1812,17 +2526,71 @@ struct Model
         }
     }
 
+    /// True when the subtree rooted at `node` calls a witness relation (the
+    /// evalApp dispatch in compiler.d): evaluating such a guard binds output
+    /// names into the rule environment, so it must run exactly once per
+    /// attempt.
+    private bool hasWitnessRelation(int node) pure @nogc nothrow
+    {
+        if (node < 0)
+            return false;
+        if (cast(SynOp) SYNTH_N_OP[node] == SynOp.N_APP && SYNTH_N_CL[node] > 0)
+        {
+            int h = SYNTH_KIDS[SYNTH_N_CS[node]];
+            string nm = SYNTH_N_A[h] >= 0 ? SYNTH_STRS[SYNTH_N_A[h]] : "";
+            if (nm == "dequeue_iq" || nm == "enqueue_and_ignore_fail" || nm == "tcp_drop_and_close"
+                    || nm == "tcp_output_really" || nm == "enqueue_or_fail_sock")
+                return true;
+        }
+        foreach (c; SYNTH_N_CS[node] .. SYNTH_N_CS[node] + SYNTH_N_CL[node])
+            if (hasWitnessRelation(SYNTH_KIDS[c]))
+                return true;
+        return false;
+    }
+
     /// Evaluate rule ri: all guards, then buffer actions, then commit.
     bool runRule(uint ri, ref const(RuleContext) rc) @nogc nothrow
     {
+        // Guards run as a conjunction, but some slots name variables that
+        // only become known after a later witness relation binds them
+        // (timer_tt_delack_1's `sock'.pr = TCP_PROTO(tcp_sock')`). Failed
+        // pure slots are therefore retried to a fixpoint after the full
+        // pass; slots containing a witness relation are evaluated once.
+        uint[16] fs; // failed guard indices, in order
+        uint nfs = 0;
         foreach (g; SYNTH_R_GSTART[ri] .. SYNTH_R_GSTART[ri] + SYNTH_R_GCOUNT[ri])
         {
             Value v = it.evalNode(SYNTH_GUARDS[g], rc);
-            if (v.kind != Value.Kind.true_)
+            if (v.kind == Value.Kind.true_)
+                continue;
+            if (nfs >= fs.length)
             {
                 noteFailure(1, ri, cast(int)(g - SYNTH_R_GSTART[ri]), SYNTH_GUARDS[g]);
                 return false;
             }
+            fs[nfs++] = g;
+        }
+        for (bool progress = nfs > 0; progress;)
+        {
+            progress = false;
+            uint nw = 0;
+            foreach (i; 0 .. nfs)
+            {
+                int node = SYNTH_GUARDS[fs[i]];
+                if (hasWitnessRelation(node))
+                    fs[nw++] = fs[i]; // its bindings already ran once
+                else if (it.evalNode(node, rc).kind == Value.Kind.true_)
+                    progress = true;
+                else
+                    fs[nw++] = fs[i];
+            }
+            nfs = nw;
+        }
+        if (nfs > 0)
+        {
+            foreach (i; 0 .. nfs) // log every surviving failure for the diag
+                noteFailure(1, ri, cast(int)(fs[i] - SYNTH_R_GSTART[ri]), SYNTH_GUARDS[fs[i]]);
+            return false;
         }
         string[8] flds;
         Value[8] vals;
@@ -1876,6 +2644,33 @@ struct Model
     /// failure names the rule a reader would inspect first.
     void noteFailure(uint depth, uint ri, int slot, int node) pure @nogc nothrow
     {
+        // Log every failure: the deepest-only field hides sibling rules
+        // tried earlier at the same stage.
+        if (ri < SYNTH_R_ID.length && failLogLen + 220 < failLog.length)
+        {
+            char[12] nb;
+            void cat(string s)
+            {
+                foreach (c; s)
+                    failLog[failLogLen++] = c;
+            }
+
+            cat(SYNTH_STRS[SYNTH_R_ID[ri]]);
+            cat(" guard ");
+            cat(numBuf(slot, nb));
+            cat(" depth ");
+            cat(numBuf(cast(int) depth, nb));
+            if (node >= 0)
+            {
+                int ns = SYNTH_N_S[node] >= 0 ? SYNTH_N_S[node] : SYNTH_N_A[node];
+                if (ns >= 0)
+                {
+                    cat(" node ");
+                    cat(SYNTH_STRS[ns]);
+                }
+            }
+            cat("\n");
+        }
         if (failRule >= 0 && depth <= failDepth)
             return;
         failDepth = depth;
@@ -1890,6 +2685,7 @@ struct Model
         failRule = -1;
         failGuard = -1;
         failNode = -1;
+        failLogLen = 0;
     }
 
     /// Try candidate rule indices in order; first definite match commits.
@@ -2188,7 +2984,7 @@ struct Model
             // (TCP1_params.lem 461-496), numeric socket flags only.
             if (tgt.kind == Value.Kind.ctor && tgt.text == "SF_DEFAULT" && tgt.seqLen == 2)
                 return sfDefaultN(it.pool[tgt.seqStart], it.pool[tgt.seqStart + 1]);
-            return Value.unknownV();
+            return recGet(tgt, f); // the record form (post funupd rewrite)
         case "b1":
         case "t":
             // The other two sockflags fields on the abbreviation
@@ -2196,7 +2992,7 @@ struct Model
             // no default times) in the harness representation.
             if (tgt.kind == Value.Kind.ctor && tgt.text == "SF_DEFAULT" && tgt.seqLen == 2)
                 return mkCtor("FMap", null, null);
-            return Value.unknownV();
+            return recGet(tgt, f); // the record form (post funupd rewrite)
         default:
             return recGet(tgt, f);
         }
@@ -2413,6 +3209,7 @@ bool stepTime(Model* m, ulong t) @nogc nothrow
                 m.it.sp = sp0;
                 continue;
             }
+            bindTimerSockParts(m, sock);
             int[256] sink;
             int n = 0;
             JumpTableEntry cell = defaultJump.entries[ev][cast(TcpState) st];
@@ -2544,6 +3341,33 @@ private void bindQuadField(Model* m, Value sock, string fld, string var) @nogc n
     Value v = m.recGet(sock, fld);
     if (v.kind == Value.Kind.ctor && v.text == "Some" && v.seqLen == 1)
         m.bindIfUnbound(var, m.it.pool[v.seqStart]);
+}
+
+/// Destructure the timer rules' pre-state names (ticket 531cc82d4b).
+/// timer_tt_keep_1 names the socket fields (`fid`, `i1`, `st`, `cb`,
+/// ...) directly in its quantifier list; the upstream text only binds
+/// them through the conclusion pre-state. Pre-bind those names from the
+/// candidate socket, as bindTcpQuad does for the deliver_in rules.
+private void bindTimerSockParts(Model* m, Value sock) @nogc nothrow
+{
+    bindQuadField(m, sock, "fid", "fid");
+    bindQuadField(m, sock, "is1", "i1");
+    bindQuadField(m, sock, "ps1", "p1");
+    bindQuadField(m, sock, "is2", "i2");
+    bindQuadField(m, sock, "ps2", "p2");
+    m.bindIfUnbound("sf", m.recGet(sock, "sf"));
+    m.bindIfUnbound("es", m.recGet(sock, "es"));
+    m.bindIfUnbound("cantsndmore", m.recGet(sock, "cantsndmore"));
+    m.bindIfUnbound("cantrcvmore", m.recGet(sock, "cantrcvmore"));
+    Value pr = m.recGet(sock, "pr");
+    if (pr.kind != Value.Kind.ctor || pr.text != "TCP_PROTO" || pr.seqLen != 1)
+        return;
+    Value t = m.it.pool[pr.seqStart];
+    if (t.kind != Value.Kind.ctor || t.text != "TCP_Sock" || t.seqLen != 8)
+        return;
+    m.bindIfUnbound("tcp_sock", t);
+    foreach (f; ["st", "cb", "lis", "sndq", "sndurp", "rcvq", "rcvurp", "iobc"])
+        m.bindIfUnbound(f, m.recGet(t, f));
 }
 
 /// TCP state index of a socket, or -1 for non-TCP / unknown.
@@ -3121,7 +3945,12 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                         }
                     }
                 }
-                                return false;
+                if (m.failLogLen > 0)
+                {
+                    diag.putl(" tried:");
+                    diag.put(cast(string) m.failLog[0 .. m.failLogLen]);
+                }
+                return false;
             }
             if (m.ruleId != toks[1])
             {
