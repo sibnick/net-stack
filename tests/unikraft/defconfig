@@ -6,3 +6,8 @@ CONFIG_LIBPOSIX_POLL=y
 CONFIG_APPNETKRAFT_TEST=y
 CONFIG_LIBVIRTIO_NET=y
 CONFIG_LIBVIRTIO_PCI=y
+
+# The model dispatch chain (Model.atom -> tcp_output_really -> FMap
+# updates, ~120 KB measured) exceeds the 64 KB default: run it on a
+# 256 KB thread stack [Ticket 531cc82d4b].
+CONFIG_STACK_SIZE_PAGE_ORDER=6

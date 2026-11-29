@@ -1056,14 +1056,16 @@ struct SocketTable
         q.nowMs = nowMs;
         // The ring content from snd_una on: octets in flight plus
         // unsent octets (advanceAck moves the ring head with sndUna).
-        ubyte[POSIX_TX_RING_BYTES] snap;
-        size_t pos = s.txHead;
-        foreach (k; 0 .. s.txCount)
+        // The slices cross to the bridge in ring order; a wrapped run
+        // crosses as the pair (head part, wrap part). No staging copy:
+        // the guest stack must stay small (ticket 531cc82d4b).
+        if (s.txHead + s.txCount <= POSIX_TX_RING_BYTES)
+            q.sndq = s.txRing[s.txHead .. s.txHead + s.txCount];
+        else
         {
-            snap[k] = s.txRing[pos];
-            pos = (pos + 1) % POSIX_TX_RING_BYTES;
+            q.sndq = s.txRing[s.txHead .. $];
+            q.sndq2 = s.txRing[0 .. s.txHead + s.txCount - POSIX_TX_RING_BYTES];
         }
-        q.sndq = snap[0 .. s.txCount];
         q.probe = probe;
         return modelOutputSegment(q, ms);
     }

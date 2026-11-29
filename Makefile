@@ -123,6 +123,7 @@ unikraft: test-unikraft
 
 test-unikraft:
 	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) UK_BUILD=$(UK_BUILD) all
+	python3 -B tests/unikraft/check_frames.py $(UK_BUILD)/unikraft_qemu-x86_64.dbg
 
 test-qemu: test-unikraft
 	python3 tests/unikraft/qemu_gate.py --kernel $(UK_BUILD)/unikraft_qemu-x86_64 --log-dir $(BUILD_DIR)/qemu
