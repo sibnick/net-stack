@@ -7,6 +7,7 @@
 module netkraft.posix_shims;
 
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.meta.config : CongestionAlgo;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint, UDP_RX_QUEUE_LEN;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
@@ -882,7 +883,7 @@ unittest
     ubyte flags;
     tcpOf(f1[], seq, ack, flags);
     assert((flags & TCP_SYN) != 0);
-    immutable ushort p1 = cast(ushort) ((cast(uint) f1[34] << 8) | f1[35]);
+    immutable ushort p1 = cast(ushort)((cast(uint) f1[34] << 8) | f1[35]);
     assert(p1 == e.tbl.localPortOf(cli1));
 
     // Second call: the later descriptor's frame is intact, not a
@@ -894,7 +895,7 @@ unittest
     f2[0 .. txLen] = txBuf[0 .. txLen];
     tcpOf(f2[], seq, ack, flags);
     assert((flags & TCP_SYN) != 0);
-    immutable ushort p2 = cast(ushort) ((cast(uint) f2[34] << 8) | f2[35]);
+    immutable ushort p2 = cast(ushort)((cast(uint) f2[34] << 8) | f2[35]);
     assert(p2 == e.tbl.localPortOf(cli2) && p2 != p1);
     assert(f1[0 .. 58] != f2[0 .. 58]);
 
@@ -904,4 +905,96 @@ unittest
 
     // Both firings done: the same stamp now reports nothing due.
     assert(e.tbl.tickTimers(7000, txBuf[], txLen) == 0 && txLen == 0);
+}
+
+@("bbr pacing: a burst waits for the schedule, then flushes in order")
+unittest
+{
+    // Ticket e8a828d3b3: with bbr selected, the runtime send path
+    // books every data segment in the pacing schedule and holds a
+    // flush until the virtual clock reaches the booked tick. Ticks
+    // are 1 ms. Startup gain 46/16 at BtlBw 375_000 paces at
+    // 1_078_125 bytes/s, so a 682-byte release waits one tick.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    assert(e.tbl.congestionAlgo() == CongestionAlgo.newReno); // default: unpaced
+    e.tbl.congestion(CongestionAlgo.bbr);
+    assert(e.tbl.congestionAlgo() == CongestionAlgo.bbr);
+    assert(e.tbl.pacingBtlBw(cli, 375_000));
+    assert(e.tbl.pacingNextTickOf(cli) == 0); // open schedule
+
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    ubyte[682] block;
+    block[] = 7;
+
+    // Release 1 uses the idle credit: out at once, schedule booked
+    // to the same tick.
+    assert(e.tbl.send(cli, block[], 2000, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 682 && txLen == 54 + 682);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1);
+    assert(e.tbl.pacingNextTickOf(cli) == 2000);
+
+    // Release 2 arrives at the booked tick: out, and the schedule
+    // closes until 2001 (682_000 milli-bytes of credit at
+    // 1_078_125/s costs one whole tick).
+    assert(e.tbl.send(cli, block[], 2000, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 682 && txLen == 54 + 682);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 683); // in order behind release 1
+    assert(e.tbl.pacingNextTickOf(cli) == 2001);
+
+    // Release 3 is booked but the schedule is closed at 2000: the
+    // bytes are consumed into the ring and no frame goes out.
+    assert(e.tbl.send(cli, block[], 2000, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 682 && txLen == 0);
+    assert(e.tbl.pacingNextTickOf(cli) == 2001);
+
+    // A flush trigger below the booked tick still holds the burst.
+    ubyte[1] empty;
+    assert(e.tbl.send(cli, empty[0 .. 0], 2000, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 0 && txLen == 0);
+
+    // The clock reaches pacingNextTick: the held segment flushes,
+    // in order behind the first two.
+    assert(e.tbl.send(cli, empty[0 .. 0], 2001, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 0 && txLen == 54 + 682);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1365);
+    assert(e.tbl.pacingNextTickOf(cli) == 2002);
+}
+
+@("newReno and cubic stay unpaced")
+unittest
+{
+    // The window controllers carry the same sends with no schedule:
+    // every release goes out at the same timestamp.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    e.tbl.congestion(CongestionAlgo.cubic);
+    e.tbl.pacingBtlBw(cli, 375_000); // set anyway: cubic must ignore it
+
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    ubyte[682] block;
+    block[] = 7;
+    foreach (i; 0 .. 3)
+    {
+        assert(e.tbl.send(cli, block[], 2000, txBuf[], wrote, txLen) == SocketError.ok);
+        assert(wrote == 682 && txLen == 54 + 682); // no hold
+        uint seq, ack;
+        ubyte flags;
+        tcpOf(txBuf[], seq, ack, flags);
+        assert(seq == iss + 1 + i * 682);
+    }
+    assert(e.tbl.pacingNextTickOf(cli) == 0); // unpaced: schedule open
 }
