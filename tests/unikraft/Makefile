@@ -2,7 +2,7 @@ UK_ROOT ?= $(CURDIR)/../../.unikraft/unikraft
 UK_BUILD ?= $(CURDIR)/../../build/unikraft
 UK_CONFIG ?= $(UK_BUILD)/.config
 LIBNETKRAFT_ROOT ?= $(realpath $(CURDIR)/../..)
-UK_REVISION := 2785a6cc391717a68a88b6e3820a0f50bff951ab
+UK_REVISION := 65fe431698a9a266ba00d801b73ad71f41d5d5c1
 
 .PHONY: all clean
 
