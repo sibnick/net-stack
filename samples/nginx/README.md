@@ -1,0 +1,113 @@
+# Nginx on NetKraft
+
+Sample: the nginx web server running as a Unikraft unikernel, with all
+TCP traffic served by the NetKraft D network stack. No lwip and no
+Linux network stack is involved. nginx comes from the
+[lib-nginx](https://github.com/unikraft/lib-nginx) port (nginx 1.15.6
+sources). A small patch drops the port's `select LIBLWIP` chain, so
+the only `AF_INET` driver in the image is the one NetKraft registers
+through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
+
+```
+ host                                unikernel
+ curl http://127.0.0.1:8080/          nginx_main (select loop)
+      |                                     |
+ QEMU user-net, hostfwd 8080 -> 80     musl socket syscalls
+      |                                     |
+ virtio-net-pci  <-------------->  posix-socket -> netkraft AF_INET driver
+                                          |
+                              runtime.d pump thread: RX ingest,
+                              timer tick, TX flush (netkraft stack)
+```
+
+## How it fits together
+
+- `main.c` brings the stack up, starts a cooperative pump thread, then
+  calls `nginx_main()` from libnginx. The scheduler is cooperative, so
+  the nginx select loop and the pump thread share one CPU.
+- `runtime.d` mirrors the poll cycle of `tests/unikraft/guest.d`:
+  drain the netdev RX ring into `SocketTable.ingest`, run
+  `tickTimers`, and flush output frames. It registers the descriptor
+  table with the posix_netsock bridge, like the gate does. After each
+  cycle it compares `SocketTable.ready` per descriptor against the
+  previous pass and calls `netkraft_posix_wake()` in the glue, which
+  sets or clears posix events on the socket file. That wake is what
+  lets nginx's blocked `select(2)` return when a connection or its
+  request bytes arrive: in polled mode the driver hook is the truth
+  for levels, and the event bit only needs to break the wait.
+- nginx 1.15.6 uses its `select` event module (`NGX_HAVE_EPOLL` is 0
+  in the port), so every readiness check crosses `poll` into the D
+  bridge. `sendfile` stays off in `rootfs/nginx/conf/nginx.conf`;
+  responses go out through `writev`.
+- The guest takes the static address `10.0.2.15`, the QEMU user-netting
+  default. The root filesystem (conf, html, logs) arrives as a cpio
+  initrd mounted as ramfs.
+
+## Requirements
+
+- Linux x86-64, Git, GNU Make, a C toolchain, `ldc2` (1.36 or 1.43),
+  Python 3, `cpio`, and `qemu-system-x86_64`.
+- A Unikraft checkout. The default is the sibling directory
+  `../../unikraft` (this project's staging-era working fork). The build
+  does not pin the revision for this sample; pass `UK_ROOT=` to choose
+  another tree. The fork's `ukschedcoop` calls the paging TLB fence
+  hooks [Ticket 8921c68fee]; `main.c` provides single-CPU no-op
+  stubs so the sample needs neither `libukpaging` nor SMP.
+
+## Build and run
+
+```sh
+./fetch_deps.sh        # clones lib-nginx + lib-musl into workdir/libs,
+                       # applies patches/lib-nginx-netkraft-backend.patch
+make                   # packs the initrd, builds the unikernel (with the
+                       # rootfs embedded) into workdir/build
+./run_qemu.sh          # boots QEMU; host port 8080 maps to guest port 80
+```
+
+From another host terminal:
+
+```sh
+curl -sS http://127.0.0.1:8080/
+```
+
+The page should come back with the `nginx on NetKraft` body. The guest
+console shows the boot banner, `netkraft-nginx: starting nginx...`, and
+nginx worker start messages. `Ctrl-A X` exits QEMU.
+
+Useful overrides:
+
+```sh
+make UK_ROOT=/path/to/unikraft
+HOST_PORT=8081 ./run_qemu.sh
+UK_BUILD_DIR=/path/to/build ./run_qemu.sh
+DUMP=1 ./run_qemu.sh   # also writes workdir/dump.pcap via QEMU filter-dump
+```
+
+## Known limits
+
+- The sample proves request serving over NetKraft TCP. It is not a
+  performance build: the pump polls once per millisecond.
+- ICMP echo from the host through QEMU user-netting does not answer:
+  SLIRP does not deliver the guest echo reply back to `ping`. ARP and
+  ICMP are covered byte-exact by the QEMU integration gate with a raw
+  peer instead (`make test-qemu`).
+- The socket shim is non-blocking. `shutdown()` is a no-op in the glue;
+  close releases the connection.
+- nginx runs single process (`master_process off`, `daemon off`).
+- The guest address is static (`10.0.2.15/24` in `runtime.d`). There is
+  no DHCP.
+- Large static files are limited by send-buffer pacing in the stack,
+  not by nginx.
+
+## Files
+
+| Path | Purpose |
+| :-- | :-- |
+| `Makefile` | Drives the Unikraft build against `UK_ROOT`. |
+| `Makefile.uk`, `Config.uk`, `defconfig` | App library registration and kernel config. |
+| `main.c` | Entry: init, pump thread, `nginx_main`. |
+| `runtime.d` | NetKraft bring-up and the RX/TX/timer pump. |
+| `patches/lib-nginx-netkraft-backend.patch` | Removes lwip/pthread-embedded/uktime selects from libnginx. |
+| `rootfs/nginx/` | conf, html, and logs served from the initrd. |
+| `fetch_deps.sh`, `build_initrd.sh`, `run_qemu.sh` | Setup, packaging, and launch helpers. |
+| `workdir/` | Cloned ports, kernel build, and initrd. Not tracked. |

@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
@@ -64,6 +65,7 @@ int netkraft_posix_selftest(void)
 	struct epoll_event ev;
 	char buf[16];
 	int value;
+	int on;
 	int fd, tfd, epfd;
 	int rc;
 
@@ -148,16 +150,24 @@ int netkraft_posix_selftest(void)
 	rc = listen(tfd, 4);
 	if (rc != 0)
 		ST_FAIL(15, "listen rc %d errno %d", rc, errno);
+
+	/* 8b. ioctl(FIONBIO, &on) must be accepted: nginx puts its
+	 * listeners in non-blocking mode this way and drops the whole
+	 * listener when the call fails with EINVAL. */
+	on = 1;
+	rc = ioctl(tfd, FIONBIO, &on);
+	if (rc != 0)
+		ST_FAIL(16, "fionbio rc %d errno %d", rc, errno);
 	close(tfd);
 
 	/* 9. fcntl on a closed descriptor must fail: the glue reports
 	 * EBADF, not success and not EPERM. */
 	rc = close(fd);
 	if (rc != 0)
-		ST_FAIL(16, "close rc %d errno %d", rc, errno);
+		ST_FAIL(17, "close rc %d errno %d", rc, errno);
 	rc = fcntl(fd, F_SETFL, O_NONBLOCK);
 	if (rc == 0)
-		ST_FAIL(17, "closed fcntl rc %d errno %d", rc, errno);
+		ST_FAIL(18, "closed fcntl rc %d errno %d", rc, errno);
 
 	return 0;
 }

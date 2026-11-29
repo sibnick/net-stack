@@ -20,9 +20,11 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <netinet/in.h>
+#include <uk/file.h>
 #include <uk/socket_driver.h>
 #include <uk/errptr.h>
 
@@ -38,6 +40,13 @@ static inline uint16_t nk_swap16(uint16_t v)
 
 /* D bridge entry points. */
 extern int netkraft_posix_create(int type);
+
+/* Wake helper exported to the guest pump (see samples/nginx): raises
+ * or clears readiness events on the posix socket file so a thread
+ * blocked in select(2)/poll(2) returns when the stack state changes.
+ * The polled driver hook reports fresh levels on every query, so the
+ * event bits only need to break the wait; the hook is the truth. */
+void netkraft_posix_wake(int fd, int evset, int evclr);
 extern int netkraft_posix_bind(int fd, const unsigned char *ip, int port);
 extern int netkraft_posix_listen(int fd, int backlog);
 extern int netkraft_posix_accept(int fd, unsigned char *peer_ip, int *peer_port);
@@ -66,6 +75,37 @@ extern unsigned int uk_posix_epoll_events(int fd);
 static int nk_fd(posix_sock *sock)
 {
 	return (int) (intptr_t) posix_sock_get_data(sock) - 1;
+}
+
+/* netkraft descriptor number -> posix socket file. The socket file a
+ * driver op receives is the same file the fdtab holds and blocked
+ * waiters sleep on, so the op arguments give us the wake target. The
+ * table covers UDP slots 0..7 and TCP slots 8..15 (see
+ * POSIX_FD_TCP_BASE and the descriptor count in socket.d). */
+#define POSIX_NFDS 16
+static posix_sock *sock_files[POSIX_NFDS];
+
+static void nk_track(posix_sock *sock)
+{
+	int fd = nk_fd(sock);
+
+	if (fd >= 0 && fd < POSIX_NFDS && sock_files[fd] != sock)
+		sock_files[fd] = sock;
+}
+
+void netkraft_posix_wake(int fd, int evset, int evclr)
+{
+	posix_sock *f;
+
+	if (fd < 0 || fd >= POSIX_NFDS)
+		return;
+	f = sock_files[fd];
+	if (!f)
+		return;
+	if (evset)
+		uk_file_event_set(f, (uk_pollevent) evset);
+	if (evclr)
+		uk_file_event_clear(f, (uk_pollevent) evclr);
 }
 
 static int nk_ipv4(const struct sockaddr *addr, socklen_t len,
@@ -119,6 +159,7 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
                    socklen_t len)
 {
+	nk_track(sock);
 	unsigned char ip[4];
 	int port;
 	int rc = nk_ipv4(addr, len, ip, &port);
@@ -130,12 +171,14 @@ static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
 
 static int nk_listen(posix_sock *sock, int backlog)
 {
+	nk_track(sock);
 	return netkraft_posix_listen(nk_fd(sock), backlog);
 }
 
 static void *nk_accept4(posix_sock *sock, struct sockaddr *restrict addr,
                         socklen_t *restrict addr_len, int flags __unused)
 {
+	nk_track(sock);
 	unsigned char ip[4] = { 0, 0, 0, 0 };
 	int port = 0;
 	int child = netkraft_posix_accept(nk_fd(sock), ip, &port);
@@ -149,6 +192,7 @@ static void *nk_accept4(posix_sock *sock, struct sockaddr *restrict addr,
 static int nk_connect(posix_sock *sock, const struct sockaddr *addr,
                       socklen_t len)
 {
+	nk_track(sock);
 	unsigned char ip[4];
 	int port;
 	int rc = nk_ipv4(addr, len, ip, &port);
@@ -162,6 +206,7 @@ static ssize_t nk_sendto(posix_sock *sock, const void *buf, size_t len,
                          int flags __unused, const struct sockaddr *addr,
                          socklen_t addrlen)
 {
+	nk_track(sock);
 	unsigned char ip[4] = { 0, 0, 0, 0 };
 	int port = 0;
 
@@ -178,6 +223,7 @@ static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
                            int flags __unused, struct sockaddr *restrict from,
                            socklen_t *restrict fromlen)
 {
+	nk_track(sock);
 	unsigned char ip[4] = { 0, 0, 0, 0 };
 	int port = 0;
 	long n = netkraft_posix_recvfrom(nk_fd(sock), buf, len, ip, &port);
@@ -190,6 +236,7 @@ static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 static ssize_t nk_sendmsg(posix_sock *sock, const struct msghdr *msg,
                           int flags)
 {
+	nk_track(sock);
 	const struct iovec *iov = msg->msg_iov;
 	ssize_t total = 0;
 	size_t i;
@@ -209,6 +256,7 @@ static ssize_t nk_sendmsg(posix_sock *sock, const struct msghdr *msg,
 
 static ssize_t nk_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
 {
+	nk_track(sock);
 	const struct iovec *iov = msg->msg_iov;
 	ssize_t total = 0;
 	size_t i;
@@ -231,6 +279,7 @@ static ssize_t nk_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
 static ssize_t nk_write(posix_sock *sock, const struct iovec *iov,
                         size_t iovcnt)
 {
+	nk_track(sock);
 	ssize_t total = 0;
 	size_t i;
 
@@ -248,6 +297,7 @@ static ssize_t nk_write(posix_sock *sock, const struct iovec *iov,
 static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
                        size_t iovcnt)
 {
+	nk_track(sock);
 	ssize_t total = 0;
 	size_t i;
 
@@ -269,11 +319,17 @@ static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
 
 static int nk_close(posix_sock *sock)
 {
-	return netkraft_posix_close(nk_fd(sock));
+	int fd = nk_fd(sock);
+	int rc = netkraft_posix_close(fd);
+
+	if (fd >= 0 && fd < POSIX_NFDS)
+		sock_files[fd] = NULL;
+	return rc;
 }
 
 static int nk_shutdown(posix_sock *sock __unused, int how __unused)
 {
+	nk_track(sock);
 	/* The shim is non-blocking; a close releases the connection. */
 	return 0;
 }
@@ -281,6 +337,7 @@ static int nk_shutdown(posix_sock *sock __unused, int how __unused)
 static int nk_getpeername(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
+	nk_track(sock);
 	unsigned char ip[4];
 	int port;
 	int rc = netkraft_posix_getpeername(nk_fd(sock), ip, &port);
@@ -294,6 +351,7 @@ static int nk_getpeername(posix_sock *sock, struct sockaddr *restrict addr,
 static int nk_getsockname(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
+	nk_track(sock);
 	unsigned char ip[4];
 	int port;
 	int rc = netkraft_posix_getsockname(nk_fd(sock), ip, &port);
@@ -307,6 +365,7 @@ static int nk_getsockname(posix_sock *sock, struct sockaddr *restrict addr,
 static int nk_getsockopt(posix_sock *sock, int level, int optname,
                          void *optval, socklen_t *optlen)
 {
+	nk_track(sock);
 	int value;
 
 	if (level == SOL_SOCKET && optname == SO_ERROR) {
@@ -329,20 +388,37 @@ static int nk_setsockopt(posix_sock *sock __unused, int level __unused,
                          int optname __unused, const void *optval __unused,
                          socklen_t optlen __unused)
 {
+	nk_track(sock);
 	return 0;
 }
 
 static int nk_ioctl(posix_sock *sock, int request, void *argp)
 {
+	nk_track(sock);
 	if (request == F_SETFL)
 		return uk_posix_fcntl_setfl(nk_fd(sock),
 		                            (int) (intptr_t) argp);
+#if defined(FIONBIO)
+	if (request == FIONBIO && argp) {
+		/* ioctl(FIONBIO, &on) is how nginx puts a socket in
+		 * non-blocking mode. The shim is always non-blocking,
+		 * so the request is accepted exactly like
+		 * fcntl(F_SETFL, O_NONBLOCK). Returning EINVAL here
+		 * makes nginx drop the whole listener with
+		 * "listen() ... failed, ignored (22)". */
+		int *on = argp;
+
+		return uk_posix_fcntl_setfl(nk_fd(sock),
+		                            *on ? O_NONBLOCK : 0);
+	}
+#endif
 	return -EINVAL;
 }
 
 #if CONFIG_LIBPOSIX_SOCKET_POLLED
 static unsigned int nk_poll(posix_sock *sock, unsigned int mask)
 {
+	nk_track(sock);
 	return (unsigned int) uk_posix_poll_one(nk_fd(sock)) & mask;
 }
 #endif

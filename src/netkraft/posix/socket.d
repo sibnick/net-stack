@@ -457,6 +457,18 @@ struct SocketTable
         if (!resolveTcp(fd, idx))
             return SocketError.invalid;
         TcpSlot* s = &tslots[idx];
+        if (s.state == ShimTcpState.listen)
+        {
+            // Re-listen(2) on a listening socket is legal: Linux
+            // updates the backlog and reports success. nginx does
+            // exactly this, once when opening and once when
+            // configuring its listening sockets.
+            size_t repeat = backlog > 0 ? cast(size_t) backlog : POSIX_LISTEN_BACKLOG_MAX;
+            if (repeat > POSIX_LISTEN_BACKLOG_MAX)
+                repeat = POSIX_LISTEN_BACKLOG_MAX;
+            s.backlogLimit = repeat;
+            return SocketError.ok;
+        }
         if (s.state != ShimTcpState.closed)
             return SocketError.invalid;
         if (s.localPort == 0)
@@ -1813,7 +1825,10 @@ unittest
     assert(t.bind(s, ip, 8081) == SocketError.invalid); // already bound
     assert(t.listen(s, 2) == SocketError.ok);
     assert(t.stateOf(s, st) && st == ShimTcpState.listen);
-    assert(t.listen(s, 2) == SocketError.invalid); // already listening
+    // Re-listen updates the backlog and reports success, like Linux:
+    // nginx's configure pass calls listen again on its listeners.
+    assert(t.listen(s, 511) == SocketError.ok);
+    assert(t.stateOf(s, st) && st == ShimTcpState.listen);
     assert(t.recv(s, buf[], n) == SocketError.closed); // listener: not connected
     assert(t.close(s, 0, dummy[], txLen) == SocketError.ok);
 }

@@ -1,0 +1,35 @@
+CONFIG_ARCH_X86_64=y
+CONFIG_PLAT_KVM=y
+
+CONFIG_APPNGINXNK=y
+CONFIG_LIBNGINX=y
+CONFIG_LIBNGINX_HTTP=y
+# CONFIG_LIBNGINX_HTTP_V2 is not set
+# CONFIG_LIBNGINX_MAIN_FUNCTION is not set
+
+CONFIG_LIBMUSL=y
+
+# NetKraft serves the AF_INET socket family for nginx. lwip stays off:
+# the patched lib-nginx Config.uk no longer selects it.
+CONFIG_LIBNETKRAFT=y
+CONFIG_LIBPOSIX_SOCKET=y
+CONFIG_LIBPOSIX_POLL=y
+
+# nginx reads its conf, html, and logs from a cpio initrd mounted
+# as a ramfs root.
+CONFIG_LIBVFSCORE=y
+CONFIG_LIBRAMFS=y
+CONFIG_LIBUKCPIO=y
+CONFIG_LIBVFSCORE_AUTOMOUNT=y
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI=y
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI_EINITRD=y
+
+CONFIG_LIBVIRTIO_NET=y
+CONFIG_LIBVIRTIO_PCI=y
+
+CONFIG_LIBUKBOOT_MAINTHREAD=y
+CONFIG_LIBUKBOOT_HEAP_NBPAGES=16384
+
+# The model dispatch chain needs more than the 64 KB default stack
+# [Ticket 531cc82d4b].
+CONFIG_STACK_SIZE_PAGE_ORDER=6

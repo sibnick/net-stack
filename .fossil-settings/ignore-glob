@@ -8,3 +8,5 @@ _FOSSIL_
 build/*
 *.pyc
 __pycache__/
+samples/nginx/workdir/
+samples/nginx/initrd.cpio
