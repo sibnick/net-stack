@@ -1,0 +1,141 @@
+# Spring Boot on NetKraft: JVM guest ELF on the Unikraft Linux
+# binary-compatibility layer, NetKraft as the only AF_INET driver.
+#
+# Symbol names are for this repository's Unikraft fork (0.21 "Ijiraq",
+# merged-libposix layout: lib/posix-*, CONFIG_LIBUKPAGING, no
+# CONFIG_PAGING). Verified against the fork's Config.uk files.
+
+# --- Target: QEMU x86-64, single vCPU -------------------------------
+# SMP works on this fork but is mid-debug; one vCPU is the supported
+# shape for the sample. HotSpot copes (SerialGC below).
+CONFIG_ARCH_X86_64=y
+CONFIG_PLAT_KVM=y
+
+# --- Guest ELF app: patched app-elfloader ----------------------------
+# The app is registered unconditionally (addlib), so no CONFIG_APPELFLOADER=y
+# line exists. The program path is compiled in (the symbol defaults to y,
+# so it must be turned off explicitly: with it on, elfloader would read
+# the program path from argv[1] of the kernel command line). The remaining
+# kernel command-line tokens after the kernel-name token become the java
+# argv (run_qemu.sh passes them).
+CONFIG_APPELFLOADER_VFSEXEC=y
+CONFIG_APPELFLOADER_CUSTOMAPPNAME=n
+CONFIG_APPELFLOADER_VFSEXEC_PATH="/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
+CONFIG_APPELFLOADER_VFSEXEC_EXECBIT=y
+# 256 pages (1 MiB) guest main thread stack: HotSpot runs boot on it.
+CONFIG_APPELFLOADER_STACK_NBPAGES=256
+CONFIG_APPELFLOADER_BRK=y
+CONFIG_APPELFLOADER_AUTOGEN=n
+
+# --- Kernel-side libc: musl (same as the nginx sample) ---------------
+# The guest carries its own glibc inside the initrd; musl here serves
+# only the kernel-side code (elfloader, the pump, NetKraft glue).
+CONFIG_LIBMUSL=y
+
+# --- Linux binary-compatibility layer --------------------------------
+CONFIG_LIBSYSCALL_SHIM=y
+CONFIG_LIBSYSCALL_SHIM_HANDLER=y
+CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS=y
+CONFIG_LIBSYSCALL_SHIM_LEGACY_VERBOSE=y
+# Debug aid for sample bring-up: strace lines for guest syscalls.
+# strace per syscall prints tens of thousands of console lines and
+# slows the JVM boot on the single vCPU. Flip to y only when debugging.
+CONFIG_LIBSYSCALL_SHIM_STRACE=n
+CONFIG_LIBUKBINFMT=y
+
+CONFIG_LIBPOSIX_PROCESS=y
+CONFIG_LIBPOSIX_PROCESS_MULTITHREADING=y
+CONFIG_LIBPOSIX_PROCESS_ARCH_PRCTL=y
+CONFIG_LIBPOSIX_PROCESS_BRK=y
+CONFIG_LIBPOSIX_PROCESS_MAX_PID=511
+CONFIG_LIBPOSIX_PROCESS_SIGNAL=y
+CONFIG_LIBPOSIX_PROCESS_SIGNALFD=y
+CONFIG_LIBPOSIX_FUTEX=y
+CONFIG_LIBPOSIX_MMAP=y
+CONFIG_LIBPOSIX_EVENTFD=y
+CONFIG_LIBPOSIX_TIMERFD=y
+CONFIG_LIBPOSIX_TIME=y
+CONFIG_LIBPOSIX_SYSINFO=y
+CONFIG_LIBPOSIX_UNIXSOCKET=y
+CONFIG_LIBPOSIX_PIPE=y
+CONFIG_LIBPOSIX_FDTAB=y
+CONFIG_LIBPOSIX_FDIO=y
+CONFIG_LIBPOSIX_NETLINK=y
+CONFIG_LIBPOSIX_TTY=y
+CONFIG_LIBPOSIX_TTY_STDIO=y
+
+CONFIG_LIBPOSIX_ENVIRON=y
+CONFIG_LIBPOSIX_ENVIRON_ENVP0="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+CONFIG_LIBPOSIX_ENVIRON_ENVP1="HOME=/root"
+CONFIG_LIBPOSIX_ENVIRON_ENVP2="PWD=/"
+CONFIG_LIBPOSIX_ENVIRON_ENVP3="TMPDIR=/tmp"
+CONFIG_LIBPOSIX_ENVIRON_ENVP4="LD_LIBRARY_PATH=/usr/lib/jvm/java-25-openjdk-amd64/lib:/usr/lib/jvm/java-25-openjdk-amd64/lib/server"
+
+# The JVM opens every jar entry's backing file plus its own libraries:
+# the default descriptor-table size (like the stock lwIP default of 64)
+# gives accept/open ENFILE under load (the java-vertx benchmark hit it).
+CONFIG_LIBPOSIX_FDTAB_MAXFDS=4096
+
+CONFIG_LIBPOSIX_USER=y
+CONFIG_LIBPOSIX_USER_UID=0
+CONFIG_LIBPOSIX_USER_GID=0
+CONFIG_LIBPOSIX_USER_USERNAME="root"
+CONFIG_LIBPOSIX_USER_GROUPNAME="root"
+
+# --- Memory: paging + ukvmem (HotSpot mmap/mprotect) -----------------
+# The JVM maps its heap, code cache, and thread stacks with mmap and
+# tightens them with mprotect; ukvmem + libukpaging serve that. Note:
+# later exp-ship work calls the paging TLB fence hooks unguarded from
+# syscall_shim and ukschedcoop, so on that tip paging must stay on for
+# unrelated reasons; the pinned core here is clean either way.
+CONFIG_LIBUKPAGING=y
+CONFIG_LIBUKPAGING_DIRECTMAP=y
+CONFIG_LIBUKLCPU=y
+CONFIG_LIBUKVMEM=y
+# Memory layout stays on the core defaults here: the proven java-vertx
+# JVM defconfig (website/benchmarks) sets no heap base, no ukvmem base
+# overrides and no memregion cap. Custom values of these interact with
+# the boot page table.
+CONFIG_STACK_SIZE_PAGE_ORDER=6
+# Syscall-shim handler code for guest threads runs on the per-thread
+# auxiliary stack. NetKraft's poll/recv handler chain needs more than
+# the default 16 pages (64 KiB); use 256 pages (1 MiB) per thread.
+CONFIG_AUXSTACK_SIZE_PAGE_ORDER=8
+
+# --- Boot -------------------------------------------------------------
+CONFIG_LIBUKBOOT_MAINTHREAD=y
+CONFIG_LIBUKBOOT_SHUTDOWNREQ_HANDLER=y
+# INFO level shows the ramfs/initrd automount and the stack bring-up
+# lines; with the default ERR level the boot looks silent.
+CONFIG_LIBUKPRINT_KLVL_INFO=y
+
+# --- Random + /dev (SecureRandom reads /dev/urandom) ------------------
+CONFIG_LIBUKRANDOM=y
+CONFIG_LIBUKRANDOM_GETRANDOM=y
+CONFIG_LIBUKRANDOM_DEVFS=y
+CONFIG_LIBDEVFS=y
+CONFIG_LIBDEVFS_AUTOMOUNT=y
+CONFIG_LIBDEVFS_DEV_NULL=y
+CONFIG_LIBDEVFS_DEV_ZERO=y
+
+# --- VFS: cpio rootfs from QEMU -initrd, unpacked into ramfs ----------
+# With vfscore enabled it provides the filesystem syscalls directly
+# (LIBPOSIX_VFS_SYSCALLS depends on !LIBVFSCORE); posix-vfs only backs
+# the internal uk_sys_* API that musl selects.
+CONFIG_LIBVFSCORE=y
+CONFIG_LIBPOSIX_VFS=y
+CONFIG_LIBUKCPIO=y
+CONFIG_LIBRAMFS=y
+CONFIG_LIBVFSCORE_AUTOMOUNT=y
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI=y
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI_INITRD=y
+
+# --- Networking: NetKraft only, no lwip -------------------------------
+# CONFIG_LIBPOSIX_SOCKET_POLLED is enabled through the patched
+# Config.uk select chain (hidden symbol).
+CONFIG_LIBNETKRAFT=y
+CONFIG_LIBPOSIX_SOCKET=y
+CONFIG_LIBPOSIX_POLL=y
+CONFIG_LIBPOSIX_POLL_YIELD=y
+CONFIG_LIBVIRTIO_NET=y
+CONFIG_LIBVIRTIO_PCI=y

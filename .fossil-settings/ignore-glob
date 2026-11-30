@@ -10,3 +10,5 @@ build/*
 __pycache__/
 samples/nginx/workdir/
 samples/nginx/initrd.cpio
+samples/spring-boot/workdir/
+samples/spring-boot/app/target/
