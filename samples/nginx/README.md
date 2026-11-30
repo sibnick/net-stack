@@ -24,7 +24,13 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
 
 - `main.c` brings the stack up, starts a cooperative pump thread, then
   calls `nginx_main()` from libnginx. The scheduler is cooperative, so
-  the nginx select loop and the pump thread share one CPU.
+  the nginx select loop and the pump thread share one CPU. The pump
+  marks itself a posix worker, like the Spring Boot sample pump:
+  `execve()` cleanup spares marked threads. nginx runs natively here,
+  so no `execve()` happens today; the marking future-proofs the pump
+  and the symbol links weak, so the sample builds on cores without
+  the worker patch (`patches/core-netkraft-worker.patch` under
+  `samples/spring-boot/`).
 - `runtime.d` mirrors the poll cycle of `tests/unikraft/guest.d`:
   drain the netdev RX ring into `SocketTable.ingest`, run
   `tickTimers`, and flush output frames. It registers the descriptor

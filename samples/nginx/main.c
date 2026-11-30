@@ -10,12 +10,24 @@
 
 #include <err.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <unistd.h>
 
 extern int netkraft_nginx_init(void);
 extern int netkraft_nginx_poll(void);
 extern int nginx_main(int argc, char *argv[]);
+
+/* Worker marking for the pump, the same shape as the Spring Boot
+ * sample: pprocess_cleanup() on an execve() releases the sibling
+ * posix threads of a process but spares threads marked as workers.
+ * nginx runs natively here, so no execve happens today; the marking
+ * keeps the pump alive if the sample ever gains an exec path, and it
+ * matches the Spring Boot pump. Declared weak: the symbol only exists
+ * on a core with the worker patch applied (see
+ * samples/spring-boot/patches/core-netkraft-worker.patch), and the
+ * sample must still build on a plain pinned core. */
+__attribute__((weak)) int uk_posix_pthread_set_worker(void);
 
 /* This Unikraft tree (exp-ship fork) has ukschedcoop calling the
  * paging TLB fence hooks [Ticket 8921c68fee], but the sample runs
@@ -36,6 +48,12 @@ void uk_paging_tlb_halted_set(int halted)
 
 static void *pump_main(void *arg __attribute__((unused)))
 {
+	/* Mark as a worker before doing any stack work. See the note
+	 * on the weak declaration above. */
+	if (&uk_posix_pthread_set_worker != NULL &&
+	    uk_posix_pthread_set_worker() != 0)
+		warnx("netkraft pump: worker marking failed");
+
 	while (1) {
 		if (netkraft_nginx_poll() != 0)
 			errx(1, "netkraft pump: netdev or stack error");
@@ -53,6 +71,12 @@ int main(int argc, char *argv[])
 
 	if (pthread_create(&pump_thread, NULL, pump_main, NULL) != 0)
 		err(1, "pthread_create: pump thread");
+
+	/* Run the pump once now: the cooperative scheduler starts the
+	 * child only when this thread yields, and on a core with the
+	 * worker patch the pump must mark itself before any process
+	 * swap could release it. */
+	sched_yield();
 
 	/* Fixed argv: single process, conf and prefix inside the initrd
 	 * root. nginx.conf already sets daemon off and master_process
