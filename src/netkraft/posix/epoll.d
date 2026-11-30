@@ -146,30 +146,33 @@ int pollArray(const SocketTable* table, const int[] fds, short[] reventsOut) @no
 // entry points below are two-line mappings onto these functions, so
 // the host tests cover all of the logic.
 
-private SocketTable* glueTable;
+// __gshared: process-wide state. See the note in netkraft.posix.socket.
+private __gshared SocketTable* glueTable;
 
 /// Bind the descriptor table the C entry points drive. Passing null
 /// unbinds; every query then reports the descriptor as gone.
-void bindGlueTable(SocketTable* table)
+/// @trusted: __gshared access. One owner binds; readers only take the
+/// pointer value, which is word-sized and never torn.
+void bindGlueTable(SocketTable* table) @trusted
 {
     glueTable = table;
 }
 
 /// fcntl(fd, F_SETFL, flags) for the bound table: accept non-blocking
 /// mode, -EBADF for a descriptor the table does not hold open.
-int glueFcntlSetFl(int fd, int flags) @nogc nothrow
+int glueFcntlSetFl(int fd, int flags) @nogc nothrow @trusted
 {
     return fcntlSetFl(glueTable, fd, flags);
 }
 
 /// poll/pollout readiness for the bound table (POLL* bits).
-short gluePollOne(int fd) @nogc nothrow
+short gluePollOne(int fd) @nogc nothrow @trusted
 {
     return pollOne(glueTable, fd);
 }
 
 /// epoll readiness for the bound table (EPOLL* bits).
-uint glueEpollEvents(int fd) @nogc nothrow
+uint glueEpollEvents(int fd) @nogc nothrow @trusted
 {
     return epollOf(glueTable, fd);
 }

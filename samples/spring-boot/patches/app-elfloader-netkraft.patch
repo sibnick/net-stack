@@ -1,0 +1,177 @@
+diff --git a/Config.uk b/Config.uk
+index d8a60d6..f82b0a6 100644
+--- a/Config.uk
++++ b/Config.uk
+@@ -23,6 +23,22 @@ config APPELFLOADER_DEPENDENCIES
+ 	imply LIBUKRANDOM
+ 	imply LIBPOSIX_ENVIRON
+ 
++# Invisible option: NetKraft sample wiring (net-stack samples/spring-boot).
++# The guest's only AF_INET driver is the one NetKraft registers through
++# posix_netsock_abi.c. fetch_deps.sh applies this patch; the D pump lives
++# in runtime.d next to the sample Makefile and is copied into the app
++# base before the build.
++config APPELFLOADER_NETKRAFT
++	bool
++	default y
++	select LIBNETKRAFT
++	select LIBPOSIX_SOCKET
++	select LIBPOSIX_POLL
++	# Hidden symbol: it gives posix socket files a polled event
++	# queue, so poll(2) and epoll(7) query the driver's poll hook
++	# on demand. A defconfig line cannot enable a hidden symbol.
++	select LIBPOSIX_SOCKET_POLLED
++
+ # We use a separate option for the dependencies of elf_binfmt
+ # to avoid duplication of build conditions in the Makefile
+ config APPELFLOADER_ELF_BINFMT
+diff --git a/Makefile.uk b/Makefile.uk
+index 165e318..42157a8 100644
+--- a/Makefile.uk
++++ b/Makefile.uk
+@@ -7,6 +7,17 @@ APPELFLOADER_SRCS-y += $(APPELFLOADER_BASE)/elf_load.c
+ APPELFLOADER_SRCS-y += $(APPELFLOADER_BASE)/elf_ctx.c
+ APPELFLOADER_SRCS-$(CONFIG_APPELFLOADER_ELF_BINFMT) += $(APPELFLOADER_BASE)/elf_binfmt.c
+ 
++APPELFLOADER_SRCS-y += $(APPELFLOADER_BASE)/netkraft_glue.c
++APPELFLOADER_SRCS-y += $(LIBNETKRAFT_BASE)/tests/unikraft/posix_selftest.c
++APPELFLOADER_OBJS-y += $(APPELFLOADER_BUILD)/runtime.o
++
++# The stack pump is D code. Compile it with the same flags the NetKraft
++# library build uses (net-stack repo-root Makefile.uk). runtime.d is
++# copied in by the sample Makefile before every build.
++$(APPELFLOADER_BUILD)/runtime.o: $(APPELFLOADER_BASE)/runtime.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')
++	@mkdir -p $(@D)
++	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
++
+ APPELFLOADER_SRCS-$(CONFIG_APPELFLOADER_VDSO) += $(APPELFLOADER_BUILD)/vdso-image.c
+ APPELFLOADER_SRCS-$(CONFIG_APPELFLOADER_VDSO) += $(APPELFLOADER_BASE)/vdso/vsyscall.c
+ 
+diff --git a/main.c b/main.c
+index 93f4cad..c272f86 100644
+--- a/main.c
++++ b/main.c
+@@ -58,6 +58,13 @@
+ 
+ #include "elf_prog.h"
+ 
++/* NetKraft sample hook (netkraft_glue.c): bring up the NetKraft D
++ * stack and start its pump thread before the guest ELF (the JVM) can
++ * issue any socket call. */
++extern int netkraft_spring_start(void);
++
++#include <pthread.h>
++
+ #if CONFIG_LIBPOSIX_ENVIRON
+ extern const char **environ;
+ #else /* !CONFIG_LIBPOSIX_ENVIRON */
+@@ -207,6 +214,13 @@ int main(int argc, const char *argv[])
+ 
+ 	UK_ASSERT(s);
+ 
++	/* NetKraft: stack init + pump thread (net-stack sample hook).
++	 * Must run before the ELF program is loaded or execved. */
++	if (netkraft_spring_start() != 0) {
++		uk_pr_err("netkraft-spring: stack or pump start failed\n");
++		return 1;
++	}
++
+ 	/*
+ 	 * Prepare `progname` (and `path`) from command line
+ 	 * or compiled-in settings
+diff --git a/netkraft_glue.c b/netkraft_glue.c
+new file mode 100644
+index 0000000..364b094
+--- /dev/null
++++ b/netkraft_glue.c
+@@ -0,0 +1,89 @@
++/* NetKraft sample hook for app-elfloader (net-stack samples/spring-boot).
++ *
++ * Starts the NetKraft D stack and a pump thread before the guest ELF
++ * is loaded. The pump drains the netdev RX ring, ticks the socket
++ * timer clock, flushes output frames, and raises posix readiness
++ * events so JVM threads blocked in epoll_wait(2) wake up when the
++ * stack state changes. The D side lives in runtime.d; it exports the
++ * two entry points declared below.
++ *
++ * The pump is a pthread, so it has a full posix context (the
++ * deferred exception handler needs one). execve() of the guest runs
++ * pprocess_cleanup() on the process, which releases every sibling
++ * posix thread. The pump is exempt: it marks itself a kernel worker
++ * (uk_posix_pthread_set_worker), which pprocess_cleanup() spares.
++ * It then lives on as a thread of the guest process and keeps the
++ * stack running. */
++#include <uk/config.h>
++#include <uk/print.h>
++
++#include <pthread.h>
++#include <unistd.h>
++#include <sched.h>
++
++extern int netkraft_spring_init(void);
++extern int netkraft_spring_poll(void);
++extern int uk_posix_pthread_set_worker(void);
++
++#define PUMP_INTERVAL_US 1000
++
++static void *pump_main(void *arg __attribute__((unused)))
++{
++	/* Survive the guest execve(): pprocess_cleanup() spares
++	 * threads marked as workers. The pump stays a posix thread
++	 * of the (now guest) process, so its posix context stays
++	 * valid and it keeps serving the stack. */
++	if (uk_posix_pthread_set_worker() != 0)
++		uk_pr_warn("netkraft-spring: worker marking failed\n");
++
++	while (1) {
++		if (netkraft_spring_poll() != 0) {
++			/* One failed cycle does not kill the guest: the
++			 * print is the signal, the next cycle may heal. */
++			uk_pr_err("netkraft-spring: netdev or stack error\n");
++		}
++		usleep(PUMP_INTERVAL_US); /* Yields to the JVM threads. */
++	}
++	return NULL;
++}
++
++int netkraft_spring_start(void)
++{
++	pthread_t pump_thread;
++	pthread_attr_t pump_attr;
++
++	/* Bring up the stack first: netdev bind, address config, posix
++	 * socket driver registration, ARP warm-up, selftest. Without
++	 * this the pump polls an uninitialized stack and every guest
++	 * socket() fails with -EAFNOSUPPORT. */
++	if (netkraft_spring_init() != 0) {
++		uk_pr_err("netkraft-spring: stack init failed\n");
++		return -1;
++	}
++
++	/* The pump runs the whole D packet path (ingest, TCP state
++	 * machine, timers). musl's default thread stack (~84 KiB
++	 * usable) overflows once real traffic arrives: the fault lands
++	 * on the stack guard page and panics the kernel. Give it 4 MiB. */
++	if (pthread_attr_init(&pump_attr) != 0) {
++		uk_pr_err("netkraft-spring: pump attr init failed\n");
++		return -3;
++	}
++	if (pthread_attr_setstacksize(&pump_attr, 4 * 1024 * 1024) != 0) {
++		uk_pr_err("netkraft-spring: pump stack size failed\n");
++		return -3;
++	}
++
++	if (pthread_create(&pump_thread, &pump_attr, pump_main, NULL) != 0) {
++		uk_pr_err("netkraft-spring: pump thread create failed\n");
++		return -2;
++	}
++	pthread_detach(pump_thread);
++	/* Run the pump now: the cooperative scheduler will not pick it
++	 * until we yield, and the guest execve() releases threads that
++	 * never ran and never marked themselves workers. Yield once so
++	 * the pump reaches its worker marking. */
++	sched_yield();
++	uk_pr_info("netkraft-spring: pump running\n");
++	return 0;
++}
+\ No newline at end of file
