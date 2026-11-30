@@ -1956,13 +1956,17 @@ version (Unikraft)
 {
     extern (C) @nogc nothrow ulong ukplat_monotonic_clock();
 
-    private SocketTable* glueTable;
-    private ubyte[2048] glueTx;
+    // __gshared: D globals are thread-local by default. The kernel reads
+    // these from every guest thread; after execve each thread gets the
+    // guest ELF's TLS block, so a TLS copy here would read null. The
+    // stack is process-wide state, not per-thread state.
+    private __gshared SocketTable* glueTable;
+    private __gshared ubyte[2048] glueTx;
 
     /// Sink that stages one emitted Ethernet frame onto the netdev. The
     /// guest installs it at init, so connect/send/close reach the wire.
     alias GlueFlush = int function(const(ubyte)* data, size_t len);
-    private GlueFlush glueFlush;
+    private __gshared GlueFlush glueFlush;
 
     private ulong nowMs() @trusted
     {
