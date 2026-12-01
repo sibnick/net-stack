@@ -36,12 +36,18 @@ TAPNET_SRCS  := $(filter tests/netkraft/conformance/%,$(TESTS)) tests/netkraft/c
 TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast
 # Frame mutation fuzz session budget in seconds (ticket f399c309c6).
 FUZZ_SECS   ?= 600
+# QEMU tap variant (ticket 89e1009af9). The container mounts the
+# checkout read-only at /netkraft and QEMU reads the guest kernel from
+# there, so the guest image has to live inside the checkout. When
+# UK_BUILD points elsewhere, the tap gate reports the missing image.
+UK_KERNEL   ?= $(UK_BUILD)/unikraft_qemu-x86_64
+NK_KERNEL   ?= $(if $(filter $(CURDIR)/%,$(UK_KERNEL)),/netkraft/$(patsubst $(CURDIR)/%,%,$(UK_KERNEL)),$(UK_KERNEL))
 
 PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors conformance test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap clean
 
 all: $(LIB_TARGET)
 
@@ -164,6 +170,26 @@ test-fuzz: $(TAPNET_BIN)
 	@touch $(BUILD_DIR)/conformance/artifacts/fuzz/.run-start
 	@FUZZ_SECS=$(FUZZ_SECS) bash tests/conformance/suite.sh fuzz
 	@FUZZ_LABEL=gate bash tests/conformance/suites/fuzz/store.sh
+
+# Umbrella gate for the external groups (ticket 89e1009af9): tapnet,
+# packetdrill, tcpreq, and scapy. external.sh prints PASS, FAIL, or
+# SKIP per group and fails only on FAIL, so a machine without rootless
+# podman still exits 0 with a reason. The hermetic `make conformance`
+# gate is unchanged.
+conformance-external: $(TAPNET_BIN)
+	@bash tests/conformance/external.sh
+
+# QEMU tap variant (ticket 89e1009af9): the pinned Phase 6 unikernel
+# boots inside the QEMU harness image on a tap behind a bridge, and the
+# Scapy suite runs against the guest. Run it once per release. Needs the
+# pinned Unikraft checkout (UK_ROOT) and the images that
+# tests/conformance/setup.sh builds.
+test-qemu-tap: test-unikraft $(TAPNET_BIN)
+	@if IMAGE_KEY=qemu_image_name bash tests/conformance/probe.sh test-qemu-tap; then \
+		IMAGE_KEY=qemu_image_name bash tests/conformance/run.sh \
+			env NK_KERNEL=$(NK_KERNEL) \
+			bash /netkraft/tests/conformance/qemu/run-tap.sh; \
+	else exit 0; fi
 
 test: test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)

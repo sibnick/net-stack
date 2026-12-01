@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Build the pinned harness image for the Phase 7 wire suites (ticket
-# 729b145583). Reads every pin from tools.lock, builds the image,
-# then verifies the pins inside it. No sudo: podman runs rootless.
+# Build the pinned harness images for the Phase 7 wire suites (tickets
+# 729b145583 and 89e1009af9). Reads every pin from tools.lock, builds
+# the harness image, verifies the pins inside it, then builds the QEMU
+# variant on top of it for the unikernel tap gate. No sudo: podman runs
+# rootless.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +19,7 @@ tcpreq_revision="$(lock tcpreq_revision)"
 scapy_repo="$(lock scapy_repo)"
 scapy_revision="$(lock scapy_revision)"
 scapy_version="$(lock scapy_version)"
+qemu_image_name="$(lock qemu_image_name)"
 
 command -v podman >/dev/null 2>&1 || {
     echo "SETUP FAIL: podman is not installed" >&2
@@ -43,7 +46,9 @@ podman run --rm "${image_name}" sh -c \
 # (ticket 1b2416a05d).
 podman run --rm "${image_name}" grep -q "netkraft: local active open" \
     /opt/packetdrill/gtests/net/packetdrill/run_packet.c
-podman run --rm "${image_name}" /opt/venv/bin/python - \
+# -i is required: without it podman leaves stdin closed, python reads an
+# empty script, and the pin check reports success without running.
+podman run --rm -i "${image_name}" /opt/venv/bin/python - \
     "${scapy_version}" <<'PY'
 import sys
 import scapy
@@ -60,4 +65,20 @@ podman run --rm "${image_name}" grep -q "netkraft: Python 3.10 removed the loop 
     /opt/tcpreq/tcpreq/__main__.py
 podman run --rm "${image_name}" sh -c \
     'command -v ip nft ethtool tcpdump arping ping >/dev/null'
-echo "SETUP OK: ${image_name}"
+
+# The QEMU variant (ticket 89e1009af9) carries the emulator the tap
+# gate boots the guest with, plus the same tools and venv the Scapy
+# suite needs. It builds on the harness image, so no tool is built
+# twice.
+echo "SETUP: building ${qemu_image_name} from ${image_name}"
+podman build \
+    --build-arg "HARNESS_IMAGE=${image_name}" \
+    -f "${here}/qemu/Containerfile" \
+    -t "${qemu_image_name}" "${here}"
+
+echo "SETUP: verifying the QEMU variant inside ${qemu_image_name}"
+podman run --rm "${qemu_image_name}" sh -c \
+    'qemu-system-x86_64 --version | head -1 && command -v bridge >/dev/null'
+podman run --rm "${qemu_image_name}" python3 -c \
+    'import scapy; print("scapy", scapy.__version__, "ok")'
+echo "SETUP OK: ${image_name}, ${qemu_image_name}"

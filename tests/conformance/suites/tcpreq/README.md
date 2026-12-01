@@ -71,6 +71,22 @@ The full run takes roughly 15 minutes: tcpreq's own waits (up to 60 s
 timeouts, 10 to 30 s settles) dominate, and the runner clock stays at
 speed 1 so those waits read in wall seconds.
 
+## Defect the umbrella gate caught (2026-12-01)
+
+The first umbrella run (`make conformance-external`, ticket 89e1009af9)
+stopped the runner mid-suite with
+`core.exception.SwitchError@src/netkraft/net/tcp/options.d(102)`. The
+option parser used a `final switch`, so an option kind outside the known
+set raised an error and the `-betterC` check action halted the process.
+tcpreq then saw `ENETUNREACH` on the vanished tap, and the gate reported
+`tcpreq exited 124` at its 1800 second stop.
+
+Ticket 4d56d40edb records the defect. RFC 793 section 3.1 says the scan
+skips an option of an unknown kind, so the parser carries a `default`
+clause now, and `options.d` has a unittest for it. This suite is the wire
+gate: the option probes reach that parser, so a regression shows up as a
+stopped runner and a gate timeout, not as a wrong result line.
+
 ## Artifacts
 
 Everything lands in `build/conformance/artifacts/tcpreq/`:

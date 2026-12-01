@@ -24,9 +24,19 @@ packetdrill_ynlc_revision=8504875fb9f081cb1203e5a6ab7a701e0dca0697
 tcpreq_repo=https://github.com/TheJokr/tcpreq.git
 tcpreq_revision=270c133a94a9d1210978fb884ac7c9516e68f6a1
 
-# Scapy: secdev/scapy v2.8.0. This release matches the venv Python
-# 3.12 in the image and already carries the Python 3.13 AF_PACKET
-# send-address format change, so the pin survives a base refresh.
+# Scapy: secdev/scapy at the revision below. The tree reports the
+# version string 2.8.0.post0, and setup.sh asserts that string inside
+# the image. It matches the venv Python 3.12 and already carries the
+# Python 3.13 AF_PACKET send-address format change, so the pin survives
+# a base refresh.
 scapy_repo=https://github.com/secdev/scapy.git
 scapy_revision=e2e35c07bce2f40e7513e1b29a6d300d5329dbc3
-scapy_version=2.8.0
+scapy_version=2.8.0.post0
+
+# QEMU tap variant (ticket 89e1009af9). The pinned unikernel guest
+# boots inside the harness container, so the QEMU emulator must live
+# there too. qemu/Containerfile builds this image on top of the harness
+# image. Its apt package is not version-pinned, exactly like iproute2,
+# nftables, ethtool, and tcpdump: the base_image digest above pins the
+# Debian package set.
+qemu_image_name=netkraft-tapnet-qemu:phase7

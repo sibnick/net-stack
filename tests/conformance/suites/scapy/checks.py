@@ -10,10 +10,16 @@ check. The full frame exchange lands in
 <artifact-dir>/<check-name>.pcap for defect triage.
 
 Run inside the Phase 7 harness container, started by run.sh. The
-stack side is one fresh tapnet runner per check: 10.88.0.2, services
-on TCP/7, UDP/7, and 80. Scapy peers over AF_PACKET on nktap0. The
-container kernel holds no address on the device, so no kernel socket
-or kernel RST joins the exchange (see the run.sh topology note).
+stack side is one fresh stack per check: the tapnet runner at
+10.88.0.2, or the unikernel guest booted by qemu/run-tap.sh at
+10.0.2.15. Scapy peers over AF_PACKET on the peer tap. The container
+kernel holds no address on the device, so no kernel socket or kernel
+RST joins the exchange (see the run.sh topology note).
+
+Addressing comes from the environment (NK_DEVICE, NK_STACK_IP,
+NK_STACK_MAC, NK_PEER_IP, NK_BCAST_IP, NK_PROBE_IP, NK_FLOOD_SYNACKS) so
+the same checks run against the host runner and the QEMU guest. With no
+environment set, the constants below are the host harness values.
 
 Capture and inject use two plain AF_PACKET sockets. The scapy
 AsyncSniffer proved unreliable on the tap devices this harness
@@ -23,6 +29,7 @@ every frame. One socket sends, the other records, so the kernel
 always delivers its transmit clone to the recorder.
 """
 
+import os
 import socket
 import sys
 import threading
@@ -30,11 +37,27 @@ import time
 
 from scapy.all import ARP, Ether, IP, Raw, TCP, UDP, conf, wrpcap
 
-DEV = "nktap0"
-STACK_IP = "10.88.0.2"
-STACK_MAC = "02:00:00:00:00:02"  # the runner --mac default
-PEER_IP = "10.88.0.1"
-BCAST_IP = "10.88.0.255"  # directed broadcast for 10.88.0.0/24
+
+def _env(name, default):
+    """One addressing constant, overridable from the environment."""
+    value = os.environ.get(name, "").strip()
+    return value or default
+
+
+DEV = _env("NK_DEVICE", "nktap0")
+STACK_IP = _env("NK_STACK_IP", "10.88.0.2")
+STACK_MAC = _env("NK_STACK_MAC", "02:00:00:00:00:02")  # the runner --mac default
+PEER_IP = _env("NK_PEER_IP", "10.88.0.1")
+BCAST_IP = _env("NK_BCAST_IP", "10.88.0.255")  # directed broadcast, /24
+# Unused source address for the ARP liveness probe: the peer subnet, .99.
+PROBE_IP = _env("NK_PROBE_IP", PEER_IP.rsplit(".", 1)[0] + ".99")
+# Half-open bound for check_syn_flood: the free slots of the eight-slot
+# TCP table (POSIX_MAX_TCP_SOCKETS). A listener reports a half-open child
+# as soon as its SYN,ACK is out, so the accept loop drains the queue and
+# the free slots bind first. The host runner holds three slots (TCP echo,
+# HTTP, and the survivor), so five remain. The unikernel guest holds two
+# (TCP echo and the survivor), so six remain.
+FLOOD_SYNACKS = int(_env("NK_FLOOD_SYNACKS", "5"))
 MC_IP = "224.0.0.5"
 MC_MAC = "01:00:5e:00:00:05"
 ECHO_PORT = 7
@@ -336,8 +359,8 @@ def check_bad_checksums(net):
     send_data(net, 50061, irs, b"x")
     if echoed(net) != b"x":
         raise CheckFail("connection died after a bad-checksum segment")
-    # UDP: nonzero bad checksum drops; zero checksum is legal IPv4
-    # (RFC 768, project policy); a good one echoes.
+    # UDP: nonzero bad checksum drops. Zero checksum is legal IPv4
+    # (RFC 768, project policy). A good one echoes.
     net.mark_now()
     net.send(UDP(sport=53, dport=ECHO_PORT, chksum=0xF00D) / Raw(b"u1"))
     net.expect_silence("UDP with bad checksum")
@@ -499,7 +522,7 @@ def check_syn_flood(net):
     net.mark_now()
     net.send_l2(
         Ether(dst="ff:ff:ff:ff:ff:ff", src=net.my_mac, type=0x0806)
-        / ARP(op=1, hwsrc=net.my_mac, psrc="10.88.0.99", pdst=STACK_IP)
+        / ARP(op=1, hwsrc=net.my_mac, psrc=PROBE_IP, pdst=STACK_IP)
     )
     got = [f for f in net.wait_all(SETTLE) if ARP in f and f[ARP].op == 2]
     if not got:
@@ -511,10 +534,9 @@ def check_syn_flood(net):
         raise CheckFail("survivor connection died during the flood")
 
     # Bounded half-open state: the fixed descriptor table holds
-    # POSIX_MAX_TCP_SOCKETS slots. Two listeners and the survivor take
-    # three, so at most five flood SYNs find a child slot and a SYN,ACK;
-    # the rest drop silently (the listen backlog bound of 4 also caps
-    # the queue between service accepts).
+    # POSIX_MAX_TCP_SOCKETS slots. The descriptors the stack under test
+    # keeps open leave FLOOD_SYNACKS free, so that many flood SYNs find a
+    # child slot and a SYN,ACK. The rest drop silently.
     synacks = [
         f
         for f in net.frames()[flood_mark:]
@@ -523,8 +545,10 @@ def check_syn_flood(net):
         and "A" in str(f[TCP].flags)
         and f[TCP].dport in flood
     ]
-    if len(synacks) != 5:
-        raise CheckFail(f"want exactly 5 SYN,ACK responses, got {len(synacks)}")
+    if len(synacks) != FLOOD_SYNACKS:
+        raise CheckFail(
+            f"want exactly {FLOOD_SYNACKS} SYN,ACK responses, got {len(synacks)}"
+        )
 
 
 CHECKS = {
