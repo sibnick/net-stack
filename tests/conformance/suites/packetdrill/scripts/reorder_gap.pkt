@@ -1,0 +1,17 @@
+// Reordered arrival and gap fill (ticket 1b2416a05d, ticket 1
+// mediator). The scenario delays the third inbound TCP match 200 ms:
+// the data segment carrying 'ab'. The later segment carrying 'c'
+// reaches NetKraft first. NetKraft must answer the out-of-order
+// octets with an ACK at the unchanged rcv_nxt and deliver nothing to
+// the echo service. When the delayed segment lands, the gap fills:
+// one ACK past both segments, then exactly one in-order echo reply
+// with all three bytes.
+
++0 < S 0:0(0) win 14600 <mss 1440>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
++0 < . 1:1(0) ack 1 win 14600
++.05 < . 1:3(2) ack 1 win 14600
++.02 < . 3:4(1) ack 1 win 14600
++.001 > . 1:1(0) ack 1 win 2048
++.18 > . 1:1(0) ack 4 win 2045
++.01 > P. 1:4(3) ack 4 win 2048

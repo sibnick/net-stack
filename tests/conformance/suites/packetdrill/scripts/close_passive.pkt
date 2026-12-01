@@ -1,0 +1,19 @@
+// Passive close and the silence after the final ACK (ticket
+// 1b2416a05d). The peer FINs an established connection. NetKraft
+// acknowledges the FIN (CLOSE-WAIT), the echo service sees EOF and
+// closes, so NetKraft sends its own FIN,ACK one poll later. The peer
+// final ACK ends the exchange. The shim remembers the quad instead
+// of running a 2MSL timer, so a repeated final ACK must produce no
+// segment at all: the script ends and the run fails on any reply.
+
++0 < S 0:0(0) win 14600 <mss 1440>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
++0 < . 1:1(0) ack 1 win 14600
++.05 < . 1:4(3) ack 1 win 14600
++.001 > . 1:1(0) ack 4 win 2045
++.001 > P. 1:4(3) ack 4 win 2048
++.05 < F. 4:4(0) ack 4 win 14600
++.001 > . 4:4(0) ack 5 win 2048
++.001 > F. 4:4(0) ack 5 win 2048
++.05 < . 5:5(0) ack 5 win 14600
++.05 < . 5:5(0) ack 5 win 14600

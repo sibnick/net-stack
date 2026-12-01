@@ -1,0 +1,20 @@
+diff --git a/gtests/net/packetdrill/run_packet.c b/gtests/net/packetdrill/run_packet.c
+index b7f8848..6497e1e 100644
+--- a/gtests/net/packetdrill/run_packet.c
++++ b/gtests/net/packetdrill/run_packet.c
+@@ -280,8 +280,13 @@ static struct socket *handle_connect_for_script_packet(
+ 		 */
+ 		match = (socket == NULL);
+ 	} else {
+-		/* In local mode we will certainly know about this socket. */
+-		match = ((socket != NULL) &&
++		/* netkraft: local active open. The stack under test is a
++		 * userspace TAP stack, not a kernel socket, so a script
++		 * can have no connect() syscall event. Accept the first
++		 * outbound SYN with no socket yet and create the script
++		 * socket, exactly as the wire-server branch above does.
++		 */
++		match = ((socket == NULL) ||
+ 			 (socket->state == SOCKET_ACTIVE_CONNECTING));
+ 	}
+ 	if (!match)

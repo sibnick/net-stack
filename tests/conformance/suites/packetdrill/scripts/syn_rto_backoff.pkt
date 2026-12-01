@@ -1,0 +1,18 @@
+// SYN retransmission on an active open (ticket 1b2416a05d). The
+// control port orders a connect toward the packetdrill peer, so
+// NetKraft sends one SYN and arms the pinned RTO: RTO base 3000 ms
+// times BSD multiplier 2 = 6000 ms of virtual time (speed 10: 600 ms
+// of wall time). Unanswered, the SYN repeats with multipliers 3 and
+// 4. The late SYN,ACK completes the handshake. The connect socket
+// carries no echo service, so the script closes the exchange by
+// sending one data segment and asserting its acknowledgement.
+
++0 `/bin/bash -c 'echo -n "connect 192.0.2.55 7" > /dev/udp/10.88.0.2/9'`
++0 > S 0:0(0) win 2048 <mss 1460>
++.6 > S 0:0(0) win 2048 <mss 1460>
++.9 > S 0:0(0) win 2048 <mss 1460>
++1.2 > S 0:0(0) win 2048 <mss 1460>
++.05 < S. 0:0(0) ack 1 win 14600
++.002 > . 1:1(0) ack 1 win 2048
++.05 < . 1:4(3) ack 1 win 14600
++.002 > . 1:1(0) ack 4 win 2045

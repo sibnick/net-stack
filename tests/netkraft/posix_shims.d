@@ -12,9 +12,9 @@ import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint, UDP_RX_QUEUE_LEN;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP, Ipv4Header,
-    TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_SYN, TcpHeader, writeEthHeader,
-    writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP,
+    Ipv4Header, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_SYN, TcpHeader,
+    writeEthHeader, writeIpv4Header, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice;
 import netkraft.posix.epoll;
 import netkraft.posix.socket;
@@ -586,6 +586,59 @@ unittest
     // the last peer segment: 1010 + 75000 ms.
     assert(t.keepArmed && t.keepDeadline == 1010 + POSIX_KEEP_IDLE_MS);
     assert(t.keepProbes == 0);
+}
+
+@("TCP: simultaneous open answers a crossing SYN with SYN,ACK and converges")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    uint iss, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
+
+    // A bare peer SYN (31000) crosses our SYN: RFC 793 SYN-SENT step 4
+    // repeats our SYN octet as a SYN,ACK and moves to SYN-RECEIVED.
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 31000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1005, txBuf[]) > 0);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK));
+    assert(seq == iss); // the same SYN octet, re-acknowledged
+    assert(ack == 31001); // the peer SYN is consumed
+    ShimTcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.synRcvd);
+
+    // The SYN,ACK stays outstanding: the timer keeps running.
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && t.rexmtArmed && t.rexmtMode == RexmtMode.RexmtSyn);
+
+    // The peer final ACK completes the handshake on the accept path.
+    flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099,
+            e.tbl.localPortOf(cli), 31001, iss + 1, TCP_ACK, 16384, null, frame[]);
+    assert(flen > 0);
+    e.tbl.ingest(frame[0 .. flen], 1010, txBuf[]);
+    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.established);
+    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed);
+
+    // Data after the crossing SYN is in-window: the reassembly buffer
+    // was rebased onto the peer ISN by the crossing SYN itself, so the
+    // segment is acknowledged whole (packetdrill ticket 1b2416a05d).
+    ubyte[3] payload = ['a', 'b', 'c'];
+    flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099,
+            e.tbl.localPortOf(cli), 31001, iss + 1, TCP_ACK | TCP_PSH, 16384, payload[], frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1015, txBuf[]) > 0);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == TCP_ACK);
+    assert(ack == 31004);
 }
 
 @("TCP: each RTO fire retransmits and arms the next pinned BSD shift")

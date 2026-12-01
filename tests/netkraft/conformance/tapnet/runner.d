@@ -169,7 +169,7 @@ private struct COption
         die("service listeners failed");
 
     log3("runner up device=", device.z(), " ip=", ip);
-    log1("services tcp-echo/7 udp-echo/7 http/80 speed=", speed);
+    log1("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 speed=", speed);
     if (readyPath.len > 0 && !writeReady(readyPath.z()))
         die("cannot write ready file");
 

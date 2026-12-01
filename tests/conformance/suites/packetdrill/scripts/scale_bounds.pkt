@@ -1,0 +1,24 @@
+// Window-scale bounds (ticket 1b2416a05d). RFC 793 caps the scale
+// factor at 14 (pinned in options.d as TCP_MAXWINSCALE). NetKraft
+// never advertises or applies a scale: every window it sends or
+// honors is the raw 16-bit header value, whatever scale the peer
+// offers. Proof: a SYN with wscale 14 is accepted, the SYN,ACK
+// carries no wscale option, and a win 1 advertisement throttles the
+// echo reply to exactly one octet. A partial segment carries no PSH:
+// the pinned model flags only buffer-emptying segments. The peer then
+// closes its window: the persist timer arms and probes. Reopening
+// the window stops the timer and releases the rest of the reply. Had
+// NetKraft applied the peer scale, none of this throttling would
+// happen.
+
++0 < S 0:0(0) win 65535 <mss 1440,nop,wscale 14>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
++0 < . 1:1(0) ack 1 win 1
++.05 < P. 1:4(3) ack 1 win 1
++.001 > . 1:1(0) ack 4 win 2045
++.001 > . 1:2(1) ack 4 win 2048
++.05 < . 4:4(0) ack 2 win 0
++.6 > . 2:2(0) ack 4 win 2048
++.65 < . 4:4(0) ack 2 win 14600
++.001 > P. 2:4(2) ack 4 win 2048
++.2 < . 4:4(0) ack 5 win 14600

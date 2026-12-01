@@ -4,7 +4,9 @@
 # plan fixes: --network=none, because the default podman network on
 # the dev host joins a namespace that already owns tap0; NET_ADMIN
 # and NET_RAW namespaced into the container; NET_RAW must be
-# explicit because this podman drops it from the default set. The
+# explicit because this podman drops it from the default set.
+# net.ipv4.ip_forward is on for the packetdrill relay: peer frames
+# arrive on tun0 and leave on nktap0, and back (ticket 1b2416a05d). The
 # repository is mounted read-only at /netkraft; artifacts land in
 # the bind-mounted writeable /artifacts directory under build/.
 #
@@ -25,6 +27,7 @@ exec podman run --rm -i \
     --cap-add=NET_ADMIN \
     --cap-add=NET_RAW \
     --group-add keep-groups \
+    --sysctl net.ipv4.ip_forward=1 \
     -v "${repo}:/netkraft:ro" \
     -v "${artifacts}:/artifacts" \
     -w /netkraft \
