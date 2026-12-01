@@ -1,0 +1,70 @@
+# Harness image for the Phase 7 external wire suites (ticket
+# 729b145583). Built by tests/conformance/setup.sh with the pins from
+# tests/conformance/tools.lock; the base is pinned by digest.
+#
+# Stage tools builds the pinned third-party tools. The final stage
+# carries the runtime: the peer tools, the venv, and the network
+# utilities. The NetKraft runner is NOT baked in; it is a host build
+# bind-mounted from build/conformance/bin by run.sh.
+
+ARG BASE_IMAGE
+
+FROM ${BASE_IMAGE} AS tools
+
+ARG PACKETDRILL_REPO
+ARG PACKETDRILL_REVISION
+ARG PACKETDRILL_BINARY
+ARG TCPREQ_REPO
+ARG TCPREQ_REVISION
+ARG SCAPY_REPO
+ARG SCAPY_REVISION
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates git make flex bison \
+        python3 python3-venv python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+# packetdrill needs a pinned submodule; clone, then pin both trees.
+RUN git clone "${PACKETDRILL_REPO}" /opt/packetdrill \
+    && git -C /opt/packetdrill checkout --detach "${PACKETDRILL_REVISION}" \
+    && git -C /opt/packetdrill submodule update --init --recursive \
+    && cd "/opt/packetdrill/$(dirname "${PACKETDRILL_BINARY}")" \
+    && ./configure && make -j2 packetdrill
+
+# tcpreq is a clone-and-run framework (python -m tcpreq), not a
+# pip-installable project. Clone it at the pin, then build the venv:
+# scapy at its own pin first, then the tcpreq requirements, then
+# re-pin scapy so requirements.txt cannot move it.
+RUN git clone "${TCPREQ_REPO}" /opt/tcpreq \
+    && git -C /opt/tcpreq checkout --detach "${TCPREQ_REVISION}" \
+    && python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir \
+        "git+${SCAPY_REPO}@${SCAPY_REVISION}" \
+    && /opt/venv/bin/pip install --no-cache-dir -r /opt/tcpreq/requirements.txt \
+    && /opt/venv/bin/pip install --no-cache-dir --force-reinstall --no-deps \
+        "git+${SCAPY_REPO}@${SCAPY_REVISION}" \
+    && printf '#!/bin/sh\nPYTHONPATH=/opt/tcpreq exec /opt/venv/bin/python -m tcpreq "$@"\n' \
+        > /usr/local/bin/tcpreq \
+    && chmod +x /usr/local/bin/tcpreq \
+    && /opt/venv/bin/python -c "import scapy; print('scapy', scapy.__version__)"
+
+FROM ${BASE_IMAGE}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        iproute2 nftables ethtool tcpdump iputils-ping iputils-arping \
+        ca-certificates python3 python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tools /opt/venv /opt/venv
+COPY --from=tools /opt/packetdrill /opt/packetdrill
+COPY --from=tools /opt/tcpreq /opt/tcpreq
+COPY --from=tools /usr/local/bin/tcpreq /usr/local/bin/tcpreq
+RUN ln -s /opt/packetdrill/gtests/net/packetdrill/packetdrill /usr/local/bin/packetdrill
+
+ENV PATH=/opt/venv/bin:$PATH
+
+# Default: stay alive so run.sh can exec into one long-lived
+# container per target if needed. Targets override the command.
+CMD ["/bin/sh", "-c", "exec sleep infinity"]

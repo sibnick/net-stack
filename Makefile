@@ -12,11 +12,15 @@ DFLAGS      ?= -betterC -O2 -w -Isrc -Jspec/ast
 # empty main, so -betterC would silently skip every unittest block. The
 # library build stays -betterC; the CTFE static asserts still gate it at
 # compile time either way.
-TEST_DFLAGS ?= -g -unittest -w -Isrc -Jspec/ast -J.
+# Test binaries also resolve the Phase 7 harness modules under tests/
+# by their netkraft.conformance.* names (ticket 729b145583).
+TEST_DFLAGS ?= -g -unittest -w -Isrc -Itests -Jspec/ast -J.
 
 SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
-TESTS := $(shell find tests -name '*.d' | sort)
+# runner.d carries the real main() of the tapnet runner; make test
+# builds it through its own target instead (ticket 729b145583).
+TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d,$(shell find tests -name '*.d' | sort))
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
@@ -24,11 +28,18 @@ NETSEM_BIN  := $(BUILD_DIR)/netkraft_trace_replay
 PKT_BIN     := $(BUILD_DIR)/netkraft_packet_replay
 RFC_BIN     := $(BUILD_DIR)/netkraft_rfc_vectors
 
+# Phase 7 external wire harness (ticket 729b145583). The runner is a
+# host build, fully static so the pinned container runs it without
+# any host libraries; the container bind-mounts it from build/.
+TAPNET_BIN   := $(BUILD_DIR)/conformance/bin/netkraft_tapnet
+TAPNET_SRCS  := $(filter tests/netkraft/conformance/%,$(TESTS)) tests/netkraft/conformance/tapnet/runner.d
+TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast
+
 PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors conformance test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors conformance test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz clean
 
 all: $(LIB_TARGET)
 
@@ -113,6 +124,32 @@ conformance:
 
 test-qemu-host:
 	python3 -B tests/unikraft/test_qemu_gate.py
+
+# ---------------------------------------------------------------------------
+# Phase 7 external wire harness (ticket 729b145583)
+# ---------------------------------------------------------------------------
+
+tapnet-bin: $(TAPNET_BIN)
+
+$(TAPNET_BIN): $(SRCS) $(TAPNET_SRCS)
+	@mkdir -p $(dir $@)
+	$(LDC2) $(TAPNET_DFLAGS) -link-defaultlib-shared=false -L-static $(SRCS) $(TAPNET_SRCS) -of=$@
+
+tapnet-setup:
+	bash tests/conformance/setup.sh
+
+# Smoke gate: rootless container, one TAP, ARP plus TCP echo. The
+# probe prints SKIP with the reason and exits 0 when the machine has
+# no podman or no TUN access, keeping make usable without permission.
+test-tapnet: $(TAPNET_BIN)
+	@if bash tests/conformance/probe.sh test-tapnet; then \
+		bash tests/conformance/run.sh bash /netkraft/tests/conformance/smoke.sh; \
+	else exit 0; fi
+
+# Suite gates for tickets 2..5. suite.sh SKIPs until the suite
+# directory lands, then runs it in the harness container.
+test-packetdrill test-tcpreq test-scapy test-fuzz:
+	@bash tests/conformance/suite.sh $(patsubst test-%,%,$@)
 
 test: test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# One wrapper for every external target (ticket 729b145583). Runs a
+# command inside the harness container with the flags the Phase 7
+# plan fixes: --network=none, because the default podman network on
+# the dev host joins a namespace that already owns tap0; NET_ADMIN
+# and NET_RAW namespaced into the container; NET_RAW must be
+# explicit because this podman drops it from the default set. The
+# repository is mounted read-only at /netkraft; artifacts land in
+# the bind-mounted writeable /artifacts directory under build/.
+#
+# Usage: run.sh <command> [args...]
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "${here}/../.." && pwd)"
+lock() { sed -n "s/^${1}=//p" "${here}/tools.lock" | tail -1; }
+image_name="$(lock image_name)"
+
+artifacts="${repo}/build/conformance/artifacts"
+mkdir -p "${artifacts}"
+
+exec podman run --rm -i \
+    --network=none \
+    --device /dev/net/tun \
+    --cap-add=NET_ADMIN \
+    --cap-add=NET_RAW \
+    --group-add keep-groups \
+    -v "${repo}:/netkraft:ro" \
+    -v "${artifacts}:/artifacts" \
+    -w /netkraft \
+    "${image_name}" "$@"
