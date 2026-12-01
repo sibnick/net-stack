@@ -22,4 +22,7 @@ if [ ! -f "${repo}/${script}" ]; then
     exit 0
 fi
 
-exec bash "${here}/run.sh" bash "/netkraft/${script}"
+# Forward the fuzz session knobs into the container command
+# environment (ticket f399c309c6). Other suites ignore them.
+exec bash "${here}/run.sh" env "FUZZ_SECS=${FUZZ_SECS:-600}" \
+    "FUZZ_SEED=${FUZZ_SEED:-1}" bash "/netkraft/${script}"
