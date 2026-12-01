@@ -1,0 +1,11 @@
+{
+  "name": "syn_malformed_silent",
+  "ticket": "ae42848824",
+  "found_by": "scapy suite (ticket 1b632cfb7c), fuzz triage procedure (ticket f399c309c6)",
+  "description": "SYN+FIN and SYN+RST to the listener drop before socket lookup and draw no answer. Frames are fixed hex: Ethernet, IPv4, and TCP bytes exactly as sent. The Ethernet source is a placeholder; the stack replies to whatever source it learns, and no reply is allowed here.",
+  "expect": "silence",
+  "frames": [
+    "020000000002020000000001080045000028000100004006661d0a5800010a580002c34f0007000003e80000000050032000b3f00000",
+    "020000000002020000000001080045000028000100004006661d0a5800010a580002c34e0007000007d00000000050062000b0060000"
+  ]
+}

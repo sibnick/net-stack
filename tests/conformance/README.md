@@ -62,7 +62,8 @@ field list.
 | --- | --- |
 | `make test` | Hermetic. Includes the mediator self-test (socketpair loopback, no TAP needed) |
 | `make test-tapnet` | Prints `SKIP test-tapnet: <reason>`, exits 0 |
-| `make test-packetdrill` … `test-fuzz` | Prints SKIP until the suite lands in tickets 2-5 |
+| `make test-packetdrill` … `test-scapy` | Prints `SKIP test-<suite>: <reason>`, exits 0 |
+| `make test-fuzz` | Prints `SKIP test-fuzz: <reason>`, exits 0. `FUZZ_SECS=<n>` sizes the budget; the report stores under fossil uv |
 | `make tapnet-setup` | Builds the image (needs network access) |
 | `make conformance` | Unchanged; stays hermetic |
 

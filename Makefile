@@ -34,6 +34,8 @@ RFC_BIN     := $(BUILD_DIR)/netkraft_rfc_vectors
 TAPNET_BIN   := $(BUILD_DIR)/conformance/bin/netkraft_tapnet
 TAPNET_SRCS  := $(filter tests/netkraft/conformance/%,$(TESTS)) tests/netkraft/conformance/tapnet/runner.d
 TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast
+# Frame mutation fuzz session budget in seconds (ticket f399c309c6).
+FUZZ_SECS   ?= 600
 
 PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
@@ -150,8 +152,18 @@ test-tapnet: $(TAPNET_BIN)
 # directory lands, then runs it in the harness container. The runner
 # binary is a prerequisite: the container bind-mounts it from build/,
 # so a clean tree must build it before the gate runs.
-test-packetdrill test-tcpreq test-scapy test-fuzz: $(TAPNET_BIN)
+test-packetdrill test-tcpreq test-scapy: $(TAPNET_BIN)
 	@bash tests/conformance/suite.sh $(patsubst test-%,%,$@)
+
+# Frame mutation fuzz (ticket f399c309c6). FUZZ_SECS sizes the
+# session budget. The fuzzer never joins a conformance gate: run it
+# explicitly or through the nightly soak script. Reports and crash
+# artifacts store under fossil uv reports/phase7-fuzz/.
+test-fuzz: $(TAPNET_BIN)
+	@mkdir -p $(BUILD_DIR)/conformance/artifacts/fuzz
+	@touch $(BUILD_DIR)/conformance/artifacts/fuzz/.run-start
+	@FUZZ_SECS=$(FUZZ_SECS) bash tests/conformance/suite.sh fuzz
+	@FUZZ_LABEL=gate bash tests/conformance/suites/fuzz/store.sh
 
 test: test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
