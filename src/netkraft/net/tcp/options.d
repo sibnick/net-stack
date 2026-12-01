@@ -8,8 +8,9 @@
 ///
 /// Parsing is strict, per the RFCs: an option with a length that does
 /// not fit its kind is silently ignored, and a length below two (except
-/// EOL and NOP) stops the scan. All functions are pure, @nogc, and work
-/// on fixed-capacity storage.
+/// EOL and NOP) stops the scan. An option of a kind the stack does not
+/// know is skipped and the scan continues (RFC 793 section 3.1). All
+/// functions are pure, @nogc, and work on fixed-capacity storage.
 module netkraft.net.tcp.options;
 
 import netkraft.net.tcp.seq : SeqForeign;
@@ -99,7 +100,12 @@ bool parseOptions(const(ubyte)[] opts, ref RcvOptions rcv) pure @nogc nothrow
             break;
         }
         const(ubyte)[] o = opts[i .. i + len];
-        final switch (kind)
+        // RFC 793 section 3.1: an option of a kind the scan does not
+        // know is skipped and the scan goes on. A final switch would
+        // raise SwitchError on such a kind and halt the process, so the
+        // default clause below is required: one unknown option must not
+        // stop the stack (ticket 4d56d40edb).
+        switch (kind)
         {
         case TCPOPT_EOL:
         case TCPOPT_NOP:
@@ -152,6 +158,8 @@ bool parseOptions(const(ubyte)[] opts, ref RcvOptions rcv) pure @nogc nothrow
             else
                 rcv.tsIgnored = true;
             break;
+        default:
+            break; // unknown kind: skip len bytes and keep scanning
         }
         i += len;
     }
@@ -378,6 +386,31 @@ unittest
     assert(!r.hasWs && r.wsIgnored);
     assert(!r.hasTs && r.tsIgnored);
     assert(r.nSack == 0 && r.sackIgnored);
+}
+
+@("parseOptions skips unknown option kinds per RFC 793 3.1")
+unittest
+{
+    // Kind 25 length 8, then MSS 1460, then EOL. The scan skips the
+    // unknown option and still reads the option behind it. Before the
+    // fix this raised SwitchError and halted the process, which the
+    // tcpreq option probes hit (ticket 4d56d40edb).
+    immutable ubyte[16] o = [
+        25, 8, 1, 2, 3, 4, 5, 6, // unknown kind 25
+        2, 4, 5, 180, // MSS 1460
+        0, 0, 0,
+        0 // EOL and padding
+    ];
+    RcvOptions r;
+    assert(parseOptions(o[], r));
+    assert(r.hasMss && r.mss == 1460);
+    assert(!r.hasTs && !r.hasWs && !r.stoppedEarly);
+    // A kind above every known value also parses cleanly: the switch had
+    // no clause for that range.
+    immutable ubyte[4] hi = [253, 4, 9, 9];
+    RcvOptions h;
+    assert(parseOptions(hi[], h));
+    assert(!h.hasMss && !h.stoppedEarly);
 }
 
 @("parseOptions reads four SACK blocks and stops at a broken length")
