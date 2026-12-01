@@ -1,0 +1,22 @@
+diff --git a/tcpreq/net.py b/tcpreq/net.py
+index 9f277f1..6c1d466 100644
+--- a/tcpreq/net.py
++++ b/tcpreq/net.py
+@@ -63,7 +63,16 @@ class BaseTestMultiplexer(Generic[IPAddressType]):
+         icmp_sock = socket.socket(sock_fam, socket.SOCK_RAW, icmp_proto)
+         for sock in (tcp_sock, icmp_sock):
+             sock.setblocking(False)
+-            sock.setsockopt(socket.SOL_SOCKET, _SO_RCVBUFFORCE, 8_388_608)
++            # netkraft: the harness runs tcpreq in a rootless container.
++            # SO_RCVBUFFORCE needs CAP_NET_ADMIN in the initial user
++            # namespace, which a user-namespace container can never have
++            # (EPERM even with --privileged). Fall back to the namespaced
++            # SO_RCVBUF: the buffer is capped at net.core.rmem_max,
++            # plenty for the single-target wire gate.
++            try:
++                sock.setsockopt(socket.SOL_SOCKET, _SO_RCVBUFFORCE, 8_388_608)
++            except PermissionError:
++                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8_388_608)
+             sock.bind((str(src), 0))
+ 
+         if loop is None:

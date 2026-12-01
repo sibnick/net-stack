@@ -52,6 +52,12 @@ assert scapy.__version__ == want, f"scapy {scapy.__version__}, want {want}"
 print("scapy", scapy.__version__, "ok")
 PY
 podman run --rm "${image_name}" /usr/local/bin/tcpreq -h >/dev/null
+# The vendored SO_RCVBUFFORCE fallback is in the built tree
+# (ticket e6b78483e2).
+podman run --rm "${image_name}" grep -q "netkraft: the harness runs tcpreq" \
+    /opt/tcpreq/tcpreq/net.py
+podman run --rm "${image_name}" grep -q "netkraft: Python 3.10 removed the loop keyword" \
+    /opt/tcpreq/tcpreq/__main__.py
 podman run --rm "${image_name}" sh -c \
     'command -v ip nft ethtool tcpdump arping ping >/dev/null'
 echo "SETUP OK: ${image_name}"

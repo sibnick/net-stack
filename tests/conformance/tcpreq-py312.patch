@@ -1,0 +1,45 @@
+diff --git a/tcpreq/__main__.py b/tcpreq/__main__.py
+index 5e9b16d..fdc021a 100644
+--- a/tcpreq/__main__.py
++++ b/tcpreq/__main__.py
+@@ -3,9 +3,30 @@ import time
+ import random
+ import itertools
+ from ipaddress import IPv4Address, IPv6Address, IPv4Network, IPv6Network
++import functools
+ import socket
+ import asyncio
+ 
++# netkraft: Python 3.10 removed the loop keyword from asyncio.sleep,
++# wait, wait_for, and Queue; the pinned code passes it everywhere. Drop
++# the keyword here instead of touching every test module. The call
++# sites all run on the loop registered below with set_event_loop, so
++# the loop the primitives resolve is the same one.
++def _without_loop(fn):
++    @functools.wraps(fn)
++    def _wrapper(*args, loop=None, **kwargs):
++        return fn(*args, **kwargs)
++    return _wrapper
++
++asyncio.sleep = _without_loop(asyncio.sleep)
++asyncio.wait = _without_loop(asyncio.wait)
++asyncio.wait_for = _without_loop(asyncio.wait_for)
++_BaseQueue = asyncio.Queue
++class _LooplessQueue(_BaseQueue):
++    def __init__(self, *args, loop=None, **kwargs):
++        _BaseQueue.__init__(self, *args, **kwargs)
++asyncio.Queue = _LooplessQueue
++
+ from pytricia import PyTricia
+ 
+ from .types import AnyIPAddress, ScanHost
+@@ -130,6 +151,9 @@ def main() -> None:
+     # and which allows bursts of up to half a second's worth of packets
+     limiter = TokenBucket(args.rate // 8 or 1, 0.125, args.rate // 2 or 1)
+     loop = asyncio.SelectorEventLoop()
++    # netkraft: make the custom loop the thread's current loop so the
++    # loopless primitives above resolve to it in sync and async code.
++    asyncio.set_event_loop(loop)
+     ipv4_plex = None if ipv4_src is None else IPv4TestMultiplexer(ipv4_src, limiter, loop=loop)
+     ipv6_plex = None if ipv6_src is None else IPv6TestMultiplexer(ipv6_src, limiter, loop=loop)
+ 
