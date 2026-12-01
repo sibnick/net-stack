@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""Scapy robustness checks for the live NetKraft stack (ticket
+1b632cfb7c). One check per run:
+
+    python3 checks.py <check-name> <artifact-dir>
+
+Every probe asserts exactly one outcome: silent discard, RST,
+challenge ACK, or the named normal reply. A wrong outcome fails the
+check. The full frame exchange lands in
+<artifact-dir>/<check-name>.pcap for defect triage.
+
+Run inside the Phase 7 harness container, started by run.sh. The
+stack side is one fresh tapnet runner per check: 10.88.0.2, services
+on TCP/7, UDP/7, and 80. Scapy peers over AF_PACKET on nktap0. The
+container kernel holds no address on the device, so no kernel socket
+or kernel RST joins the exchange (see the run.sh topology note).
+
+Capture and inject use two plain AF_PACKET sockets. The scapy
+AsyncSniffer proved unreliable on the tap devices this harness
+creates and destroys per check: its capture thread died right after
+start in some runs, while a raw bound socket (the tcpdump path) saw
+every frame. One socket sends, the other records, so the kernel
+always delivers its transmit clone to the recorder.
+"""
+
+import socket
+import sys
+import threading
+import time
+
+from scapy.all import ARP, Ether, IP, Raw, TCP, UDP, conf, wrpcap
+
+DEV = "nktap0"
+STACK_IP = "10.88.0.2"
+STACK_MAC = "02:00:00:00:00:02"  # the runner --mac default
+PEER_IP = "10.88.0.1"
+BCAST_IP = "10.88.0.255"  # directed broadcast for 10.88.0.0/24
+MC_IP = "224.0.0.5"
+MC_MAC = "01:00:5e:00:00:05"
+ECHO_PORT = 7
+CLOSED_PORT = 81
+
+SETTLE = 0.8  # window to catch one reply
+SILENCE = 1.6  # window that must stay empty
+
+conf.verb = 0
+
+
+class CheckFail(Exception):
+    pass
+
+
+def describe(frame):
+    """One short line for a failure message."""
+    if IP not in frame:
+        return frame.summary()
+    ip = frame[IP]
+    if TCP in frame:
+        t = frame[TCP]
+        return (
+            f"TCP {ip.src}:{t.sport}->{ip.dst}:{t.dport} "
+            f"flags={t.flags} seq={t.seq} ack={t.ack} len={len(t.payload)}"
+        )
+    if UDP in frame:
+        u = frame[UDP]
+        return f"UDP {ip.src}:{u.sport}->{ip.dst}:{u.dport} len={len(u.payload)}"
+    return f"IP {ip.src}->{ip.dst} proto={ip.proto}"
+
+
+class Net:
+    """AF_PACKET sender plus recorder, with scapy frame building."""
+
+    def __init__(self):
+        with open(f"/sys/class/net/{DEV}/address") as fh:
+            self.my_mac = fh.read().strip()
+        self.tx = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+        self.tx.bind((DEV, 0))
+        self.rx = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+        self.rx.bind((DEV, 0))
+        self.rx.settimeout(0.5)
+        self.captured = []
+        self.alive = True
+        self.thread = threading.Thread(target=self._record, daemon=True)
+        self.thread.start()
+        self.mark = 0
+
+    def _record(self):
+        while self.alive:
+            try:
+                data = self.rx.recvfrom(65536)[0]
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self.captured.append(Ether(data))
+            except Exception:  # noqa: BLE001 - noise must not kill capture
+                pass
+
+    def stop(self):
+        self.alive = False
+        for sock in (self.rx, self.tx):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self.thread.join(timeout=2)
+
+    def frames(self):
+        return list(self.captured)
+
+    def mark_now(self):
+        self.mark = len(self.captured)
+
+    def send(self, l4, dst_ip=STACK_IP, dst_mac=STACK_MAC, src_ip=PEER_IP):
+        self.send_l2(
+            Ether(dst=dst_mac, src=self.my_mac, type=0x800)
+            / IP(src=src_ip, dst=dst_ip)
+            / l4
+        )
+
+    def send_l2(self, l2):
+        self.tx.send(bytes(l2))
+        time.sleep(0.05)
+
+    def tcp(self, sport, dport, flags, seq, ack, payload=b"", **kw):
+        t = TCP(sport=sport, dport=dport, flags=flags, seq=seq, ack=ack, **kw)
+        return t / Raw(load=payload) if payload else t
+
+    def wait_all(self, wait=SETTLE):
+        """All frames seen since the last mark_now()."""
+        time.sleep(wait)
+        return list(self.captured[self.mark :])
+
+    def answers(self, wait=SETTLE):
+        """Stack IP frames seen since the last mark_now()."""
+        return [f for f in self.wait_all(wait) if IP in f and f[IP].src == STACK_IP]
+
+    def expect_silence(self, label, wait=SILENCE):
+        got = self.answers(wait)
+        if got:
+            raise CheckFail(
+                f"{label}: want silence, got " + "; ".join(describe(f) for f in got)
+            )
+
+    def expect_one(self, label, want, wait=SETTLE):
+        got = self.answers(wait)
+        if len(got) != 1:
+            raise CheckFail(
+                f"{label}: want exactly one frame, got "
+                + ("; ".join(describe(f) for f in got) or "none")
+            )
+        why = want(got[0])
+        if why:
+            raise CheckFail(f"{label}: {why} ({describe(got[0])})")
+        return got[0]
+
+
+def want_rst_of(probe):
+    def check(f):
+        t = f[TCP] if TCP in f else None
+        if t is None or "R" not in str(t.flags):
+            return "want RST"
+        if t.sport != probe["dport"] or t.dport != probe["sport"]:
+            return "RST not on the probe four-tuple"
+        if f[IP].dst != PEER_IP:
+            return "RST not addressed to the peer"
+        return None
+
+    return check
+
+
+def want_ack(ack):
+    def check(f):
+        t = f[TCP] if TCP in f else None
+        if t is None or str(t.flags) != "A" or len(t.payload) != 0:
+            return "want a bare ACK"
+        if t.ack != ack:
+            return f"want ack={ack}"
+        return None
+
+    return check
+
+
+def tsopt(tsval):
+    """One RFC 7323 timestamp option with a zero echo reply. This
+    scapy build names option kind 8 "Timestamp" (capital T); an
+    unknown name is silently skipped, so keep the case exact."""
+    return [("Timestamp", (tsval, 0))]
+
+
+def handshake(net, sport, dport=ECHO_PORT, base=1000):
+    """Three-way handshake as the peer. Returns (iss, irs) where iss is
+    the stack's initial sequence number and irs is our next send seq."""
+    net.mark_now()
+    net.send(net.tcp(sport, dport, "S", base, 0))
+    syn = net.expect_one(
+        f"handshake from sport {sport}",
+        lambda f: (
+            None
+            if ("S" in str(f[TCP].flags) and "A" in str(f[TCP].flags))
+            else "want SYN,ACK"
+        ),
+    )
+    iss = syn[TCP].seq
+    net.mark_now()
+    net.send(net.tcp(sport, dport, "A", base + 1, iss + 1))
+    net.expect_silence("final ACK", wait=SETTLE)
+    time.sleep(0.15)  # give the service one loop to accept the child
+    return iss, base + 1
+
+
+def send_data(net, sport, seq, payload, dport=ECHO_PORT):
+    net.mark_now()
+    net.send(net.tcp(sport, dport, "PA", seq, 0, payload))
+
+
+def echoed(net, wait=SETTLE):
+    out = b""
+    for f in net.answers(wait):
+        if TCP in f:
+            out += bytes(f[TCP].payload)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Checks
+# ---------------------------------------------------------------------------
+
+
+def check_baseline_echo(net):
+    """Gate sanity: handshake plus echo round trip."""
+    iss, irs = handshake(net, 50001)
+    send_data(net, 50001, irs, b"netkraft")
+    if echoed(net) != b"netkraft":
+        raise CheckFail("baseline echo did not return the payload")
+
+
+def check_rst_offedge_challenge(net):
+    """RFC 5961 3.2: an in-window RST off the edge gets a challenge ACK
+    and no state change."""
+    iss, irs = handshake(net, 50010)
+    net.mark_now()
+    net.send(net.tcp(50010, ECHO_PORT, "RA", irs + 10, iss + 1))
+    net.expect_one("in-window off-edge RST", want_ack(irs))
+    send_data(net, 50010, irs, b"alive")
+    if echoed(net) != b"alive":
+        raise CheckFail("connection state changed after challenge ACK")
+
+
+def check_rst_edge_reset(net):
+    """RFC 5961 3.2: a RST at the exact next expected octet resets."""
+    iss, irs = handshake(net, 50020)
+    send_data(net, 50020, irs, b"d")
+    if echoed(net) != b"d":
+        raise CheckFail("baseline data was not echoed")
+    net.mark_now()
+    net.send(net.tcp(50020, ECHO_PORT, "RA", irs + 1, iss + 1))
+    net.expect_silence("edge RST")
+    send_data(net, 50020, irs + 1, b"z")
+    if echoed(net, wait=SILENCE) != b"":
+        raise CheckFail("connection survived an on-edge RST")
+
+
+def check_rst_offwindow_silent(net):
+    """RFC 5961 3.2: an off-window RST drops silently."""
+    iss, irs = handshake(net, 50030)
+    net.mark_now()
+    net.send(net.tcp(50030, ECHO_PORT, "RA", irs + 100000, iss + 1))
+    net.expect_silence("off-window RST")
+    send_data(net, 50030, irs, b"alive")
+    if echoed(net) != b"alive":
+        raise CheckFail("off-window RST changed the connection")
+
+
+def check_closed_port_rst(net):
+    """A probe to a closed port answers on the exact four-tuple."""
+    probe = {"sport": 50040, "dport": CLOSED_PORT}
+    net.mark_now()
+    net.send(net.tcp(50040, CLOSED_PORT, "S", 1000, 0))
+    net.expect_one("SYN to closed port", want_rst_of(probe))
+    probe = {"sport": 50041, "dport": CLOSED_PORT}
+    net.mark_now()
+    net.send(net.tcp(50041, CLOSED_PORT, "A", 7, 7))
+    net.expect_one("ACK to closed port", want_rst_of(probe))
+
+
+def check_broadcast_no_answer(net):
+    """Broadcast and multicast probes never pull an answer out."""
+    net.mark_now()
+    net.send(
+        net.tcp(50050, ECHO_PORT, "S", 1000, 0),
+        dst_ip=BCAST_IP,
+        dst_mac="ff:ff:ff:ff:ff:ff",
+    )
+    net.expect_silence("broadcast SYN to the listener")
+    net.mark_now()
+    net.send(
+        net.tcp(50051, CLOSED_PORT, "S", 1000, 0),
+        dst_ip=BCAST_IP,
+        dst_mac="ff:ff:ff:ff:ff:ff",
+    )
+    net.expect_silence("broadcast SYN to a closed port")
+    net.mark_now()
+    net.send(
+        net.tcp(50052, ECHO_PORT, "A", 7, 7),
+        dst_ip=BCAST_IP,
+        dst_mac="ff:ff:ff:ff:ff:ff",
+    )
+    net.expect_silence("broadcast ACK to a closed port")
+    net.mark_now()
+    net.send(net.tcp(50053, ECHO_PORT, "S", 1000, 0), dst_ip=MC_IP, dst_mac=MC_MAC)
+    net.expect_silence("multicast SYN to the listener")
+    # Unicast must still be answered, so the silence above is a policy
+    # choice, not a dead listener.
+    handshake(net, 50054)
+
+
+def check_bad_checksums(net):
+    """Invalid TCP, UDP, and IPv4 checksums drop silently."""
+    # Bad IPv4 header checksum on a SYN: no SYN,ACK.
+    net.mark_now()
+    bad = (
+        Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+        / IP(src=PEER_IP, dst=STACK_IP, chksum=0xBAD1)
+        / TCP(sport=50060, dport=ECHO_PORT, flags="S", seq=1000)
+    )
+    net.send_l2(bad)
+    net.expect_silence("SYN with bad IPv4 checksum")
+    # Established connection: bad TCP checksum is silent, the
+    # connection stays usable afterwards.
+    iss, irs = handshake(net, 50061)
+    net.mark_now()
+    net.send(net.tcp(50061, ECHO_PORT, "PA", irs, iss + 1, b"x", chksum=0xBEEF))
+    net.expect_silence("data with bad TCP checksum")
+    send_data(net, 50061, irs, b"x")
+    if echoed(net) != b"x":
+        raise CheckFail("connection died after a bad-checksum segment")
+    # UDP: nonzero bad checksum drops; zero checksum is legal IPv4
+    # (RFC 768, project policy); a good one echoes.
+    net.mark_now()
+    net.send(UDP(sport=53, dport=ECHO_PORT, chksum=0xF00D) / Raw(b"u1"))
+    net.expect_silence("UDP with bad checksum")
+    net.mark_now()
+    net.send(UDP(sport=53, dport=ECHO_PORT, chksum=0) / Raw(b"u2"))
+    got = [
+        bytes(f[UDP].payload) for f in net.answers() if UDP in f and f[UDP].dport == 53
+    ]
+    if got != [b"u2"]:
+        raise CheckFail(f"UDP zero checksum must echo, got {got}")
+
+
+def check_malformed_ipv4(net):
+    """Malformed IPv4 headers and fragments drop silently."""
+
+    def raw_ip(label, **ipkw):
+        net.mark_now()
+        pkt = (
+            Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+            / IP(src=PEER_IP, dst=STACK_IP, **ipkw)
+            / TCP(sport=50070, dport=ECHO_PORT, flags="S", seq=1000)
+        )
+        net.send_l2(pkt)
+        net.expect_silence(label)
+
+    raw_ip("IPv4 version 5", version=5)
+    raw_ip("IPv4 IHL 4", ihl=4)
+    raw_ip("IPv4 total length above frame length", len=9000)
+    raw_ip("IPv4 total length below segment length", len=24)
+
+    def frag(label, **ipkw):
+        net.mark_now()
+        pkt = (
+            Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+            / IP(src=PEER_IP, dst=STACK_IP, id=4242, **ipkw)
+            / Raw(load=b"frag-data-bytes")
+        )
+        net.send_l2(pkt)
+        net.expect_silence(label)
+
+    frag("first fragment", flags="MF", frag=0)
+    frag("overlapping repeat fragment", flags="MF", frag=0)
+    frag("overlap at offset 2", flags="MF", frag=2)
+    frag("non-first fragment", frag=8)
+    net.mark_now()
+    net.send_l2(
+        Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+        / IP(src=PEER_IP, dst=STACK_IP, id=4243, flags="MF", frag=0)
+        / Raw(load=b"ab")
+    )
+    net.expect_silence("tiny fragment")
+    # The listener must still answer clean unicast traffic.
+    handshake(net, 50071)
+
+
+def check_seq_overlap(net):
+    """RFC 793bis 3.9 acceptance for duplicate and overlapping seq."""
+    iss, irs = handshake(net, 50080)
+    send_data(net, 50080, irs, b"AB")
+    if echoed(net) != b"AB":
+        raise CheckFail("first segment not echoed")
+    # Duplicate retransmit: exactly one repeated ACK, no new echo bytes.
+    send_data(net, 50080, irs, b"A")
+    net.expect_one("duplicate octet", want_ack(irs + 2))
+    # Overlap straddling rcv_nxt: only the new octet is accepted.
+    send_data(net, 50080, irs + 1, b"BC")
+    got = net.answers()
+    payloads = b"".join(bytes(f[TCP].payload) for f in got if TCP in f)
+    if payloads != b"C":
+        raise CheckFail(f"overlap must echo only the new octet, got {payloads!r}")
+    acks = [f[TCP].ack for f in got if TCP in f]
+    if not acks or max(acks) != irs + 3:
+        raise CheckFail(f"rcv_nxt must be {irs + 3}, saw acks {acks}")
+
+
+def check_flag_edges(net):
+    """Flag policy: SYN+FIN discard, SYN+RST discard, bare segments on
+    a listener get RST, reserved bits are ignored."""
+    net.mark_now()
+    net.send(net.tcp(50090, ECHO_PORT, "SF", 1000, 0))
+    net.expect_silence("SYN+FIN to listener")
+    net.mark_now()
+    net.send(net.tcp(50091, ECHO_PORT, "SR", 1000, 0))
+    net.expect_silence("SYN+RST to listener")
+    probe = {"sport": 50092, "dport": ECHO_PORT}
+    net.mark_now()
+    net.send(net.tcp(50092, ECHO_PORT, "A", 7, 7))
+    net.expect_one("bare ACK to listener", want_rst_of(probe))
+    probe = {"sport": 50093, "dport": ECHO_PORT}
+    net.mark_now()
+    net.send(net.tcp(50093, ECHO_PORT, "", 7, 0))
+    net.expect_one("no-flags segment to listener", want_rst_of(probe))
+
+    iss, irs = handshake(net, 50094)
+    net.mark_now()
+    net.send(net.tcp(50094, ECHO_PORT, "SF", irs, iss + 1))
+    net.expect_silence("SYN+FIN to established")
+    net.mark_now()
+    net.send(net.tcp(50094, ECHO_PORT, "", 7, 0))
+    net.expect_silence("no-flags segment to established")
+    # Reserved bit (0x40) rides on a data segment: the policy is to
+    # ignore it (RFC 9293 3.1), so the data must echo normally.
+    net.mark_now()
+    net.send(net.tcp(50094, ECHO_PORT, 0x40 | 0x10 | 0x08, irs, iss + 1, b"res"))
+    if echoed(net) != b"res":
+        raise CheckFail("reserved-bit data segment was not accepted")
+
+
+def check_paws_old_drop(net):
+    """RFC 7323 4.2.4.2: an old timestamp drops."""
+    iss, irs = handshake(net, 50100)
+    net.mark_now()
+    net.send(net.tcp(50100, ECHO_PORT, "PA", irs, 0, b"one", options=tsopt(1000)))
+    if echoed(net) != b"one":
+        raise CheckFail("new timestamp was not accepted")
+    net.mark_now()
+    net.send(net.tcp(50100, ECHO_PORT, "PA", irs + 3, 0, b"old", options=tsopt(500)))
+    net.expect_silence("old timestamp")
+    net.mark_now()
+    net.send(net.tcp(50100, ECHO_PORT, "PA", irs + 3, 0, b"new", options=tsopt(1001)))
+    if echoed(net) != b"new":
+        raise CheckFail("connection died or stayed closed after PAWS drop")
+
+
+def check_paws_wrap_accept(net):
+    """RFC 7323 4.2.4.2 wrap case: a newer timestamp past 2^32-1
+    accepts."""
+    iss, irs = handshake(net, 50110)
+    net.mark_now()
+    net.send(net.tcp(50110, ECHO_PORT, "PA", irs, 0, b"hi", options=tsopt(0xFFFFFF00)))
+    if echoed(net) != b"hi":
+        raise CheckFail("first timestamp not accepted")
+    net.mark_now()
+    net.send(
+        net.tcp(50110, ECHO_PORT, "PA", irs + 2, 0, b"lo", options=tsopt(0x00000020))
+    )
+    if echoed(net) != b"lo":
+        raise CheckFail("wrapped timestamp must be newer, not old")
+
+
+def check_syn_flood(net):
+    """RFC 4987 pressure: the listener stays alive and the number of
+    half-open children stays bounded. SYN-cookie defense is out of
+    scope (DDoS ticket c3871e6327)."""
+    iss, irs = handshake(net, 50120)  # survivor connection
+    send_data(net, 50120, irs, b"s")
+    if echoed(net) != b"s":
+        raise CheckFail("survivor connection not usable")
+
+    flood = list(range(51000, 51008))  # 8 half-open SYNs
+    flood_mark = len(net.frames())
+    for i, sport in enumerate(flood):
+        net.send(net.tcp(sport, ECHO_PORT, "S", 1000 + i, 0))
+    time.sleep(SETTLE)
+
+    # ARP still answered during pressure: the listener is alive. The
+    # probe asks for the stack address from an unused source, because
+    # the container kernel holds no address on the device.
+    net.mark_now()
+    net.send_l2(
+        Ether(dst="ff:ff:ff:ff:ff:ff", src=net.my_mac, type=0x0806)
+        / ARP(op=1, hwsrc=net.my_mac, psrc="10.88.0.99", pdst=STACK_IP)
+    )
+    got = [f for f in net.wait_all(SETTLE) if ARP in f and f[ARP].op == 2]
+    if not got:
+        raise CheckFail("listener stopped answering ARP during the flood")
+
+    # The survivor connection still echoes.
+    send_data(net, 50120, irs + 1, b"t")
+    if echoed(net) != b"t":
+        raise CheckFail("survivor connection died during the flood")
+
+    # Bounded half-open state: the fixed descriptor table holds
+    # POSIX_MAX_TCP_SOCKETS slots. Two listeners and the survivor take
+    # three, so at most five flood SYNs find a child slot and a SYN,ACK;
+    # the rest drop silently (the listen backlog bound of 4 also caps
+    # the queue between service accepts).
+    synacks = [
+        f
+        for f in net.frames()[flood_mark:]
+        if TCP in f
+        and "S" in str(f[TCP].flags)
+        and "A" in str(f[TCP].flags)
+        and f[TCP].dport in flood
+    ]
+    if len(synacks) != 5:
+        raise CheckFail(f"want exactly 5 SYN,ACK responses, got {len(synacks)}")
+
+
+CHECKS = {
+    "baseline_echo": check_baseline_echo,
+    "rst_offedge_challenge": check_rst_offedge_challenge,
+    "rst_edge_reset": check_rst_edge_reset,
+    "rst_offwindow_silent": check_rst_offwindow_silent,
+    "closed_port_rst": check_closed_port_rst,
+    "broadcast_no_answer": check_broadcast_no_answer,
+    "bad_checksums": check_bad_checksums,
+    "malformed_ipv4": check_malformed_ipv4,
+    "seq_overlap": check_seq_overlap,
+    "flag_edges": check_flag_edges,
+    "paws_old_drop": check_paws_old_drop,
+    "paws_wrap_accept": check_paws_wrap_accept,
+    "syn_flood": check_syn_flood,
+}
+
+
+def main(argv):
+    if len(argv) != 3 or argv[1] not in CHECKS:
+        print(f"usage: checks.py <{'|'.join(sorted(CHECKS))}> <artifact-dir>")
+        return 2
+    name, outdir = argv[1], argv[2]
+    net = Net()
+    try:
+        CHECKS[name](net)
+    except CheckFail as why:
+        reason = str(why)
+    except Exception as why:  # noqa: BLE001 - the gate wants one line
+        reason = f"unexpected {type(why).__name__}: {why}"
+    else:
+        reason = ""
+    finally:
+        net.stop()
+        wrpcap(f"{outdir}/{name}.pcap", net.frames())
+    if reason:
+        print(f"FAIL scapy/{name}: {reason}")
+        return 1
+    print(f"PASS scapy/{name}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

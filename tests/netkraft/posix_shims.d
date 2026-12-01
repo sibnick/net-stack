@@ -13,8 +13,8 @@ import netkraft.net.udp.endpoint : UdpEndpoint, UDP_RX_QUEUE_LEN;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP,
-    Ipv4Header, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_SYN, TcpHeader,
-    writeEthHeader, writeIpv4Header, writeTcpHeader;
+    Ipv4Header, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN,
+    TcpHeader, parseTcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice;
 import netkraft.posix.epoll;
 import netkraft.posix.socket;
@@ -93,7 +93,18 @@ private size_t makeTcpFrame(const ref ubyte[6] dstMac, const ref ubyte[6] srcMac
         ushort dstPort, uint seq, uint ack, ubyte flags, ushort window,
         const(ubyte)[] payload, ubyte[] frame)
 {
-    immutable size_t tcpLen = TCP_HLEN_MIN + payload.length;
+    return makeTcpFrameOpts(dstMac, srcMac, srcIp, dstIp, srcPort, dstPort,
+            seq, ack, flags, window, null, payload, frame);
+}
+
+/// Same builder with an explicit option area (already RFC-shaped,
+/// four-byte aligned). The data offset covers header plus options.
+private size_t makeTcpFrameOpts(const ref ubyte[6] dstMac, const ref ubyte[6] srcMac,
+        const ref ubyte[4] srcIp, const ref ubyte[4] dstIp, ushort srcPort,
+        ushort dstPort, uint seq, uint ack, ubyte flags, ushort window,
+        const(ubyte)[] opts, const(ubyte)[] payload, ubyte[] frame)
+{
+    immutable size_t tcpLen = TCP_HLEN_MIN + opts.length + payload.length;
     immutable size_t totalLen = IPV4_HLEN_MIN + tcpLen;
     immutable size_t frameLen = ETH_HLEN + totalLen;
     if (frame.length < frameLen)
@@ -117,7 +128,7 @@ private size_t makeTcpFrame(const ref ubyte[6] dstMac, const ref ubyte[6] srcMac
     th.dstPort(dstPort);
     th.seqNum(seq);
     th.ackNum(ack);
-    th.setDataOffset(5);
+    th.setDataOffset(cast(ubyte)((TCP_HLEN_MIN + opts.length) / 4));
     th.flags = flags;
     th.window(window);
     th.checksum(0);
@@ -131,6 +142,8 @@ private size_t makeTcpFrame(const ref ubyte[6] dstMac, const ref ubyte[6] srcMac
     immutable size_t tcpStart = ETH_HLEN + IPV4_HLEN_MIN;
     auto ts = MutPacketSlice(frame[tcpStart .. tcpStart + tcpLen]);
     if (!writeTcpHeader(ts, th))
+        return 0;
+    if (!ts.writeBytes(opts))
         return 0;
     if (!ts.writeBytes(payload))
         return 0;
@@ -1050,4 +1063,183 @@ unittest
         assert(seq == iss + 1 + i * 682);
     }
     assert(e.tbl.pacingNextTickOf(cli) == 0); // unpaced: schedule open
+}
+
+// ---------------------------------------------------------------------------
+// Hostile-input policy (Phase 7 Scapy suite, ticket 1b632cfb7c)
+// ---------------------------------------------------------------------------
+
+/// RFC 7323 timestamp option block, NOP-padded to the four-byte
+/// boundary (data offset becomes 8).
+private ubyte[12] tsOpt(uint tsval) pure @nogc nothrow
+{
+    return [
+        8, 10, cast(ubyte)(tsval >> 24), cast(ubyte)(tsval >> 16),
+        cast(ubyte)(tsval >> 8), cast(ubyte) tsval, 0, 0, 0, 0, 1, 1
+    ];
+}
+
+/// Establish a child over the wire: SYN, SYN,ACK, ACK. Returns the
+/// accepted descriptor; `iss` carries the stack initial number. The
+/// peer base sequence number is 1000 on sport `sport`.
+private int wireEstablish(ref ShimEnv e, int srv, ulong t0, out uint iss, ushort sport)
+{
+    ubyte[1514] f, r;
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, sport,
+            80, 1000, 0, TCP_SYN, 4096, null, f[]);
+    assert(n > 0);
+    size_t rn = e.tbl.ingest(f[0 .. n], t0, r[]);
+    assert(rn > 0);
+    uint qseq, qack;
+    ubyte qflags;
+    tcpOf(r[0 .. rn], qseq, qack, qflags);
+    assert(qflags == (TCP_SYN | TCP_ACK) && qack == 1001);
+    iss = qseq;
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, sport, 80,
+            1001, iss + 1, TCP_ACK, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], t0 + 1, r[]) == 0); // ACK is not answered
+    int acc;
+    ubyte[4] pip;
+    ushort pport;
+    assert(e.tbl.accept(srv, acc, pip, pport) == SocketError.ok);
+    ShimTcpState st;
+    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.established);
+    return acc;
+}
+
+/// Open a listener on port 80 with the standard backlog.
+private int listenSrv(ref ShimEnv e)
+{
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(srv >= 0);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 4) == SocketError.ok);
+    return srv;
+}
+
+@("TCP shim: RFC 5961 RST placement (ticket f65db2b4ed)")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = listenSrv(e);
+    uint iss;
+    int acc = wireEstablish(e, srv, 10, iss, 30000);
+    ubyte[1514] f, r;
+    ShimTcpState st;
+
+    // Off-window RST: silent discard, the connection stays alive.
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 1001 + 100000, iss + 1, TCP_RST | TCP_ACK, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 20, r[]) == 0);
+    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.established);
+
+    // In-window RST off the edge: one challenge ACK, no state change.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000, 80,
+            1005, iss + 1, TCP_RST | TCP_ACK, 4096, null, f[]);
+    size_t rn = e.tbl.ingest(f[0 .. n], 30, r[]);
+    assert(rn > 0);
+    uint qseq, qack;
+    ubyte qflags;
+    tcpOf(r[0 .. rn], qseq, qack, qflags);
+    assert(qflags == TCP_ACK && qseq == iss + 1 && qack == 1001);
+    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.established);
+
+    // RST at the exact next octet: reset, and no frame answers a RST.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000, 80,
+            1001, iss + 1, TCP_RST | TCP_ACK, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 40, r[]) == 0);
+    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.closed);
+}
+
+@("TCP shim: non-unicast probes and SYN+FIN drop before lookup (tickets 2aa4de0971, ae42848824)")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = listenSrv(e);
+    assert(srv >= 0);
+    ubyte[1514] f, r;
+    static immutable ubyte[4] bcast = [10, 0, 2, 255]; // directed broadcast
+    static immutable ubyte[4] mcast = [224, 0, 0, 5]; // link-local multicast
+
+    // SYN+FIN at the listener: silent, no child opens.
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 1000, 0, TCP_SYN | TCP_FIN, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 10, r[]) == 0);
+    assert(e.tbl.backlogWaiting(srv) == 0);
+
+    // Directed-broadcast probes: silence on the listener and the closed port.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, bcast, 30001, 80, 1000,
+            0, TCP_SYN, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 11, r[]) == 0);
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, bcast, 30002, 8099, 7,
+            7, TCP_ACK, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 12, r[]) == 0);
+
+    // Multicast probe: silence.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, mcast, 30003, 80, 1000,
+            0, TCP_SYN, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 13, r[]) == 0);
+
+    // Unicast is still fully processed: SYN,ACK on the listener, RST on
+    // the closed port. The silences above are policy, not a dead stack.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30004, 80,
+            1000, 0, TCP_SYN, 4096, null, f[]);
+    size_t rn = e.tbl.ingest(f[0 .. n], 14, r[]);
+    assert(rn > 0);
+    uint qseq, qack;
+    ubyte qflags;
+    tcpOf(r[0 .. rn], qseq, qack, qflags);
+    assert(qflags == (TCP_SYN | TCP_ACK));
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30005, 8099,
+            7, 7, TCP_ACK, 4096, null, f[]);
+    rn = e.tbl.ingest(f[0 .. n], 15, r[]);
+    assert(rn > 0);
+    tcpOf(r[0 .. rn], qseq, qack, qflags);
+    assert((qflags & TCP_RST) != 0);
+}
+
+@("TCP shim: PAWS on receive, stale drop and wrap accept (ticket f206c3baa3)")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    uint iss;
+    int acc = wireEstablish(e, listenSrv(e), 10, iss, 30000);
+    ubyte[1514] f, r;
+
+    // New timestamp: accepted, the recent window opens on it.
+    auto o1 = tsOpt(1000);
+    size_t n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp,
+            30000, 80, 1001, iss + 1, TCP_PSH | TCP_ACK, 4096, o1[],
+            cast(const(ubyte)[]) "one", f[]);
+    assert(e.tbl.ingest(f[0 .. n], 20, r[]) > 0);
+
+    // Older timestamp: the whole segment drops.
+    auto o2 = tsOpt(500);
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 1004, iss + 1, TCP_PSH | TCP_ACK, 4096, o2[], cast(const(ubyte)[]) "old", f[]);
+    assert(e.tbl.ingest(f[0 .. n], 30, r[]) == 0);
+
+    // Younger again: accepted at the held rcv_nxt.
+    auto o3 = tsOpt(1001);
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 1004, iss + 1, TCP_PSH | TCP_ACK, 4096, o3[], cast(const(ubyte)[]) "new", f[]);
+    assert(e.tbl.ingest(f[0 .. n], 40, r[]) > 0);
+
+    // Wrap case on a fresh connection: 0xFFFF_FFF0 first, then
+    // 0x0000_0020. The newer modular value must accept.
+    static ShimEnv w;
+    assert(w.setup());
+    uint wiss;
+    int wacc = wireEstablish(w, listenSrv(w), 10, wiss, 30000);
+    auto o4 = tsOpt(0xFFFF_FFF0);
+    n = makeTcpFrameOpts(w.localMac, w.localMac, w.peerIp, w.localIp, 30000,
+            80, 1001, wiss + 1, TCP_PSH | TCP_ACK, 4096, o4[], cast(const(ubyte)[]) "hi", f[]);
+    assert(w.tbl.ingest(f[0 .. n], 20, r[]) > 0);
+    auto o5 = tsOpt(0x0000_0020);
+    n = makeTcpFrameOpts(w.localMac, w.localMac, w.peerIp, w.localIp, 30000,
+            80, 1003, wiss + 1, TCP_PSH | TCP_ACK, 4096, o5[], cast(const(ubyte)[]) "lo", f[]);
+    assert(w.tbl.ingest(f[0 .. n], 30, r[]) > 0); // newer past the wrap
 }
