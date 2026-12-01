@@ -46,12 +46,13 @@
 module netkraft.posix.socket;
 
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
-import netkraft.net.tcp.endpoint : TcpEndpoint;
+import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint;
 import netkraft.net.tcp.model_output : ModelSegment, ModelSockState, modelOutputSegment;
+import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.congestion : CcState;
 import netkraft.meta.config : CongestionAlgo;
-import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
+import netkraft.net.tcp.seq : SeqForeign, SeqLocal, recvAcceptable;
 import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCP_MAXRXTSHIFT,
     TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UdpEndpoint, UdpPacket, UDP_MAX_DATAGRAM;
@@ -194,6 +195,9 @@ private struct TcpSlot
     SeqLocal sndNxt;
     SeqForeign rcvNxt;
     uint sndWnd; // peer-advertised window
+    uint tsRecent; // RFC 7323 PAWS recent value (ticket f206c3baa3)
+    bool tsRecentOpen; // the PAWS recent window is open
+    ulong tsRecentOpenedAt; // virtual ms when the window opened
     bool synAcked; // our SYN is acknowledged
     bool finSent; // our FIN consumed one sequence number
     bool eofSeen; // peer FIN arrived and was acknowledged
@@ -1533,14 +1537,24 @@ struct SocketTable
     /// segment is out of scope: the host peers this layer serves send
     /// data and FIN in separate segments.
     private size_t tcpSlotEvent(int idx, bool isListener, const ref Ipv4Header ipHdr,
-            const ref TcpHeader th, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf)
+            const ref TcpHeader th, const ref RcvOptions ro, const(ubyte)[] data,
+            ulong nowMs, ubyte[] txFrameBuf)
     {
         TcpSlot* s = &tslots[idx];
 
-        // RST: the connection is gone; report the cause via softError.
+        // RST: RFC 5961 section 3.2 placement rules (ticket
+        // f65db2b4ed). A RST at the exact next expected octet closes
+        // the connection; an in-window RST off the edge gets one
+        // challenge ACK and changes no state; an off-window RST drops
+        // silently. A RST never reaches a listener or closed quad,
+        // and no RST is ever answered.
         if (th.isRst())
         {
-            if (!isListener && s.state != ShimTcpState.closed && s.state != ShimTcpState.listen)
+            if (isListener || s.state == ShimTcpState.closed || s.state == ShimTcpState.listen)
+                return 0;
+            immutable SeqForeign rstSeq = SeqForeign(th.seqNum());
+            immutable uint rcvWnd = cast(uint)(POSIX_RX_RING_BYTES - s.rxCount);
+            if (rstSeq == s.rcvNxt)
             {
                 s.softError = s.state == ShimTcpState.synSent
                     ? SocketError.connRefused : SocketError.closed;
@@ -1553,9 +1567,28 @@ struct SocketTable
                 s.tt_keep.clear();
                 s.keepProbes = 0;
                 s.persistIntvlMs = 0;
+                return 0;
             }
-            return 0;
+            if (recvAcceptable(s.rcvNxt, rcvWnd, rstSeq, 1))
+            {
+                // Challenge ACK: report the current receive state,
+                // change nothing (RFC 5961 section 3.2).
+                size_t flen;
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                        false, null, nowMs, txFrameBuf, flen);
+                return flen;
+            }
+            return 0; // off-window: silent discard
         }
+
+        // PAWS, RFC 7323 section 4.2.4.2 (ticket f206c3baa3): a live
+        // slot keeps ts_recent through the shared option layer. A
+        // segment stamped older than the open window drops whole; a
+        // newer value past the 32-bit wrap accepts. The listener has
+        // no window yet, so it is exempt.
+        if (!isListener && !pawsAccept(s.tsRecent, s.tsRecentOpen,
+                s.tsRecentOpenedAt, ro.hasTs, ro.tsval, nowMs, TCPTV_PAWS_MS))
+            return 0;
 
         // LISTEN: a SYN creates the child descriptor, answers
         // SYN,ACK, and joins the accept backlog (BSD early accept).
@@ -1753,13 +1786,31 @@ struct SocketTable
             return 0;
         const(ubyte)[] data = segBytes[hlen .. $];
 
+        // Policy for hostile traffic (ticket 1b632cfb7c): a segment
+        // that is not unicast to this host never gets an answer, so
+        // broadcast and multicast probes cannot pull out a listener
+        // SYN,ACK or a closed-port RST (ticket 2aa4de0971). SYN with
+        // FIN is malformed and drops before socket lookup, in every
+        // state (ticket ae42848824).
+        if (dres.ipHdr.dstAddr != stack_.config.localIp)
+            return 0;
+        if (th.isSyn() && th.isFin())
+            return 0;
+
+        // Parse the option area once here; the PAWS test in
+        // tcpSlotEvent reads the timestamp out of it (ticket
+        // f206c3baa3).
+        RcvOptions ro;
+        if (hlen > TCP_HLEN_MIN)
+            parseOptions(segBytes[TCP_HLEN_MIN .. hlen], ro);
+
         int midx = tcpMatchSlot(dres.ipHdr.srcAddr, th.srcPort(),
                 dres.ipHdr.dstAddr, th.dstPort());
         if (midx >= 0)
-            return tcpSlotEvent(midx, false, dres.ipHdr, th, data, nowMs, txFrameBuf);
+            return tcpSlotEvent(midx, false, dres.ipHdr, th, ro, data, nowMs, txFrameBuf);
         int lidx = tcpMatchListener(dres.ipHdr.dstAddr, th.dstPort());
         if (lidx >= 0)
-            return tcpSlotEvent(lidx, true, dres.ipHdr, th, data, nowMs, txFrameBuf);
+            return tcpSlotEvent(lidx, true, dres.ipHdr, th, ro, data, nowMs, txFrameBuf);
 
         // No socket matched: drop silently when the quad belongs to a
         // just-closed descriptor, and never answer a RST (RFC 793).
