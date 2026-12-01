@@ -147,8 +147,10 @@ test-tapnet: $(TAPNET_BIN)
 	else exit 0; fi
 
 # Suite gates for tickets 2..5. suite.sh SKIPs until the suite
-# directory lands, then runs it in the harness container.
-test-packetdrill test-tcpreq test-scapy test-fuzz:
+# directory lands, then runs it in the harness container. The runner
+# binary is a prerequisite: the container bind-mounts it from build/,
+# so a clean tree must build it before the gate runs.
+test-packetdrill test-tcpreq test-scapy test-fuzz: $(TAPNET_BIN)
 	@bash tests/conformance/suite.sh $(patsubst test-%,%,$@)
 
 test: test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host $(SRCS) $(TESTS)

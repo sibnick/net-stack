@@ -42,9 +42,20 @@ RUN git clone "${PACKETDRILL_REPO}" /opt/packetdrill \
 # tcpreq is a clone-and-run framework (python -m tcpreq), not a
 # pip-installable project. Clone it at the pin, then build the venv:
 # scapy at its own pin first, then the tcpreq requirements, then
-# re-pin scapy so requirements.txt cannot move it.
+# re-pin scapy so requirements.txt cannot move it. Two vendored
+# deviations apply on top of the pin (ticket e6b78483e2): the raw
+# multiplexer must fall back from SO_RCVBUFFORCE to SO_RCVBUF, because
+# a rootless container can never hold the initial-namespace privilege
+# the former needs; and a shim in __main__ drops the asyncio loop
+# keyword that Python 3.10 removed. The patch headers name the reasons;
+# the tcpreq suite depends on both, and setup.sh verifies them inside
+# the image.
+COPY tcpreq-rcvbuf.patch /tmp/tcpreq-rcvbuf.patch
+COPY tcpreq-py312.patch /tmp/tcpreq-py312.patch
 RUN git clone "${TCPREQ_REPO}" /opt/tcpreq \
     && git -C /opt/tcpreq checkout --detach "${TCPREQ_REVISION}" \
+    && git -C /opt/tcpreq apply /tmp/tcpreq-rcvbuf.patch \
+    && git -C /opt/tcpreq apply /tmp/tcpreq-py312.patch \
     && python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir \
         "git+${SCAPY_REPO}@${SCAPY_REVISION}" \
