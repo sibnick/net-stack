@@ -35,7 +35,7 @@ Python 3.12; the container note on the ticket records the Python 3.13
 | `flag_edges` | policy: SYN+FIN discard, SYN+RST discard, bare segments on a listener get RST, reserved bits are ignored |
 | `paws_old_drop` | RFC 7323 4.2.4.2: a timestamp older than ts_recent drops |
 | `paws_wrap_accept` | RFC 7323 4.2.4.2: a newer timestamp past the 2^32 wrap accepts |
-| `syn_flood` | RFC 4987 pressure: the listener answers ARP and keeps established sessions alive; half-open children stay bounded by the fixed descriptor table |
+| `syn_flood` | RFC 4987 pressure: the listener answers ARP and keeps established sessions alive; half-open children stay bounded by the free slots of the fixed descriptor table |
 
 ## Project policy choices asserted here
 
@@ -58,6 +58,25 @@ one PASS or FAIL line per check. The gate passes only when all
 checks pass. Defects found on the wire are filed as Code_Defect
 tickets with the captured frame pair, per the ticket deliverables.
 
+## Stack under test and addressing
+
+`checks.py` reads its peer side and target from the environment, so the
+same thirteen checks run against two stacks:
+
+| Mode | Started by | Stack | Peer device | `NK_FLOOD_SYNACKS` |
+| --- | --- | --- | --- | --- |
+| host runner | `run.sh` through `suite.sh` | tapnet runner, `10.88.0.2` | `nktap0` | 5 |
+| unikernel guest | `../qemu/run-tap.sh` (`make test-qemu-tap`) | pinned guest, `10.0.2.15` | `nkpeer` | 6 |
+
+The other variables are `NK_DEVICE`, `NK_STACK_IP`, `NK_STACK_MAC`,
+`NK_PEER_IP`, `NK_BCAST_IP`, and `NK_PROBE_IP`. With none of them set,
+`checks.py` uses the host runner values above.
+
+`NK_FLOOD_SYNACKS` is the `syn_flood` half-open bound: the free slots of
+the eight-slot TCP descriptor table. The runner keeps three descriptors
+open (TCP echo, HTTP, and the survivor), so five slots stay free. The
+guest keeps two (TCP echo and the survivor), so six stay free.
+
 ## Artifacts
 
 Everything lands in `build/conformance/artifacts/scapy/`:
@@ -65,8 +84,8 @@ Everything lands in `build/conformance/artifacts/scapy/`:
 | File | Content |
 | --- | --- |
 | `<check>.pcap` | full frame exchange of the check: probes, replies, and ARP (the frame pair for triage) |
-| `<check>.frames.jsonl` | mediator frame trace for the check |
-| `<check>.runner.log` | runner log lines for the check |
+| `<check>.frames.jsonl` | mediator frame trace for the check. Guest mode has no mediator, so no trace file |
+| `<check>.runner.log` | runner log lines for the check. In guest mode it holds the guest serial log |
 
 Store them after a run with, e.g.:
 

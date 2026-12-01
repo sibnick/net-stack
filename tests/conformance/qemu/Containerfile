@@ -1,0 +1,21 @@
+# QEMU variant of the Phase 7 harness image (ticket 89e1009af9).
+# The QEMU tap gate boots the pinned unikernel guest INSIDE the harness
+# container, so QEMU has to live there: its tap netdev then attaches to
+# the container namespace, and the Scapy peer stays in the same
+# namespace. setup.sh builds this image after the harness image, with
+# the pins from ../tools.lock.
+#
+# Only the QEMU system emulator is added. iproute2 already carries the
+# `bridge` command, `ip link add type bridge`, and `ip tuntap`, and the
+# tcg accelerator ships inside qemu-system-x86, so no KVM is needed.
+# The apt package is not version-pinned, the same way the harness
+# packages are not: the base image digest in tools.lock pins them.
+
+ARG HARNESS_IMAGE
+
+FROM ${HARNESS_IMAGE}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        qemu-system-x86 \
+    && rm -rf /var/lib/apt/lists/*

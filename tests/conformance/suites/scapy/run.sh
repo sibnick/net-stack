@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Scapy robustness suite driver (ticket 1b632cfb7c). Runs INSIDE the
-# harness container, started by tests/conformance/suite.sh.
+# Scapy robustness suite driver (tickets 1b632cfb7c and 89e1009af9).
+# Runs INSIDE the harness container. tests/conformance/suite.sh starts it
+# for the host runner build. tests/conformance/qemu/run-tap.sh starts it
+# for the unikernel guest on a bridged tap.
 #
 # Topology: Scapy peers from nktap0 with AF_PACKET and crafts every
 # frame itself, so the container kernel gets NO IP address on the
@@ -16,6 +18,14 @@
 # driver. The virtual clock stays at speed 1: every check asserts an
 # immediate outcome, so no timer scaling is needed.
 #
+# Guest mode (ticket 89e1009af9): qemu/run-tap.sh exports NK_DEVICE,
+# NK_STACK_IP, NK_STACK_MAC, NK_PEER_IP, and NK_ARTIFACT_DIR for the
+# bridge topology, plus NK_START, a script that brings the stack under
+# test up and writes the ready marker. With NK_START set, the loop runs
+# that script instead of the host runner, and it boots one fresh guest
+# per check. Every other step is the same, so one check list covers the
+# host stack and the unikernel guest.
+#
 # Gate (ticket exit criteria): every check in checks.py passes. Each
 # check asserts exactly one outcome per probe: silent discard, RST,
 # challenge ACK, or the named normal reply. The frame exchange of
@@ -24,10 +34,14 @@ set -uo pipefail
 
 runner=/netkraft/build/conformance/bin/netkraft_tapnet
 suite=/netkraft/tests/conformance/suites/scapy
-art=/artifacts/scapy
-device=nktap0
-stack_ip=10.88.0.2
-peer_ip=10.88.0.1
+art="${NK_ARTIFACT_DIR:-/artifacts/scapy}"
+device="${NK_DEVICE:-nktap0}"
+stack_ip="${NK_STACK_IP:-10.88.0.2}"
+stack_mac="${NK_STACK_MAC:-02:00:00:00:00:02}"
+peer_ip="${NK_PEER_IP:-10.88.0.1}"
+# checks.py reads the same addressing from the environment.
+export NK_DEVICE="${device}" NK_STACK_IP="${stack_ip}"
+export NK_STACK_MAC="${stack_mac}" NK_PEER_IP="${peer_ip}"
 
 checks=(baseline_echo rst_offedge_challenge rst_edge_reset
         rst_offwindow_silent closed_port_rst broadcast_no_answer
@@ -45,22 +59,29 @@ for name in "${checks[@]}"; do
     trace="${art}/${name}.frames.jsonl"
     runner_log="${art}/${name}.runner.log"
 
-    # One runner per check: slots, ghosts, and ARP state must not
-    # bleed from one hostile probe set into the next.
+    # One stack per check: slots, ghosts, and ARP state must not bleed
+    # from one hostile probe set into the next. Guest mode boots a fresh
+    # unikernel. Host mode starts a fresh runner process.
     rm -f "${ready}"
-    "${runner}" --device "${device}" --ip "${stack_ip}" \
-        --netmask 255.255.255.0 --mac 02:00:00:00:00:02 \
-        --gw "${peer_ip}" --speed 1 \
-        --ready "${ready}" --trace "${trace}" \
-        >"${runner_log}" 2>&1 &
-    rpid=$!
+    if [ -n "${NK_START:-}" ]; then
+        "${NK_START}" "${ready}" "${runner_log}" &
+        rpid=$!
+    else
+        "${runner}" --device "${device}" --ip "${stack_ip}" \
+            --netmask 255.255.255.0 --mac "${stack_mac}" \
+            --gw "${peer_ip}" --speed 1 \
+            --ready "${ready}" --trace "${trace}" \
+            >"${runner_log}" 2>&1 &
+        rpid=$!
+    fi
 
-    for _ in $(seq 1 100); do
+    # Host runner ready in about a second. A tcg guest boot needs more.
+    for _ in $(seq 1 "${NK_READY_WAIT:-100}"); do
         [ -e "${ready}" ] && break
         sleep 0.1
     done
     if [ ! -e "${ready}" ]; then
-        echo "FAIL scapy/${name}: runner did not become ready"
+        echo "FAIL scapy/${name}: stack under test did not become ready"
         kill "${rpid}" 2>/dev/null
         wait "${rpid}" 2>/dev/null
         fail=$((fail + 1)); failed="${failed} ${name}"

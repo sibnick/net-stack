@@ -11,12 +11,14 @@
 # the bind-mounted writeable /artifacts directory under build/.
 #
 # Usage: run.sh <command> [args...]
+# Set IMAGE_KEY to another tools.lock pin to run in a derived image.
+# The QEMU tap target uses IMAGE_KEY=qemu_image_name.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "${here}/../.." && pwd)"
 lock() { sed -n "s/^${1}=//p" "${here}/tools.lock" | tail -1; }
-image_name="$(lock image_name)"
+image_name="$(lock "${IMAGE_KEY:-image_name}")"
 
 artifacts="${repo}/build/conformance/artifacts"
 mkdir -p "${artifacts}"
