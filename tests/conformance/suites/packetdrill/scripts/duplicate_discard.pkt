@@ -1,0 +1,15 @@
+// Duplicated arrival and discard (ticket 1b2416a05d, ticket 1
+// mediator). The scenario copies the third inbound TCP match: the
+// data segment. NetKraft receives the same three octets twice. The
+// first copy is acknowledged and echoed; the duplicate below
+// rcv_nxt is discarded, answered by a duplicate ACK at most, and the
+// echo reply carries the bytes exactly once. Any second echo of the
+// octets arrives after the script ends and fails the run.
+
++0 < S 0:0(0) win 14600 <mss 1440>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
++0 < . 1:1(0) ack 1 win 14600
++.05 < P. 1:4(3) ack 1 win 14600
++.001 > . 1:1(0) ack 4 win 2045
++.001 > . 1:1(0) ack 4 win 2045
++.01 > P. 1:4(3) ack 4 win 2048

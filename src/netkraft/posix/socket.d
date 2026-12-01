@@ -1610,6 +1610,26 @@ struct SocketTable
         s.keepProbes = 0;
         s.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
 
+        // Simultaneous open (RFC 793 SYN-SENT, step 4): a bare peer
+        // SYN crosses our own SYN. Repeat the outstanding SYN octet
+        // as a SYN,ACK that acknowledges the peer SYN, and step the
+        // connect socket to SYN-RECEIVED. The peer's final ACK then
+        // completes the handshake on the existing accept path, and
+        // the already-armed SYN retransmit timer covers a lost
+        // SYN,ACK through the rexmitSlot synRcvd branch.
+        if (s.state == ShimTcpState.synSent && th.isSyn() && !th.isAck())
+        {
+            s.rcvNxt = SeqForeign(th.seqNum() + 1);
+            ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
+            if (rb !is null)
+                rb.reset(s.rcvNxt);
+            s.state = ShimTcpState.synRcvd;
+            size_t flen;
+            sendSlotSegment(*s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
+                    s.rcvNxt.raw, true, null, nowMs, txFrameBuf, flen);
+            return flen;
+        }
+
         // SYN,ACK completes an active connect.
         if (s.state == ShimTcpState.synSent && th.isSyn() && th.isAck())
         {

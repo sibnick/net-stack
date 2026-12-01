@@ -26,8 +26,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # packetdrill needs a pinned submodule; clone, then pin both trees.
+# One vendored deviation applies on top of the pin (ticket 1b2416a05d):
+# local-mode scripts must be able to start at the stack's own outbound
+# SYN, so an active open needs no kernel socket and no connect()
+# syscall. The patch header names the reason; run.sh suites depend on
+# it, and setup.sh verifies it inside the image.
+COPY packetdrill-local-open.patch /tmp/packetdrill-local-open.patch
 RUN git clone "${PACKETDRILL_REPO}" /opt/packetdrill \
     && git -C /opt/packetdrill checkout --detach "${PACKETDRILL_REVISION}" \
+    && git -C /opt/packetdrill apply /tmp/packetdrill-local-open.patch \
     && git -C /opt/packetdrill submodule update --init --recursive \
     && cd "/opt/packetdrill/$(dirname "${PACKETDRILL_BINARY}")" \
     && ./configure && make -j2 packetdrill

@@ -1,0 +1,22 @@
+// Zero window, persist probes, and the window update after an app
+// read (ticket 1b2416a05d). The peer closes its window in the final
+// handshake ACK and offers data. NetKraft answers the closed-window
+// data with one ACK. The zero-window persist timer then probes: base
+// 6000 ms, doubled to 12000 ms (and capped at 64000 ms) on the
+// runner clock: at speed 10 that is 600 and 1200 ms of wall time
+// between probes. The probes carry win 2048: the echo app read the
+// peer octets, which reopens NetKraft's advertised window. Bare ACK
+// segments are not retransmitted, so the probes are the only outbound
+// traffic. The peer window update stops the persist timer and
+// releases the reply.
+
++0 < S 0:0(0) win 14600 <mss 1440>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
++0 < . 1:1(0) ack 1 win 0
++.05 < P. 1:2(1) ack 1 win 0
++.001 > . 1:1(0) ack 2 win 2047
++.6 > . 1:1(0) ack 2 win 2048
++1.2 > . 1:1(0) ack 2 win 2048
++.1 < . 2:2(0) ack 1 win 5000
++.001 > P. 1:2(1) ack 2 win 2048
++.05 < . 2:3(1) ack 2 win 5000

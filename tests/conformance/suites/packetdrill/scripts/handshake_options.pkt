@@ -1,0 +1,14 @@
+// SYN option transparency and SYN,ACK shape (ticket 1b2416a05d).
+// The SYN carries options NetKraft does not support: SACK-permitted
+// and window scale (the pinned packetdrill lexer builds no
+// timestamp-option frames). NetKraft must accept the SYN and answer
+// with only its own option list (MSS): no echo of the peer options.
+// The handshake then completes and echo traffic flows, proving the
+// ignored options left the state machine intact.
+
++0 < S 0:0(0) win 14600 <mss 1440,sackOK,nop,nop,wscale 7,nop>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
++0 < . 1:1(0) ack 1 win 14600
++.05 < . 1:4(3) ack 1 win 14600
++.001 > . 1:1(0) ack 4 win 2045
++.001 > P. 1:4(3) ack 4 win 2048

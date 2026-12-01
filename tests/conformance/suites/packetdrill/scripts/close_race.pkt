@@ -1,0 +1,22 @@
+// Simultaneous close with a forced FIN race (ticket 1b2416a05d).
+// NetKraft actively opens through the control port, and the peer
+// sends three octets that stay unread: the connector runs no echo
+// service, so the advertised window shows the buffered bytes and the
+// connect side never puts data octets on the wire. The control port
+// orders a close() shortly before the script puts the peer FIN on the
+// wire. NetKraft closes first: exactly one FIN,ACK at its own next
+// sequence number (FIN-WAIT-1 emits no second FIN). The close then
+// remembers the quad without a timer, so the crossing peer FIN and
+// the final acknowledgements produce no further segments at all.
+
++0 `/bin/bash -c 'echo -n "connect 192.0.2.55 7" > /dev/udp/10.88.0.2/9'`
++0 > S 0:0(0) win 2048 <mss 1460>
++.05 < S. 0:0(0) ack 1 win 14600
++.002 > . 1:1(0) ack 1 win 2048
++.05 < . 1:4(3) ack 1 win 14600
++.002 > . 1:1(0) ack 4 win 2045
++.05 `/bin/bash -c 'echo -n close > /dev/udp/10.88.0.2/9'`
++.001 > F. 1:1(0) ack 4 win 2045
++.05 < F. 4:4(0) ack 1 win 14600
++.05 < . 2:2(0) ack 2 win 14600
++.05 < . 2:2(0) ack 2 win 14600

@@ -39,6 +39,10 @@ echo "SETUP: verifying pins inside ${image_name}"
 # packetdrill has no --version flag; a bare run prints usage.
 podman run --rm "${image_name}" sh -c \
     'command -v packetdrill >/dev/null && packetdrill 2>&1 | grep -qi usage'
+# The vendored local active-open deviation is in the built tree
+# (ticket 1b2416a05d).
+podman run --rm "${image_name}" grep -q "netkraft: local active open" \
+    /opt/packetdrill/gtests/net/packetdrill/run_packet.c
 podman run --rm "${image_name}" /opt/venv/bin/python - \
     "${scapy_version}" <<'PY'
 import sys

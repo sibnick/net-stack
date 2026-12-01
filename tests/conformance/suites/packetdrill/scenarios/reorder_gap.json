@@ -1,0 +1,11 @@
+{
+  "rules": [
+    {
+      "dir": "in",
+      "match": { "proto": "tcp", "dst": "10.88.0.2" },
+      "action": "delay",
+      "ms": 200,
+      "nth": 3
+    }
+  ]
+}

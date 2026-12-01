@@ -1,0 +1,16 @@
+// Simultaneous open (ticket 1b2416a05d; RFC 793 SYN-SENT step 4).
+// The control port orders a connect toward the packetdrill peer.
+// Before any SYN,ACK arrives, the peer SYN crosses on the wire.
+// NetKraft must repeat its outstanding SYN octet as a SYN,ACK that
+// consumes the peer SYN, step to SYN-RECEIVED, and finish the
+// handshake on the peer final ACK. Data then flows and is
+// acknowledged, proving the crossing SYNs produced a working
+// connection. The connect socket carries no echo service.
+
++0 `/bin/bash -c 'echo -n "connect 192.0.2.55 7" > /dev/udp/10.88.0.2/9'`
++0 > S 0:0(0) win 2048 <mss 1460>
++.05 < S 0:0(0) win 14600 <mss 1440>
++.001 > S. 0:0(0) ack 1 win 2048 <mss 1460>
++.05 < . 1:1(0) ack 1 win 14600
++.05 < . 1:4(3) ack 1 win 14600
++.002 > . 1:1(0) ack 4 win 2045

@@ -1,0 +1,19 @@
+// Data retransmission timing, reference-derived (ticket 1b2416a05d;
+// RFC 6298 plus the pinned BSD backoff table in tcb.d). The script
+// never acknowledges the echo reply, so NetKraft retransmits it on
+// the RTO clock: RTO base 3000 ms times the multiplier sequence 2,
+// 3, 4. On the runner clock at speed 10 that is 600, 900, 1200 ms
+// of wall time. The retransmits repeat the same octets and sequence
+// numbers. The late full ACK stops the timer, and the script ends:
+// any further segment after that ACK fails the run.
+
++0 < S 0:0(0) win 14600 <mss 1440>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
++0 < . 1:1(0) ack 1 win 14600
++.05 < . 1:4(3) ack 1 win 14600
++.001 > . 1:1(0) ack 4 win 2045
++.001 > P. 1:4(3) ack 4 win 2048
++.6 > P. 1:4(3) ack 4 win 2048
++.9 > P. 1:4(3) ack 4 win 2048
++1.2 > P. 1:4(3) ack 4 win 2048
++.05 < . 4:4(0) ack 4 win 14600
