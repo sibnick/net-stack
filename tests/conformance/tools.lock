@@ -1,0 +1,32 @@
+# Phase 7 external wire-test pins (ticket 729b145583).
+# setup.sh, run.sh, probe.sh, and suite.sh read this file. One pin per
+# line, key=value. Follows the UK_REVISION pattern from
+# tests/unikraft/Makefile: exact revisions, never branches.
+#
+# Refresh rule: bump a pin only together with a full suite run that
+# records the result under fossil uv reports/.
+
+# Harness image. python:3.12-slim-bookworm ships iproute2, nftables,
+# ethtool, tcpdump as apt packages, and Python 3.12 matches the host.
+# The digest is the amd64 manifest digest measured 2026-11-30.
+base_image=docker.io/library/python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+image_name=netkraft-tapnet:phase7
+
+# packetdrill: google/packetdrill master after the net-test move.
+# The binary builds from gtests/net/packetdrill with ./configure.
+# It vendors the ynl-c submodule at the revision below.
+packetdrill_repo=https://github.com/google/packetdrill.git
+packetdrill_revision=15ab46aedd01a5e664ec5cfb2b1888328cdd3901
+packetdrill_binary=gtests/net/packetdrill/packetdrill
+packetdrill_ynlc_revision=8504875fb9f081cb1203e5a6ab7a701e0dca0697
+
+# tcpreq: TheJokr/tcpreq master, RFC 9293 MUST probe suite.
+tcpreq_repo=https://github.com/TheJokr/tcpreq.git
+tcpreq_revision=270c133a94a9d1210978fb884ac7c9516e68f6a1
+
+# Scapy: secdev/scapy v2.8.0. This release matches the venv Python
+# 3.12 in the image and already carries the Python 3.13 AF_PACKET
+# send-address format change, so the pin survives a base refresh.
+scapy_repo=https://github.com/secdev/scapy.git
+scapy_revision=e2e35c07bce2f40e7513e1b29a6d300d5329dbc3
+scapy_version=2.8.0
