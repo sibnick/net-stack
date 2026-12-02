@@ -34,6 +34,10 @@ RFC_BIN     := $(BUILD_DIR)/netkraft_rfc_vectors
 TAPNET_BIN   := $(BUILD_DIR)/conformance/bin/netkraft_tapnet
 TAPNET_SRCS  := $(filter tests/netkraft/conformance/%,$(TESTS)) tests/netkraft/conformance/tapnet/runner.d
 TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast
+# Host platform sample server (ticket 890759119f). The stack running
+# on Linux without Unikraft, through the plat/host device layer.
+HOST_BIN     := $(BUILD_DIR)/netkraft_host
+HOST_SRCS    := samples/host/main.d
 # Frame mutation fuzz session budget in seconds (ticket f399c309c6).
 FUZZ_SECS   ?= 600
 # QEMU tap variant (ticket 89e1009af9). The container mounts the
@@ -47,7 +51,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
 
 all: $(LIB_TARGET)
 
@@ -191,7 +195,25 @@ test-qemu-tap: test-unikraft $(TAPNET_BIN)
 			bash /netkraft/tests/conformance/qemu/run-tap.sh; \
 	else exit 0; fi
 
-test: test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host $(SRCS) $(TESTS)
+# ---------------------------------------------------------------------------
+# Host platform (ticket 890759119f)
+# ---------------------------------------------------------------------------
+
+# Run the stack on Linux without Unikraft. The sample server serves
+# TCP/UDP echo (7) and HTTP (80): --tap <name> reaches real peers, no
+# flag opens a private loopback pair. Static like the tapnet runner so
+# any container can run it.
+host: $(HOST_BIN)
+
+$(HOST_BIN): $(SRCS) $(HOST_SRCS)
+	@mkdir -p $(dir $@)
+	$(LDC2) $(TAPNET_DFLAGS) -link-defaultlib-shared=false -L-static $(SRCS) $(HOST_SRCS) -of=$@
+
+# Compile-and-link gate for the host binary. The loopback smoke
+# unittests (tests/netkraft/host_smoke.d) run inside make test.
+test-host: $(HOST_BIN)
+
+test: test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	$(TEST_BIN)

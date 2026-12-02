@@ -122,6 +122,34 @@ ldc2 -betterC -unittest -main -run src/netkraft/meta/compiler.d
 make
 ```
 
+### Running without Unikraft (host platform)
+The `netkraft.plat.host` modules run the stack on a Linux host. This
+shortens the development cycle: no Unikraft build, no QEMU boot. The
+sample server serves TCP echo, UDP echo (port 7), and a fixed HTTP
+responder (port 80).
+
+```bash
+# Build the sample server
+make host
+
+# Talk to real peers through a TAP interface (needs CAP_NET_ADMIN)
+sudo ip tuntap add dev nktap0 mode tap user $USER
+sudo ip addr add 10.88.0.1/24 dev nktap0
+sudo ip link set nktap0 up
+./build/netkraft_host --tap nktap0 --ip 10.88.0.2
+nc 10.88.0.2 7            # TCP echo
+curl http://10.88.0.2/    # HTTP responder
+
+# Or run without privileges on a private loopback pair
+./build/netkraft_host
+```
+
+Library users drive `HostRuntime` directly: it owns `Ipv4Stack` and
+`SocketTable`, pumps one device per poll round, and sinks every
+produced frame to a caller callback. `tests/netkraft/host_smoke.d`
+shows the pattern with a loopback device and a virtual clock. The
+tapnet conformance harness builds on the same modules.
+
 ---
 
 ## 6. License

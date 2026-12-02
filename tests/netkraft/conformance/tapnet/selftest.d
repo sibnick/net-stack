@@ -19,12 +19,12 @@ import core.sys.posix.sys.socket : socketpair, AF_UNIX, SOCK_DGRAM;
 import core.sys.posix.unistd : pipe, read, write, close;
 import netkraft.conformance.tapnet.mediator;
 import netkraft.conformance.tapnet.scenario;
-import netkraft.conformance.tapnet.services;
-import netkraft.conformance.tapnet.tun : setNonBlocking;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
+import netkraft.plat.host.apps;
+import netkraft.plat.host.tuntap : setNonBlocking;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:

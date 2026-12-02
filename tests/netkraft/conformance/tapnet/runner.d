@@ -24,11 +24,11 @@ import core.sys.posix.unistd : read, write, close;
 private enum FILE_MODE = 420;
 import netkraft.conformance.tapnet.mediator;
 import netkraft.conformance.tapnet.scenario;
-import netkraft.conformance.tapnet.services;
-import netkraft.conformance.tapnet.tun;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
+import netkraft.plat.host.apps;
+import netkraft.plat.host.tuntap;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:

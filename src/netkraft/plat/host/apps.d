@@ -1,9 +1,9 @@
-/// Services under test for the external wire harness (ticket
-/// 729b145583). One step() call advances TCP echo (port 7), UDP echo
-/// (port 7), a minimal HTTP responder (port 80), and the active-open
-/// control port (ticket 1b2416a05d). Every call is nonblocking,
-/// matching the shim: the runner drives step() from its loop with the
-/// virtual clock.
+/// Host platform application suite (ticket 890759119f), moved from the
+/// Phase 7 harness (ticket 729b145583). One step() call advances TCP
+/// echo (port 7), UDP echo (port 7), a minimal HTTP responder (port
+/// 80), and the active-open control port (ticket 1b2416a05d). Every
+/// call is nonblocking, matching the shim: the host runner and the
+/// sample app drive step() from their loop with their own clock.
 ///
 /// The HTTP responder answers one request per connection with a
 /// fixed 200 response, then closes. That is enough for the tcpreq
@@ -15,13 +15,14 @@
 ///   connect <ip> <port> [payload]  open TCP to ip:port; send the
 ///                                  payload bytes once established
 ///   close                          close the newest open connector
-module netkraft.conformance.tapnet.services;
+module netkraft.plat.host.apps;
 
+import netkraft.plat.host.runtime : FrameSink;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:
 
-/// Fixed listener ports named in the Phase 7 plan.
+/// Fixed listener ports shipped with the host platform.
 enum ushort TCP_ECHO_PORT = 7;
 enum ushort UDP_ECHO_PORT = 7;
 enum ushort HTTP_PORT = 80;
@@ -29,10 +30,8 @@ enum ushort HTTP_PORT = 80;
 /// Active-open control listener (ticket 1b2416a05d, packetdrill suite).
 enum ushort CONTROL_PORT = 9;
 
-/// Frames a service call emits go to the sink (the mediator).
-/// The sink is @trusted so harness code can bridge C fds through a
-/// pointer context; services only call through it.
-alias FrameSink = void function(const(ubyte)[] frame, void* ctx) @trusted @nogc nothrow;
+/// Frames a service call emits go to the sink (a device or mediator).
+/// The sink alias comes from netkraft.plat.host.runtime.
 
 /// HTTP/1.0 fixed response. Connection: close matches the close()
 /// the service issues right after the reply drains.
