@@ -5,7 +5,9 @@ $(eval $(call addlib_s,libnetkraft,$(CONFIG_LIBNETKRAFT)))
 LDC2 ?= ldc2
 
 ifeq ($(CONFIG_LIBNETKRAFT),y)
-LIBNETKRAFT_DSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d' | sort)
+# The host platform (ticket 890759119f) targets Linux descriptors and
+# never links into the guest: keep plat/host out of the guest objects.
+LIBNETKRAFT_DSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d' | grep -v '/plat/host/' | sort)
 LIBNETKRAFT_DOBJS-y := $(patsubst $(LIBNETKRAFT_BASE)/src/%.d,$(LIBNETKRAFT_BUILD)/d/%.o,$(LIBNETKRAFT_DSRCS-y))
 
 LIBNETKRAFT_DFLAGS-y += -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft

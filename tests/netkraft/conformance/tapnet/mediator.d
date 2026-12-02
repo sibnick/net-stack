@@ -16,8 +16,8 @@
 module netkraft.conformance.tapnet.mediator;
 
 import netkraft.conformance.tapnet.scenario;
-import netkraft.conformance.tapnet.tun : readFrame, writeFrame;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum, udpChecksum;
+import netkraft.plat.host.tuntap : readFrame, writeFrame;
 
 @safe @nogc nothrow:
 

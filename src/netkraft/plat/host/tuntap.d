@@ -1,13 +1,16 @@
-/// TAP device bindings for the external wire harness (ticket 729b145583).
+/// TAP device bindings for the host platform (ticket 890759119f).
 ///
-/// druntime ships no Linux tuntap bindings, so this module declares the
-/// interface locally, following the project precedent for C interfaces
-/// that the runtime does not expose. Frames cross the fd as bare
-/// Ethernet frames: IFF_NO_PI removes the 10-byte Linux packet-info
-/// header, so one read or write carries exactly one frame.
-module netkraft.conformance.tapnet.tun;
+/// Moved here from the Phase 7 harness (ticket 729b145583) so the
+/// runner, the sample server, and any host app share one binding.
+///
+/// druntime ships no Linux tuntap bindings, so this module declares
+/// the interface locally, following the project precedent for C
+/// interfaces that the runtime does not expose. Frames cross the fd as
+/// bare Ethernet frames: IFF_NO_PI removes the 10-byte Linux
+/// packet-info header, so one read or write carries exactly one frame.
+module netkraft.plat.host.tuntap;
 
-import core.stdc.errno : errno, EINTR, EINVAL;
+import core.stdc.errno : errno, EINTR, EAGAIN, EWOULDBLOCK, EINVAL;
 import core.sys.posix.fcntl : open, O_RDWR, O_NONBLOCK, F_SETFL, F_GETFL, fcntl;
 import core.sys.posix.unistd : read, write, close;
 
@@ -85,6 +88,8 @@ extern (C) private int ioctl(int fd, int request, void* arg);
             return n;
         if (errno == EINTR)
             continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0; // nonblocking descriptor drained of frames
         return -1;
     }
 }
