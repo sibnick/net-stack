@@ -150,6 +150,30 @@ produced frame to a caller callback. `tests/netkraft/host_smoke.d`
 shows the pattern with a loopback device and a virtual clock. The
 tapnet conformance harness builds on the same modules.
 
+### Unikraft queue and core ownership
+
+By default, `NetdevShim.init()` requests one RX queue and one TX queue.
+Pass queue counts after the descriptor sizes to request more queues.
+The shim checks the advertised limits and configures every queue ID.
+`pollRx()` polls queues in round-robin order from one caller.
+For each RX packet, the shim copies bytes into its packet ring.
+It then frees the received `uk_netbuf` on that caller's core.
+TX packets use the shim allocator.
+If `tx_one` accepts a packet, the driver owns it and frees it after completion.
+If all selected queues reject it, NetKraft frees the packet.
+
+All queues share one packet ring, one allocator, and one socket table.
+Poll them from one pump thread until per-queue stack state and ownership controls exist.
+Do not run multiple pollers against this shared state.
+Track A plans one I/O core per NIC queue pair.
+Pin application workers to separate cores.
+Use cooperative pinned threads without preemption.
+This is the target layout, not the current NetKraft SMP implementation.
+
+Unikraft's virtio-net driver reports one queue pair and rejects configurations
+other than 1/1. Local virtio tests can therefore check only one pair.
+Multi-queue ENA validation needs an ENA device and the external ENA driver.
+
 ---
 
 ## 6. License
