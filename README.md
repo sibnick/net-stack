@@ -158,11 +158,17 @@ The shim checks the advertised limits and configures every queue ID.
 `pollRx()` polls queues in round-robin order from one caller.
 For each RX packet, the shim copies bytes into its packet ring.
 It then frees the received `uk_netbuf` on that caller's core.
-TX packets use the shim allocator.
+TX packets use the shim allocator, or the pool bound to the leading TX queue.
 If `tx_one` accepts a packet, the driver owns it and frees it after completion.
 If all selected queues reject it, NetKraft frees the packet.
 
-All queues share one packet ring, one allocator, and one socket table.
+Bind a per-queue pool with `bindRxQueuePool()` and `bindTxQueuePool()` before
+`init()`. Each bound RX queue refills from its own pool and each bound TX
+queue stages frames in its own pool, so a poller core allocates without
+touching shared allocator locks (unikraft `ukallocpool` ownership rules).
+Unbound queues fall back to the shim allocator.
+
+All queues share one packet ring and one socket table.
 Poll them from one pump thread until per-queue stack state and ownership controls exist.
 Do not run multiple pollers against this shared state.
 Track A plans one I/O core per NIC queue pair.
