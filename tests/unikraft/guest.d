@@ -3,7 +3,7 @@ module netkraft.guest;
 version (Unikraft)  : import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
-import netkraft.plat.unikraft.alloc : UkAllocator;
+import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
 import netkraft.posix.epoll : EPOLL_OUT, POLL_NVAL, POLL_OUT;
@@ -41,6 +41,83 @@ private __gshared int[POSIX_MAX_TCP_SOCKETS] tcpChildren;
 private __gshared size_t childCount;
 private static immutable ubyte[4] ANY_IP = [0, 0, 0, 0];
 
+version (UKALLOCPOOL)
+{
+    // Per-queue 2 MiB-backed ukallocpool binding [Ticket 30f5e4b2de].
+    // The pool glue lives in tests/unikraft/pool_glue.c; the generic
+    // uk_alloc wrappers from the plat allocator ABI (alloc_abi.c) drive
+    // the pool handle, so RX/TX netbuf allocation and release run
+    // entirely through the per-queue pool: owner-CPU takes are lock-free
+    // LIFO, and foreign-CPU releases take the cross-CPU ingress path.
+    private extern (C) @nogc nothrow
+    {
+        int netkraft_pin_poller_cpu0();
+        void netkraft_lockstat_tick(ulong nowMs);
+        void* netkraft_netbuf_pool_create(uint objCount, size_t objLen,
+                size_t objAlign);
+        void* netkraft_uk_malloc(void* a, size_t size);
+        void* netkraft_uk_calloc(void* a, size_t nmemb, size_t size);
+        void* netkraft_uk_memalign(void* a, size_t alignment,
+                size_t size);
+        void netkraft_uk_free(void* a, void* ptr);
+    }
+
+    private void* poolAlloc(void* ctx, size_t size) @system @nogc nothrow
+    {
+        return netkraft_uk_malloc(ctx, size);
+    }
+
+    private void* poolCalloc(void* ctx, size_t nmemb, size_t size) @system
+    @nogc nothrow
+    {
+        return netkraft_uk_calloc(ctx, nmemb, size);
+    }
+
+    private void* poolMemalign(void* ctx, size_t alignment, size_t size) @system
+    @nogc nothrow
+    {
+        return netkraft_uk_memalign(ctx, alignment, size);
+    }
+
+    private void poolFree(void* ctx, void* ptr) @system @nogc nothrow
+    {
+        netkraft_uk_free(ctx, ptr);
+    }
+
+    private bool bindNetbufPools() @trusted
+    {
+        enum POOL_OBJECTS = 512;
+        // Covers one netbuf struct or one driver buffer: MTU + 18 +
+        // encap headroom, with slack for the negotiated MTU.
+        enum POOL_OBJLEN = 4096;
+        // virtio-net ioalign is page-granular; the pool object
+        // alignment must divide it.
+        enum POOL_OBJALIGN = 4096;
+
+        // The poller is the sole taker: pin it to cpu0 so the pools'
+        // owner (stamped at creation and re-confirmed below) matches
+        // the CPU that runs the queues.
+        if (netkraft_pin_poller_cpu0() != 0)
+            return false;
+        void* rxRaw = netkraft_netbuf_pool_create(POOL_OBJECTS,
+                POOL_OBJLEN, POOL_OBJALIGN);
+        void* txRaw = netkraft_netbuf_pool_create(POOL_OBJECTS,
+                POOL_OBJLEN, POOL_OBJALIGN);
+        if (rxRaw is null || txRaw is null)
+            return false;
+        UkAllocOps rxOps;
+        rxOps.ctx = rxRaw;
+        rxOps.allocFn = &poolAlloc;
+        rxOps.callocFn = &poolCalloc;
+        rxOps.memalignFn = &poolMemalign;
+        rxOps.freeFn = &poolFree;
+        UkAllocOps txOps = rxOps;
+        txOps.ctx = txRaw;
+        return device.bindRxQueuePool(0, UkAllocator.fromOps(rxOps))
+            && device.bindTxQueuePool(0, UkAllocator.fromOps(txOps));
+    }
+}
+
 extern (C) int netkraft_guest_init() @trusted
 {
     UkNetdevOps ops;
@@ -48,6 +125,13 @@ extern (C) int netkraft_guest_init() @trusted
         return -1;
     clock = PlatformClock.createDefault();
     device.setDriver(ops, UkAllocator.createDefault(), clock);
+    version (UKALLOCPOOL)
+    {
+        // Bind the per-queue pools before init(): the driver rings
+        // then allocate every netbuf from them. [Ticket 30f5e4b2de]
+        if (!bindNetbufPools())
+            return -20;
+    }
     if (!device.init() || !device.start())
         return -2;
 
@@ -111,6 +195,8 @@ extern (C) int netkraft_guest_poll() @trusted
     size_t len;
     ulong tsNs;
     ulong nowMs = clock.monotonicMs();
+    version (UKALLOCPOOL)
+        netkraft_lockstat_tick(nowMs);
     while (device.recvPacket(rxBuffer[], len, tsNs))
     {
         nowMs = tsNs / 1_000_000;

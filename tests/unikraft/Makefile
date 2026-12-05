@@ -2,7 +2,8 @@ UK_ROOT ?= $(CURDIR)/../../.unikraft/unikraft
 UK_BUILD ?= $(CURDIR)/../../build/unikraft
 UK_CONFIG ?= $(UK_BUILD)/.config
 LIBNETKRAFT_ROOT ?= $(realpath $(CURDIR)/../..)
-UK_REVISION := 65fe431698a9a266ba00d801b73ad71f41d5d5c1
+# Override UK_REVISION=... to gate against another core build [Ticket 30f5e4b2de].
+UK_REVISION ?= 65fe431698a9a266ba00d801b73ad71f41d5d5c1
 
 .PHONY: all clean
 

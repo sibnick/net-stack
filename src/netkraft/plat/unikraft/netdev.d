@@ -1,7 +1,7 @@
 /// Unikraft uknetdev driver shims and ring-buffered packet I/O.
 module netkraft.plat.unikraft.netdev;
 
-import netkraft.plat.unikraft.alloc : UkAllocator;
+import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.ring : PacketRing, DEFAULT_RING_CAPACITY, MAX_PACKET_LEN;
 
@@ -201,6 +201,9 @@ version (Unikraft)
     }
 }
 
+/// Maximum number of queues that can bind a dedicated per-queue pool.
+enum ushort MAX_QUEUE_SLOTS = 16;
+
 /// Safe driver shim isolating raw pointers and staging packets in ring buffers.
 struct NetdevShim
 {
@@ -211,6 +214,14 @@ struct NetdevShim
     private PacketRing!DEFAULT_RING_CAPACITY rxRing;
     private PacketRing!DEFAULT_RING_CAPACITY txRing;
     private UkNetdevInfo devInfo;
+    private ushort rxQueueCount;
+    private ushort txQueueCount;
+    private ushort rxQueueCursor;
+    private ushort txQueueCursor;
+    private UkAllocator[MAX_QUEUE_SLOTS] rxPools;
+    private UkAllocator[MAX_QUEUE_SLOTS] txPools;
+    private bool[MAX_QUEUE_SLOTS] rxPoolBound;
+    private bool[MAX_QUEUE_SLOTS] txPoolBound;
     private ubyte[6] cachedMac;
     private ushort cachedMtu = 1500;
     private bool initialized;
@@ -228,15 +239,46 @@ struct NetdevShim
     }
 
     /// Sets driver operations without a temporary ring buffer on the stack.
+    /// Clears any per-queue pool bindings; re-bind pools before the next init().
     void setDriver(UkNetdevOps driverOps, UkAllocator allocator, PlatformClock clk) @trusted
     {
         ops = driverOps;
         alloc = allocator;
         clock = clk;
+        rxPools = (UkAllocator[MAX_QUEUE_SLOTS]).init;
+        txPools = (UkAllocator[MAX_QUEUE_SLOTS]).init;
+        rxPoolBound = false;
+        txPoolBound = false;
+    }
+
+    /// Binds a dedicated allocator pool to RX queue qid for the next init().
+    /// The pool supplies every RX refill buffer on that queue. Unbound queues
+    /// fall back to the shim allocator. Call before init(); one pool per
+    /// queue-pair core keeps allocation lock-free (ukallocpool ownership).
+    bool bindRxQueuePool(ushort qid, UkAllocator pool) @trusted
+    {
+        if (initialized || qid >= MAX_QUEUE_SLOTS)
+            return false;
+        rxPools[qid] = pool;
+        rxPoolBound[qid] = true;
+        return true;
+    }
+
+    /// Binds a dedicated allocator pool to TX queue qid for the next init().
+    /// The pool also supplies frames staged for transmission while that queue
+    /// leads the round-robin; frames land on another queue return to the
+    /// owning pool through the pool's cross-CPU free path. Call before init().
+    bool bindTxQueuePool(ushort qid, UkAllocator pool) @trusted
+    {
+        if (initialized || qid >= MAX_QUEUE_SLOTS)
+            return false;
+        txPools[qid] = pool;
+        txPoolBound[qid] = true;
+        return true;
     }
 
     /// Configures device queues and caches MAC address and MTU.
-    bool init(ushort rxDesc = 64, ushort txDesc = 64) @trusted
+    bool init(ushort rxDesc = 64, ushort txDesc = 64, ushort rxQueues = 1, ushort txQueues = 1) @trusted
     {
         if (ops.devHandle is null || ops.configureFn is null)
             return false;
@@ -246,25 +288,41 @@ struct NetdevShim
             if (ops.infoGetFn(ops.devHandle, &devInfo) < 0)
                 return false;
         }
+        if (devInfo.maxRxQueues == 0)
+            devInfo.maxRxQueues = 1;
+        if (devInfo.maxTxQueues == 0)
+            devInfo.maxTxQueues = 1;
+        if (rxQueues == 0 || txQueues == 0 || rxQueues > devInfo.maxRxQueues
+                || txQueues > devInfo.maxTxQueues || rxQueues > MAX_QUEUE_SLOTS
+                || txQueues > MAX_QUEUE_SLOTS)
+            return false;
 
         UkNetdevConf conf;
-        conf.nbRxQueues = 1;
-        conf.nbTxQueues = 1;
+        conf.nbRxQueues = rxQueues;
+        conf.nbTxQueues = txQueues;
         conf.lro = 0;
         if (ops.configureFn(ops.devHandle, &conf) < 0)
             return false;
 
         if (ops.rxqConfigureFn !is null)
         {
-            if (ops.rxqConfigureFn(ops.devHandle, 0, rxDesc, alloc.rawHandle()) < 0)
-                return false;
+            for (ushort qid; qid < rxQueues; qid++)
+                if (ops.rxqConfigureFn(ops.devHandle, qid, rxDesc,
+                        rxPoolBound[qid] ? rxPools[qid].rawHandle() : alloc.rawHandle()) < 0)
+                    return false;
         }
 
         if (ops.txqConfigureFn !is null)
         {
-            if (ops.txqConfigureFn(ops.devHandle, 0, txDesc, alloc.rawHandle()) < 0)
-                return false;
+            for (ushort qid; qid < txQueues; qid++)
+                if (ops.txqConfigureFn(ops.devHandle, qid, txDesc,
+                        txPoolBound[qid] ? txPools[qid].rawHandle() : alloc.rawHandle()) < 0)
+                    return false;
         }
+        rxQueueCount = rxQueues;
+        txQueueCount = txQueues;
+        rxQueueCursor = 0;
+        txQueueCursor = 0;
 
         if (ops.hwaddrGetFn !is null)
         {
@@ -350,43 +408,53 @@ struct NetdevShim
     /// Polls up to maxBurst packets from the driver into the RX ring.
     size_t pollRx(size_t maxBurst = 16) @trusted
     {
-        if (!started || ops.rxOneFn is null)
+        if (!started || ops.rxOneFn is null || rxQueueCount == 0)
             return 0;
 
         size_t received = 0;
-        while (received < maxBurst && !rxRing.full())
+        size_t polled = 0;
+        for (size_t qOffset; qOffset < rxQueueCount && polled < maxBurst && !rxRing.full();
+                qOffset++)
         {
-            UkNetbuf* pkt = null;
-            int rc = ops.rxOneFn(ops.devHandle, 0, &pkt);
-            if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
-                ioError = true;
-            if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+            ushort qid = cast(ushort)((rxQueueCursor + qOffset) % rxQueueCount);
+            while (polled < maxBurst && !rxRing.full())
             {
-                if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
+                UkNetbuf* pkt = null;
+                int rc = ops.rxOneFn(ops.devHandle, qid, &pkt);
+                if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
                     ioError = true;
-                if (pkt !is null && ops.freeNetbufFn !is null)
+                if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+                {
+                    if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
+                        ioError = true;
+                    if (pkt !is null && ops.freeNetbufFn !is null)
+                        ops.freeNetbufFn(ops.devHandle, pkt);
+                    break;
+                }
+
+                polled++;
+                void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
+                ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
+                if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
+                {
+                    const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
+                    ulong ts = clock.monotonicNs();
+                    if (rxRing.push(view, ts, 0))
+                        received++;
+                    else
+                        ioError = true;
+                }
+                else
+                    ioError = true;
+
+                if (ops.freeNetbufFn !is null)
                     ops.freeNetbufFn(ops.devHandle, pkt);
-                break;
+
+                if ((rc & UK_NETDEV_STATUS_MORE) == 0)
+                    break;
             }
-
-            void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
-            ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
-            if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
-            {
-                const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
-                ulong ts = clock.monotonicNs();
-                rxRing.push(view, ts, 0);
-                received++;
-            }
-            else
-                ioError = true;
-
-            if (ops.freeNetbufFn !is null)
-                ops.freeNetbufFn(ops.devHandle, pkt);
-
-            if ((rc & UK_NETDEV_STATUS_MORE) == 0)
-                break;
         }
+        rxQueueCursor = cast(ushort)((rxQueueCursor + 1) % rxQueueCount);
         return received;
     }
 
@@ -418,7 +486,9 @@ struct NetdevShim
                 break;
 
             const pktSlice = txRing.constSlotAt(slotIdx).constSlice();
-            UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, alloc.rawHandle(),
+            ushort leadQid = cast(ushort)(txQueueCursor % txQueueCount);
+            void* txSrc = txPoolBound[leadQid] ? txPools[leadQid].rawHandle() : alloc.rawHandle();
+            UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, txSrc,
                     pktSlice.length, devInfo.nbEncapTx, devInfo.ioAlign);
             if (nb is null)
                 break;
@@ -435,8 +505,19 @@ struct NetdevShim
                 dst[i] = pktSlice[i];
             ops.netbufSetLengthFn(nb, cast(ushort) pktSlice.length);
 
-            int rc = ops.txOneFn(ops.devHandle, 0, nb);
-            if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0)
+            bool queued = false;
+            for (size_t qOffset; qOffset < txQueueCount; qOffset++)
+            {
+                ushort qid = cast(ushort)((txQueueCursor + qOffset) % txQueueCount);
+                int rc = ops.txOneFn(ops.devHandle, qid, nb);
+                if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
+                {
+                    txQueueCursor = cast(ushort)((qid + 1) % txQueueCount);
+                    queued = true;
+                    break;
+                }
+            }
+            if (!queued)
             {
                 if (ops.freeNetbufFn !is null)
                     ops.freeNetbufFn(ops.devHandle, nb);
@@ -465,15 +546,21 @@ unittest
     {
         UkHwAddr mac;
         ushort mtu = 1500;
+        ushort rxQueues;
+        ushort txQueues;
+        uint rxQueueMask;
+        uint txQueueMask;
+        void*[2] rxqAlloc;
+        void*[2] txqAlloc;
         bool configured;
         bool started;
-        PacketRing!8 wire;
+        PacketRing!8[2] wire;
     }
 
     static int mockInfoGet(void* dev, UkNetdevInfo* info) @system @nogc nothrow
     {
-        info.maxRxQueues = 1;
-        info.maxTxQueues = 1;
+        info.maxRxQueues = 2;
+        info.maxTxQueues = 2;
         info.maxMtu = 1500;
         info.nbEncapTx = 0;
         info.nbEncapRx = 0;
@@ -484,20 +571,33 @@ unittest
     static int mockConfigure(void* dev, const(UkNetdevConf)* conf) @system @nogc nothrow
     {
         auto m = cast(MockLoopbackDev*) dev;
-        if (conf.nbRxQueues != 1 || conf.nbTxQueues != 1)
+        if (conf.nbRxQueues == 0 || conf.nbRxQueues > 2 || conf.nbTxQueues == 0
+                || conf.nbTxQueues > 2)
             return NetdevStatus.errInvalid;
+        m.rxQueues = conf.nbRxQueues;
+        m.txQueues = conf.nbTxQueues;
         m.configured = true;
         return 0;
     }
 
     static int mockRxqConf(void* dev, ushort qid, ushort nbDesc, void* allocator) @system @nogc nothrow
     {
-        return qid == 0 ? 0 : NetdevStatus.errInvalid;
+        auto m = cast(MockLoopbackDev*) dev;
+        if (qid >= m.rxQueues || qid >= 2)
+            return NetdevStatus.errInvalid;
+        m.rxQueueMask |= 1u << qid;
+        m.rxqAlloc[qid] = allocator;
+        return 0;
     }
 
     static int mockTxqConf(void* dev, ushort qid, ushort nbDesc, void* allocator) @system @nogc nothrow
     {
-        return qid == 0 ? 0 : NetdevStatus.errInvalid;
+        auto m = cast(MockLoopbackDev*) dev;
+        if (qid >= m.txQueues || qid >= 2)
+            return NetdevStatus.errInvalid;
+        m.txQueueMask |= 1u << qid;
+        m.txqAlloc[qid] = allocator;
+        return 0;
     }
 
     static int mockStart(void* dev) @system @nogc nothrow
@@ -573,10 +673,10 @@ unittest
     {
         auto m = cast(MockLoopbackDev*) dev;
         void* data = pkt is null ? null : mockNetbufData(pkt);
-        if (!m.started || data is null)
+        if (!m.started || data is null || qid >= m.txQueues || qid >= 2)
             return NetdevStatus.errInvalid;
         const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. mockNetbufLength(pkt)];
-        if (!m.wire.push(view, 0, 0))
+        if (!m.wire[qid].push(view, 0, 0))
             return NetdevStatus.errAgain;
         mockFreeNetbuf(dev, pkt);
         return UK_NETDEV_STATUS_SUCCESS;
@@ -585,20 +685,20 @@ unittest
     static int mockRxOne(void* dev, ushort qid, UkNetbuf** pkt) @system @nogc nothrow
     {
         auto m = cast(MockLoopbackDev*) dev;
-        if (!m.started || m.wire.empty())
+        if (!m.started || qid >= m.rxQueues || qid >= 2 || m.wire[qid].empty())
             return 0;
         size_t idx;
-        if (!m.wire.acquireRead(idx))
+        if (!m.wire[qid].acquireRead(idx))
             return 0;
-        const view = m.wire.constSlotAt(idx).constSlice();
+        const view = m.wire[qid].constSlotAt(idx).constSlice();
         UkNetbuf* nb = mockAllocNetbuf(dev, null, view.length, 0, 0);
         if (nb is null)
             return NetdevStatus.errNomem;
         (cast(ubyte*) mockNetbufData(nb))[0 .. view.length] = view[];
         mockSetNetbufLength(nb, cast(ushort) view.length);
-        m.wire.releaseRead();
+        m.wire[qid].releaseRead();
         *pkt = nb;
-        return m.wire.empty() ? UK_NETDEV_STATUS_SUCCESS
+        return m.wire[qid].empty() ? UK_NETDEV_STATUS_SUCCESS
             : (UK_NETDEV_STATUS_SUCCESS | UK_NETDEV_STATUS_MORE);
     }
 
@@ -628,9 +728,18 @@ unittest
     ops.netbufSetLengthFn = &mockSetNetbufLength;
     ops.freeNetbufFn = &mockFreeNetbuf;
 
+    MockLoopbackDev invalidDev;
+    UkNetdevOps invalidOps = ops;
+    () @trusted { invalidOps.devHandle = &invalidDev; }();
+    auto invalidShim = NetdevShim.create(invalidOps,
+            UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert(!invalidShim.init(64, 64, 3, 3));
+    assert(!invalidDev.configured);
+
     auto shim = NetdevShim.create(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
     assert(!shim.isStarted());
-    assert(shim.init());
+    assert(shim.init(64, 64, 2, 2));
+    assert(mockDev.rxQueueMask == 0x3 && mockDev.txQueueMask == 0x3);
     assert(shim.macAddress() == [0x02, 0x00, 0x00, 0x11, 0x22, 0x33]);
     assert(shim.mtu() == 1500);
 
@@ -644,13 +753,15 @@ unittest
     assert(shim.start());
     assert(shim.isStarted());
     assert(shim.stageTx(frame[]));
-    assert(shim.txPending() == 1);
+    assert(shim.stageTx(frame[]));
+    assert(shim.txPending() == 2);
 
-    assert(shim.flushTx(16) == 1);
+    assert(shim.flushTx(16) == 2);
+    assert(mockDev.txQueueMask == 0x3);
     assert(shim.txPending() == 0);
 
-    assert(shim.pollRx(16) == 1);
-    assert(shim.rxPending() == 1);
+    assert(shim.pollRx(16) == 2);
+    assert(shim.rxPending() == 2);
 
     ubyte[64] rxBuf;
     size_t rxLen;
@@ -659,8 +770,47 @@ unittest
     assert(rxLen == 14);
     assert(rxTs > 0);
     assert(rxBuf[0 .. 14] == frame[]);
+    assert(shim.recvPacket(rxBuf[], rxLen, rxTs));
+    assert(rxLen == 14 && rxBuf[0 .. 14] == frame[]);
     assert(shim.rxPending() == 0);
     assert(!shim.hasIoError());
+
+    // Per-queue pools: bound queues get their own allocator handle at
+    // configure time; unbound queues fall back to the shim allocator.
+    auto defaultAlloc = UkAllocator.createDefault();
+    auto poolA = () @trusted {
+        UkAllocOps o;
+        o.ctx = cast(void*) 0xA0;
+        return UkAllocator.fromOps(o);
+    }();
+    auto poolB = () @trusted {
+        UkAllocOps o;
+        o.ctx = cast(void*) 0xB0;
+        return UkAllocator.fromOps(o);
+    }();
+    void* hA = () @trusted { return cast(void*) 0xA0; }();
+    void* hB = () @trusted { return cast(void*) 0xB0; }();
+    void* hDefault = () @trusted { return defaultAlloc.rawHandle(); }();
+
+    MockLoopbackDev poolDev;
+    UkNetdevOps poolDevOps = ops;
+    () @trusted { poolDevOps.devHandle = &poolDev; }();
+    auto poolShim = NetdevShim.create(poolDevOps, defaultAlloc, PlatformClock.createDefault());
+    assert(poolShim.bindRxQueuePool(0, poolA));
+    assert(poolShim.bindRxQueuePool(1, poolB));
+    assert(poolShim.bindTxQueuePool(1, poolB));
+    assert(!poolShim.bindRxQueuePool(MAX_QUEUE_SLOTS, poolA));
+    assert(poolShim.init(64, 64, 2, 2));
+    assert(poolDev.rxqAlloc[0] == hA);
+    assert(poolDev.rxqAlloc[1] == hB);
+    assert(poolDev.txqAlloc[0] == hDefault);
+    assert(poolDev.txqAlloc[1] == hB);
+    assert(!poolShim.bindTxQueuePool(0, poolA));
+
+    // Unbound shims keep using the shared default allocator for both paths.
+    assert(shim.txPending() == 0);
+    assert(shim.stageTx(frame[]));
+    assert(shim.flushTx(16) == 1);
 
     ops.rxOneFn = &mockRxError;
     shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());

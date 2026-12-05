@@ -86,7 +86,14 @@ int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid,
 	ctx = uk_malloc(allocator, sizeof(*ctx));
 	if (!ctx)
 		return -ENOMEM;
+	/* The pool bound to this queue supplies the refill netbufs.
+	 * The driver's own queue structures (vrings, queue state) stay
+	 * on the default heap: a fixed-object pool cannot carry their
+	 * large one-off allocations, and queue setup is a startup-path
+	 * allocation that legitimately leaves the pool. [Ticket 30f5e4b2de]
+	 */
 	ctx->allocator = allocator;
+	conf.a = uk_alloc_get_default();
 	ctx->headroom = info.nb_encap_rx;
 	ctx->alignment = info.ioalign ? info.ioalign : sizeof(void *);
 	if (uk_netdev_mtu_get(dev) > UINT16_MAX - 18) {
@@ -94,7 +101,6 @@ int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid,
 		return -EINVAL;
 	}
 	ctx->length = uk_netdev_mtu_get(dev) + 18;
-	conf.a = allocator;
 	conf.alloc_rxpkts = netkraft_alloc_rxpkts;
 	conf.alloc_rxpkts_argp = ctx;
 	rc = uk_netdev_rxq_configure(dev, qid, nb_desc, &conf);
@@ -108,8 +114,14 @@ int netkraft_uk_netdev_txq_configure(void *dev, uint16_t qid,
 				     uint16_t nb_desc, void *allocator)
 {
 	struct uk_netdev_txqueue_conf conf = {
-		.a = allocator,
+		/* Driver-internal queue memory stays on the default
+		 * heap: see the rxq_configure comment.
+		 * [Ticket 30f5e4b2de]
+		 */
+		.a = uk_alloc_get_default(),
 	};
+
+	(void)allocator;
 
 	return uk_netdev_txq_configure(dev, qid, nb_desc, &conf);
 }
