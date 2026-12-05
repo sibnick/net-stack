@@ -8,6 +8,14 @@ CONFIG_APPNETKRAFT_TEST=y
 CONFIG_LIBVIRTIO_NET=y
 CONFIG_LIBVIRTIO_PCI=y
 
+# Pool-fed queues by default [Ticket ab883d028a]: the app binds one
+# 2 MiB-backed ukallocpool per RX/TX queue (pool_glue.c + guest.d);
+# SANITY keeps the owner asserts live, which is the cross-core-wakeup
+# proof. ukallocbbuddy stays in its demoted role: boot, ISRs, 2 MiB
+# segments feeding the pool arenas, and everything off the packet path.
+CONFIG_LIBUKALLOCPOOL=y
+CONFIG_LIBUKALLOCPOOL_SANITY=y
+
 # The model dispatch chain (Model.atom -> tcp_output_really -> FMap
 # updates, ~120 KB measured) exceeds the 64 KB default: run it on a
 # 256 KB thread stack [Ticket 531cc82d4b].

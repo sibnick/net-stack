@@ -4,11 +4,12 @@ APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/main.c
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/posix_selftest.c
 APPNETKRAFT_TEST_OBJS-y += $(APPNETKRAFT_TEST_BUILD)/guest.o
 
-# Opt-in per-queue ukallocpool binding [Ticket 30f5e4b2de]: the
-# pinned gate revision of Unikraft predates the 2 MiB pool arena API,
-# so the pool glue is built only when NETKRAFT_ALLOCPOOL=1 is passed.
+# Per-queue ukallocpool binding is the DEFAULT [Ticket ab883d028a]: the
+# gate core revision ships the 2 MiB pool arena API, so queues are
+# pool-fed unless NETKRAFT_ALLOCPOOL=0 is passed (opt-out kept for
+# back-level cores predating the API, per [Ticket 30f5e4b2de]).
 GUEST_DFLAGS :=
-ifeq ($(NETKRAFT_ALLOCPOOL),1)
+ifneq ($(NETKRAFT_ALLOCPOOL),0)
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/pool_glue.c
 GUEST_DFLAGS += -d-version=UKALLOCPOOL
 endif
