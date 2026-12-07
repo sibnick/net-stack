@@ -24,6 +24,7 @@
 /// they call the same functions, so the host tests cover the logic.
 module netkraft.posix.epoll;
 
+import netkraft.meta.config : SocketLimits, TestLimits;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:
@@ -147,7 +148,26 @@ int pollArray(const SocketTable* table, const int[] fds, short[] reventsOut) @no
 // the host tests cover all of the logic.
 
 // __gshared: process-wide state. See the note in netkraft.posix.socket.
-private __gshared SocketTable* glueTable;
+private __gshared void* glueCtx;
+private __gshared const(PosixGlueOps)* glueOps;
+
+/// Bind any type-erased descriptor table operations for poll/epoll/fcntl.
+void bindGlueOps(void* ctx, const(PosixGlueOps)* ops) @trusted
+{
+    glueCtx = ctx;
+    glueOps = ops;
+}
+
+/// Bind a parameterized descriptor table for poll/epoll/fcntl.
+void bindGlueTableT(SocketLimits L)(SocketTableT!L* table) @trusted
+{
+    if (table is null)
+    {
+        bindGlueOps(null, null);
+        return;
+    }
+    bindGlueOps(cast(void*) table, posixGlueOpsFor!L());
+}
 
 /// Bind the descriptor table the C entry points drive. Passing null
 /// unbinds; every query then reports the descriptor as gone.
@@ -155,26 +175,34 @@ private __gshared SocketTable* glueTable;
 /// pointer value, which is word-sized and never torn.
 void bindGlueTable(SocketTable* table) @trusted
 {
-    glueTable = table;
+    bindGlueTableT!TestLimits(table);
 }
 
 /// fcntl(fd, F_SETFL, flags) for the bound table: accept non-blocking
 /// mode, -EBADF for a descriptor the table does not hold open.
 int glueFcntlSetFl(int fd, int flags) @nogc nothrow @trusted
 {
-    return fcntlSetFl(glueTable, fd, flags);
+    if (glueCtx is null || glueOps is null || !glueOps.isOpenFn(glueCtx, fd))
+        return -E_BADF;
+    return 0;
 }
 
 /// poll/pollout readiness for the bound table (POLL* bits).
 short gluePollOne(int fd) @nogc nothrow @trusted
 {
-    return pollOne(glueTable, fd);
+    if (glueCtx is null || glueOps is null)
+        return POLL_NVAL;
+    return pollEvents(glueOps.readyFn(glueCtx, fd),
+            glueOps.isOpenFn(glueCtx, fd), glueOps.atEofFn(glueCtx, fd));
 }
 
 /// epoll readiness for the bound table (EPOLL* bits).
 uint glueEpollEvents(int fd) @nogc nothrow @trusted
 {
-    return epollOf(glueTable, fd);
+    if (glueCtx is null || glueOps is null)
+        return 0;
+    return epollEvents(glueOps.readyFn(glueCtx, fd),
+            glueOps.isOpenFn(glueCtx, fd), glueOps.atEofFn(glueCtx, fd));
 }
 
 version (Unikraft)

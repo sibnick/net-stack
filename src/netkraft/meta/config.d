@@ -68,6 +68,40 @@ struct DeterminizationPolicy
 /// Default compile-time determinization policy.
 enum DeterminizationPolicy defaultPolicy = DeterminizationPolicy.init;
 
+/// Compile-time socket table and buffer limits profile.
+struct SocketLimits
+{
+    uint maxUdp = 8;
+    uint maxTcp = 8;
+    uint listenBacklog = 4;
+    uint txRingBytes = 2048;
+    uint rxRingBytes = 2048;
+    uint maxTimeWait = 16;
+}
+
+/// Small limits profile for stack-allocated tests and packet replay.
+enum SocketLimits TestLimits = SocketLimits(8, 8, 4, 2048, 2048, 16);
+
+/// Larger runtime limits profile for Unikraft guests and samples.
+enum SocketLimits RuntimeLimits = SocketLimits(32, 64, 32, 16384, 16384, 256);
+
+/// Validates a SocketLimits profile at compile time.
+bool isValidSocketLimits(SocketLimits limits)
+{
+    if (limits.maxUdp == 0 || limits.maxTcp == 0)
+        return false;
+    if (limits.listenBacklog == 0 || limits.listenBacklog > limits.maxTcp)
+        return false;
+    if (limits.txRingBytes == 0 || limits.rxRingBytes == 0)
+        return false;
+    if (limits.maxTimeWait == 0)
+        return false;
+    return true;
+}
+
+static assert(isValidSocketLimits(TestLimits));
+static assert(isValidSocketLimits(RuntimeLimits));
+
 /// Validates a DeterminizationPolicy at compile time.
 bool isValidPolicy(DeterminizationPolicy policy)
 {
@@ -246,4 +280,27 @@ unittest
     p = defaultPolicy;
     p.defaultRcvScale = 15;
     assert(!isValidPolicy(p));
+}
+
+@("socket limits profiles validate")
+unittest
+{
+    static assert(isValidSocketLimits(TestLimits));
+    static assert(isValidSocketLimits(RuntimeLimits));
+    assert(TestLimits.maxUdp == 8 && TestLimits.maxTcp == 8);
+    assert(TestLimits.listenBacklog == 4 && TestLimits.maxTimeWait == 16);
+    assert(RuntimeLimits.maxTcp > 8 && RuntimeLimits.txRingBytes > 2048);
+
+    SocketLimits bad = TestLimits;
+    bad.maxTcp = 0;
+    assert(!isValidSocketLimits(bad));
+    bad = TestLimits;
+    bad.listenBacklog = bad.maxTcp + 1;
+    assert(!isValidSocketLimits(bad));
+    bad = TestLimits;
+    bad.rxRingBytes = 0;
+    assert(!isValidSocketLimits(bad));
+    bad = TestLimits;
+    bad.maxTimeWait = 0;
+    assert(!isValidSocketLimits(bad));
 }

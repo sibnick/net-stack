@@ -510,7 +510,7 @@ def check_syn_flood(net):
     if echoed(net) != b"s":
         raise CheckFail("survivor connection not usable")
 
-    flood = list(range(51000, 51008))  # 8 half-open SYNs
+    flood = list(range(51000, 51000 + max(8, FLOOD_SYNACKS + 2)))
     flood_mark = len(net.frames())
     for i, sport in enumerate(flood):
         net.send(net.tcp(sport, ECHO_PORT, "S", 1000 + i, 0))

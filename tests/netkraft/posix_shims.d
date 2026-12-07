@@ -7,9 +7,10 @@
 module netkraft.posix_shims;
 
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
-import netkraft.meta.config : CongestionAlgo;
-import netkraft.net.tcp.endpoint : TcpEndpoint;
-import netkraft.net.udp.endpoint : UdpEndpoint, UDP_RX_QUEUE_LEN;
+import netkraft.meta.config : CongestionAlgo, RuntimeLimits, SocketLimits, TestLimits;
+import netkraft.net.tcp.endpoint : TcpEndpoint, TcpEndpointT;
+import netkraft.net.tcp.tcb : TCPTV_2MSL_TICKS;
+import netkraft.net.udp.endpoint : UdpEndpoint, UdpEndpointT, UDP_RX_QUEUE_LEN;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP,
@@ -1242,4 +1243,427 @@ unittest
     n = makeTcpFrameOpts(w.localMac, w.localMac, w.peerIp, w.localIp, 30000,
             80, 1003, wiss + 1, TCP_PSH | TCP_ACK, 4096, o5[], cast(const(ubyte)[]) "lo", f[]);
     assert(w.tbl.ingest(f[0 .. n], 30, r[]) > 0); // newer past the wrap
+}
+
+private ushort tcpWindowOf(const(ubyte)[] frame) pure @nogc nothrow
+{
+    immutable size_t off = ETH_HLEN + IPV4_HLEN_MIN;
+    return cast(ushort)((cast(uint) frame[off + 14] << 8) | frame[off + 15]);
+}
+
+@("SocketLimits: RuntimeLimits opens > 8 concurrent TCP sockets and transfers > 2048 bytes")
+unittest
+{
+    static struct LargeEnv
+    {
+    @safe @nogc nothrow:
+        Ipv4Stack stack;
+        UdpEndpointT!RuntimeLimits udp;
+        TcpEndpointT!RuntimeLimits tcp;
+        SocketTableT!RuntimeLimits tbl;
+        static immutable ubyte[4] localIp = [10, 0, 2, 15];
+        static immutable ubyte[4] peerIp = [10, 0, 2, 2];
+        static immutable ubyte[6] localMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+        bool setup()
+        {
+            Ipv4Config cfg;
+            cfg.localIp = localIp;
+            cfg.netmask = [255, 255, 255, 0];
+            cfg.gateway = peerIp;
+            cfg.localMac = localMac;
+            if (!stack.init(cfg))
+                return false;
+            stack.arp.update(localIp, localMac, 1);
+            stack.arp.update(peerIp, localMac, 1);
+            return tbl.link(&stack, &udp, &tcp);
+        }
+    }
+
+    // Store large RuntimeLimits table in BSS rather than on the stack.
+    static LargeEnv e;
+    assert(LargeEnv.sizeof > 100_000);
+    assert(e.setup());
+    assert(e.tbl.activeRingsCount() == 0);
+
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(srv >= 0);
+    assert(e.tbl.bind(srv, e.localIp, 8080) == SocketError.ok);
+    assert(e.tbl.listen(srv, 32) == SocketError.ok);
+    // An idle LISTEN socket holds zero RX or TX ring slots.
+    assert(e.tbl.activeRingsCount() == 0);
+
+    void feedAny(const(ubyte)[] frame, ulong nowMs, int depth)
+    {
+        if (frame.length == 0 || depth == 0)
+            return;
+        ubyte[1514] reply;
+        size_t rn = e.tbl.ingest(frame, nowMs, reply[]);
+        if (rn > 0)
+            feedAny(reply[0 .. rn], nowMs + 1, depth - 1);
+    }
+
+    int[16] clients;
+    int[16] accepted;
+    ubyte[1514] txBuf, reply;
+    size_t txLen;
+
+    foreach (i; 0 .. 16)
+    {
+        clients[i] = e.tbl.socket(SocketType.stream);
+        assert(clients[i] >= 0);
+        assert(e.tbl.connect(clients[i], e.localIp, 8080, 100 + i * 10, txBuf[], txLen) == SocketError
+                .wouldBlock);
+        assert(txLen > 0);
+        feedAny(txBuf[0 .. txLen], 100 + i * 10, 4);
+
+        int newFd;
+        ubyte[4] pip;
+        ushort pport;
+        assert(e.tbl.accept(srv, newFd, pip, pport) == SocketError.ok);
+        accepted[i] = newFd;
+        ShimTcpState cst, sst;
+        assert(e.tbl.stateOf(clients[i], cst) && cst == ShimTcpState.established);
+        assert(e.tbl.stateOf(accepted[i], sst) && sst == ShimTcpState.established);
+    }
+    // 16 clients + 16 accepted peers exceed TestLimits (maxTcp == 8).
+    assert(e.tbl.activeRingsCount() == 32);
+
+    // Transfer 4096 bytes (> 2048) on pair 0 and read all bytes back.
+    ubyte[1024] sendChunk, recvChunk;
+    size_t totalRead = 0;
+    foreach (blk; 0 .. 4)
+    {
+        foreach (k; 0 .. sendChunk.length)
+            sendChunk[k] = cast(ubyte)((blk * 37 + k) & 0xFF);
+        size_t wrote;
+        assert(e.tbl.send(clients[0], sendChunk[], 1000 + blk * 10, txBuf[], wrote, txLen) == SocketError
+                .ok);
+        assert(wrote == 1024 && txLen > 0);
+        feedAny(txBuf[0 .. txLen], 1001 + blk * 10, 3);
+        size_t got;
+        assert(e.tbl.recv(accepted[0], recvChunk[], got) == SocketError.ok);
+        assert(got == 1024);
+        foreach (k; 0 .. got)
+            assert(recvChunk[k] == sendChunk[k]);
+        totalRead += got;
+    }
+    assert(totalRead == 4096);
+
+    // Close all 16 pairs through FIN exchange and release every ring slot.
+    foreach (i; 0 .. 16)
+    {
+        assert(e.tbl.close(clients[i], 2000 + i * 20, txBuf[], txLen) == SocketError.ok);
+        if (txLen > 0)
+            feedAny(txBuf[0 .. txLen], 2001 + i * 20, 4);
+        assert(e.tbl.close(accepted[i], 2010 + i * 20, txBuf[], txLen) == SocketError.ok);
+        if (txLen > 0)
+            feedAny(txBuf[0 .. txLen], 2011 + i * 20, 4);
+    }
+    assert(e.tbl.activeRingsCount() == 0);
+}
+
+@("SocketLimits: advertised TCP window clamps at 65535 for large rings")
+unittest
+{
+    enum SocketLimits BigRxLimits = SocketLimits(2, 2, 1, 1024, 131072, 4);
+    static struct BigRxEnv
+    {
+    @safe @nogc nothrow:
+        Ipv4Stack stack;
+        UdpEndpointT!BigRxLimits udp;
+        TcpEndpointT!BigRxLimits tcp;
+        SocketTableT!BigRxLimits tbl;
+        static immutable ubyte[4] localIp = [10, 0, 2, 15];
+        static immutable ubyte[4] peerIp = [10, 0, 2, 2];
+        static immutable ubyte[6] localMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+        bool setup()
+        {
+            Ipv4Config cfg;
+            cfg.localIp = localIp;
+            cfg.netmask = [255, 255, 255, 0];
+            cfg.gateway = peerIp;
+            cfg.localMac = localMac;
+            if (!stack.init(cfg))
+                return false;
+            stack.arp.update(localIp, localMac, 1);
+            stack.arp.update(peerIp, localMac, 1);
+            return tbl.link(&stack, &udp, &tcp);
+        }
+    }
+
+    static BigRxEnv e;
+    assert(e.setup());
+
+    // Active SYN clamps 131072-byte free ring to 65535.
+    int cli = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf, f;
+    size_t txLen;
+    assert(e.tbl.connect(cli, e.peerIp, 8099, 10, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(txLen > 0);
+    assert(tcpWindowOf(txBuf[0 .. txLen]) == 65535);
+    assert(e.tbl.close(cli, 20, txBuf[], txLen) == SocketError.ok);
+
+    // Passive SYN|ACK and data ACK also clamp at 65535.
+    static BigRxEnv s;
+    assert(s.setup());
+    int srv = s.tbl.socket(SocketType.stream);
+    assert(s.tbl.bind(srv, s.localIp, 8080) == SocketError.ok);
+    assert(s.tbl.listen(srv, 1) == SocketError.ok);
+    size_t fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp, 31000,
+            8080, 5000, 0, TCP_SYN, 4096, null, f[]);
+    size_t rn = s.tbl.ingest(f[0 .. fn], 30, txBuf[]);
+    assert(rn > 0);
+    assert(tcpWindowOf(txBuf[0 .. rn]) == 65535);
+
+    uint iss, ack;
+    ubyte flags;
+    tcpOf(txBuf[0 .. rn], iss, ack, flags);
+    fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp, 31000,
+            8080, 5001, iss + 1, TCP_ACK, 4096, null, f[]);
+    assert(s.tbl.ingest(f[0 .. fn], 40, txBuf[]) == 0);
+    ubyte[100] payload;
+    payload[] = 0x41;
+    fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp, 31000,
+            8080, 5001, iss + 1, TCP_PSH | TCP_ACK, 4096, payload[], f[]);
+    rn = s.tbl.ingest(f[0 .. fn], 50, txBuf[]);
+    assert(rn > 0);
+    assert(tcpWindowOf(txBuf[0 .. rn]) == 65535);
+}
+
+@("SocketLimits: osSockHandle storage and PosixGlueOps binding")
+unittest
+{
+    static struct GlueEnv
+    {
+    @safe @nogc nothrow:
+        Ipv4Stack stack;
+        UdpEndpointT!RuntimeLimits udp;
+        TcpEndpointT!RuntimeLimits tcp;
+        SocketTableT!RuntimeLimits tbl;
+        static immutable ubyte[4] localIp = [10, 0, 2, 15];
+        static immutable ubyte[4] peerIp = [10, 0, 2, 2];
+        static immutable ubyte[6] localMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+        bool setup()
+        {
+            Ipv4Config cfg;
+            cfg.localIp = localIp;
+            cfg.netmask = [255, 255, 255, 0];
+            cfg.gateway = peerIp;
+            cfg.localMac = localMac;
+            if (!stack.init(cfg))
+                return false;
+            stack.arp.update(localIp, localMac, 1);
+            stack.arp.update(peerIp, localMac, 1);
+            return tbl.link(&stack, &udp, &tcp);
+        }
+    }
+
+    static GlueEnv e;
+    assert(e.setup());
+    assert(e.tbl.osSockHandleOf(-1) is null);
+
+    int ufd = e.tbl.socket(SocketType.dgram);
+    int tfd = e.tbl.socket(SocketType.stream);
+    assert(ufd >= 0 && tfd >= 0);
+
+    int dummyUdp = 1;
+    int dummyTcp = 2;
+    void* udpPtr = (() @trusted => cast(void*)&dummyUdp)();
+    void* tcpPtr = (() @trusted => cast(void*)&dummyTcp)();
+    assert(e.tbl.setOsSockHandle(ufd, udpPtr));
+    assert(e.tbl.setOsSockHandle(tfd, tcpPtr));
+    assert(e.tbl.osSockHandleOf(ufd) == udpPtr);
+    assert(e.tbl.osSockHandleOf(tfd) == tcpPtr);
+
+    bindGlueTableT!RuntimeLimits(&e.tbl);
+    assert(glueFcntlSetFl(ufd, 0) == 0);
+    assert(glueFcntlSetFl(tfd, 0) == 0);
+    assert(gluePollOne(ufd) == POLL_OUT);
+    assert(glueEpollEvents(ufd) == EPOLL_OUT);
+
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(ufd, 10, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.close(tfd, 10, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.osSockHandleOf(ufd) is null);
+    assert(e.tbl.osSockHandleOf(tfd) is null);
+    assert(glueFcntlSetFl(tfd, 0) == -E_BADF);
+    assert(gluePollOne(tfd) == POLL_NVAL);
+    bindGlueTable(null);
+}
+
+@("TIME_WAIT: table recycling, pickTcpPort skip, and 2MSL expiry")
+unittest
+{
+    // Part 1: table capacity maxTimeWait == 2 recycles oldest entry.
+    enum SocketLimits SmallTwLimits = SocketLimits(2, 4, 2, 2048, 2048, 2);
+    static struct TwEnv
+    {
+    @safe @nogc nothrow:
+        Ipv4Stack stack;
+        UdpEndpointT!SmallTwLimits udp;
+        TcpEndpointT!SmallTwLimits tcp;
+        SocketTableT!SmallTwLimits tbl;
+        static immutable ubyte[4] localIp = [10, 0, 2, 15];
+        static immutable ubyte[4] peerIp = [10, 0, 2, 2];
+        static immutable ubyte[6] localMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+        bool setup()
+        {
+            Ipv4Config cfg;
+            cfg.localIp = localIp;
+            cfg.netmask = [255, 255, 255, 0];
+            cfg.gateway = peerIp;
+            cfg.localMac = localMac;
+            if (!stack.init(cfg))
+                return false;
+            stack.arp.update(localIp, localMac, 1);
+            stack.arp.update(peerIp, localMac, 1);
+            return tbl.link(&stack, &udp, &tcp);
+        }
+    }
+
+    static TwEnv tw;
+    assert(tw.setup());
+    ubyte[1514] f, r;
+
+    void makeTimeWait(ushort lport, ulong t0)
+    {
+        int cli = tw.tbl.socket(SocketType.stream);
+        assert(cli >= 0);
+        assert(tw.tbl.bind(cli, tw.localIp, lport) == SocketError.ok);
+        size_t txLen;
+        assert(tw.tbl.connect(cli, tw.peerIp, 8099, t0, f[], txLen) == SocketError.wouldBlock);
+        uint iss, ack;
+        ubyte fl;
+        tcpOf(f[0 .. txLen], iss, ack, fl);
+        size_t fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp, tw.localIp,
+                8099, lport, 50000, iss + 1, TCP_SYN | TCP_ACK, 4096, null, f[]);
+        assert(tw.tbl.ingest(f[0 .. fn], t0 + 1, r[]) > 0);
+        assert(tw.tbl.close(cli, t0 + 2, f[], txLen) == SocketError.ok);
+        assert(tw.tbl.activeRingsCount() == 1);
+        // Peer ACKs FIN and sends peer FIN+ACK -> descriptor and ring release.
+        fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp, tw.localIp,
+                8099, lport, 50001, iss + 2, TCP_ACK, 4096, null, f[]);
+        assert(tw.tbl.ingest(f[0 .. fn], t0 + 3, r[]) == 0);
+        fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp, tw.localIp,
+                8099, lport, 50001, iss + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
+        assert(tw.tbl.ingest(f[0 .. fn], t0 + 4, r[]) > 0);
+        assert(tw.tbl.activeRingsCount() == 0);
+    }
+
+    makeTimeWait(50001, 100);
+    assert(tw.tbl.timeWaitCount() == 1);
+    makeTimeWait(50002, 200);
+    assert(tw.tbl.timeWaitCount() == 2);
+    makeTimeWait(50003, 300);
+    assert(tw.tbl.timeWaitCount() == 2);
+
+    // Port 50001 had the oldest expireMs (104 + 60000), so it was evicted to RST.
+    size_t fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp, tw.localIp,
+            8099, 50001, 50001, 1002, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    size_t rn = tw.tbl.ingest(f[0 .. fn], 400, r[]);
+    assert(rn > 0);
+    uint seq, ack;
+    ubyte fl;
+    tcpOf(r[0 .. rn], seq, ack, fl);
+    assert((fl & TCP_RST) != 0);
+
+    // Port 50002 stays in TIME_WAIT and re-ACKs with window 0.
+    fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp, tw.localIp,
+            8099, 50002, 50001, 2002, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    rn = tw.tbl.ingest(f[0 .. fn], 410, r[]);
+    assert(rn > 0);
+    tcpOf(r[0 .. rn], seq, ack, fl);
+    assert(fl == TCP_ACK && tcpWindowOf(r[0 .. rn]) == 0);
+
+    // Part 2: pickTcpPort skips an active TIME_WAIT ephemeral port until 2MSL expiry.
+    static ShimEnv e;
+    assert(e.setup());
+    int c1 = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, c1, 10, 4096, iss);
+    immutable ushort p1 = e.tbl.localPortOf(c1);
+    assert(p1 == 49152);
+    size_t txLen;
+    assert(e.tbl.close(c1, 20, f[], txLen) == SocketError.ok);
+    fn = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099, p1,
+            40001, iss + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. fn], 25, r[]) > 0);
+    assert(e.tbl.timeWaitCount() == 1);
+
+    // Wrap the ephemeral cursor back to p1 (range is 49152..65535 = 16384 ports).
+    foreach (_; 0 .. 16383)
+    {
+        int tmp = e.tbl.socket(SocketType.stream);
+        assert(tmp >= 0);
+        assert(e.tbl.bind(tmp, e.localIp, 0) == SocketError.ok);
+        assert(e.tbl.close(tmp, 30, f[], txLen) == SocketError.ok);
+    }
+    int c2 = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(c2, e.localIp, 0) == SocketError.ok);
+    // p1 is still in TIME_WAIT, so pickTcpPort must skip 49152 and choose 49153.
+    assert(e.tbl.localPortOf(c2) == 49153);
+    assert(e.tbl.close(c2, 30, f[], txLen) == SocketError.ok);
+
+    // Expire 2MSL silently with tickTimers, then wrap back and reuse 49152.
+    assert(e.tbl.tickTimers(25 + TCPTV_2MSL_TICKS, f[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.timeWaitCount() == 0);
+    foreach (_; 0 .. 16382)
+    {
+        int tmp = e.tbl.socket(SocketType.stream);
+        assert(e.tbl.bind(tmp, e.localIp, 0) == SocketError.ok);
+        assert(e.tbl.close(tmp, 30, f[], txLen) == SocketError.ok);
+    }
+    int c3 = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(c3, e.localIp, 0) == SocketError.ok);
+    assert(e.tbl.localPortOf(c3) == 49152);
+}
+
+@("TIME_WAIT: PAWS blocks stale SYN reuse without dropping entry")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = listenSrv(e);
+    uint iss;
+    int acc = wireEstablish(e, srv, 10, iss, 30000);
+    ubyte[1514] f, r;
+
+    // Open PAWS window with tsval 1000, then close into TIME_WAIT.
+    auto o1 = tsOpt(1000);
+    size_t fn = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp,
+            30000, 80, 1001, iss + 1, TCP_PSH | TCP_ACK, 4096, o1[],
+            cast(const(ubyte)[]) "ok", f[]);
+    assert(e.tbl.ingest(f[0 .. fn], 20, r[]) > 0);
+    size_t txLen;
+    assert(e.tbl.close(acc, 30, f[], txLen) == SocketError.ok);
+    fn = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000, 80,
+            1003, iss + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. fn], 35, r[]) > 0);
+    assert(e.tbl.timeWaitCount() == 1);
+
+    // Stale TS (500 < 1000) with higher SYN seq is blocked and keeps TIME_WAIT.
+    auto oOld = tsOpt(500);
+    fn = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 2000, 0, TCP_SYN, 4096, oOld[], null, f[]);
+    assert(e.tbl.ingest(f[0 .. fn], 40, r[]) == 0);
+    assert(e.tbl.timeWaitCount() == 1);
+    assert(e.tbl.backlogWaiting(srv) == 0);
+
+    // Younger TS (1001 > 1000) with higher SYN seq clears TIME_WAIT and opens child.
+    auto oNew = tsOpt(1001);
+    fn = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 2000, 0, TCP_SYN, 4096, oNew[], null, f[]);
+    size_t rn = e.tbl.ingest(f[0 .. fn], 45, r[]);
+    assert(rn > 0);
+    uint qseq, qack;
+    ubyte qfl;
+    tcpOf(r[0 .. rn], qseq, qack, qfl);
+    assert(qfl == (TCP_SYN | TCP_ACK) && qack == 2001);
+    assert(e.tbl.timeWaitCount() == 0);
+    assert(e.tbl.backlogWaiting(srv) == 1);
 }

@@ -167,12 +167,14 @@ private uint readU32(const(ubyte)[] b) pure @nogc nothrow
 }
 
 /// A TCP endpoint: model executor + platform clock + reassembly slots.
-struct TcpEndpoint
+struct TcpEndpointT(SocketLimits L = TestLimits)
 {
 @safe @nogc nothrow:
+    static assert(isValidSocketLimits(L));
+
     /// Concurrently tracked local sockets (reassembly slots only; the
     /// model's socket table is separately bounded).
-    enum uint MAX_ENDPOINT_SOCKETS = 8;
+    enum uint MAX_ENDPOINT_SOCKETS = L.maxTcp;
 
     /// One model tick (the integer time model, TCP1_timers.lem) equals
     /// this many platform-clock nanoseconds.
@@ -428,6 +430,9 @@ struct TcpEndpoint
         return model.some(model.mkCtor("Port", null, a[]));
     }
 }
+
+/// Default TCP endpoint using TestLimits.
+alias TcpEndpoint = TcpEndpointT!TestLimits;
 
 // ---------------------------------------------------------------------------
 // Tests

@@ -34,7 +34,7 @@ ALLOWED = {
     "_D8netkraft4meta8compiler18cellCandidateCount",
     # Legacy fallback paths. LDC over-reserves these frames; the deep
     # spill slots stay untouched in the guest, as the QEMU gate shows.
-    "11TcpEndpoint12segmentEvent",
+    "12segmentEvent",
     "_D8netkraft4meta8compiler18dispatchTransition",
     # Netdev shims: same over-reservation; they run every poll and
     # pass the QEMU gate.
