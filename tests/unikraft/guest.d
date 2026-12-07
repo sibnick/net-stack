@@ -1,8 +1,9 @@
 module netkraft.guest;
 
-version (Unikraft)  : import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
-import netkraft.net.tcp.endpoint : TcpEndpoint;
-import netkraft.net.udp.endpoint : UdpEndpoint;
+version (Unikraft)  : import netkraft.meta.config : RuntimeLimits;
+import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.tcp.endpoint : TcpEndpointT;
+import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
@@ -23,9 +24,9 @@ extern (C) uint uk_posix_epoll_events(int fd);
 private __gshared NetdevShim device;
 private __gshared PlatformClock clock;
 private __gshared Ipv4Stack stack;
-private __gshared UdpEndpoint udp;
-private __gshared TcpEndpoint tcp;
-private __gshared SocketTable table;
+private __gshared UdpEndpointT!RuntimeLimits udp;
+private __gshared TcpEndpointT!RuntimeLimits tcp;
+private __gshared SocketTableT!RuntimeLimits table;
 private __gshared ubyte[2048] rxBuffer;
 private __gshared ubyte[2048] txBuffer;
 private __gshared ubyte[2048] echoBuffer;
@@ -37,7 +38,7 @@ private enum ushort ECHO_PORT = 7;
 
 private __gshared int udpEchoFd = -1;
 private __gshared int tcpListenFd = -1;
-private __gshared int[POSIX_MAX_TCP_SOCKETS] tcpChildren;
+private __gshared int[table.MAX_TCP_SOCKETS] tcpChildren;
 private __gshared size_t childCount;
 private static immutable ubyte[4] ANY_IP = [0, 0, 0, 0];
 
@@ -146,7 +147,7 @@ extern (C) int netkraft_guest_init() @trusted
         return -4;
     // Wire the posix_netsock AF_INET driver to this descriptor table so
     // socket(2)/bind(2)/poll(2)/epoll(7)/fcntl(2) calls reach netkraft.
-    netkraft_posix_register(&table, &glueFlush);
+    registerPosixTable!RuntimeLimits(&table, &glueFlush);
 
     // Exercise the registered driver before opening the listeners.
     // The self-test's first socket(2) is netkraft descriptor 0, the
@@ -181,7 +182,7 @@ extern (C) int netkraft_guest_init() @trusted
     tcpListenFd = table.socket(SocketType.stream);
     if (tcpListenFd < 0 || table.bind(tcpListenFd, ANY_IP, ECHO_PORT) != SocketError.ok)
         return -6;
-    if (table.listen(tcpListenFd, cast(int) POSIX_LISTEN_BACKLOG_MAX) != SocketError.ok)
+    if (table.listen(tcpListenFd, cast(int) table.LISTEN_BACKLOG_MAX) != SocketError.ok)
         return -7;
     return 0;
 }

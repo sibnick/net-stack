@@ -32,6 +32,7 @@ private enum string[] PACKET_TRACES = [
         import("tests/packets/tcp_persist.pkt"),
         import("tests/packets/tcp_keepalive.pkt"),
         import("tests/packets/udp_wire.pkt"),
+        import("tests/packets/tcp_timewait.pkt"),
     ];
 
 // ---------------------------------------------------------------------------
@@ -221,6 +222,8 @@ private bool stateName(string s, out ShimTcpState st, out bool none) pure @nogc 
         st = ShimTcpState.finWait1;
     else if (s == "finWait2")
         st = ShimTcpState.finWait2;
+    else if (s == "closing")
+        st = ShimTcpState.closing;
     else if (s == "closeWait")
         st = ShimTcpState.closeWait;
     else if (s == "lastAck")
@@ -269,6 +272,8 @@ private string stateText(ShimTcpState st) pure @nogc nothrow
         return "finWait1";
     case ShimTcpState.finWait2:
         return "finWait2";
+    case ShimTcpState.closing:
+        return "closing";
     case ShimTcpState.closeWait:
         return "closeWait";
     case ShimTcpState.lastAck:

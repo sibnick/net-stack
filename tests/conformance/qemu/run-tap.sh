@@ -101,9 +101,10 @@ export NK_GUEST_MAC="${guest_mac}"
 # A tcg boot plus a busy-tap retry has to finish inside the driver
 # wait: 60 s for the boot, then ten retries of 0.5 s.
 export NK_READY_WAIT=900
-# The guest keeps two TCP descriptors open: the echo listener and one
-# survivor per check. Six of the eight table slots stay free for the SYN
-# flood probe. The host runner keeps three open, so it gets five.
-export NK_FLOOD_SYNACKS=6
+# The guest uses RuntimeLimits (64 TCP slots) and keeps two descriptors
+# open: the echo listener and one survivor per check. Sixty-two slots
+# stay free for the SYN flood probe. The host runner keeps three open
+# out of eight, so it gets five.
+export NK_FLOOD_SYNACKS=62
 
 bash /netkraft/tests/conformance/suites/scapy/run.sh

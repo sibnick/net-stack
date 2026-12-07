@@ -59,6 +59,8 @@ extern int netkraft_posix_close(int fd);
 extern int netkraft_posix_getsockname(int fd, unsigned char *ip, int *port);
 extern int netkraft_posix_getpeername(int fd, unsigned char *ip, int *port);
 extern int netkraft_posix_getsockopt_error(int fd);
+extern void netkraft_posix_set_sock_handle(int fd, void *handle);
+extern void *netkraft_posix_get_sock_handle(int fd);
 
 /* D readiness entry points from the epoll/poll/fcntl bridge. */
 extern int uk_posix_fcntl_setfl(int fd, int flags);
@@ -77,29 +79,23 @@ static int nk_fd(posix_sock *sock)
 	return (int) (intptr_t) posix_sock_get_data(sock) - 1;
 }
 
-/* netkraft descriptor number -> posix socket file. The socket file a
- * driver op receives is the same file the fdtab holds and blocked
- * waiters sleep on, so the op arguments give us the wake target. The
- * table covers UDP slots 0..7 and TCP slots 8..15 (see
- * POSIX_FD_TCP_BASE and the descriptor count in socket.d). */
-#define POSIX_NFDS 16
-static posix_sock *sock_files[POSIX_NFDS];
-
+/* Track the posix_sock* inside the D descriptor slot so wakeups work
+ * for any SocketLimits capacity without a fixed C array. */
 static void nk_track(posix_sock *sock)
 {
 	int fd = nk_fd(sock);
 
-	if (fd >= 0 && fd < POSIX_NFDS && sock_files[fd] != sock)
-		sock_files[fd] = sock;
+	if (fd >= 0 && netkraft_posix_get_sock_handle(fd) != sock)
+		netkraft_posix_set_sock_handle(fd, sock);
 }
 
 void netkraft_posix_wake(int fd, int evset, int evclr)
 {
 	posix_sock *f;
 
-	if (fd < 0 || fd >= POSIX_NFDS)
+	if (fd < 0)
 		return;
-	f = sock_files[fd];
+	f = (posix_sock *) netkraft_posix_get_sock_handle(fd);
 	if (!f)
 		return;
 	if (evset)
@@ -320,10 +316,11 @@ static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
 static int nk_close(posix_sock *sock)
 {
 	int fd = nk_fd(sock);
-	int rc = netkraft_posix_close(fd);
+	int rc;
 
-	if (fd >= 0 && fd < POSIX_NFDS)
-		sock_files[fd] = NULL;
+	if (fd >= 0)
+		netkraft_posix_set_sock_handle(fd, NULL);
+	rc = netkraft_posix_close(fd);
 	return rc;
 }
 

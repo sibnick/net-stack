@@ -6,9 +6,10 @@
 /// called from main.c: init once, then poll from the pump thread.
 module nginxnk.runtime;
 
+import netkraft.meta.config : RuntimeLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
-import netkraft.net.tcp.endpoint : TcpEndpoint;
-import netkraft.net.udp.endpoint : UdpEndpoint;
+import netkraft.net.tcp.endpoint : TcpEndpointT;
+import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.plat.unikraft.alloc : UkAllocator;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
@@ -36,9 +37,9 @@ private enum int WAKE_POLLHUP = 0x010;
 private __gshared NetdevShim device;
 private __gshared PlatformClock clock;
 private __gshared Ipv4Stack stack;
-private __gshared UdpEndpoint udp;
-private __gshared TcpEndpoint tcp;
-private __gshared SocketTable table;
+private __gshared UdpEndpointT!RuntimeLimits udp;
+private __gshared TcpEndpointT!RuntimeLimits tcp;
+private __gshared SocketTableT!RuntimeLimits table;
 private __gshared ubyte[2048] rxBuffer;
 private __gshared ubyte[2048] txBuffer;
 
@@ -71,7 +72,7 @@ extern (C) int netkraft_nginx_init() @trusted
     // Wire the posix_netsock AF_INET driver to this descriptor
     // table, so nginx socket calls reach netkraft and stack output
     // frames leave through the netdev.
-    netkraft_posix_register(&table, &glueFlush);
+    registerPosixTable!RuntimeLimits(&table, &glueFlush);
 
     // Exercise the registered driver before nginx starts. A failure
     // stops the boot.
@@ -81,8 +82,8 @@ extern (C) int netkraft_nginx_init() @trusted
 }
 
 /// Last readiness snapshot per descriptor, so the wake pass only
-/// reports transitions. Descriptor space: UDP 0..7, TCP 8..15.
-private __gshared ubyte[16] prevReady;
+/// reports transitions.
+private __gshared ubyte[table.NDESCRIPTORS] prevReady;
 
 extern (C) int netkraft_nginx_poll() @trusted
 {

@@ -106,6 +106,7 @@ Usage:
   python3 tools/reference/pktref.py --check  # committed traces are exact
 """
 
+import difflib
 import re
 import struct
 import sys
@@ -121,6 +122,7 @@ def read(path):
 
 
 SOCKET_SRC = read(SRC / "posix" / "socket.d")
+CONFIG_SRC = read(SRC / "meta" / "config.d")
 DISPATCH_SRC = read(SRC / "net" / "ipv4" / "dispatch.d")
 UDP_SRC = read(SRC / "net" / "udp" / "endpoint.d")
 ICMP_SRC = read(SRC / "net" / "ipv4" / "icmp.d")
@@ -141,15 +143,26 @@ def must(text, pattern, why):
 must(SOCKET_SRC, r"private uint issCounter = 1000;", "iss counter base 1000")
 must(SOCKET_SRC, r"issCounter \+= 1000;", "iss counter step 1000")
 must(SOCKET_SRC, r"POSIX_TCP_EPHEMERAL_FIRST = 49152;", "TCP ephemeral base")
-must(SOCKET_SRC, r"POSIX_TX_RING_BYTES = 2048;", "TX ring 2048")
-must(SOCKET_SRC, r"POSIX_RX_RING_BYTES = 2048;", "RX ring 2048")
+must(
+    CONFIG_SRC,
+    r"TestLimits = SocketLimits\(8, 8, 4, 2048, 2048, 16\);",
+    "TestLimits 8/8/4/2048/2048/16",
+)
+must(SOCKET_SRC, r"POSIX_TX_RING_BYTES = TestLimits\.txRingBytes;", "TX ring 2048")
+must(SOCKET_SRC, r"POSIX_RX_RING_BYTES = TestLimits\.rxRingBytes;", "RX ring 2048")
 must(SOCKET_SRC, r"POSIX_TCP_MSS = 1460;", "MSS 1460")
 must(SOCKET_SRC, r"seg\[len \+ 0\] = 2; // MSS option", "MSS option kind 2")
 must(SOCKET_SRC, r"seg\[len \+ 1\] = 4;", "MSS option length 4")
 must(
     SOCKET_SRC,
-    r"cast\(ushort\)\(POSIX_RX_RING_BYTES - s\.rxCount\)",
-    "window field = RX ring free bytes",
+    r"freeBytes > 65535 \? 65535 : freeBytes",
+    "window field = clamped RX ring free bytes",
+)
+must(TCB_SRC, r"TCPTV_2MSL_TICKS = 2 \* 30_000;", "2MSL 60 s")
+must(
+    SOCKET_SRC,
+    r"tw\.expireMs = nowMs \+ TCPTV_2MSL_TICKS;",
+    "TIME_WAIT refresh 2MSL",
 )
 must(
     SOCKET_SRC, r"th\.isAck\(\) \? th\.ackNum\(\) : 0", "RST reply seq = peer ack or 0"
@@ -227,6 +240,7 @@ PERSIST_MAX = 64000
 KEEP_IDLE = 75000
 KEEP_INTVL = 75000
 KEEP_MAX = 8
+TW_2MSL = 60000
 # ---------------------------------------------------------------------------
 # RFC 1071 checksum (one's complement, right-padded odd tail)
 # ---------------------------------------------------------------------------
@@ -255,6 +269,11 @@ def mac_bytes(text):
     return bytes(int(p, 16) for p in text.split(":"))
 
 
+def seq_gt(a, b):
+    diff = (a - b) & 0xFFFFFFFF
+    return 0 < diff < 0x80000000
+
+
 def hexs(b):
     return b.hex()
 
@@ -276,7 +295,7 @@ class Ref:
         self.tcp = [None] * 8  # fd 8..15 == base 8 (pinned layout)
         self.udp = [None] * 8  # fd 0..7
         self.udp_end = [None] * 8  # endpoint slots: (port, queue)
-        self.tcp_ghost = [None] * 8
+        self.time_waits = [None] * 16
         self.udp_ghost = None  # unused by the corpus
 
     # -- frame construction ------------------------------------------------
@@ -413,6 +432,7 @@ class Ref:
             "blLimit": 0,
             "since": 0,
             "didBind": False,
+            "appClosed": False,
             "endSlot": None,
             "udpPeer": None,
             "iss": 0,
@@ -422,7 +442,6 @@ class Ref:
             "keep": None,
             "keepProbes": 0,
         }
-        self.tcp_ghost[idx] = None
         fd = fam + idx
         self.c("socket", kind)
         self.c("fd", fd)
@@ -464,9 +483,14 @@ class Ref:
         return self.iss
 
     def pick_tcp_port(self):
-        p = self.tcp_eph
-        self.tcp_eph += 1
-        return p
+        while True:
+            p = self.tcp_eph
+            self.tcp_eph = 49152 if p == 65535 else p + 1
+            taken = any(s is not None and s["lport"] == p for s in self.tcp) or any(
+                tw is not None and tw["lport"] == p for tw in self.time_waits
+            )
+            if not taken:
+                return p
 
     # -- timer mirror (socket.d tickTimers, ticket 30c78c23e2) ----------
 
@@ -579,6 +603,9 @@ class Ref:
         order. txLen (the frame the out check reads) follows D exactly:
         it starts empty and only the retransmit, persist, and keep-alive
         probe arms assign it; drop and defer arms leave it alone."""
+        for i, tw in enumerate(self.time_waits):
+            if tw is not None and ms >= tw["expireMs"]:
+                self.time_waits[i] = None
         fired = 0
         last_tx = None  # frame bytes the last assigning arm wrote
         for s in self.tcp:
@@ -639,7 +666,6 @@ class Ref:
 
     def connect(self, fd, ip, port, ms):
         s = self.slot(fd)
-        self.tcp_ghost[fd - 8] = None  # reuse clears the ghost (pinned)
         if not s["lport"]:
             s["lport"] = self.pick_tcp_port()
         s["peer"] = (ip, port)
@@ -766,6 +792,12 @@ class Ref:
         idx = fd - 8
         s = self.tcp[idx]
         seg = None
+        if s["state"] == "listen":
+            for c in s["backlog"]:
+                self.tcp[c] = None
+            self.tcp[idx] = None
+            self.out_none()
+            return
         if (
             s["hasPeer"]
             and s["state"] in ("established", "closeWait")
@@ -783,6 +815,11 @@ class Ref:
                 s["peer"][0],
             )
             s["sndNxt"] = (s["sndNxt"] + 1) & 0xFFFFFFFF
+            s["state"] = "finWait1" if s["state"] == "established" else "lastAck"
+            s["appClosed"] = True
+            s["keep"] = None
+            s["persist"] = None
+            s["persistIntvl"] = 0
         elif s["hasPeer"] and s["state"] in ("synSent", "synRcvd"):
             # close during an open handshake: RFC 793 page 22 allows RST.
             seg = self.tcp_seg(
@@ -795,13 +832,36 @@ class Ref:
                 self.LOCAL,
                 s["peer"][0],
             )
-        if s["hasPeer"]:
-            self.tcp_ghost[idx] = (s["lport"], s["peer"])
-        self.tcp[idx] = None
+            self.tcp[idx] = None
+        else:
+            self.tcp[idx] = None
         if seg:
             self.emit(seg, 6)
         else:
             self.out_none()
+
+    def _enter_time_wait(self, idx, ms):
+        s = self.tcp[idx]
+        for i, tw in enumerate(self.time_waits):
+            if tw is not None and ms >= tw["expireMs"]:
+                self.time_waits[i] = None
+        chosen = next(
+            (i for i, tw in enumerate(self.time_waits) if tw is None), None
+        )
+        if chosen is None:
+            chosen = min(
+                range(len(self.time_waits)),
+                key=lambda i: self.time_waits[i]["expireMs"],
+            )
+        self.time_waits[chosen] = {
+            "lport": s["lport"],
+            "peer": s["peer"],
+            "sndNxt": s["sndNxt"],
+            "rcvNxt": s["rcvNxt"],
+            "expireMs": ms + TW_2MSL,
+        }
+        if s["appClosed"]:
+            self.tcp[idx] = None
 
     def slot_end(self, fd):
         return self.udp[fd]["endSlot"] if self.udp[fd] else None
@@ -839,7 +899,7 @@ class Ref:
         hlen = (off_flags >> 4) * 4
         data = seg[hlen:]
 
-        midx = lidx = None
+        midx = tw_idx = lidx = None
         for i, s in enumerate(self.tcp):
             if (
                 s is not None
@@ -850,6 +910,45 @@ class Ref:
                 midx = i
                 break
         if midx is None:
+            for i, tw in enumerate(self.time_waits):
+                if (
+                    tw is not None
+                    and tw["lport"] == dp
+                    and tw["peer"] == (self.PEER, sp)
+                ):
+                    tw_idx = i
+                    break
+        if midx is None and tw_idx is not None:
+            tw = self.time_waits[tw_idx]
+            if ms >= tw["expireMs"]:
+                self.time_waits[tw_idx] = None
+                tw_idx = None
+            else:
+                if (flags & SYN) and not (flags & ACK):
+                    for i, s in enumerate(self.tcp):
+                        if s is not None and s["state"] == "listen" and s["lport"] == dp:
+                            lidx = i
+                            break
+                    if lidx is not None and seq_gt(seq, tw["rcvNxt"]):
+                        self.time_waits[tw_idx] = None
+                        tw_idx = None
+                if tw_idx is not None:
+                    if flags & RST:
+                        return None
+                    if (flags & FIN) or seq != tw["rcvNxt"] or len(data) > 0 or (flags & SYN):
+                        tw["expireMs"] = ms + TW_2MSL
+                        return self.tcp_seg(
+                            dp,
+                            sp,
+                            tw["sndNxt"],
+                            tw["rcvNxt"],
+                            ACK,
+                            0,
+                            self.LOCAL,
+                            self.PEER,
+                        )
+                    return None
+        if midx is None:
             for i, s in enumerate(self.tcp):
                 if s is not None and s["state"] == "listen" and s["lport"] == dp:
                     lidx = i
@@ -857,9 +956,6 @@ class Ref:
         if midx is None and lidx is None:
             if flags & RST:
                 return None  # RFC 793: never answer a reset with a reset
-            for g in self.tcp_ghost:
-                if g is not None and g == (dp, (self.PEER, sp)):
-                    return None  # closed quad: drop instead of reset
             seqv = ack if flags & ACK else 0  # pinned RST seq rule
             return self.tcp_seg(dp, sp, seqv, 0, RST, 0, self.LOCAL, self.PEER)
 
@@ -868,6 +964,9 @@ class Ref:
 
         if flags & RST:
             if lidx is None and s["state"] not in ("closed", "listen"):
+                if s["appClosed"]:
+                    self.tcp[idx] = None
+                    return None
                 s["soft"] = "connRefused" if s["state"] == "synSent" else "closed"
                 s["state"] = "closed"
                 s["rx"] = bytearray()
@@ -918,8 +1017,8 @@ class Ref:
             }
             child["sndUna"] = child["iss"]
             child["sndNxt"] = (child["iss"] + 1) & 0xFFFFFFFF
+            child["appClosed"] = False
             self.tcp[cidx] = child
-            self.tcp_ghost[cidx] = None
             s["backlog"].append(cidx)
             # The child arms tt_rexmt (RexmtSyn) for its SYN,ACK.
             child["rexmt"] = {"shift": 0, "deadline": ms + self._rto(0), "mode": "syn"}
@@ -976,10 +1075,13 @@ class Ref:
                     return seg
             if s["finSent"] and ack == s["sndNxt"]:
                 if s["state"] == "lastAck":
-                    self.tcp_ghost[idx] = (s["lport"], s["peer"])
                     self.tcp[idx] = None
+                    return None
                 elif s["state"] == "finWait1":
                     s["state"] = "finWait2"
+                elif s["state"] == "closing":
+                    self._enter_time_wait(idx, ms)
+                    return None
 
         if s["state"] == "synRcvd" and (flags & SYN) and not (flags & ACK):
             return self.tcp_seg(
@@ -1025,10 +1127,46 @@ class Ref:
                     self.LOCAL,
                     s["peer"][0],
                 )
-            if s["state"] in ("finWait1", "finWait2"):
-                self.tcp_ghost[idx] = (s["lport"], s["peer"])
-                self.tcp[idx] = None
-                return self.tcp_seg(0, 0, 0, 0, ACK, 0, self.LOCAL, self.PEER)
+            if s["state"] == "finWait1":
+                s["state"] = "closing"
+                return self.tcp_seg(
+                    s["lport"],
+                    s["peer"][1],
+                    s["sndNxt"],
+                    s["rcvNxt"],
+                    ACK,
+                    2048 - len(s["rx"]),
+                    self.LOCAL,
+                    s["peer"][0],
+                )
+            if s["state"] == "finWait2":
+                rep = self.tcp_seg(
+                    s["lport"],
+                    s["peer"][1],
+                    s["sndNxt"],
+                    s["rcvNxt"],
+                    ACK,
+                    2048 - len(s["rx"]),
+                    self.LOCAL,
+                    s["peer"][0],
+                )
+                self._enter_time_wait(idx, ms)
+                return rep
+        if (
+            (flags & FIN)
+            and ((seq + len(data) + 1) & 0xFFFFFFFF) == s["rcvNxt"]
+            and s["state"] in ("closing", "lastAck")
+        ):
+            return self.tcp_seg(
+                s["lport"],
+                s["peer"][1],
+                s["sndNxt"],
+                s["rcvNxt"],
+                ACK,
+                2048 - len(s["rx"]),
+                self.LOCAL,
+                s["peer"][0],
+            )
         return None
 
     def _advance_ack(self, s, ack, ms):
@@ -1155,9 +1293,9 @@ def scenario_tcp_wire():
     r.recv_would_block(fd)
     lines.append("")
     lines.append(
-        "# Orderly close from our side: FIN consumes one sequence"
-        " number. The descriptor frees and the quad ghost absorbs"
-        " the peer ACK and FIN (no 2MSL in this layer)."
+        "# Orderly close from our side: FIN consumes one sequence number."
+        " FIN_WAIT_1 -> FIN_WAIT_2 -> TIME_WAIT frees the descriptor"
+        " and its rings on the peer FIN,ACK."
     )
     r.close(fd, 150)
     r.opened(fd, 0)
@@ -1202,8 +1340,8 @@ def scenario_tcp_wire():
     r.ingest_tcp(240, 31337, 8080, 700001, 3010, ACK, 16384)
     lines.append("")
     lines.append(
-        "# Peer FIN: ACK, EOF at recv, then our FIN closes; the"
-        " final peer ACK hits the ghost."
+        "# Peer FIN: ACK, EOF at recv, then our FIN closes; LAST_ACK"
+        " absorbs the final peer ACK."
     )
     r.ingest_tcp(250, 31337, 8080, 700001, 3010, FIN | ACK, 16384)
     r.state(9, "closeWait")
@@ -1551,12 +1689,91 @@ def scenario_tcp_keepalive():
     return "\n".join(lines) + "\n"
 
 
+def scenario_tcp_timewait():
+    lines = header(
+        "TCP 2MSL TIME_WAIT table and simultaneous close: FIN_WAIT_2 to"
+        " TIME_WAIT, retransmitted FIN re-ACK with window 0 and 2MSL"
+        " refresh, out-of-window re-ACK, RFC 1337 RST ignore, RFC 1122"
+        " SYN reuse on a listener, FIN_WAIT_1 to CLOSING to TIME_WAIT,"
+        " and 2MSL timer expiry via tickTimers.",
+        "# Direction tags: 'ingest' frames travel peer->host; each 'out' is",
+        "# the byte-exact host->peer frame. 2MSL is 60000 ms (TCPTV_2MSL_TICKS).",
+    )
+    lines += [
+        "host 10.0.2.15 255.255.255.0 10.0.2.2 52:54:00:12:34:56",
+        "seed 10.0.2.2 52:54:00:aa:bb:cc",
+    ]
+    r = Ref(lines)
+    lines.append("")
+    lines.append("# Passive open on port 8080; establish connection on fd 9.")
+    srv = r.socket("stream")
+    r.bind(srv, "10.0.2.15", 8080)
+    r.listen(srv, 4)
+    r.ingest_tcp(100, 31337, 8080, 700000, 0, SYN, 16384)
+    r.accept(srv, 9, "10.0.2.2", 31337)
+    r.ingest_tcp(110, 31337, 8080, 700001, 2001, ACK, 16384)
+    r.state(9, "established")
+    lines.append("")
+    lines.append(
+        "# Active close enters FIN_WAIT_1, peer ACK moves to FIN_WAIT_2,"
+        " peer FIN moves to TIME_WAIT and frees fd 9."
+    )
+    r.close(9, 200)
+    r.opened(9, 0)
+    r.ingest_tcp(210, 31337, 8080, 700001, 2002, ACK, 16384)
+    r.ingest_tcp(220, 31337, 8080, 700001, 2002, FIN | ACK, 16384)
+    lines.append("")
+    lines.append(
+        "# Retransmitted FIN and out-of-window segment draw pure ACKs"
+        " (win 0) and refresh 2MSL."
+    )
+    r.ingest_tcp(30000, 31337, 8080, 700001, 2002, FIN | ACK, 16384)
+    r.ingest_tcp(31000, 31337, 8080, 700010, 2002, ACK, 16384)
+    lines.append("")
+    lines.append(
+        "# RFC 1337: RST in TIME_WAIT is ignored; a follow-up FIN still"
+        " gets re-ACKed."
+    )
+    r.ingest_tcp(32000, 31337, 8080, 700002, 2002, RST | ACK, 16384)
+    r.ingest_tcp(32001, 31337, 8080, 700001, 2002, FIN | ACK, 16384)
+    lines.append("")
+    lines.append(
+        "# RFC 1122: valid new SYN (seq > rcvNxt) expires TIME_WAIT and"
+        " opens a fresh child on the listener."
+    )
+    r.ingest_tcp(33000, 31337, 8080, 800000, 0, SYN, 16384)
+    r.accept(srv, 9, "10.0.2.2", 31337)
+    r.ingest_tcp(33010, 31337, 8080, 800001, 3001, ACK, 16384)
+    r.state(9, "established")
+    lines.append("")
+    lines.append(
+        "# Simultaneous close: FIN_WAIT_1 receives peer FIN without our"
+        " FIN acked -> CLOSING, then final ACK -> TIME_WAIT."
+    )
+    r.close(9, 34000)
+    r.opened(9, 0)
+    r.ingest_tcp(34010, 31337, 8080, 800001, 3001, FIN | ACK, 16384)
+    r.ingest_tcp(34020, 31337, 8080, 800002, 3002, ACK, 16384)
+    lines.append("")
+    lines.append(
+        "# Before 2MSL expiry (94019 < 94020), retransmitted FIN still"
+        " re-ACKs and refreshes to 154019; after expiry, tickTimers"
+        " sweeps silently and a non-SYN hits the listener RST."
+    )
+    r.tick(94019)
+    r.ingest_tcp(94019, 31337, 8080, 800001, 3002, FIN | ACK, 16384)
+    r.tick(154019)
+    r.ingest_tcp(154020, 31337, 8080, 800002, 3002, ACK, 16384)
+    return "\n".join(lines) + "\n"
+
+
 SCENARIOS = {
     "tcp_wire.pkt": scenario_tcp_wire,
     "tcp_rst.pkt": scenario_tcp_rst,
     "tcp_rexmt.pkt": scenario_tcp_rexmt,
     "tcp_persist.pkt": scenario_tcp_persist,
     "tcp_keepalive.pkt": scenario_tcp_keepalive,
+    "tcp_timewait.pkt": scenario_tcp_timewait,
     "udp_wire.pkt": scenario_udp_wire,
 }
 
@@ -1570,6 +1787,11 @@ def main(argv):
             got = path.read_text() if path.exists() else ""
             if got != want:
                 print(f"OUT OF DATE: {path}")
+                for line in difflib.unified_diff(
+                    got.splitlines(), want.splitlines(),
+                    fromfile=str(path), tofile="expected", lineterm=""
+                ):
+                    print(line)
                 bad += 1
             else:
                 print(f"ok {path}")

@@ -26,6 +26,7 @@
 /// 3.1.2.3 and 3.2.3).
 module netkraft.net.udp.endpoint;
 
+import netkraft.meta.config : SocketLimits, TestLimits, isValidSocketLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.ipv4.route : isBroadcastIp, isMulticastIp, isZeroIp;
 import netkraft.net.wire.checksum : transportChecksum, udpChecksum;
@@ -36,8 +37,8 @@ import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
 
-/// Concurrently bound sockets.
-enum size_t UDP_MAX_SOCKETS = 8;
+/// Concurrently bound sockets for the default test limits.
+enum size_t UDP_MAX_SOCKETS = TestLimits.maxUdp;
 
 /// Queued datagrams kept per socket before the application pops them.
 enum size_t UDP_RX_QUEUE_LEN = 4;
@@ -109,11 +110,14 @@ struct UdpSocket
     }
 }
 
-/// Stateless UDP endpoint over one Ipv4Stack.
-struct UdpEndpoint
+/// Stateless UDP endpoint over one Ipv4Stack, parameterized by SocketLimits.
+struct UdpEndpointT(SocketLimits L = TestLimits)
 {
 @safe @nogc nothrow:
-    private UdpSocket[UDP_MAX_SOCKETS] sockets;
+    static assert(isValidSocketLimits(L));
+    enum size_t MAX_SOCKETS = L.maxUdp;
+
+    private UdpSocket[MAX_SOCKETS] sockets;
     private ushort nextEphemeral = UDP_EPHEMERAL_FIRST;
 
     /// Binds `port`. Port 0 picks an ephemeral port. Returns the slot
@@ -141,7 +145,7 @@ struct UdpEndpoint
         else if (boundIndexFor(port) >= 0)
             return -1;
 
-        sockets[freeIdx] = UdpSocket.init;
+        resetSlot(sockets[freeIdx]);
         sockets[freeIdx].bound = true;
         sockets[freeIdx].localPort = chosen;
         return freeIdx;
@@ -151,18 +155,18 @@ struct UdpEndpoint
     /// invalid or unbound index.
     bool close(int socketIndex)
     {
-        if (socketIndex < 0 || socketIndex >= UDP_MAX_SOCKETS)
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS)
             return false;
         if (!sockets[socketIndex].bound)
             return false;
-        sockets[socketIndex] = UdpSocket.init;
+        resetSlot(sockets[socketIndex]);
         return true;
     }
 
     /// Local port of one bound slot. 0 for an invalid or unbound index.
     ushort localPortAt(int socketIndex) const
     {
-        if (socketIndex < 0 || socketIndex >= UDP_MAX_SOCKETS)
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS)
             return 0;
         return sockets[socketIndex].bound ? sockets[socketIndex].localPort : 0;
     }
@@ -179,7 +183,7 @@ struct UdpEndpoint
     /// Queued datagrams waiting on one slot. 0 for an invalid index.
     size_t queued(int socketIndex) const
     {
-        if (socketIndex < 0 || socketIndex >= UDP_MAX_SOCKETS)
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS)
             return 0;
         return sockets[socketIndex].queued();
     }
@@ -188,7 +192,7 @@ struct UdpEndpoint
     /// when the slot is empty or invalid.
     bool pop(int socketIndex, out UdpPacket pkt)
     {
-        if (socketIndex < 0 || socketIndex >= UDP_MAX_SOCKETS)
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS)
             return false;
         if (!sockets[socketIndex].bound)
             return false;
@@ -206,7 +210,7 @@ struct UdpEndpoint
     {
         txLen = 0;
         arpPending = false;
-        if (socketIndex < 0 || socketIndex >= UDP_MAX_SOCKETS)
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS)
             return false;
         if (!sockets[socketIndex].bound)
             return false;
@@ -347,13 +351,20 @@ struct UdpEndpoint
         return res;
     }
 
+    private static void resetSlot(ref UdpSocket s) pure @nogc nothrow
+    {
+        s.bound = false;
+        s.localPort = 0;
+        s.rxHead = 0;
+        s.rxCount = 0;
+    }
+
     private bool push(int idx, const ref ubyte[4] srcIp, ushort srcPort, const(ubyte)[] payload)
     {
         UdpSocket* s = &sockets[idx];
         if (s.rxCount >= UDP_RX_QUEUE_LEN)
             return false;
         size_t tail = (s.rxHead + s.rxCount) % UDP_RX_QUEUE_LEN;
-        s.rxQueue[tail] = UdpPacket.init;
         s.rxQueue[tail].srcIp = srcIp;
         s.rxQueue[tail].srcPort = srcPort;
         s.rxQueue[tail].length = payload.length;
@@ -379,6 +390,9 @@ struct UdpEndpoint
         return 0;
     }
 }
+
+/// Default UDP endpoint using TestLimits.
+alias UdpEndpoint = UdpEndpointT!TestLimits;
 
 // ---------------------------------------------------------------------------
 // Test helpers
