@@ -56,12 +56,13 @@ network stack. No lwIP and no Linux kernel is involved.
   (default `/usr/lib/jvm/java-25-openjdk-amd64`) plus Maven for the
   demo jar (`build_app.sh` finds `mvn` or a cached wrapper dist).
 - A Unikraft core checkout at 0.21 (`Ijiraq`). `fetch_deps.sh` clones
-  the pinned revision (`65fe4316`, the QEMU gate pin) into
-  `../.unikraft/unikraft` under the repository. Pass `UK_ROOT=` to
-  build against another tree; it needs the merged `posix-*` libs,
-  `ukbinfmt`, `ukvmem`, and `libukpaging`. The working `exp-ship` fork
-  tip does not work right now: its paging debug instrumentation only
-  compiles with `CONFIG_HAVE_SMP` on.
+  the pinned revision (`65fe4316`, the Phase 6 Unikraft pin) into
+  `../../.unikraft/unikraft` (the repository root `.unikraft/unikraft`).
+  This sample does not bind per-queue `ukallocpool` arenas yet. Pass
+  `UK_ROOT=` to build against another tree. It needs the merged
+  `posix-*` libs, `ukbinfmt`, `ukvmem`, and `libukpaging`. The working
+  `exp-ship` fork tip does not work right now. Its paging debug
+  instrumentation only compiles with `CONFIG_HAVE_SMP` on.
 
 ## Build and run
 

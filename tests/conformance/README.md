@@ -175,7 +175,7 @@ make test-qemu-tap UK_ROOT=/path/to/unikraft
 ```
 
 The target builds the guest through `make test-unikraft`, at the pinned
-Unikraft revision `65fe431698a9a266ba00d801b73ad71f41d5d5c1`, then boots
+Unikraft revision `dd99f7491214edadffb9c5018ec102e1294abf44`, then boots
 it inside the QEMU harness image:
 
     Scapy peer  --  nkpeer   --+

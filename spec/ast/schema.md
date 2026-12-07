@@ -62,7 +62,7 @@ curated `ACCEPTED_EXCLUSIONS` table, so any drift fails the build.
 
 ## Known Semantic Gaps
 
-1. **Unvendored support modules**: External modules (`Pervasives_extra`, `TCP1_lemSupport`, `TCP1_utils`, `TCP1_signals`, `TCP1_evalSupport`, `TCP1_host0`) are not vendored. Helper symbols from those modules have type `any`.
+1. **Unparsed support modules**: `TCP1_lemSupport`, `TCP1_utils`, `TCP1_evalSupport`, `TCP1_host0`, and `TCP1_auxFns` are vendored as reference sources under `spec/upstream/support/` (not parsed into the IR). `Pervasives_extra` and `TCP1_signals` are not vendored. Helper symbols from unparsed external modules keep type `any`.
 2. **Commented HOL4 remnants**: Upstream HOL4 tactic and overload blocks are commented out in the `TCP-LEM/Spec1` sources and excluded from the AST.
 3. **Nondeterministic guards**: Universal and existential quantifiers, `ARB`, and relational set constraints stay as typed IR nodes. Executable-semantics synthesis (ticket `2f97899685`) lowers them to explicit `N_HOLE` nodes. The runtime resolves each hole through `RuleContext.holeFn`; a rule whose hole still has an unbound free variable is excluded instead.
 4. **Monadic helper functions**: Helper functions in `TCP1_hostLTS.lem` are parsed as `LetDecl` AST nodes. Inlining them into rule bodies happens in CTFE lowering.

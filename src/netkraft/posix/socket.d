@@ -9,17 +9,14 @@
 /// allocates at runtime and no call blocks: each returns a result or a
 /// SocketError, and the caller polls readiness.
 ///
-/// Integration residual (documented for ticket 5ecd91629c): the
-/// synthesized Netsem model executes the socket-call and deliver_in
-/// rule transitions, but the pinned Lem encodes output-segment
-/// construction in trusted HOL helpers, so the compiled rule set has
-/// no executable output-segment rule. An interactive socket therefore
-/// cannot yet obtain its SYN, data, or FIN segments from model
-/// dispatch. This layer carries the socket-level transmit side with
-/// the same wire codec and sequence relations the model verifies, and
-/// keeps transition conformance with the 12 pinned traces. Replacing
-/// the shim sequencer with model-driven segments is Phase 5
-/// integration work. Reliability timers (ticket 30c78c23e2): the
+/// Model-driven output bridge (ticket 531cc82d4b): established-state
+/// output segments (data flush, keep-alive probes, and zero-window
+/// persist probes) route through `modelOutputSegment` in
+/// `netkraft.net.tcp.model_output`. Handshake, close, reset, and RTO
+/// retransmit stay in the shim sequencer until model rules cover
+/// them. This layer uses the same wire codec and sequence relations
+/// that the model verifies and keeps transition conformance with the
+/// pinned traces. Reliability timers (ticket 30c78c23e2): the
 /// socket layer now runs its own retransmit, persist, and keep-alive
 /// clock through tickTimers. It reuses the timer records, BSD backoff
 /// lists, and pinned constants from netkraft.net.tcp.tcb, so the

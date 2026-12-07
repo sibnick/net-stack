@@ -22,8 +22,10 @@ The repository is structured to isolate compile-time meta-synthesis from low-lev
 
 ```
 ├── spec/                 # Formal model artifacts & intermediate ASTs (HOL4/Lem)
-│   ├── ast/              # Extracted JSON/DSL rule definitions
-│   └── scripts/          # Extraction scripts from Lem sources
+│   ├── ast/              # Typed protocol IR, synthesis slice, and generated tables
+│   ├── parser/           # Native D Lem lexer, parser, typechecker, and synthesizer
+│   ├── scripts/          # Legacy diagnostic extraction scripts
+│   └── upstream/         # Pinned Netsem Lem sources and support modules
 ├── src/
 │   └── netkraft/         # All D modules: one netkraft.* module root
 │       ├── meta/         # CTFE synthesis engine, rule verifiers
@@ -35,9 +37,13 @@ The repository is structured to isolate compile-time meta-synthesis from low-lev
 │       │   └── udp/      # UDP endpoint handling
 │       ├── posix/        # POSIX socket shims (socket, bind, listen, accept, etc.)
 │       └── plat/
+│           ├── host/     # Linux TAP/loopback device layer, HostRuntime, sample apps
 │           └── unikraft/ # uknetdev shims, ukalloc wrappers, platform clock
-├── tests/                # Deterministic trace replay and unit tests
-├── Makefile              # Unikraft build system integration
+├── samples/              # Standalone host server, nginx unikernel, Spring Boot unikernel
+├── tests/                # Deterministic trace replay, unit tests, and wire suites
+├── Makefile              # Host build, test, and conformance system
+├── Makefile.uk           # Unikraft external library build rules
+├── Config.uk             # Unikraft Kconfig option definitions
 └── README.md
 ```
 
@@ -115,11 +121,18 @@ script remembers the mirror path and the push URL.
 
 ### Building Initial Targets
 ```bash
-# Verify CTFE state generation and run host unit tests
-ldc2 -betterC -unittest -main -run src/netkraft/meta/compiler.d
-
-# Build Unikraft unikernel image
+# Build the -betterC static library (build/libnetkraft.a)
 make
+
+# Verify CTFE state generation and run meta compiler unit tests
+make test-meta
+
+# Run the 7-group hermetic conformance suite
+make conformance
+
+# Build and boot the Unikraft guest image in QEMU
+make test-unikraft UK_ROOT=/path/to/unikraft
+make test-qemu UK_ROOT=/path/to/unikraft
 ```
 
 ### Running without Unikraft (host platform)
