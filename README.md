@@ -28,19 +28,21 @@ The repository is structured to isolate compile-time meta-synthesis from low-lev
 │   └── upstream/         # Pinned Netsem Lem sources and support modules
 ├── src/
 │   └── netkraft/         # All D modules: one netkraft.* module root
-│       ├── meta/         # CTFE synthesis engine, rule verifiers
+│       ├── meta/         # CTFE synthesis engine, flat codegen, rule verifiers
 │       ├── proto/        # Shared protocol types, defined once (ticket 07e47731ca)
 │       ├── net/
+│       │   ├── classify.d   # Zero-copy early packet classifier and PolicyState
+│       │   ├── flow_table.d # Fixed-size 4-tuple open-addressed flow table
 │       │   ├── wire/     # Low-level headers, bitfields, endianness, zero-copy slices
 │       │   ├── ipv4/     # IPv4, ICMP, and ARP engines
-│       │   ├── tcp/      # Synthesized TCP state machine, timers, reassembly
+│       │   ├── tcp/      # Flat CTFE TCP state machine, timers, reassembly, congestion control
 │       │   └── udp/      # UDP endpoint handling
-│       ├── posix/        # POSIX socket shims (socket, bind, listen, accept, etc.)
+│       ├── posix/        # POSIX socket shims, SocketLimits, O(1) index, 2MSL TIME_WAIT
 │       └── plat/
 │           ├── host/     # Linux TAP/loopback device layer, HostRuntime, sample apps
 │           └── unikraft/ # uknetdev shims, ukalloc wrappers, platform clock
 ├── samples/              # Standalone host server, nginx unikernel, Spring Boot unikernel
-├── tests/                # Deterministic trace replay, unit tests, and wire suites
+├── tests/                # 14 Netsem traces, 7 RFC packet traces, DDoS/flat tests, wire suites
 ├── Makefile              # Host build, test, and conformance system
 ├── Makefile.uk           # Unikraft external library build rules
 ├── Config.uk             # Unikraft Kconfig option definitions
@@ -61,6 +63,13 @@ Rather than hand-writing intricate and error-prone RFC state machines:
 1. Behavioral transition rules ($h \xrightarrow{\ell} h'$) and TCP Control Block fields are mapped from the Netsem HOL4/Lem formalization into an intermediate declarative DSL.
 2. CTFE engine parses these definitions at compile time, resolving non-determinism via explicit configuration parameters (e.g., target architecture heuristics, deterministic Initial Sequence Number hooks, and explicit ACK scheduling policies).
 3. Metaprogramming generates exhaustive, jump-table-optimized state transitions, verifying that state-event combinations are fully resolved at build time.
+4. Flat lowering (`netkraft.meta.flat`) projects HOL4 `deliver_in`, output, and timer rules onto caller-owned socket structs with zero `__gshared` state and small stack frames.
+
+### DDoS Defense and Traffic Prioritization
+NetKraft links the NIC driver shim to the application layer through a fixed-capacity `PolicyState`:
+* **Zero-copy early drop:** `netkraft.net.classify` inspects the first 64 to 128 bytes in `NetdevShim.pollRx` and drops bad frames before ring copies.
+* **Tiered RX rings and `txImmediate`:** `NetdevShim` drains packets into `control`, `high`, `normal`, and `low` rings and sends small responses without TX staging.
+* **Stateless authentication:** Three SipHash-2-4 gates verify UDP fast-path tokens, TCP SYN cookies with flow promotion or bans, and IP-invariant QUIC DCID tier tags.
 
 ### Roadmap to F-Stack Parity
 F-Stack achieves high throughput by pairing DPDK with the FreeBSD network subsystem. NetKraft targets equivalent feature completeness and execution speed directly within a micro-unikernel envelope:
@@ -130,9 +139,16 @@ make test-meta
 # Run the 7-group hermetic conformance suite
 make conformance
 
+# Run the flat CTFE equivalence gate
+make test-flat-equiv
+
+# Run Phase 7 external wire conformance suites
+make conformance-external
+
 # Build and boot the Unikraft guest image in QEMU
 make test-unikraft UK_ROOT=/path/to/unikraft
 make test-qemu UK_ROOT=/path/to/unikraft
+make test-qemu-ddos UK_ROOT=/path/to/unikraft
 ```
 
 ### Running without Unikraft (host platform)
