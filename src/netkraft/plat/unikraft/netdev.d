@@ -1,7 +1,9 @@
 /// Unikraft uknetdev driver shims and ring-buffered packet I/O.
 module netkraft.plat.unikraft.netdev;
 
-import netkraft.net.classify : ClassifyVerdict, PolicyState, classifyPacket;
+import netkraft.net.classify : ClassifyVerdict, PolicyState,
+    SYN_COOKIE_FRAME_LEN, buildStatelessQuicRetryFrame,
+    buildStatelessSynCookieFrame, classifyPacket;
 import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.ring : DEFAULT_RING_CAPACITY, MAX_PACKET_LEN,
@@ -248,6 +250,8 @@ struct NetdevClassifierStats
     ulong[NUM_RX_TIERS] rxDroppedRingFull;
     ulong txImmediateSent;
     ulong txImmediateFailed;
+    ulong synCookieTxImmediate;
+    ulong quicRetryTxImmediate;
 }
 
 /// Safe driver shim isolating raw pointers and staging packets in ring buffers.
@@ -591,6 +595,35 @@ struct NetdevShim
                             {
                                 keep = false;
                                 classifierStats.rxClassifiedDrop++;
+                                if (policy.loadLevel >= 2)
+                                {
+                                    immutable ulong nowMs = ts / 1_000_000UL;
+                                    ubyte[128] replyBuf;
+                                    size_t synLen = 0;
+                                    if (policy.synCookieEnabled)
+                                    {
+                                        synLen = buildStatelessSynCookieFrame(
+                                                *policy, view[0 .. headLen], nowMs,
+                                                replyBuf[0 .. SYN_COOKIE_FRAME_LEN]);
+                                        if (synLen > 0 && txImmediate(replyBuf[0 .. synLen]))
+                                            classifierStats.synCookieTxImmediate++;
+                                    }
+                                    if (synLen == 0 && policy.quicEnabled)
+                                    {
+                                        immutable size_t retryLen = buildStatelessQuicRetryFrame(
+                                                *policy, view[0 .. headLen], nowMs, replyBuf[]);
+                                        if (retryLen > 0)
+                                        {
+                                            if (retryLen <= TX_IMMEDIATE_MAX_BYTES)
+                                            {
+                                                if (txImmediate(replyBuf[0 .. retryLen]))
+                                                    classifierStats.quicRetryTxImmediate++;
+                                            }
+                                            else
+                                                stageTxBatched(replyBuf[0 .. retryLen]);
+                                        }
+                                    }
+                                }
                             }
                             else
                                 tier = tierForVerdict(v);

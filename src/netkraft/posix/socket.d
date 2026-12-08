@@ -44,6 +44,8 @@ module netkraft.posix.socket;
 
 import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits,
     RuntimeLimits, isValidSocketLimits;
+import netkraft.net.classify : ClassifyVerdict, PolicyState,
+    generateSynCookie, verifySynCookie;
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, SlotFreeList, nextPow2AtLeast;
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint, TcpEndpointT;
@@ -360,6 +362,66 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private ushort nextEphemeral = POSIX_TCP_EPHEMERAL_FIRST;
     private uint issCounter = 1000;
     private CongestionAlgo ccAlgo = CongestionAlgo.newReno;
+    private PolicyState* policy_;
+
+    /// Attach or detach the shared PolicyState for SYN cookies and flow control.
+    void attachPolicy(PolicyState* policy) @trusted
+    {
+        policy_ = policy;
+    }
+
+    /// Returns the attached PolicyState pointer, or null when inactive.
+    const(PolicyState)* activePolicy() const
+    {
+        return policy_;
+    }
+
+    /// Computes the canonical 4-tuple for an established/handshaking TCP descriptor.
+    bool flowTupleOf(int fd, out FlowTuple tuple) const
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return false;
+        const TcpSlot* s = &tslots[tidx];
+        if (!s.hasPeer)
+            return false;
+        ubyte[4] lip = s.localIp;
+        if (isWildcardIp(lip))
+        {
+            if (stack_ is null)
+                return false;
+            lip = stack_.config.localIp;
+        }
+        tuple = connKey(lip, s.localPort, s.peerIp, s.peerPort);
+        return true;
+    }
+
+    /// Promotes a connected TCP flow to tier in the attached PolicyState.
+    bool promoteFlow(int fd, ClassifyVerdict tier = ClassifyVerdict.high, ulong expiresMs = 0)
+    {
+        FlowTuple tuple;
+        if (policy_ is null || !flowTupleOf(fd, tuple))
+            return false;
+        return policy_.promoteFlow(tuple, tier, expiresMs);
+    }
+
+    /// Bans a connected TCP flow in the attached PolicyState so pollRx drops it immediately.
+    bool banFlow(int fd, ulong expiresMs = 0)
+    {
+        FlowTuple tuple;
+        if (policy_ is null || !flowTupleOf(fd, tuple))
+            return false;
+        return policy_.banFlow(tuple, expiresMs);
+    }
+
+    /// Clears any explicit PolicyState override for TCP flow fd.
+    bool clearFlowPolicy(int fd)
+    {
+        FlowTuple tuple;
+        if (policy_ is null || !flowTupleOf(fd, tuple))
+            return false;
+        return policy_.removeFlow(tuple);
+    }
 
     /// Attach the stack and endpoints. Returns false on a null pointer.
     bool link(Ipv4Stack* stack, UdpEndpointT!L* udp, TcpEndpointT!L* tcp)
@@ -1133,7 +1195,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (dres.event == Ipv4RxEvent.deliverUdp)
         {
             auto r = udp_.receive(*stack_, rxFrame, dres, nowMs, txFrameBuf);
-            return r.icmpTx ? r.txLen : 0;
+            return (r.icmpTx || r.quicRetryTx) ? r.txLen : 0;
         }
         if (dres.event == Ipv4RxEvent.deliverTcp)
             return handleTcp(dres, nowMs, txFrameBuf);
@@ -2079,6 +2141,64 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return flen;
     }
 
+    /// Opens an ESTABLISHED child descriptor directly from a verified stateless SYN cookie ACK.
+    private size_t spawnCookieChild(int listenIdx, const ref Ipv4Header ipHdr,
+            const ref TcpHeader th, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf)
+    {
+        TcpSlot* s = &tslots[listenIdx];
+        if (s.blCount >= s.backlogLimit)
+            return 0;
+        immutable int childIdx = findFreeTcpIdx();
+        if (childIdx < 0)
+            return 0;
+        TcpSlot* c = &tslots[childIdx];
+        *c = TcpSlot.init;
+        if (!acquireRings(*c))
+        {
+            tcpFree.release(childIdx);
+            return 0;
+        }
+        c.used = true;
+        c.state = TcpState.ESTABLISHED;
+        c.synAcked = true;
+        c.localIp = s.localIp;
+        c.localPort = s.localPort;
+        c.peerIp = ipHdr.srcAddr;
+        c.peerPort = th.srcPort();
+        c.hasPeer = true;
+        c.iss = th.ackNum() - 1U;
+        c.sndUna = SeqLocal(th.ackNum());
+        c.sndNxt = SeqLocal(th.ackNum());
+        c.rcvNxt = SeqForeign(th.seqNum());
+        c.sndWnd = th.window();
+        c.sinceMs = nowMs;
+        addPortRef(c.localPort);
+        tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
+
+        ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) childIdx);
+        if (rb !is null)
+            rb.reset(c.rcvNxt);
+
+        size_t flen = 0;
+        if (data.length > 0 && rb !is null)
+        {
+            immutable size_t free = c.rxRing.length > c.rxCount
+                ? c.rxRing.length - c.rxCount : 0;
+            RxRingSink sink;
+            sink.slot = &tslots[childIdx];
+            rb.insert(SeqForeign(th.seqNum()), data, cast(uint) free, &sink.put);
+            c.rcvNxt = rb.rcvNxt;
+            sendSlotSegment(*c, TCP_ACK, c.sndNxt.raw, c.rcvNxt.raw,
+                    false, null, nowMs, txFrameBuf, flen);
+        }
+
+        c.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
+        syncTimerBit(childIdx);
+        s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
+        s.blCount += 1;
+        return flen;
+    }
+
     /// Socket-level TCP input routed through flat CTFE `deliver_in_1/2/3/4`
     /// and RFC 5961 RST evaluation. Writes at most one reply frame.
     private size_t tcpSlotEvent(int idx, bool isListener, const ref Ipv4Header ipHdr,
@@ -2130,9 +2250,43 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return 0;
         }
 
-        // LISTEN: route passive-open SYN through flat deliver_in_1.
+        // LISTEN: under loadLevel >= 2 with synCookieEnabled, gate SYNs and cookie ACKs statelessly.
         if (isListener)
         {
+            if (policy_ !is null && policy_.synCookieEnabled && policy_.loadLevel >= 2)
+            {
+                auto synTuple = connKey(ipHdr.dstAddr, th.dstPort(),
+                        ipHdr.srcAddr, th.srcPort());
+                if (th.isAck() && !th.isSyn() && !th.isFin())
+                {
+                    ushort cookieMss;
+                    if (verifySynCookie(*policy_, synTuple, th.seqNum() - 1U,
+                            th.ackNum() - 1U, nowMs, cookieMss))
+                    {
+                        policy_.stats.synCookieValid += 1;
+                        return spawnCookieChild(idx, ipHdr, th, data, nowMs, txFrameBuf);
+                    }
+                    policy_.stats.synCookieInvalid += 1;
+                    return 0;
+                }
+                if (th.isSyn() && !th.isAck() && !th.isFin())
+                {
+                    immutable ushort synMss = ro.hasMss ? ro.mss : cast(ushort) POSIX_TCP_MSS;
+                    uint cookieIsn;
+                    if (generateSynCookie(*policy_, synTuple, th.seqNum(), synMss, nowMs, cookieIsn))
+                    {
+                        size_t flen;
+                        buildTcpSegment(ipHdr.dstAddr, ipHdr.srcAddr, th.dstPort(),
+                                th.srcPort(), cookieIsn, th.seqNum() + 1U,
+                                TCP_SYN | TCP_ACK, 65_535, true, null, nowMs, txFrameBuf, flen);
+                        policy_.stats.synCookieSent += 1;
+                        return flen;
+                    }
+                    return 0;
+                }
+                return 0;
+            }
+
             if (!th.isSyn())
             {
                 size_t flen;

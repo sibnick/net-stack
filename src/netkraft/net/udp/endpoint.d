@@ -27,11 +27,15 @@
 module netkraft.net.udp.endpoint;
 
 import netkraft.meta.config : SocketLimits, TestLimits, isValidSocketLimits;
+import netkraft.net.classify : ClassifyVerdict, PolicyState, QUIC_DCID_LEN,
+    QUIC_RETRY_TOKEN_LEN, buildStatelessQuicRetryFrame, parseQuicInitialPrefix,
+    verifyQuicRetryToken, writeQuicDcidTag;
+import netkraft.net.flow_table : FlowTuple;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.ipv4.route : isBroadcastIp, isMulticastIp, isZeroIp;
 import netkraft.net.wire.checksum : transportChecksum, udpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
-import netkraft.net.wire.headers : ETH_HLEN, IPPROTO_UDP, UDP_HLEN, Ipv4Header,
+import netkraft.net.wire.headers : ETH_HLEN, IPPROTO_UDP, IPV4_HLEN_MIN, UDP_HLEN, Ipv4Header,
     UdpHeader, parseUdpHeader, writeUdpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
@@ -60,6 +64,7 @@ enum UdpRxAction : ubyte
     badChecksum = 3, // nonzero checksum failed verification
     badLength = 4, // header missing or length inconsistent
     queueFull = 5, // bound slot holds its queue limit already
+    quicRetry = 6, // stateless QUIC Retry frame emitted
 }
 
 /// Result of UdpEndpoint.receive and UdpEndpoint.receiveDatagram.
@@ -68,6 +73,7 @@ struct UdpRxResult
     UdpRxAction action;
     int socketIndex; // bound slot, or -1 when not delivered
     bool icmpTx; // true when an ICMP error frame was written
+    bool quicRetryTx; // true when a stateless QUIC Retry frame was written
     size_t txLen; // length of that frame in txFrameBuf
 }
 
@@ -119,6 +125,55 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
 
     private UdpSocket[MAX_SOCKETS] sockets;
     private ushort nextEphemeral = UDP_EPHEMERAL_FIRST;
+    private PolicyState* policy_;
+
+    /// Attaches or detaches shared PolicyState for QUIC DCID and flow control.
+    void attachPolicy(PolicyState* policy) @trusted
+    {
+        policy_ = policy;
+    }
+
+    /// Returns attached PolicyState pointer, or null when inactive.
+    const(PolicyState)* activePolicy() const
+    {
+        return policy_;
+    }
+
+    /// Encodes a 16-byte authenticated QUIC DCID tag from active policy key.
+    bool issueQuicDcid(ClassifyVerdict tier, uint nonce, ulong nowMs,
+            out ubyte[QUIC_DCID_LEN] dcid) const
+    {
+        if (policy_ is null)
+            return false;
+        ushort keyId;
+        ubyte[16] key;
+        if (!policy_.firstActiveKey(nowMs, keyId, key))
+            return false;
+        return writeQuicDcidTag(dcid[], tier, keyId, nonce, key);
+    }
+
+    /// Promotes one UDP peer tuple to tier in the attached PolicyState.
+    bool promoteFlow(const ref Ipv4Stack stack, int socketIndex,
+            const ref ubyte[4] peerIp, ushort peerPort,
+            ClassifyVerdict tier = ClassifyVerdict.high, ulong expiresMs = 0)
+    {
+        immutable ushort lport = localPortAt(socketIndex);
+        if (policy_ is null || lport == 0)
+            return false;
+        auto tup = FlowTuple.fromBytes(stack.config.localIp, lport, peerIp, peerPort, IPPROTO_UDP);
+        return policy_.promoteFlow(tup, tier, expiresMs);
+    }
+
+    /// Bans one UDP peer tuple in the attached PolicyState.
+    bool banFlow(const ref Ipv4Stack stack, int socketIndex,
+            const ref ubyte[4] peerIp, ushort peerPort, ulong expiresMs = 0)
+    {
+        immutable ushort lport = localPortAt(socketIndex);
+        if (policy_ is null || lport == 0)
+            return false;
+        auto tup = FlowTuple.fromBytes(stack.config.localIp, lport, peerIp, peerPort, IPPROTO_UDP);
+        return policy_.banFlow(tup, expiresMs);
+    }
 
     /// Binds `port`. Port 0 picks an ephemeral port. Returns the slot
     /// index, or -1 when the port is taken, the range is exhausted, or
@@ -276,7 +331,8 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
             return res;
         }
         const(ubyte)[] ipPacket = rxFrame[ETH_HLEN .. ETH_HLEN + totalLen];
-        return receiveDatagram(stack, ipHdr, ipPacket, dres.payload, nowMs, txFrameBuf);
+        return receiveDatagramImpl(stack, ipHdr, ipPacket, dres.payload,
+                rxFrame[0 .. ETH_HLEN + totalLen], nowMs, txFrameBuf);
     }
 
     /// Verifies, demultiplexes, and queues one UDP datagram taken from
@@ -284,6 +340,13 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
     /// packet so a closed-port reply can quote it.
     UdpRxResult receiveDatagram(ref Ipv4Stack stack, const ref Ipv4Header ipHdr,
             const(ubyte)[] ipPacket, const(ubyte)[] datagram, ulong nowMs, ubyte[] txFrameBuf)
+    {
+        return receiveDatagramImpl(stack, ipHdr, ipPacket, datagram, null, nowMs, txFrameBuf);
+    }
+
+    private UdpRxResult receiveDatagramImpl(ref Ipv4Stack stack, const ref Ipv4Header ipHdr,
+            const(ubyte)[] ipPacket, const(ubyte)[] datagram, const(ubyte)[] rxFrame,
+            ulong nowMs, ubyte[] txFrameBuf)
     {
         UdpRxResult res;
         res.socketIndex = -1;
@@ -317,6 +380,39 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         {
             res.action = UdpRxAction.badChecksum;
             return res;
+        }
+
+        if (policy_ !is null && policy_.quicEnabled && policy_.loadLevel >= 2
+                && (policy_.quicPort == 0 || udp.dstPort() == policy_.quicPort)
+                && payload.length >= 7 && (payload[0] & 0xF0) == 0xC0)
+        {
+            uint qVer;
+            const(ubyte)[] origDcid;
+            const(ubyte)[] clientScid;
+            const(ubyte)[] rTok;
+            if (!parseQuicInitialPrefix(payload, qVer, origDcid, clientScid, rTok))
+            {
+                res.action = UdpRxAction.badLength;
+                return res;
+            }
+            auto tup = FlowTuple.fromBytes(ipHdr.dstAddr, udp.dstPort(),
+                    ipHdr.srcAddr, udp.srcPort(), IPPROTO_UDP);
+            if (!(rTok.length == QUIC_RETRY_TOKEN_LEN
+                    && verifyQuicRetryToken(*policy_, tup, origDcid, rTok, nowMs)))
+            {
+                res.action = UdpRxAction.quicRetry;
+                if (rxFrame.length >= ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 7)
+                {
+                    immutable size_t rLen = buildStatelessQuicRetryFrame(
+                            *policy_, rxFrame, nowMs, txFrameBuf);
+                    if (rLen > 0)
+                    {
+                        res.quicRetryTx = true;
+                        res.txLen = rLen;
+                    }
+                }
+                return res;
+            }
         }
 
         int idx = boundIndexFor(udp.dstPort());
@@ -857,4 +953,99 @@ unittest
     assert(env.udp.send(env.stack, cli, env.peerIp, 53,
             big[0 .. UDP_MAX_DATAGRAM], 5, txBuf[], txLen, arpPending));
     assert(txLen == ETH_HLEN + 20 + 8 + UDP_MAX_DATAGRAM);
+}
+
+@("UdpEndpoint issues QUIC DCID tags, manages flow policy, and emits stateless Retry")
+@trusted unittest
+{
+    import netkraft.net.classify : verifyQuicDcidTag;
+    import netkraft.net.wire.endian : writeU32BE;
+
+    UdpTestEnv env;
+    assert(env.setup());
+
+    PolicyState pol;
+    static immutable ubyte[16] qKey = [
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+        0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
+    ];
+    pol.installKey(3, qKey, 0);
+    pol.quicEnabled = true;
+    pol.quicPort = 443;
+    pol.setLoadLevel(2);
+
+    env.udp.attachPolicy(&pol);
+    assert(env.udp.activePolicy() == &pol);
+
+    ubyte[QUIC_DCID_LEN] dcid;
+    assert(env.udp.issueQuicDcid(ClassifyVerdict.high, 99, 10_000UL, dcid));
+    ClassifyVerdict outTier;
+    assert(verifyQuicDcidTag(pol, dcid[], 10_000UL, outTier));
+    assert(outTier == ClassifyVerdict.high);
+
+    int srv = env.udp.bind(443);
+    assert(srv >= 0);
+    assert(env.udp.promoteFlow(env.stack, srv, env.peerIp, 54000, ClassifyVerdict.high, 0));
+    ClassifyVerdict fTier;
+    auto tup = FlowTuple.fromBytes(env.localIp, 443, env.peerIp, 54000, IPPROTO_UDP);
+    assert(pol.lookupFlow(tup, 10_000UL, fTier) && fTier == ClassifyVerdict.high);
+    assert(env.udp.banFlow(env.stack, srv, env.peerIp, 54000, 0));
+    assert(pol.lookupFlow(tup, 10_000UL, fTier) && fTier == ClassifyVerdict.drop);
+
+    // QUIC Initial #1 triggers stateless Retry without queueing into srv rxQueue.
+    static immutable ubyte[8] origDcid = [1, 2, 3, 4, 5, 6, 7, 8];
+    static immutable ubyte[8] cliScid = [9, 10, 11, 12, 13, 14, 15, 16];
+    ubyte[32] init1;
+    size_t p = 0;
+    init1[p++] = 0xC3;
+    writeU32BE(init1[p .. p + 4], 1);
+    p += 4;
+    init1[p++] = 8;
+    init1[p .. p + 8] = origDcid[];
+    p += 8;
+    init1[p++] = 8;
+    init1[p .. p + 8] = cliScid[];
+    p += 8;
+    init1[p++] = 0;
+
+    ubyte[1514] rxBuf;
+    ubyte[1514] txBuf;
+    immutable size_t fLen = makeUdpFrame(env.localMac, env.peerMac,
+            env.peerIp, env.localIp, 54001, 443, init1[0 .. p], true, rxBuf[]);
+    auto dres = env.stack.receiveFrame(rxBuf[0 .. fLen], 20_000UL, txBuf[]);
+    auto res = env.udp.receive(env.stack, rxBuf[0 .. fLen], dres, 20_000UL, txBuf[]);
+    assert(res.action == UdpRxAction.quicRetry);
+    assert(res.quicRetryTx && res.txLen > 0 && res.txLen <= 96);
+    assert(env.udp.queued(srv) == 0);
+
+    // Client Initial #2 carrying server SCID and Retry Token is admitted and queued.
+    immutable size_t qOff = ETH_HLEN + 20 + UDP_HLEN;
+    immutable ubyte dOut = txBuf[qOff + 5];
+    immutable size_t sOff = qOff + 6 + dOut;
+    immutable ubyte sOut = txBuf[sOff];
+    const(ubyte)[] srvScid = txBuf[sOff + 1 .. sOff + 1 + sOut];
+    const(ubyte)[] rTok = txBuf[sOff + 1 + sOut .. sOff + 1 + sOut + QUIC_RETRY_TOKEN_LEN];
+
+    ubyte[64] init2;
+    size_t q = 0;
+    init2[q++] = 0xC3;
+    writeU32BE(init2[q .. q + 4], 1);
+    q += 4;
+    init2[q++] = sOut;
+    init2[q .. q + sOut] = srvScid[];
+    q += sOut;
+    init2[q++] = 8;
+    init2[q .. q + 8] = cliScid[];
+    q += 8;
+    init2[q++] = QUIC_RETRY_TOKEN_LEN;
+    init2[q .. q + QUIC_RETRY_TOKEN_LEN] = rTok[];
+    q += QUIC_RETRY_TOKEN_LEN;
+
+    immutable size_t fLen2 = makeUdpFrame(env.localMac, env.peerMac,
+            env.peerIp, env.localIp, 54001, 443, init2[0 .. q], true, rxBuf[]);
+    auto dres2 = env.stack.receiveFrame(rxBuf[0 .. fLen2], 20_500UL, txBuf[]);
+    auto res2 = env.udp.receive(env.stack, rxBuf[0 .. fLen2], dres2, 20_500UL, txBuf[]);
+    assert(res2.action == UdpRxAction.delivered);
+    assert(res2.socketIndex == srv);
+    assert(env.udp.queued(srv) == 1);
 }
