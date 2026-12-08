@@ -51,7 +51,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-flat-equiv conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-flat-equiv conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
 
 all: $(LIB_TARGET)
 
@@ -236,6 +236,9 @@ test-unikraft:
 
 test-qemu: test-unikraft
 	python3 tests/unikraft/qemu_gate.py --kernel $(UK_BUILD)/unikraft_qemu-x86_64 --log-dir $(BUILD_DIR)/qemu
+
+test-qemu-ddos: test-unikraft
+	python3 tests/unikraft/ddos_priority_gate.py --kernel $(UK_BUILD)/unikraft_qemu-x86_64 --log-dir $(BUILD_DIR)/qemu-ddos
 
 clean:
 	rm -rf $(BUILD_DIR)

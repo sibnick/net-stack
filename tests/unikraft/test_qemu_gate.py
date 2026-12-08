@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 
+import ddos_priority_gate as ddos_gate
 import qemu_gate as gate
 
 
@@ -207,6 +208,74 @@ class GateTests(unittest.TestCase):
             self.assertTrue((logdir / "guest.log").exists())
             self.assertIn("FAIL:", (logdir / "test.log").read_text())
 
+
+
+    def test_ddos_siphash24_and_udp_token_format(self):
+        # Official Aumasson-Bernstein 15-byte SipHash-2-4 test vector.
+        key = bytes(range(16))
+        msg = bytes(range(15))
+        self.assertEqual(ddos_gate.siphash24(key, msg), 0xA129CA6149BE45E5)
+
+        tok = ddos_gate.build_udp_token(
+            gate.HOST_IP, ddos_gate.PAID_SPORT, gate.GUEST_IP, gate.ECHO_PORT
+        )
+        self.assertEqual(len(tok), 16)
+        ver, tier, key_id, ts_sec, mac = struct.unpack("!BBHIQ", tok)
+        self.assertEqual(ver, ddos_gate.UDP_TOKEN_VERSION)
+        self.assertEqual(tier, ddos_gate.TIER_HIGH)
+        self.assertEqual(key_id, ddos_gate.DDOS_GATE_KEY_ID)
+        self.assertEqual(ts_sec, 1)
+        self.assertNotEqual(mac, 0)
+
+    def test_ddos_paid_flood_ctrl_frames_and_gate(self):
+        paid = ddos_gate.paid_udp_echo_request(7)
+        flood_low = ddos_gate.flood_udp_frame(1, forged=False)
+        flood_bad = ddos_gate.flood_udp_frame(2, forged=True)
+        ctrl = ddos_gate.ddos_ctrl_packet(True, load_level=2)
+
+        for frame in (paid, flood_low, flood_bad, ctrl):
+            self.assertEqual(frame[12:14], b"\x08\x00")
+            ip_ihl = (frame[14] & 0x0F) * 4
+            self.assertEqual(gate.checksum(frame[14 : 14 + ip_ihl]), 0)
+
+        # Ctrl payload finishes with 'O' + load_level (2) right after the 16-byte token.
+        udp_off = 14 + 20
+        ctrl_payload = ctrl[udp_off + 8 :]
+        self.assertEqual(len(ctrl_payload), 18)
+        self.assertEqual(ctrl_payload[16:18], b"O\x02")
+
+        baseline = ddos_gate.summarize_phase(
+            "baseline", [12.0, 20.0, 35.0], paid_sent=5, total_sent=100, elapsed_sec=1.0
+        )
+        protected = ddos_gate.summarize_phase(
+            "protected", [1.0, 1.5, 2.0, 2.5, 3.0], paid_sent=5, total_sent=100, elapsed_sec=0.5
+        )
+        self.assertTrue(ddos_gate.evaluate_priority_gate(baseline, protected))
+
+        with self.assertRaises(RuntimeError):
+            bad_protected = dict(protected, paid_recv=4, drop_rate=0.2)
+            ddos_gate.evaluate_priority_gate(baseline, bad_protected)
+
+    def test_ddos_cli_writes_failure_log_without_qemu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logdir = pathlib.Path(directory)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    ddos_gate.__file__,
+                    "--kernel",
+                    "missing",
+                    "--log-dir",
+                    directory,
+                    "--qemu",
+                    "/missing/qemu",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((logdir / "guest.log").exists())
+            self.assertIn("FAIL:", (logdir / "test.log").read_text())
 
 if __name__ == "__main__":
     unittest.main()
