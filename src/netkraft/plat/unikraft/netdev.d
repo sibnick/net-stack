@@ -478,6 +478,30 @@ struct NetdevShim
         return ioError;
     }
 
+    /// Returns the configured RX queue count.
+    ushort rxQueues() const
+    {
+        return rxQueueCount;
+    }
+
+    /// Returns the configured TX queue count.
+    ushort txQueues() const
+    {
+        return txQueueCount;
+    }
+
+    /// Binds one single-owner queue handle to queueId in place.
+    /// The caller must initialize the shim before calling bindQueue.
+    bool bindQueue(size_t RingCap = DEFAULT_RING_CAPACITY)(ushort queueId,
+            ref NetdevQueueT!RingCap outQueue) @trusted
+    {
+        if (!initialized || queueId >= rxQueueCount || queueId >= txQueueCount)
+            return false;
+        UkAllocator qTxAlloc = txPoolBound[queueId] ? txPools[queueId] : alloc;
+        outQueue.bindFromShim(ops, devInfo, qTxAlloc, clock, queueId, policy, maxInspectPerPoll);
+        return true;
+    }
+
     /// Returns the number of received packets waiting across all RX tiers.
     size_t rxPending() const
     {
@@ -596,54 +620,17 @@ struct NetdevShim
                                 keep = false;
                                 classifierStats.rxClassifiedDrop++;
                                 if (policy.loadLevel >= 2)
-                                {
-                                    immutable ulong nowMs = ts / 1_000_000UL;
-                                    ubyte[128] replyBuf;
-                                    size_t synLen = 0;
-                                    if (policy.synCookieEnabled)
-                                    {
-                                        synLen = buildStatelessSynCookieFrame(
-                                                *policy, view[0 .. headLen], nowMs,
-                                                replyBuf[0 .. SYN_COOKIE_FRAME_LEN]);
-                                        if (synLen > 0 && txImmediate(replyBuf[0 .. synLen]))
-                                            classifierStats.synCookieTxImmediate++;
-                                    }
-                                    if (synLen == 0 && policy.quicEnabled)
-                                    {
-                                        immutable size_t retryLen = buildStatelessQuicRetryFrame(
-                                                *policy, view[0 .. headLen], nowMs, replyBuf[]);
-                                        if (retryLen > 0)
-                                        {
-                                            if (retryLen <= TX_IMMEDIATE_MAX_BYTES)
-                                            {
-                                                if (txImmediate(replyBuf[0 .. retryLen]))
-                                                    classifierStats.quicRetryTxImmediate++;
-                                            }
-                                            else
-                                                stageTxBatched(replyBuf[0 .. retryLen]);
-                                        }
-                                    }
-                                }
+                                    emitStatelessDropReply(*policy, view[0 .. headLen],
+                                            ts / 1_000_000UL, classifierStats,
+                                            &txImmediateShim, &stageBatchedShim, &this);
                             }
                             else
                                 tier = tierForVerdict(v);
                         }
 
-                        if (keep)
-                        {
-                            if (rxRings.push(tier, view, ts, 0))
-                            {
-                                received++;
-                                classifierStats.rxRingCopies++;
-                                classifierStats.rxAdmittedByTier[tier]++;
-                            }
-                            else
-                            {
-                                classifierStats.rxDroppedRingFull[tier]++;
-                                if (!hasPolicy)
-                                    ioError = true;
-                            }
-                        }
+                        if (keep && pushClassifiedRx(rxRings, classifierStats, ioError,
+                                hasPolicy, tier, view, ts))
+                            received++;
                     }
                     else
                         ioError = true;
@@ -658,6 +645,16 @@ struct NetdevShim
         }
         rxQueueCursor = cast(ushort)((rxQueueCursor + 1) % rxQueueCount);
         return received;
+    }
+
+    private static bool txImmediateShim(void* ctx, const(ubyte)[] pkt) @trusted @nogc nothrow
+    {
+        return (cast(NetdevShim*) ctx).txImmediate(pkt);
+    }
+
+    private static bool stageBatchedShim(void* ctx, const(ubyte)[] pkt) @trusted @nogc nothrow
+    {
+        return (cast(NetdevShim*) ctx).stageTxBatched(pkt);
     }
 
     /// Pops one received packet into dst using the tier scheduler.
@@ -783,6 +780,396 @@ struct NetdevShim
         return sent;
     }
 }
+
+private void emitStatelessDropReply(ref PolicyState policy, const(ubyte)[] headView,
+        ulong nowMs, ref NetdevClassifierStats stats,
+        bool function(void*, const(ubyte)[]) @trusted @nogc nothrow txImmFn,
+        bool function(void*, const(ubyte)[]) @trusted @nogc nothrow stageFn,
+        void* ctx) @trusted @nogc nothrow
+{
+    ubyte[128] replyBuf;
+    size_t synLen = 0;
+    if (policy.synCookieEnabled)
+    {
+        synLen = buildStatelessSynCookieFrame(policy, headView, nowMs,
+                replyBuf[0 .. SYN_COOKIE_FRAME_LEN]);
+        if (synLen > 0 && txImmFn(ctx, replyBuf[0 .. synLen]))
+            stats.synCookieTxImmediate++;
+    }
+    if (synLen == 0 && policy.quicEnabled)
+    {
+        immutable size_t retryLen = buildStatelessQuicRetryFrame(policy, headView, nowMs, replyBuf[]);
+        if (retryLen > 0)
+        {
+            if (retryLen <= TX_IMMEDIATE_MAX_BYTES)
+            {
+                if (txImmFn(ctx, replyBuf[0 .. retryLen]))
+                    stats.quicRetryTxImmediate++;
+            }
+            else
+                stageFn(ctx, replyBuf[0 .. retryLen]);
+        }
+    }
+}
+
+private bool pushClassifiedRx(size_t RingCap)(ref TieredRxRings!RingCap rxRings,
+        ref NetdevClassifierStats stats, ref bool ioError, bool hasPolicy,
+        RxTier tier, const(ubyte)[] view, ulong ts) @safe @nogc nothrow
+{
+    if (rxRings.push(tier, view, ts, 0))
+    {
+        stats.rxRingCopies++;
+        stats.rxAdmittedByTier[tier]++;
+        return true;
+    }
+    stats.rxDroppedRingFull[tier]++;
+    if (!hasPolicy)
+        ioError = true;
+    return false;
+}
+
+/// Single-owner per-queue RX/TX shim pinned to one device queue id.
+/// Zero shared mutable state exists between instances on distinct queues.
+struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
+{
+@safe @nogc nothrow:
+    private UkNetdevOps ops;
+    private UkNetdevInfo devInfo;
+    private UkAllocator txAlloc;
+    private PlatformClock clock;
+    private TieredRxRings!RingCap rxRings;
+    private PacketRing!RingCap txRing;
+    private PolicyState* policy;
+    private size_t maxInspectPerPoll;
+    private NetdevClassifierStats classifierStats;
+    private ushort qid;
+    private ulong lastRxTsNs;
+    private bool ioError;
+    private bool bound;
+
+    private void bindFromShim(UkNetdevOps driverOps, UkNetdevInfo info,
+            UkAllocator txAllocator, PlatformClock clk, ushort queueId,
+            PolicyState* p, size_t inspectLimit) @trusted
+    {
+        ops = driverOps;
+        devInfo = info;
+        txAlloc = txAllocator;
+        clock = clk;
+        rxRings.reset();
+        txRing.reset();
+        policy = p;
+        maxInspectPerPoll = inspectLimit;
+        classifierStats = NetdevClassifierStats.init;
+        qid = queueId;
+        lastRxTsNs = 0;
+        ioError = false;
+        bound = true;
+    }
+
+    /// Returns true after bindQueue initializes this queue handle.
+    bool isBound() const
+    {
+        return bound;
+    }
+
+    /// Returns the device queue index owned by this handle.
+    ushort queueId() const
+    {
+        return qid;
+    }
+
+    /// Returns true when the driver reported an RX error on this queue.
+    bool hasIoError() const
+    {
+        return ioError;
+    }
+
+    /// Attaches or detaches an early-drop PolicyState for this queue.
+    void attachPolicy(PolicyState* p) @trusted
+    {
+        policy = p;
+    }
+
+    /// Sets the RX inspection budget per poll cycle (0 restores default).
+    void setInspectBudget(size_t budget)
+    {
+        maxInspectPerPoll = budget;
+    }
+
+    /// Returns the number of received packets waiting across all RX tiers.
+    size_t rxPending() const
+    {
+        return rxRings.totalCount();
+    }
+
+    /// Returns the number of received packets waiting in one RX tier.
+    size_t rxPendingTier(RxTier tier) const
+    {
+        return rxRings.count(tier);
+    }
+
+    /// Returns the number of outgoing packets waiting in the TX ring.
+    size_t txPending() const
+    {
+        return txRing.count();
+    }
+
+    /// Returns classifier and ring counters for this queue.
+    ref const(NetdevClassifierStats) stats() const return
+    {
+        return classifierStats;
+    }
+
+    /// Resets classifier and ring counters for this queue.
+    void resetStats()
+    {
+        classifierStats = NetdevClassifierStats.init;
+    }
+
+    /// Polls packets exclusively from queue qid up to an inspection budget.
+    size_t pollRx(size_t maxBurst = DEFAULT_RX_BURST, size_t inspectBudget = 0) @trusted
+    {
+        if (!bound || ops.rxOneFn is null)
+            return 0;
+
+        immutable bool hasPolicy = policy !is null;
+        size_t budget = inspectBudget;
+        if (budget == 0)
+        {
+            if (!hasPolicy)
+                budget = maxBurst;
+            else if (maxInspectPerPoll > 0)
+                budget = maxInspectPerPoll;
+            else
+                budget = maxBurst > DEFAULT_RX_INSPECT_BUDGET
+                    ? maxBurst : DEFAULT_RX_INSPECT_BUDGET;
+        }
+        if (budget == 0)
+            return 0;
+
+        size_t received = 0;
+        size_t inspected = 0;
+        while (inspected < budget)
+        {
+            if (hasPolicy ? rxRings.allFull() : rxRings.tierFull(RxTier.normal))
+                break;
+
+            UkNetbuf*[DEFAULT_RX_BURST] burst;
+            size_t chunkCap = DEFAULT_RX_BURST;
+            immutable size_t rem = budget - inspected;
+            if (rem < chunkCap)
+                chunkCap = rem;
+            if (!hasPolicy)
+            {
+                immutable size_t avail = rxRings.available(RxTier.normal);
+                if (avail < chunkCap)
+                    chunkCap = avail;
+            }
+
+            size_t burstLen = 0;
+            bool hitEnd = false;
+            while (burstLen < chunkCap)
+            {
+                UkNetbuf* pkt = null;
+                int rc = ops.rxOneFn(ops.devHandle, qid, &pkt);
+                if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
+                    ioError = true;
+                if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+                {
+                    if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
+                        ioError = true;
+                    if (pkt !is null && ops.freeNetbufFn !is null)
+                        ops.freeNetbufFn(ops.devHandle, pkt);
+                    hitEnd = true;
+                    break;
+                }
+                burst[burstLen++] = pkt;
+                inspected++;
+                if ((rc & UK_NETDEV_STATUS_MORE) == 0)
+                {
+                    hitEnd = true;
+                    break;
+                }
+            }
+
+            foreach (i; 0 .. burstLen)
+            {
+                UkNetbuf* pkt = burst[i];
+                void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
+                ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
+                if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
+                {
+                    const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
+                    ulong ts = clock.monotonicNs();
+                    if (ts < lastRxTsNs)
+                        ts = lastRxTsNs;
+                    lastRxTsNs = ts;
+                    classifierStats.rxInspected++;
+
+                    RxTier tier = RxTier.normal;
+                    bool keep = true;
+                    if (hasPolicy)
+                    {
+                        immutable size_t headLen = len > DEFAULT_CLASSIFY_HEAD_BYTES
+                            ? DEFAULT_CLASSIFY_HEAD_BYTES : len;
+                        immutable ClassifyVerdict v = classifyPacket(*policy,
+                                view[0 .. headLen], len, ts / 1_000_000UL);
+                        if (v == ClassifyVerdict.drop)
+                        {
+                            keep = false;
+                            classifierStats.rxClassifiedDrop++;
+                            if (policy.loadLevel >= 2)
+                                emitStatelessDropReply(*policy, view[0 .. headLen],
+                                        ts / 1_000_000UL, classifierStats,
+                                        &txImmediateQueue, &stageBatchedQueue, &this);
+                        }
+                        else
+                            tier = tierForVerdict(v);
+                    }
+
+                    if (keep && pushClassifiedRx(rxRings, classifierStats, ioError,
+                            hasPolicy, tier, view, ts))
+                        received++;
+                }
+                else
+                    ioError = true;
+
+                if (ops.freeNetbufFn !is null)
+                    ops.freeNetbufFn(ops.devHandle, pkt);
+            }
+
+            if (hitEnd || burstLen == 0)
+                break;
+        }
+        return received;
+    }
+
+    private static bool txImmediateQueue(void* ctx, const(ubyte)[] pkt) @trusted @nogc nothrow
+    {
+        return (cast(NetdevQueueT!RingCap*) ctx).txImmediate(pkt);
+    }
+
+    private static bool stageBatchedQueue(void* ctx, const(ubyte)[] pkt) @trusted @nogc nothrow
+    {
+        return (cast(NetdevQueueT!RingCap*) ctx).stageTxBatched(pkt);
+    }
+
+    /// Pops one received packet into dst using the tier scheduler.
+    bool recvPacket(ubyte[] dst, out size_t outLen, out ulong tsNs)
+    {
+        return rxRings.popCopy(dst, outLen, tsNs);
+    }
+
+    /// Pops one received packet into dst and reports its tier.
+    bool recvPacketTiered(ubyte[] dst, out size_t outLen, out ulong tsNs, out RxTier outTier)
+    {
+        return rxRings.popCopy(dst, outLen, tsNs, outTier);
+    }
+
+    private bool transmitImmediateSlice(const(ubyte)[] pktSlice) @trusted
+    {
+        if (!bound || ops.txOneFn is null || ops.allocNetbufFn is null)
+            return false;
+
+        UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, txAlloc.rawHandle(),
+                pktSlice.length, devInfo.nbEncapTx, devInfo.ioAlign);
+        if (nb is null)
+            return false;
+
+        void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(nb);
+        if (data is null || ops.netbufSetLengthFn is null)
+        {
+            if (ops.freeNetbufFn !is null)
+                ops.freeNetbufFn(ops.devHandle, nb);
+            return false;
+        }
+        ubyte* dst = cast(ubyte*) data;
+        foreach (i; 0 .. pktSlice.length)
+            dst[i] = pktSlice[i];
+        ops.netbufSetLengthFn(nb, cast(ushort) pktSlice.length);
+
+        int rc = ops.txOneFn(ops.devHandle, qid, nb);
+        if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
+            return true;
+
+        if (ops.freeNetbufFn !is null)
+            ops.freeNetbufFn(ops.devHandle, nb);
+        return false;
+    }
+
+    /// Sends a small (<= 96 byte) control packet directly on qid.
+    bool txImmediate(const(ubyte)[] pkt) @trusted
+    {
+        if (!bound || pkt.length == 0 || pkt.length > TX_IMMEDIATE_MAX_BYTES)
+        {
+            classifierStats.txImmediateFailed++;
+            return false;
+        }
+        if (!transmitImmediateSlice(pkt))
+        {
+            classifierStats.txImmediateFailed++;
+            return false;
+        }
+        classifierStats.txImmediateSent++;
+        return true;
+    }
+
+    /// Stages an outgoing packet slice into this queue's TX ring.
+    bool stageTx(const(ubyte)[] pkt)
+    {
+        if (!bound || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
+            return false;
+        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx);
+    }
+
+    /// Stages an outgoing packet slice, flushing a full ring first.
+    bool stageTxBatched(const(ubyte)[] pkt) @trusted
+    {
+        if (!bound || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
+            return false;
+        if (txRing.full())
+        {
+            if (flushTx(txRing.capacity()) == 0)
+                return false;
+        }
+        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx);
+    }
+
+    /// Flushes every staged TX packet on qid in one batch.
+    size_t flushAllTx() @trusted
+    {
+        immutable size_t pending = txRing.count();
+        if (pending == 0)
+            return 0;
+        return flushTx(pending);
+    }
+
+    /// Flushes up to maxBurst staged TX packets on qid.
+    size_t flushTx(size_t maxBurst = DEFAULT_TX_BURST) @trusted
+    {
+        if (!bound || ops.txOneFn is null || ops.allocNetbufFn is null)
+            return 0;
+
+        size_t sent = 0;
+        while (sent < maxBurst && !txRing.empty())
+        {
+            size_t slotIdx;
+            if (!txRing.acquireRead(slotIdx))
+                break;
+
+            const pktSlice = txRing.constSlotAt(slotIdx).constSlice();
+            if (!transmitImmediateSlice(pktSlice))
+                break;
+
+            txRing.releaseRead();
+            sent++;
+        }
+        return sent;
+    }
+}
+
+/// Default single-owner queue handle with DEFAULT_RING_CAPACITY slots.
+alias NetdevQueue = NetdevQueueT!DEFAULT_RING_CAPACITY;
 
 unittest
 {
@@ -1231,4 +1618,200 @@ unittest
         prevTs = tsNs;
     }
     assert(shim.rxPending() == 0);
+}
+
+@("NetdevQueueT pins one queue and its TX pool without cross-queue leakage")
+unittest
+{
+    import core.stdc.stdlib : free, malloc;
+
+    struct QBuf
+    {
+        void* data;
+        void* allocPtr;
+        void* poolCtx;
+        ushort len;
+    }
+
+    struct QDev
+    {
+        PacketRing!16[2] rxWire;
+        PacketRing!16[2] txWire;
+        size_t[2] rxPolls;
+        size_t[2] txCalls;
+        void*[2] lastTxPool;
+        bool started;
+    }
+
+    static int qInfo(void* dev, UkNetdevInfo* info) @system @nogc nothrow
+    {
+        info.maxRxQueues = 2;
+        info.maxTxQueues = 2;
+        info.maxMtu = 1500;
+        info.ioAlign = 8;
+        return 0;
+    }
+
+    static int qConf(void* dev, const(UkNetdevConf)* conf) @system @nogc nothrow
+    {
+        return (conf.nbRxQueues == 2 && conf.nbTxQueues == 2) ? 0 : NetdevStatus.errInvalid;
+    }
+
+    static int qStart(void* dev) @system @nogc nothrow
+    {
+        (cast(QDev*) dev).started = true;
+        return 0;
+    }
+
+    static UkNetbuf* qAlloc(void* dev, void* allocator, size_t len, ushort head,
+            ushort align_) @system @nogc nothrow
+    {
+        auto b = cast(QBuf*) malloc(QBuf.sizeof);
+        void* raw = malloc(len + head);
+        b.data = (cast(ubyte*) raw) + head;
+        b.allocPtr = raw;
+        b.poolCtx = allocator;
+        b.len = 0;
+        return cast(UkNetbuf*) b;
+    }
+
+    static void* qData(UkNetbuf* p) @system @nogc nothrow
+    {
+        return (cast(QBuf*) p).data;
+    }
+
+    static ushort qLen(UkNetbuf* p) @system @nogc nothrow
+    {
+        return (cast(QBuf*) p).len;
+    }
+
+    static void qSetLen(UkNetbuf* p, ushort len) @system @nogc nothrow
+    {
+        (cast(QBuf*) p).len = len;
+    }
+
+    static void qFree(void* dev, UkNetbuf* p) @system @nogc nothrow
+    {
+        if (p !is null)
+        {
+            free((cast(QBuf*) p).allocPtr);
+            free(cast(QBuf*) p);
+        }
+    }
+
+    static int qTx(void* dev, ushort qid, UkNetbuf* p) @system @nogc nothrow
+    {
+        auto d = cast(QDev*) dev;
+        auto b = cast(QBuf*) p;
+        if (!d.started || qid >= 2)
+            return NetdevStatus.errInvalid;
+        d.txCalls[qid] += 1;
+        d.lastTxPool[qid] = b.poolCtx;
+        const(ubyte)[] view = (cast(const(ubyte)*) b.data)[0 .. b.len];
+        if (!d.txWire[qid].push(view, 0, 0))
+            return NetdevStatus.errAgain;
+        qFree(dev, p);
+        return UK_NETDEV_STATUS_SUCCESS;
+    }
+
+    static int qRx(void* dev, ushort qid, UkNetbuf** pkt) @system @nogc nothrow
+    {
+        auto d = cast(QDev*) dev;
+        if (!d.started || qid >= 2)
+            return NetdevStatus.errInvalid;
+        d.rxPolls[qid] += 1;
+        size_t idx;
+        if (d.rxWire[qid].empty() || !d.rxWire[qid].acquireRead(idx))
+            return 0;
+        const view = d.rxWire[qid].constSlotAt(idx).constSlice();
+        UkNetbuf* nb = qAlloc(dev, null, view.length, 0, 0);
+        (cast(ubyte*) qData(nb))[0 .. view.length] = view[];
+        qSetLen(nb, cast(ushort) view.length);
+        d.rxWire[qid].releaseRead();
+        *pkt = nb;
+        return d.rxWire[qid].empty() ? UK_NETDEV_STATUS_SUCCESS
+            : (UK_NETDEV_STATUS_SUCCESS | UK_NETDEV_STATUS_MORE);
+    }
+
+    QDev dev;
+    UkNetdevOps ops;
+    () @trusted {
+        ops.devHandle = &dev;
+        ops.infoGetFn = &qInfo;
+        ops.configureFn = &qConf;
+        ops.startFn = &qStart;
+        ops.txOneFn = &qTx;
+        ops.rxOneFn = &qRx;
+        ops.allocNetbufFn = &qAlloc;
+        ops.netbufDataFn = &qData;
+        ops.netbufLengthFn = &qLen;
+        ops.netbufSetLengthFn = &qSetLen;
+        ops.freeNetbufFn = &qFree;
+    }();
+
+    auto pool0 = () @trusted {
+        UkAllocOps o;
+        o.ctx = cast(void*) 0x1000;
+        return UkAllocator.fromOps(o);
+    }();
+    auto pool1 = () @trusted {
+        UkAllocOps o;
+        o.ctx = cast(void*) 0x2000;
+        return UkAllocator.fromOps(o);
+    }();
+
+    import core.stdc.string : memcpy;
+    auto shim = () @trusted {
+        auto p = cast(NetdevShim*) malloc(NetdevShim.sizeof);
+        assert(p !is null);
+        static immutable NetdevShim proto;
+        memcpy(p, &proto, NetdevShim.sizeof);
+        return p;
+    }();
+    scope (exit) () @trusted { free(shim); }();
+    shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert(shim.bindTxQueuePool(0, pool0));
+    assert(shim.bindTxQueuePool(1, pool1));
+    assert((*shim).init(64, 64, 2, 2));
+    assert(shim.start());
+    assert(shim.rxQueues() == 2 && shim.txQueues() == 2);
+
+    NetdevQueueT!16 q0;
+    NetdevQueueT!16 q1;
+    NetdevQueueT!16 qBad;
+    assert(shim.bindQueue(0, q0));
+    assert(shim.bindQueue(1, q1));
+    assert(!shim.bindQueue(2, qBad));
+    assert(q0.isBound() && q0.queueId() == 0);
+    assert(q1.isBound() && q1.queueId() == 1);
+    assert(!qBad.isBound());
+
+    // Push distinct frames into queue 0 and queue 1 RX wires.
+    static immutable ubyte[6] frame0 = [0x10, 0x00, 0x00, 0x00, 0x00, 0x01];
+    static immutable ubyte[6] frame1 = [0x20, 0x00, 0x00, 0x00, 0x00, 0x02];
+    assert(dev.rxWire[0].push(frame0[], 0, 0));
+    assert(dev.rxWire[1].push(frame1[], 0, 0));
+
+    // Polling q0 touches only queue 0; polling q1 touches only queue 1.
+    assert(q0.pollRx(8) == 1);
+    assert(dev.rxPolls[0] >= 1 && dev.rxPolls[1] == 0);
+    assert(q1.pollRx(8) == 1);
+    assert(dev.rxPolls[1] >= 1);
+
+    ubyte[16] buf;
+    size_t len;
+    ulong ts;
+    assert(q0.recvPacket(buf[], len, ts) && len == 6 && buf[0 .. len] == frame0[]);
+    assert(q1.recvPacket(buf[], len, ts) && len == 6 && buf[0 .. len] == frame1[]);
+
+    // Transmitting on q0/q1 hits only its own queue id and bound TX pool.
+    assert(q0.stageTxBatched(frame0[]));
+    assert(q0.flushAllTx() == 1);
+    assert(q1.stageTxBatched(frame1[]));
+    assert(q1.flushAllTx() == 1);
+    assert(dev.txCalls[0] == 1 && dev.txCalls[1] == 1);
+    assert(() @trusted { return dev.lastTxPool[0] == cast(void*) 0x1000; }());
+    assert(() @trusted { return dev.lastTxPool[1] == cast(void*) 0x2000; }());
+    assert(dev.txWire[0].count() == 1 && dev.txWire[1].count() == 1);
+    shim.stop();
 }
