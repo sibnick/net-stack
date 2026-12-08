@@ -204,6 +204,12 @@ version (Unikraft)
 /// Maximum number of queues that can bind a dedicated per-queue pool.
 enum ushort MAX_QUEUE_SLOTS = 16;
 
+/// Default RX burst size drained per poll cycle.
+enum size_t DEFAULT_RX_BURST = 32;
+
+/// Default TX batch size flushed per poll cycle.
+enum size_t DEFAULT_TX_BURST = DEFAULT_RING_CAPACITY;
+
 /// Safe driver shim isolating raw pointers and staging packets in ring buffers.
 struct NetdevShim
 {
@@ -227,6 +233,7 @@ struct NetdevShim
     private bool initialized;
     private bool started;
     private bool ioError;
+    private ulong lastRxTsNs;
 
     /// Creates a shim from driver ops, allocator, and platform clock.
     static NetdevShim create(UkNetdevOps driverOps, UkAllocator allocator, PlatformClock clk) @trusted
@@ -365,6 +372,7 @@ struct NetdevShim
         if (started && ops.stopFn !is null)
             ops.stopFn(ops.devHandle);
         started = false;
+        lastRxTsNs = 0;
         rxRing.reset();
         txRing.reset();
     }
@@ -406,7 +414,8 @@ struct NetdevShim
     }
 
     /// Polls up to maxBurst packets from the driver into the RX ring.
-    size_t pollRx(size_t maxBurst = 16) @trusted
+    /// Drains each queue burst into a bounded local array before staging.
+    size_t pollRx(size_t maxBurst = DEFAULT_RX_BURST) @trusted
     {
         if (!started || ops.rxOneFn is null || rxQueueCount == 0)
             return 0;
@@ -419,38 +428,66 @@ struct NetdevShim
             ushort qid = cast(ushort)((rxQueueCursor + qOffset) % rxQueueCount);
             while (polled < maxBurst && !rxRing.full())
             {
-                UkNetbuf* pkt = null;
-                int rc = ops.rxOneFn(ops.devHandle, qid, &pkt);
-                if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
-                    ioError = true;
-                if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+                UkNetbuf*[DEFAULT_RX_BURST] burst;
+                size_t chunkCap = DEFAULT_RX_BURST;
+                immutable size_t rem = maxBurst - polled;
+                immutable size_t avail = rxRing.available();
+                if (rem < chunkCap)
+                    chunkCap = rem;
+                if (avail < chunkCap)
+                    chunkCap = avail;
+
+                size_t burstLen = 0;
+                bool hitEnd = false;
+                while (burstLen < chunkCap)
                 {
-                    if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
+                    UkNetbuf* pkt = null;
+                    int rc = ops.rxOneFn(ops.devHandle, qid, &pkt);
+                    if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
                         ioError = true;
-                    if (pkt !is null && ops.freeNetbufFn !is null)
-                        ops.freeNetbufFn(ops.devHandle, pkt);
-                    break;
+                    if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+                    {
+                        if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
+                            ioError = true;
+                        if (pkt !is null && ops.freeNetbufFn !is null)
+                            ops.freeNetbufFn(ops.devHandle, pkt);
+                        hitEnd = true;
+                        break;
+                    }
+                    burst[burstLen++] = pkt;
+                    polled++;
+                    if ((rc & UK_NETDEV_STATUS_MORE) == 0)
+                    {
+                        hitEnd = true;
+                        break;
+                    }
                 }
 
-                polled++;
-                void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
-                ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
-                if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
+                foreach (i; 0 .. burstLen)
                 {
-                    const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
-                    ulong ts = clock.monotonicNs();
-                    if (rxRing.push(view, ts, 0))
-                        received++;
+                    UkNetbuf* pkt = burst[i];
+                    void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
+                    ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
+                    if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
+                    {
+                        const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
+                        ulong ts = clock.monotonicNs();
+                        if (ts < lastRxTsNs)
+                            ts = lastRxTsNs;
+                        lastRxTsNs = ts;
+                        if (rxRing.push(view, ts, 0))
+                            received++;
+                        else
+                            ioError = true;
+                    }
                     else
                         ioError = true;
+
+                    if (ops.freeNetbufFn !is null)
+                        ops.freeNetbufFn(ops.devHandle, pkt);
                 }
-                else
-                    ioError = true;
 
-                if (ops.freeNetbufFn !is null)
-                    ops.freeNetbufFn(ops.devHandle, pkt);
-
-                if ((rc & UK_NETDEV_STATUS_MORE) == 0)
+                if (hitEnd || burstLen == 0)
                     break;
             }
         }
@@ -472,8 +509,31 @@ struct NetdevShim
         return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx);
     }
 
+    /// Stages an outgoing packet slice, flushing a full ring first so
+    /// batches larger than txRing capacity never drop frames.
+    bool stageTxBatched(const(ubyte)[] pkt) @trusted
+    {
+        if (!started || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
+            return false;
+        if (txRing.full())
+        {
+            if (flushTx(txRing.capacity()) == 0)
+                return false;
+        }
+        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx);
+    }
+
+    /// Flushes every currently staged TX packet to the driver in one batch.
+    size_t flushAllTx() @trusted
+    {
+        immutable size_t pending = txRing.count();
+        if (pending == 0)
+            return 0;
+        return flushTx(pending);
+    }
+
     /// Flushes up to maxBurst staged TX packets to the driver.
-    size_t flushTx(size_t maxBurst = 16) @trusted
+    size_t flushTx(size_t maxBurst = DEFAULT_TX_BURST) @trusted
     {
         if (!started || ops.txOneFn is null || ops.allocNetbufFn is null)
             return 0;
@@ -819,4 +879,163 @@ unittest
 
     shim.stop();
     assert(!shim.isStarted());
+}
+
+@("NetdevShim RX burst drain and batched TX flush preserve order and monotonic timestamps")
+unittest
+{
+    import core.stdc.stdlib : free, malloc;
+
+    struct BurstBuf
+    {
+        void* data;
+        void* allocPtr;
+        ushort len;
+    }
+
+    struct BurstDev
+    {
+        PacketRing!128[2] wire;
+        size_t rxCalls;
+        size_t txCalls;
+        bool started;
+    }
+
+    static int bInfo(void* dev, UkNetdevInfo* info) @system @nogc nothrow
+    {
+        info.maxRxQueues = 2;
+        info.maxTxQueues = 2;
+        info.maxMtu = 1500;
+        info.ioAlign = 8;
+        return 0;
+    }
+
+    static int bConf(void* dev, const(UkNetdevConf)* conf) @system @nogc nothrow
+    {
+        return 0;
+    }
+
+    static int bStart(void* dev) @system @nogc nothrow
+    {
+        (cast(BurstDev*) dev).started = true;
+        return 0;
+    }
+
+    static UkNetbuf* bAlloc(void* dev, void* allocator, size_t len, ushort head, ushort align_) @system @nogc nothrow
+    {
+        auto b = cast(BurstBuf*) malloc(BurstBuf.sizeof);
+        void* raw = malloc(len + head);
+        b.data = (cast(ubyte*) raw) + head;
+        b.allocPtr = raw;
+        b.len = 0;
+        return cast(UkNetbuf*) b;
+    }
+
+    static void* bData(UkNetbuf* p) @system @nogc nothrow
+    {
+        return (cast(BurstBuf*) p).data;
+    }
+
+    static ushort bLen(UkNetbuf* p) @system @nogc nothrow
+    {
+        return (cast(BurstBuf*) p).len;
+    }
+
+    static void bSetLen(UkNetbuf* p, ushort len) @system @nogc nothrow
+    {
+        (cast(BurstBuf*) p).len = len;
+    }
+
+    static void bFree(void* dev, UkNetbuf* p) @system @nogc nothrow
+    {
+        if (p !is null)
+        {
+            free((cast(BurstBuf*) p).allocPtr);
+            free(cast(BurstBuf*) p);
+        }
+    }
+
+    static int bTx(void* dev, ushort qid, UkNetbuf* p) @system @nogc nothrow
+    {
+        auto d = cast(BurstDev*) dev;
+        d.txCalls += 1;
+        const(ubyte)[] view = (cast(const(ubyte)*) bData(p))[0 .. bLen(p)];
+        if (!d.wire[qid].push(view, 0, 0))
+            return NetdevStatus.errAgain;
+        bFree(dev, p);
+        return UK_NETDEV_STATUS_SUCCESS;
+    }
+
+    static int bRx(void* dev, ushort qid, UkNetbuf** pkt) @system @nogc nothrow
+    {
+        auto d = cast(BurstDev*) dev;
+        d.rxCalls += 1;
+        size_t idx;
+        if (d.wire[qid].empty() || !d.wire[qid].acquireRead(idx))
+            return 0;
+        const view = d.wire[qid].constSlotAt(idx).constSlice();
+        UkNetbuf* nb = bAlloc(dev, null, view.length, 0, 0);
+        (cast(ubyte*) bData(nb))[0 .. view.length] = view[];
+        bSetLen(nb, cast(ushort) view.length);
+        d.wire[qid].releaseRead();
+        *pkt = nb;
+        return d.wire[qid].empty() ? UK_NETDEV_STATUS_SUCCESS
+            : (UK_NETDEV_STATUS_SUCCESS | UK_NETDEV_STATUS_MORE);
+    }
+
+    BurstDev dev;
+    UkNetdevOps ops;
+    () @trusted {
+        ops.devHandle = &dev;
+        ops.infoGetFn = &bInfo;
+        ops.configureFn = &bConf;
+        ops.startFn = &bStart;
+        ops.txOneFn = &bTx;
+        ops.rxOneFn = &bRx;
+        ops.allocNetbufFn = &bAlloc;
+        ops.netbufDataFn = &bData;
+        ops.netbufLengthFn = &bLen;
+        ops.netbufSetLengthFn = &bSetLen;
+        ops.freeNetbufFn = &bFree;
+    }();
+
+    auto shim = NetdevShim.create(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert(shim.init(64, 64, 2, 2));
+    assert(shim.start());
+
+    // 1. Stage > DEFAULT_RING_CAPACITY (70 > 64) frames via stageTxBatched and flushAllTx.
+    ubyte[20] pkt;
+    pkt[] = 0x55;
+    foreach (i; 0 .. 70)
+    {
+        pkt[0] = cast(ubyte) i;
+        assert(shim.stageTxBatched(pkt[]));
+    }
+    assert(shim.txPending() == 6); // first 64 auto-flushed on overflow
+    assert(shim.flushAllTx() == 6);
+    assert(shim.txPending() == 0);
+    assert(dev.txCalls == 70);
+
+    // 2. Drain full RX burst across both queues in order with monotonic timestamps.
+    assert(shim.pollRx(64) == 64);
+    assert(shim.rxPending() == 64);
+    ubyte[32] rxBuf;
+    size_t rxLen;
+    ulong tsNs;
+    ulong prevTs = 0;
+    foreach (i; 0 .. 64)
+    {
+        assert(shim.recvPacket(rxBuf[], rxLen, tsNs));
+        assert(rxLen == 20);
+        assert(tsNs >= prevTs);
+        prevTs = tsNs;
+    }
+    assert(shim.pollRx(64) == 6);
+    foreach (i; 0 .. 6)
+    {
+        assert(shim.recvPacket(rxBuf[], rxLen, tsNs));
+        assert(rxLen == 20 && tsNs >= prevTs);
+        prevTs = tsNs;
+    }
+    assert(shim.rxPending() == 0);
 }

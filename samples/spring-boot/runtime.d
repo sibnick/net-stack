@@ -112,9 +112,11 @@ extern (C) int netkraft_spring_poll() @trusted
     ulong nowMs = clock.monotonicMs();
     while (device.recvPacket(rxBuffer[], len, tsNs))
     {
-        nowMs = tsNs / 1_000_000;
+        immutable ulong pktMs = tsNs / 1_000_000;
+        if (pktMs > nowMs)
+            nowMs = pktMs;
         size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[]);
-        if (!flush(txLen))
+        if (!stageOut(txLen))
             return -6;
     }
 
@@ -122,8 +124,11 @@ extern (C) int netkraft_spring_poll() @trusted
     // from the platform clock. One call handles the first due
     // firing, so loop until the same stamp reports no more work.
     while (table.tickTimers(nowMs, txBuffer[], len) > 0)
-        if (!flush(len))
+        if (!stageOut(len))
             return -7;
+
+    if (device.txPending() > 0 && device.flushAllTx() == 0)
+        return -6;
 
     deliverReadiness();
     return 0;
@@ -162,16 +167,23 @@ private void deliverReadiness() @trusted
     }
 }
 
+private bool stageOut(size_t txLen) @trusted
+{
+    if (txLen == 0)
+        return true;
+    return device.stageTxBatched(txBuffer[0 .. txLen]);
+}
+
 private bool flush(size_t txLen) @trusted
 {
     if (txLen == 0)
         return true;
-    return device.stageTx(txBuffer[0 .. txLen]) && device.flushTx() >= 1;
+    return device.stageTxBatched(txBuffer[0 .. txLen]) && device.flushAllTx() >= 1;
 }
 
 /// Frame sink the posix_netsock bridge calls to emit one Ethernet
 /// frame onto the netdev. Returns 1 when the frame left the shim.
 private int glueFlush(const ubyte* data, size_t len) @trusted
 {
-    return device.stageTx(data[0 .. len]) && device.flushTx() >= 1 ? 1 : 0;
+    return device.stageTxBatched(data[0 .. len]) && device.flushAllTx() >= 1 ? 1 : 0;
 }
