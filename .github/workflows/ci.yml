@@ -1,0 +1,83 @@
+name: Core CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LDC_VERSION: ldc-1.43.0
+
+jobs:
+  build-and-conformance:
+    name: Build and Conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LDC
+        uses: dlang-community/setup-dlang@v1
+        with:
+          compiler: ${{ env.LDC_VERSION }}
+
+      - name: Build -betterC static library
+        run: make -j"$(nproc)" all
+
+      - name: Run conformance suite
+        run: make conformance
+
+      - name: Compile-check Unikraft -betterC modules
+        run: |
+          set -euo pipefail
+          mkdir -p build/ci-unikraft
+          while IFS= read -r src; do
+            out="build/ci-unikraft/${src#src/}.o"
+            mkdir -p "$(dirname "$out")"
+            ldc2 -betterC -enable-asserts=true -checkaction=halt -O2 -w \
+              -d-version=Unikraft -Isrc -Jspec/ast -c "$src" -of="$out"
+          done < <(find src -name '*.d' | grep -v '/plat/host/' | sort)
+
+  unit-tests:
+    name: Unit Tests and Host Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LDC
+        uses: dlang-community/setup-dlang@v1
+        with:
+          compiler: ${{ env.LDC_VERSION }}
+
+      - name: Run full unit test suite and static host build
+        run: make test
+
+  sharding-tsan:
+    name: Sharding ThreadSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LDC
+        uses: dlang-community/setup-dlang@v1
+        with:
+          compiler: ${{ env.LDC_VERSION }}
+
+      - name: Run multi-thread sharding suite under ThreadSanitizer
+        run: make test-sharding-tsan
