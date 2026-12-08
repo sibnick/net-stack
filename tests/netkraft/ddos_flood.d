@@ -5,13 +5,18 @@ module netkraft.ddos_flood;
 import core.stdc.stdlib : free, malloc;
 import netkraft.meta.config : TestLimits;
 import netkraft.net.classify : ClassifyVerdict, DEFAULT_POLICY_FLOWS,
-    PolicyState, UDP_TOKEN_LEN, UDP_TOKEN_VERSION, writeUdpToken;
+    PolicyState, QUIC_DCID_LEN, QUIC_RETRY_SCID_LEN, QUIC_RETRY_TOKEN_LEN,
+    SYN_COOKIE_FRAME_LEN, UDP_TOKEN_LEN, UDP_TOKEN_VERSION,
+    writeUdpToken;
+import netkraft.net.wire.endian : readU32BE, writeU16BE, writeU32BE;
+import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN,
+    parseEthHeader, parseIpv4Header, parseTcpHeader;
 import netkraft.net.flow_table : FlowTuple;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpointT;
 import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.net.wire.checksum : internetChecksum, transportChecksum;
-import netkraft.net.wire.endian : writeU16BE;
+
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader,
     IPPROTO_TCP, IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_HLEN_MIN,
     TcpHeader, UDP_HLEN, UdpHeader, writeEthHeader, writeIpv4Header,
@@ -710,4 +715,374 @@ unittest
         assert(outPkt[ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 16 .. ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 20]
                 == [0x45, 0x43, 0x48, cast(ubyte) k]);
     }
+}
+
+private size_t buildTcpSeqFrame(const ref ubyte[4] srcIp, ushort sport,
+        const ref ubyte[4] dstIp, ushort dport, uint seqNum, uint ackNum,
+        ubyte flags, const(ubyte)[] payload, ubyte[] outBuf) @safe @nogc nothrow
+{
+    immutable size_t ipTotal = IPV4_HLEN_MIN + TCP_HLEN_MIN + payload.length;
+    immutable size_t total = ETH_HLEN + ipTotal;
+    if (outBuf.length < total)
+        return 0;
+
+    EthHeader eh;
+    eh.dstMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    eh.srcMac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+    eh.etherType(ETH_P_IP);
+
+    Ipv4Header ih;
+    ih.setVersionIhl(4, 5);
+    ih.totalLength(cast(ushort) ipTotal);
+    ih.ttl = 64;
+    ih.protocol = IPPROTO_TCP;
+    ih.srcAddr = srcIp;
+    ih.dstAddr = dstIp;
+
+    TcpHeader th;
+    th.srcPort(sport);
+    th.dstPort(dport);
+    th.seqNum(seqNum);
+    th.ackNum(ackNum);
+    th.setDataOffset(5);
+    th.flags = flags;
+    th.window(8192);
+
+    MutPacketSlice ms = MutPacketSlice(outBuf);
+    assert(writeEthHeader(ms, eh));
+    assert(writeIpv4Header(ms, ih));
+    assert(writeTcpHeader(ms, th));
+    if (payload.length > 0)
+        outBuf[ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN .. total] = payload[];
+
+    immutable ushort ipSum = internetChecksum(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
+    writeU16BE(outBuf[ETH_HLEN + 10 .. ETH_HLEN + 12], ipSum);
+
+    immutable ushort tcpSum = transportChecksum(srcIp, dstIp, IPPROTO_TCP,
+            outBuf[ETH_HLEN + IPV4_HLEN_MIN .. total]);
+    writeU16BE(outBuf[ETH_HLEN + IPV4_HLEN_MIN + 16 .. ETH_HLEN + IPV4_HLEN_MIN + 18], tcpSum);
+    return total;
+}
+
+@("SYN-flood protects established paid TCP flow, admits SYN-cookie handshake, and honors table.banFlow")
+unittest
+{
+    uint tsSec;
+    setupFloodHarness(1_700_000_600U, tsSec);
+    immutable ulong nowMs = cast(ulong) tsSec * 1000UL;
+
+    static immutable ubyte[16] tcpKey = [
+        0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+        0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50,
+    ];
+    sharedPolicy.installKey(1, tcpKey, 0);
+
+    Ipv4Config cfg;
+    cfg.localIp = [10, 0, 2, 15];
+    cfg.netmask = [255, 255, 255, 0];
+    cfg.localMac = sharedShim.macAddress();
+    cfg.mtu = sharedShim.mtu();
+    Ipv4Stack freshStack;
+    sharedStack = freshStack;
+    assert(sharedStack.init(cfg));
+    sharedUdp = UdpEndpointT!TestLimits.init;
+    sharedTcp = TcpEndpointT!TestLimits.init;
+    sharedTable = SocketTableT!TestLimits.init;
+    assert(sharedTable.link(&sharedStack, &sharedUdp, &sharedTcp));
+    sharedTable.attachPolicy(&sharedPolicy);
+
+    immutable ubyte[4] paidIp = [10, 0, 2, 2];
+    immutable ubyte[4] browserIp = [10, 0, 2, 3];
+    immutable ubyte[6] cliMac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+    sharedStack.arp.update(paidIp, cliMac, nowMs);
+    sharedStack.arp.update(browserIp, cliMac, nowMs);
+
+    int listenFd = sharedTable.socket(SocketType.stream);
+    assert(listenFd >= 0);
+    static immutable ubyte[4] anyIp = [0, 0, 0, 0];
+    assert(sharedTable.bind(listenFd, anyIp, 443) == SocketError.ok);
+    assert(sharedTable.listen(listenFd, 4) == SocketError.ok);
+
+    // 1. Establish one paid TCP connection before attack and promote it to high.
+    ubyte[256] frame;
+    ubyte[2048] txBuf;
+    size_t synLen = buildTcpSeqFrame(paidIp, 51000, cfg.localIp, 443, 1000, 0, TCP_SYN, null, frame[]);
+    size_t synAckLen = sharedTable.ingest(frame[0 .. synLen], nowMs, txBuf[]);
+    assert(synAckLen > 0);
+
+    PacketSlice ps = PacketSlice(txBuf[0 .. synAckLen]);
+    EthHeader eh;
+    Ipv4Header ih;
+    TcpHeader synAckHdr;
+    assert(parseEthHeader(ps, eh) && parseIpv4Header(ps, ih) && parseTcpHeader(ps, synAckHdr));
+    assert(synAckHdr.isSyn() && synAckHdr.isAck());
+
+    size_t ackLen = buildTcpSeqFrame(paidIp, 51000, cfg.localIp, 443, 1001,
+            synAckHdr.seqNum() + 1U, TCP_ACK, null, frame[]);
+    assert(sharedTable.ingest(frame[0 .. ackLen], nowMs, txBuf[]) == 0);
+
+    int paidFd;
+    ubyte[4] peerIpOut;
+    ushort peerPortOut;
+    assert(sharedTable.accept(listenFd, paidFd, peerIpOut, peerPortOut) == SocketError.ok);
+    assert(sharedTable.promoteFlow(paidFd, ClassifyVerdict.high, 0));
+
+    // 2. Enable SYN cookies + loadLevel 2 and launch 150 spoofed SYNs alongside paid data + 1 browser SYN.
+    sharedPolicy.synCookieEnabled = true;
+    sharedPolicy.setLoadLevel(2);
+    sharedShim.attachPolicy(&sharedPolicy);
+    sharedShim.resetStats();
+
+    foreach (i; 0 .. 150)
+    {
+        immutable ubyte[4] spoofIp = [10, 1, cast(ubyte)(i >> 8), cast(ubyte)(1 + (i & 0x7F))];
+        immutable size_t f = buildTcpSeqFrame(spoofIp, cast(ushort)(30000 + i),
+                cfg.localIp, 443, 5000 + i, 0, TCP_SYN, null, frame[]);
+        assert(sharedNic.rxWire.push(frame[0 .. f]));
+    }
+    static immutable ubyte[4] paidData = ['P', 'A', 'I', 'D'];
+    size_t paidDataLen = buildTcpSeqFrame(paidIp, 51000, cfg.localIp, 443, 1001,
+            synAckHdr.seqNum() + 1U, TCP_ACK | TCP_PSH, paidData[], frame[]);
+    assert(sharedNic.rxWire.push(frame[0 .. paidDataLen]));
+
+    size_t browserSynLen = buildTcpSeqFrame(browserIp, 52000, cfg.localIp, 443,
+            7000, 0, TCP_SYN, null, frame[]);
+    assert(sharedNic.rxWire.push(frame[0 .. browserSynLen]));
+
+    // Inspect all 152 packets: only the 1 paid packet copies into PacketRing.
+    immutable size_t admitted = sharedShim.pollRx(64, 200);
+    assert(!sharedShim.hasIoError());
+    assert(admitted == 1);
+    assert(sharedShim.stats().rxInspected == 152);
+    assert(sharedShim.stats().rxClassifiedDrop == 151);
+    assert(sharedShim.stats().rxRingCopies == 1);
+    assert(sharedShim.stats().synCookieTxImmediate == 151);
+    assert(sharedNic.txWire.count() == 151);
+
+    // Drain paid packet from RxTier.high into SocketTable and verify intact data.
+    ubyte[2048] rxBuf;
+    size_t rxLen;
+    ulong tsNs;
+    RxTier tier;
+    assert(sharedShim.recvPacketTiered(rxBuf[], rxLen, tsNs, tier));
+    assert(tier == RxTier.high);
+    assert(sharedTable.ingest(rxBuf[0 .. rxLen], nowMs, txBuf[]) > 0);
+    ubyte[32] recvData;
+    size_t recvN;
+    assert(sharedTable.recv(paidFd, recvData[], recvN) == SocketError.ok);
+    assert(recvN == 4 && recvData[0 .. 4] == paidData[]);
+
+    // Extract the browser's stateless 58-byte SYN-ACK cookie from txWire.
+    uint browserCookieIsn = 0;
+    bool foundBrowserCookie = false;
+    while (!sharedNic.txWire.empty())
+    {
+        ubyte[256] outPkt;
+        size_t outLen;
+        ulong outTs;
+        assert(sharedNic.txWire.popCopy(outPkt[], outLen, outTs));
+        assert(outLen == SYN_COOKIE_FRAME_LEN);
+        if (outPkt[ETH_HLEN + 16 .. ETH_HLEN + 20] == browserIp[])
+        {
+            readU32BE(outPkt[ETH_HLEN + IPV4_HLEN_MIN + 4 .. ETH_HLEN + IPV4_HLEN_MIN + 8],
+                    browserCookieIsn);
+            foundBrowserCookie = true;
+        }
+    }
+    assert(foundBrowserCookie);
+
+    // Browser completes handshake with stateless cookie ACK + piggybacked request.
+    static immutable ubyte[5] httpReq = ['G', 'E', 'T', ' ', '/'];
+    size_t cookieAckLen = buildTcpSeqFrame(browserIp, 52000, cfg.localIp, 443,
+            7001, browserCookieIsn + 1U, TCP_ACK | TCP_PSH, httpReq[], frame[]);
+    assert(sharedNic.rxWire.push(frame[0 .. cookieAckLen]));
+    assert(sharedShim.pollRx(64, 64) == 1);
+    assert(sharedShim.recvPacketTiered(rxBuf[], rxLen, tsNs, tier));
+    assert(tier == RxTier.high);
+    assert(sharedTable.ingest(rxBuf[0 .. rxLen], nowMs + 100, txBuf[]) > 0);
+
+    int browserFd;
+    assert(sharedTable.accept(listenFd, browserFd, peerIpOut, peerPortOut) == SocketError.ok);
+    assert(peerIpOut == browserIp && peerPortOut == 52000);
+    assert(sharedTable.recv(browserFd, recvData[], recvN) == SocketError.ok);
+    assert(recvN == 5 && recvData[0 .. 5] == httpReq[]);
+
+    // 3. App-driven SocketTable.banFlow cuts off abusive flow on next packet with zero copy.
+    assert(sharedTable.banFlow(paidFd));
+    immutable ulong prevCopies = sharedShim.stats().rxRingCopies;
+    size_t bannedSeg = buildTcpSeqFrame(paidIp, 51000, cfg.localIp, 443, 1005,
+            synAckHdr.seqNum() + 1U, TCP_ACK | TCP_PSH, paidData[], frame[]);
+    assert(sharedNic.rxWire.push(frame[0 .. bannedSeg]));
+    assert(sharedShim.pollRx(16, 16) == 0);
+    assert(sharedShim.stats().rxRingCopies == prevCopies);
+}
+
+@("QUIC flood keeps 0% paid drops across Wi-Fi to 5G roaming, drops forged CIDs zero-copy, and emits stateless Retry")
+unittest
+{
+    uint tsSec;
+    setupFloodHarness(1_700_000_700U, tsSec);
+    immutable ulong nowMs = cast(ulong) tsSec * 1000UL;
+
+    static immutable ubyte[16] qKey = [
+        0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+        0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70,
+    ];
+    sharedPolicy.installKey(5, qKey, 0);
+    sharedPolicy.quicEnabled = true;
+    sharedPolicy.quicPort = 443;
+    sharedPolicy.setLoadLevel(2);
+
+    Ipv4Config cfg;
+    cfg.localIp = [10, 0, 2, 15];
+    cfg.netmask = [255, 255, 255, 0];
+    cfg.localMac = sharedShim.macAddress();
+    cfg.mtu = sharedShim.mtu();
+    Ipv4Stack freshStack;
+    sharedStack = freshStack;
+    assert(sharedStack.init(cfg));
+    sharedUdp = UdpEndpointT!TestLimits.init;
+    sharedTcp = TcpEndpointT!TestLimits.init;
+    sharedTable = SocketTableT!TestLimits.init;
+    assert(sharedTable.link(&sharedStack, &sharedUdp, &sharedTcp));
+
+    sharedShim.attachPolicy(&sharedPolicy);
+    sharedUdp.attachPolicy(&sharedPolicy);
+
+    immutable ubyte[4] wifiIp = [192, 0, 2, 11];
+    immutable ubyte[4] cellIp = [198, 51, 100, 77];
+    immutable ubyte[6] cliMac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+    sharedStack.arp.update(wifiIp, cliMac, nowMs);
+    sharedStack.arp.update(cellIp, cliMac, nowMs);
+
+    static immutable ubyte[4] anyIp = [0, 0, 0, 0];
+    int quicFd = sharedTable.socket(SocketType.dgram);
+    assert(quicFd >= 0);
+    assert(sharedTable.bind(quicFd, anyIp, 443) == SocketError.ok);
+
+    ubyte[QUIC_DCID_LEN] paidDcid;
+    assert(sharedUdp.issueQuicDcid(ClassifyVerdict.high, 0x13579BDFU, nowMs, paidDcid));
+    ubyte[24] paidShort;
+    paidShort[0] = 0x43;
+    paidShort[1 .. 1 + QUIC_DCID_LEN] = paidDcid[];
+    paidShort[1 + QUIC_DCID_LEN .. $] = 0x77;
+
+    static immutable ubyte[8] initOrigDcid = [1, 2, 3, 4, 5, 6, 7, 8];
+    static immutable ubyte[8] initCliScid = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+    ubyte[32] initPayload;
+    size_t ipPos = 0;
+    initPayload[ipPos++] = 0xC3;
+    writeU32BE(initPayload[ipPos .. ipPos + 4], 1);
+    ipPos += 4;
+    initPayload[ipPos++] = 8;
+    initPayload[ipPos .. ipPos + 8] = initOrigDcid[];
+    ipPos += 8;
+    initPayload[ipPos++] = 8;
+    initPayload[ipPos .. ipPos + 8] = initCliScid[];
+    ipPos += 8;
+    initPayload[ipPos++] = 0;
+
+    ubyte[256] frame;
+    // 100 packets: 5 paid QUIC short-header (3 on Wi-Fi, 2 roaming on 5G), 75 forged CIDs, 20 tokenless Initials.
+    uint paidIdx = 0;
+    uint initCount = 0;
+    foreach (i; 0 .. 100)
+    {
+        if (i % 20 == 0)
+        {
+            immutable bool roamed = paidIdx >= 3;
+            immutable ubyte[4] sIp = roamed ? cellIp : wifiIp;
+            immutable ushort sPort = roamed ? cast(ushort)(62000 + paidIdx) : 51000;
+            immutable size_t n = buildUdpFrame(sIp, sPort, cfg.localIp, 443, paidShort[], frame[]);
+            assert(sharedNic.rxWire.push(frame[0 .. n]));
+            paidIdx++;
+        }
+        else if (initCount < 20 && i % 5 == 1)
+        {
+            immutable size_t n = buildUdpFrame(wifiIp, cast(ushort)(53000 + initCount),
+                    cfg.localIp, 443, initPayload[0 .. ipPos], frame[]);
+            assert(sharedNic.rxWire.push(frame[0 .. n]));
+            initCount++;
+        }
+        else
+        {
+            ubyte[24] forgedShort = paidShort;
+            forgedShort[10] ^= 0xFF;
+            immutable size_t n = buildUdpFrame(cellIp, cast(ushort)(40000 + i),
+                    cfg.localIp, 443, forgedShort[], frame[]);
+            assert(sharedNic.rxWire.push(frame[0 .. n]));
+        }
+    }
+    assert(paidIdx == 5);
+    assert(initCount == 20);
+
+    immutable size_t admitted = sharedShim.pollRx(64, 128);
+    assert(admitted == 5);
+    assert(sharedShim.stats().rxInspected == 100);
+    assert(sharedShim.stats().rxClassifiedDrop == 95);
+    assert(sharedShim.stats().rxRingCopies == 5);
+    assert(sharedShim.stats().quicRetryTxImmediate == 20);
+    assert(sharedNic.txWire.count() == 20);
+
+    // Drain all 5 paid short-header packets and ingest to bound UDP socket.
+    ubyte[2048] rxBuf;
+    ubyte[2048] txBuf;
+    ubyte[256] udata;
+    size_t rxLen;
+    ulong tsNs;
+    RxTier tier;
+    foreach (_; 0 .. 5)
+    {
+        assert(sharedShim.recvPacketTiered(rxBuf[], rxLen, tsNs, tier));
+        assert(tier == RxTier.high);
+        assert(sharedTable.ingest(rxBuf[0 .. rxLen], nowMs, txBuf[]) == 0);
+        size_t pLen;
+        ubyte[4] pIp;
+        ushort pPort;
+        assert(sharedTable.recvFrom(quicFd, udata[], pLen, pIp, pPort) == SocketError.ok);
+        assert(pLen == 24);
+    }
+
+    // Pop first Retry packet (for client port 53000) <= 96 bytes and complete Retry Initial #2.
+    ubyte[256] retryPkt;
+    size_t retryLen;
+    ulong retryTs;
+    assert(sharedNic.txWire.popCopy(retryPkt[], retryLen, retryTs));
+    assert(retryLen <= TX_IMMEDIATE_MAX_BYTES);
+
+    immutable size_t qOff = ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN;
+    immutable ubyte dOut = retryPkt[qOff + 5];
+    immutable size_t sOff = qOff + 6 + dOut;
+    immutable ubyte sOut = retryPkt[sOff];
+    assert(sOut == QUIC_RETRY_SCID_LEN);
+    const(ubyte)[] srvScid = retryPkt[sOff + 1 .. sOff + 1 + sOut];
+    const(ubyte)[] rTok = retryPkt[sOff + 1 + sOut .. sOff + 1 + sOut + QUIC_RETRY_TOKEN_LEN];
+
+    ubyte[64] init2;
+    size_t q = 0;
+    init2[q++] = 0xC3;
+    writeU32BE(init2[q .. q + 4], 1);
+    q += 4;
+    init2[q++] = sOut;
+    init2[q .. q + sOut] = srvScid[];
+    q += sOut;
+    init2[q++] = 8;
+    init2[q .. q + 8] = initCliScid[];
+    q += 8;
+    init2[q++] = QUIC_RETRY_TOKEN_LEN;
+    init2[q .. q + QUIC_RETRY_TOKEN_LEN] = rTok[];
+    q += QUIC_RETRY_TOKEN_LEN;
+
+    immutable size_t init2Len = buildUdpFrame(wifiIp, 53000, cfg.localIp, 443,
+            init2[0 .. q], frame[]);
+    assert(sharedNic.rxWire.push(frame[0 .. init2Len]));
+    assert(sharedShim.pollRx(16, 16) == 1);
+    assert(sharedShim.recvPacketTiered(rxBuf[], rxLen, tsNs, tier));
+    assert(tier == RxTier.high);
+    assert(sharedTable.ingest(rxBuf[0 .. rxLen], nowMs + 50, txBuf[]) == 0);
+    size_t ulen;
+    ubyte[4] srcIp;
+    ushort sport;
+    assert(sharedTable.recvFrom(quicFd, udata[], ulen, srcIp, sport) == SocketError.ok);
+    assert(ulen == q && srcIp == wifiIp && sport == 53000);
 }

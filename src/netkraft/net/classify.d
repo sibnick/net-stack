@@ -5,12 +5,15 @@
 module netkraft.net.classify;
 
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, nextPow2AtLeast;
+import netkraft.net.wire.checksum : internetChecksum, transportChecksum;
 import netkraft.net.wire.endian : readU16BE, readU32BE, writeU16BE, writeU32BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader,
     ICMP_DEST_UNREACH, ICMP_TIME_EXCEEDED, IPPROTO_ICMP, IPPROTO_TCP,
-    IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TcpHeader, UdpHeader, UDP_HLEN,
-    parseEthHeader, parseIpv4Header, parseTcpHeader, parseUdpHeader;
-import netkraft.net.wire.slice : PacketSlice;
+    IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_SYN,
+    TcpHeader, UDP_HLEN, UdpHeader, parseEthHeader, parseIpv4Header,
+    parseTcpHeader, parseUdpHeader, writeEthHeader, writeIpv4Header,
+    writeTcpHeader, writeUdpHeader;
+import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
 
@@ -33,6 +36,23 @@ enum size_t POLICY_KEY_SLOTS = 4;
 enum size_t DEFAULT_POLICY_FLOWS = 1024;
 enum uint DEFAULT_REPLAY_WINDOW_SEC = 30;
 enum uint DEFAULT_FUTURE_SKEW_SEC = 5;
+
+/// Phase 2 stateless TCP SYN-cookie constants (ticket c3871e6327).
+enum ulong SYN_COOKIE_EPOCH_MS = 64_000UL;
+enum size_t SYN_COOKIE_FRAME_LEN = 58;
+static immutable ushort[8] SYN_COOKIE_MSS_TABLE = [
+    536, 1220, 1300, 1380, 1400, 1440, 1460, 1480,
+];
+
+/// Phase 3 QUIC short-header DCID and stateless Retry constants (ticket e201e80a36).
+enum ubyte QUIC_DCID_TAG_VERSION = 1;
+enum size_t QUIC_DCID_LEN = 16;
+enum ushort QUIC_DEFAULT_PORT = 443;
+enum ubyte QUIC_RETRY_TOKEN_VERSION = 1;
+enum size_t QUIC_RETRY_SCID_LEN = 4;
+enum size_t QUIC_RETRY_TOKEN_LEN = 16;
+enum size_t QUIC_RETRY_TAG_LEN = 16;
+enum size_t QUIC_RETRY_MAX_CLIENT_SCID = 11;
 
 private ulong rotl64(ulong x, uint b) pure @nogc nothrow
 {
@@ -234,6 +254,14 @@ struct PolicyStats
     ulong tokenReplay;
     ulong flowHits;
     ulong rateLimited;
+    ulong synCookieSent;
+    ulong synCookieValid;
+    ulong synCookieInvalid;
+    ulong quicDcidValid;
+    ulong quicDcidInvalid;
+    ulong quicRetrySent;
+    ulong quicRetryValid;
+    ulong quicRetryInvalid;
 }
 
 /// Shared application-to-driver classification policy.
@@ -243,6 +271,9 @@ struct PolicyStateT(size_t MaxFlows = DEFAULT_POLICY_FLOWS)
     ubyte loadLevel;
     bool udpTokenEnabled;
     bool requireUdpToken;
+    bool synCookieEnabled;
+    bool quicEnabled;
+    ushort quicPort = QUIC_DEFAULT_PORT;
     uint replayWindowSec = DEFAULT_REPLAY_WINDOW_SEC;
     uint maxFutureSkewSec = DEFAULT_FUTURE_SKEW_SEC;
     FlowHashMap!(FlowEntry, nextPow2AtLeast(MaxFlows * 2)) flows;
@@ -364,6 +395,21 @@ struct PolicyStateT(size_t MaxFlows = DEFAULT_POLICY_FLOWS)
         return false;
     }
 
+    /// Returns the first active, non-expired key for outbound stateless tags.
+    bool firstActiveKey(ulong nowMs, out ushort keyId, out ubyte[16] key) const pure
+    {
+        foreach (ref k; keys)
+        {
+            if (k.active && (k.expiresMs == 0 || nowMs < k.expiresMs))
+            {
+                keyId = k.keyId;
+                key = k.key;
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Configures token-bucket rate limiting for one verdict tier.
     void configureBucket(ClassifyVerdict tier, ulong cap, ulong ratePerSec, ulong nowMs) pure
     {
@@ -391,6 +437,527 @@ private ClassifyVerdict finalizeVerdict(size_t MaxFlows)(ref PolicyStateT!MaxFlo
     return v;
 }
 
+/// Maps requested TCP MSS down to the nearest 3-bit SYN-cookie table index.
+ubyte encodeSynCookieMss(ushort mss) pure @safe @nogc nothrow
+{
+    foreach_reverse (i; 0 .. SYN_COOKIE_MSS_TABLE.length)
+    {
+        if (mss >= SYN_COOKIE_MSS_TABLE[i])
+            return cast(ubyte) i;
+    }
+    return 0;
+}
+
+/// Decodes a 3-bit SYN-cookie MSS table index back to bytes.
+ushort decodeSynCookieMss(ubyte idx) pure @safe @nogc nothrow
+{
+    return SYN_COOKIE_MSS_TABLE[idx & 0x07];
+}
+
+/// Computes a 32-bit SipHash-2-4 SYN cookie ISN carrying epoch, MSS index, and 24-bit MAC.
+uint computeSynCookieIsn(const FlowTuple tuple, uint clientIsn, ubyte epoch5,
+        ubyte mssIdx, const ref ubyte[16] key) pure @safe @nogc nothrow
+{
+    ubyte[22] input;
+    input[0] = cast(ubyte) 'N';
+    input[1] = cast(ubyte) 'K';
+    input[2] = cast(ubyte) 'S';
+    input[3] = cast(ubyte) 'C';
+    writeU32BE(input[4 .. 8], tuple.peerIp);
+    writeU32BE(input[8 .. 12], tuple.localIp);
+    writeU16BE(input[12 .. 14], tuple.peerPort);
+    writeU16BE(input[14 .. 16], tuple.localPort);
+    writeU32BE(input[16 .. 20], clientIsn);
+    input[20] = cast(ubyte)(epoch5 & 0x1F);
+    input[21] = cast(ubyte)(mssIdx & 0x07);
+    immutable ulong mac = sipHash24(input[], key);
+    return (cast(uint)(epoch5 & 0x1F) << 27)
+        | (cast(uint)(mssIdx & 0x07) << 24)
+        | (cast(uint) mac & 0x00FF_FFFFU);
+}
+
+/// Generates a stateless SYN-cookie ISN from the active policy key at nowMs.
+bool generateSynCookie(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
+        const FlowTuple tuple, uint clientIsn, ushort mss, ulong nowMs, out uint cookieIsn) pure @safe @nogc nothrow
+{
+    ushort keyId;
+    ubyte[16] key;
+    if (!policy.firstActiveKey(nowMs, keyId, key))
+        return false;
+    immutable ubyte epoch5 = cast(ubyte)((nowMs / SYN_COOKIE_EPOCH_MS) & 0x1F);
+    immutable ubyte mssIdx = encodeSynCookieMss(mss);
+    cookieIsn = computeSynCookieIsn(tuple, clientIsn, epoch5, mssIdx, key);
+    return true;
+}
+
+/// Verifies a client ACK's ackNum - 1 against current and prior SYN-cookie epochs
+/// across all active non-expired keys.
+bool verifySynCookie(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
+        const FlowTuple tuple, uint clientIsn, uint cookieIsn, ulong nowMs, out ushort decodedMss) pure @safe @nogc nothrow
+{
+    immutable ubyte epoch5 = cast(ubyte)((cookieIsn >> 27) & 0x1F);
+    immutable ubyte mssIdx = cast(ubyte)((cookieIsn >> 24) & 0x07);
+    immutable ubyte curEpoch = cast(ubyte)((nowMs / SYN_COOKIE_EPOCH_MS) & 0x1F);
+    immutable bool epochOk = (epoch5 == curEpoch)
+        || (epoch5 == cast(ubyte)((curEpoch - 1) & 0x1F));
+    if (!epochOk)
+        return false;
+
+    foreach (ref k; policy.keys)
+    {
+        if (!k.active || (k.expiresMs != 0 && nowMs >= k.expiresMs))
+            continue;
+        immutable uint want = computeSynCookieIsn(tuple, clientIsn, epoch5, mssIdx, k.key);
+        if (ctEq64(want, cookieIsn))
+        {
+            decodedMss = decodeSynCookieMss(mssIdx);
+            return true;
+        }
+    }
+    return false;
+}
+
+private ushort parseSynMssOption(const(ubyte)[] opts) pure @safe @nogc nothrow
+{
+    size_t i = 0;
+    while (i < opts.length)
+    {
+        immutable ubyte kind = opts[i];
+        if (kind == 0)
+            break;
+        if (kind == 1)
+        {
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= opts.length)
+            break;
+        immutable ubyte optLen = opts[i + 1];
+        if (optLen < 2 || i + optLen > opts.length)
+            break;
+        if (kind == 2 && optLen == 4)
+        {
+            ushort mss;
+            readU16BE(opts[i + 2 .. i + 4], mss);
+            return mss;
+        }
+        i += optLen;
+    }
+    return 1460;
+}
+
+/// Builds a 58-byte stateless Ethernet/IPv4/TCP SYN-ACK cookie frame for synFrame.
+/// Returns 58 on success, or 0 if the packet is invalid or no active key exists.
+size_t buildStatelessSynCookieFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy,
+        const(ubyte)[] synFrame, ulong nowMs, ubyte[] outBuf) @safe @nogc nothrow
+{
+    if (outBuf.length < SYN_COOKIE_FRAME_LEN || synFrame.length < ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN)
+        return 0;
+
+    PacketSlice ps = PacketSlice(synFrame);
+    EthHeader eth;
+    Ipv4Header ip;
+    if (!parseEthHeader(ps, eth) || eth.etherType() != ETH_P_IP)
+        return 0;
+    if (!parseIpv4Header(ps, ip) || !ip.isValid() || ip.protocol != IPPROTO_TCP)
+        return 0;
+    if (ip.fragOffset() != 0 || ip.moreFragments())
+        return 0;
+
+    immutable size_t ihlBytes = ip.headerLength();
+    if (ihlBytes > IPV4_HLEN_MIN)
+    {
+        const(ubyte)[] skipOpts;
+        if (!ps.take(ihlBytes - IPV4_HLEN_MIN, skipOpts))
+            return 0;
+    }
+
+    TcpHeader th;
+    if (!parseTcpHeader(ps, th) || !th.isValid())
+        return 0;
+    if (!th.isSyn() || th.isAck() || th.isRst() || th.isFin())
+        return 0;
+
+    ushort synMss = 1460;
+    immutable size_t tcpHdrLen = th.headerLength();
+    if (tcpHdrLen > TCP_HLEN_MIN)
+    {
+        immutable size_t optBytes = tcpHdrLen - TCP_HLEN_MIN;
+        const(ubyte)[] tcpOpts;
+        if (ps.peek(optBytes, tcpOpts))
+            synMss = parseSynMssOption(tcpOpts);
+    }
+
+    auto tuple = FlowTuple.fromBytes(ip.dstAddr, th.dstPort(), ip.srcAddr, th.srcPort(), IPPROTO_TCP);
+    uint cookieIsn;
+    if (!generateSynCookie(policy, tuple, th.seqNum(), synMss, nowMs, cookieIsn))
+        return 0;
+
+    immutable ushort chosenMss = decodeSynCookieMss(encodeSynCookieMss(synMss));
+
+    EthHeader ethOut;
+    ethOut.dstMac = eth.srcMac;
+    ethOut.srcMac = eth.dstMac;
+    ethOut.etherType(ETH_P_IP);
+    auto es = MutPacketSlice(outBuf[0 .. ETH_HLEN]);
+    if (!writeEthHeader(es, ethOut))
+        return 0;
+
+    immutable ushort ipTotal = cast(ushort)(IPV4_HLEN_MIN + TCP_HLEN_MIN + 4);
+    Ipv4Header ipOut;
+    ipOut.setVersionIhl(4, 5);
+    ipOut.totalLength(ipTotal);
+    ipOut.ttl = 64;
+    ipOut.protocol = IPPROTO_TCP;
+    ipOut.srcAddr = ip.dstAddr;
+    ipOut.dstAddr = ip.srcAddr;
+    auto is_ = MutPacketSlice(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
+    if (!writeIpv4Header(is_, ipOut))
+        return 0;
+    immutable ushort ipSum = internetChecksum(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
+    writeU16BE(outBuf[ETH_HLEN + 10 .. ETH_HLEN + 12], ipSum);
+
+    TcpHeader thOut;
+    thOut.srcPort(th.dstPort());
+    thOut.dstPort(th.srcPort());
+    thOut.seqNum(cookieIsn);
+    thOut.ackNum(th.seqNum() + 1U);
+    thOut.setDataOffset(6);
+    thOut.flags = TCP_SYN | TCP_ACK;
+    thOut.window(65_535);
+    auto ts = MutPacketSlice(outBuf[ETH_HLEN + IPV4_HLEN_MIN .. ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN]);
+    if (!writeTcpHeader(ts, thOut))
+        return 0;
+
+    immutable size_t optOff = ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN;
+    outBuf[optOff] = 2;
+    outBuf[optOff + 1] = 4;
+    writeU16BE(outBuf[optOff + 2 .. optOff + 4], chosenMss);
+
+    immutable ushort tcpSum = transportChecksum(ipOut.srcAddr, ipOut.dstAddr,
+            IPPROTO_TCP, outBuf[ETH_HLEN + IPV4_HLEN_MIN .. SYN_COOKIE_FRAME_LEN]);
+    writeU16BE(outBuf[ETH_HLEN + IPV4_HLEN_MIN + 16 .. ETH_HLEN + IPV4_HLEN_MIN + 18], tcpSum);
+
+    policy.stats.synCookieSent += 1;
+    return SYN_COOKIE_FRAME_LEN;
+}
+
+/// Computes the 64-bit SipHash-2-4 MAC for an IP-invariant QUIC DCID tier tag.
+ulong computeQuicDcidMac(ubyte ver, ubyte tier, ushort keyId, uint nonce,
+        const ref ubyte[16] key) pure @safe @nogc nothrow
+{
+    ubyte[12] input;
+    input[0] = cast(ubyte) 'N';
+    input[1] = cast(ubyte) 'K';
+    input[2] = cast(ubyte) 'Q';
+    input[3] = cast(ubyte) '1';
+    input[4] = ver;
+    input[5] = tier;
+    writeU16BE(input[6 .. 8], keyId);
+    writeU32BE(input[8 .. 12], nonce);
+    return sipHash24(input[], key);
+}
+
+/// Encodes a 16-byte authenticated QUIC DCID tag invariant to client IP/port roaming.
+bool writeQuicDcidTag(ubyte[] outBuf, ClassifyVerdict tier, ushort keyId,
+        uint nonce, const ref ubyte[16] key) pure @safe @nogc nothrow
+{
+    if (outBuf.length < QUIC_DCID_LEN
+            || tier < ClassifyVerdict.control || tier > ClassifyVerdict.low)
+        return false;
+    outBuf[0] = QUIC_DCID_TAG_VERSION;
+    outBuf[1] = cast(ubyte) tier;
+    writeU16BE(outBuf[2 .. 4], keyId);
+    writeU32BE(outBuf[4 .. 8], nonce);
+    immutable ulong mac = computeQuicDcidMac(QUIC_DCID_TAG_VERSION,
+            cast(ubyte) tier, keyId, nonce, key);
+    writeU64BE(outBuf[8 .. 16], mac);
+    return true;
+}
+
+/// Verifies a server-issued 16-byte QUIC short-header DCID tier tag.
+bool verifyQuicDcidTag(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
+        const(ubyte)[] dcid, ulong nowMs, out ClassifyVerdict tier) pure @safe @nogc nothrow
+{
+    if (dcid.length < QUIC_DCID_LEN || dcid[0] != QUIC_DCID_TAG_VERSION)
+        return false;
+    immutable ubyte tierRaw = dcid[1];
+    if (tierRaw < ClassifyVerdict.control || tierRaw > ClassifyVerdict.low)
+        return false;
+    ushort keyId;
+    uint nonce;
+    readU16BE(dcid[2 .. 4], keyId);
+    readU32BE(dcid[4 .. 8], nonce);
+    immutable ulong macGot = readU64BE(dcid[8 .. 16]);
+    ubyte[16] key;
+    if (!policy.findActiveKey(keyId, nowMs, key))
+        return false;
+    immutable ulong macWant = computeQuicDcidMac(dcid[0], tierRaw, keyId, nonce, key);
+    if (!ctEq64(macGot, macWant))
+        return false;
+    tier = cast(ClassifyVerdict) tierRaw;
+    return true;
+}
+
+/// Computes the 64-bit MAC for a stateless QUIC Retry validation token.
+ulong computeQuicRetryTokenMac(const FlowTuple tuple, const(ubyte)[] dcid,
+        ushort keyId, uint tsSec, const ref ubyte[16] key) pure @safe @nogc nothrow
+{
+    ubyte[44] input;
+    input[0] = cast(ubyte) 'N';
+    input[1] = cast(ubyte) 'K';
+    input[2] = cast(ubyte) 'Q';
+    input[3] = cast(ubyte) 'R';
+    writeU32BE(input[4 .. 8], tuple.peerIp);
+    writeU32BE(input[8 .. 12], tuple.localIp);
+    writeU16BE(input[12 .. 14], tuple.peerPort);
+    writeU16BE(input[14 .. 16], tuple.localPort);
+    writeU16BE(input[16 .. 18], keyId);
+    writeU32BE(input[18 .. 22], tsSec);
+    immutable size_t dlen = dcid.length > 20 ? 20 : dcid.length;
+    input[22] = cast(ubyte) dlen;
+    foreach (i; 0 .. dlen)
+        input[23 + i] = dcid[i];
+    return sipHash24(input[0 .. 23 + dlen], key);
+}
+
+/// Writes a 16-byte stateless QUIC Retry token bound to tuple and DCID.
+bool writeQuicRetryToken(ubyte[] outBuf, const FlowTuple tuple, const(ubyte)[] dcid,
+        ushort keyId, uint tsSec, const ref ubyte[16] key) pure @safe @nogc nothrow
+{
+    if (outBuf.length < QUIC_RETRY_TOKEN_LEN)
+        return false;
+    outBuf[0] = QUIC_RETRY_TOKEN_VERSION;
+    writeU16BE(outBuf[1 .. 3], keyId);
+    writeU32BE(outBuf[3 .. 7], tsSec);
+    outBuf[7] = 0;
+    immutable ulong mac = computeQuicRetryTokenMac(tuple, dcid, keyId, tsSec, key);
+    writeU64BE(outBuf[8 .. 16], mac);
+    return true;
+}
+
+/// Verifies a 16-byte QUIC Retry token from a client Initial packet.
+bool verifyQuicRetryToken(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
+        const FlowTuple tuple, const(ubyte)[] dcid, const(ubyte)[] token, ulong nowMs) pure @safe @nogc nothrow
+{
+    if (token.length < QUIC_RETRY_TOKEN_LEN || token[0] != QUIC_RETRY_TOKEN_VERSION)
+        return false;
+    ushort keyId;
+    uint tsSec;
+    readU16BE(token[1 .. 3], keyId);
+    readU32BE(token[3 .. 7], tsSec);
+    immutable ulong macGot = readU64BE(token[8 .. 16]);
+
+    immutable uint nowSec = cast(uint)(nowMs / 1000UL);
+    immutable bool tsOk = (tsSec <= nowSec && (nowSec - tsSec) <= policy.replayWindowSec)
+        || (tsSec > nowSec && (tsSec - nowSec) <= policy.maxFutureSkewSec);
+    if (!tsOk)
+        return false;
+
+    ubyte[16] key;
+    if (!policy.findActiveKey(keyId, nowMs, key))
+        return false;
+    immutable ulong macWant = computeQuicRetryTokenMac(tuple, dcid, keyId, tsSec, key);
+    return ctEq64(macGot, macWant);
+}
+
+private bool readQuicVarInt(ref PacketSlice ps, out ulong val) pure @safe @nogc nothrow
+{
+    ubyte first;
+    if (!ps.takeU8(first))
+        return false;
+    immutable ubyte prefix = cast(ubyte)(first >> 6);
+    val = first & 0x3F;
+    if (prefix == 0)
+        return true;
+    if (prefix == 1)
+    {
+        ubyte b1;
+        if (!ps.takeU8(b1))
+            return false;
+        val = (val << 8) | b1;
+        return true;
+    }
+    immutable size_t extra = prefix == 2 ? 3 : 7;
+    const(ubyte)[] rest;
+    if (!ps.take(extra, rest))
+        return false;
+    foreach (b; rest)
+        val = (val << 8) | b;
+    return true;
+}
+
+/// Parses QUIC Long Header Initial fields from UDP payload prefix.
+bool parseQuicInitialPrefix(const(ubyte)[] payload, out uint quicVersion,
+        out const(ubyte)[] dcid, out const(ubyte)[] scid, out const(ubyte)[] token) pure @safe @nogc nothrow
+{
+    if (payload.length < 7)
+        return false;
+    if ((payload[0] & 0xF0) != 0xC0)
+        return false;
+
+    PacketSlice ps = PacketSlice(payload[1 .. $]);
+    if (!ps.takeU32BE(quicVersion) || quicVersion == 0)
+        return false;
+
+    ubyte dcidLen;
+    if (!ps.takeU8(dcidLen) || dcidLen > 20 || !ps.take(dcidLen, dcid))
+        return false;
+
+    ubyte scidLen;
+    if (!ps.takeU8(scidLen) || scidLen > 20 || !ps.take(scidLen, scid))
+        return false;
+
+    ulong tokLen;
+    if (!readQuicVarInt(ps, tokLen) || tokLen > ps.remaining())
+        return false;
+    if (tokLen == 0)
+    {
+        token = payload[0 .. 0];
+        return true;
+    }
+    return ps.take(cast(size_t) tokLen, token);
+}
+
+/// Builds a stateless QUIC Retry Ethernet frame for a tokenless QUIC Initial.
+/// Fits within 96 bytes for client SCIDs up to 11 bytes so txImmediate applies.
+size_t buildStatelessQuicRetryFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy,
+        const(ubyte)[] initFrame, ulong nowMs, ubyte[] outBuf) @safe @nogc nothrow
+{
+    if (initFrame.length < ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 7)
+        return 0;
+
+    PacketSlice ps = PacketSlice(initFrame);
+    EthHeader eth;
+    Ipv4Header ip;
+    if (!parseEthHeader(ps, eth) || eth.etherType() != ETH_P_IP)
+        return 0;
+    if (!parseIpv4Header(ps, ip) || !ip.isValid() || ip.protocol != IPPROTO_UDP)
+        return 0;
+    if (ip.fragOffset() != 0 || ip.moreFragments())
+        return 0;
+
+    immutable size_t ihlBytes = ip.headerLength();
+    if (ihlBytes > IPV4_HLEN_MIN)
+    {
+        const(ubyte)[] skipOpts;
+        if (!ps.take(ihlBytes - IPV4_HLEN_MIN, skipOpts))
+            return 0;
+    }
+
+    UdpHeader uh;
+    if (!parseUdpHeader(ps, uh) || !uh.isValid())
+        return 0;
+    if (policy.quicPort != 0 && uh.dstPort() != policy.quicPort)
+        return 0;
+
+    const(ubyte)[] udpPayload = initFrame[ETH_HLEN + ihlBytes + UDP_HLEN .. $];
+    uint ver;
+    const(ubyte)[] origDcid;
+    const(ubyte)[] clientScid;
+    const(ubyte)[] existingTok;
+    if (!parseQuicInitialPrefix(udpPayload, ver, origDcid, clientScid, existingTok))
+        return 0;
+    // Never emit a Retry loop for packets that already carry a token.
+    if (existingTok.length > 0)
+        return 0;
+
+    ubyte[20] clientScidCopy;
+    immutable size_t clientScidLen = clientScid.length;
+    foreach (i; 0 .. clientScidLen)
+        clientScidCopy[i] = clientScid[i];
+    immutable size_t origDcidLen = origDcid.length;
+
+    static immutable ubyte[QUIC_RETRY_SCID_LEN] serverScid = [
+        cast(ubyte) 'N', cast(ubyte) 'K', cast(ubyte) 'R', cast(ubyte) '1',
+    ];
+    ushort keyId;
+    ubyte[16] key;
+    if (!policy.firstActiveKey(nowMs, keyId, key))
+        return 0;
+
+    immutable size_t retryPayloadLen = 1 + 4 + 1 + clientScidLen + 1
+        + QUIC_RETRY_SCID_LEN + QUIC_RETRY_TOKEN_LEN + QUIC_RETRY_TAG_LEN;
+    immutable size_t udpLen = UDP_HLEN + retryPayloadLen;
+    immutable size_t ipTotal = IPV4_HLEN_MIN + udpLen;
+    immutable size_t total = ETH_HLEN + ipTotal;
+    if (outBuf.length < total)
+        return 0;
+
+    auto tuple = FlowTuple.fromBytes(ip.dstAddr, uh.dstPort(), ip.srcAddr, uh.srcPort(), IPPROTO_UDP);
+    ubyte[QUIC_RETRY_TOKEN_LEN] retryTok;
+    if (!writeQuicRetryToken(retryTok[], tuple, serverScid[], keyId,
+            cast(uint)(nowMs / 1000UL), key))
+        return 0;
+
+    EthHeader ethOut;
+    ethOut.dstMac = eth.srcMac;
+    ethOut.srcMac = eth.dstMac;
+    ethOut.etherType(ETH_P_IP);
+    auto es = MutPacketSlice(outBuf[0 .. ETH_HLEN]);
+    if (!writeEthHeader(es, ethOut))
+        return 0;
+
+    Ipv4Header ipOut;
+    ipOut.setVersionIhl(4, 5);
+    ipOut.totalLength(cast(ushort) ipTotal);
+    ipOut.ttl = 64;
+    ipOut.protocol = IPPROTO_UDP;
+    ipOut.srcAddr = ip.dstAddr;
+    ipOut.dstAddr = ip.srcAddr;
+    auto is_ = MutPacketSlice(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
+    if (!writeIpv4Header(is_, ipOut))
+        return 0;
+    writeU16BE(outBuf[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
+
+    UdpHeader uhOut;
+    uhOut.srcPort(uh.dstPort());
+    uhOut.dstPort(uh.srcPort());
+    uhOut.length(cast(ushort) udpLen);
+    uhOut.checksum(0);
+    auto us = MutPacketSlice(outBuf[ETH_HLEN + IPV4_HLEN_MIN .. ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN]);
+    if (!writeUdpHeader(us, uhOut))
+        return 0;
+
+    immutable size_t qOff = ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN;
+    size_t pos = qOff;
+    outBuf[pos++] = 0xF0; // Long Header Retry (Type = 3, Fixed Bit = 1)
+    writeU32BE(outBuf[pos .. pos + 4], ver);
+    pos += 4;
+    outBuf[pos++] = cast(ubyte) clientScidLen;
+    foreach (i; 0 .. clientScidLen)
+        outBuf[pos++] = clientScidCopy[i];
+    outBuf[pos++] = cast(ubyte) QUIC_RETRY_SCID_LEN;
+    foreach (b; serverScid)
+        outBuf[pos++] = b;
+    foreach (b; retryTok)
+        outBuf[pos++] = b;
+
+    // 16-byte deterministic Retry Integrity Tag keyed with active policy key.
+    immutable size_t bodyEnd = pos;
+    immutable ulong t0 = sipHash24(outBuf[qOff .. bodyEnd], key);
+    ubyte[16] tagInput;
+    writeU64BE(tagInput[0 .. 8], t0);
+    writeU32BE(tagInput[8 .. 12], ver);
+    writeU32BE(tagInput[12 .. 16], cast(uint) origDcidLen);
+    immutable ulong t1 = sipHash24(tagInput[], key);
+    writeU64BE(outBuf[pos .. pos + 8], t0);
+    writeU64BE(outBuf[pos + 8 .. pos + 16], t1);
+    pos += QUIC_RETRY_TAG_LEN;
+    assert(pos == total);
+
+    ushort udpSum = transportChecksum(ipOut.srcAddr, ipOut.dstAddr,
+            IPPROTO_UDP, outBuf[ETH_HLEN + IPV4_HLEN_MIN .. total]);
+    if (udpSum == 0)
+        udpSum = 0xFFFF;
+    writeU16BE(outBuf[ETH_HLEN + IPV4_HLEN_MIN + 6 .. ETH_HLEN + IPV4_HLEN_MIN + 8], udpSum);
+
+    policy.stats.quicRetrySent += 1;
+    return total;
+}
+
+/// Classifies an inbound Ethernet frame from its prefix slice headView and
 /// Classifies an inbound Ethernet frame from its prefix slice headView and
 /// wire length totalLen without copying payload bytes.
 ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy,
@@ -452,6 +1019,16 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
         {
             policy.stats.flowHits += 1;
             return finalizeVerdict(policy, fTier, nowMs);
+        }
+        if (policy.synCookieEnabled && policy.loadLevel >= 2
+                && th.isAck() && !th.isSyn() && !th.isRst())
+        {
+            ushort decodedMss;
+            if (verifySynCookie(policy, tuple, th.seqNum() - 1U, th.ackNum() - 1U, nowMs, decodedMss))
+            {
+                policy.stats.synCookieValid += 1;
+                return finalizeVerdict(policy, ClassifyVerdict.high, nowMs);
+            }
         }
         if (policy.loadLevel >= 2 && th.isSyn() && !th.isAck())
             return finalizeVerdict(policy, ClassifyVerdict.low, nowMs);
@@ -519,6 +1096,54 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
                 policy.stats.tokenValid += 1;
                 return finalizeVerdict(policy, cast(ClassifyVerdict) tierRaw, nowMs);
             }
+        }
+
+        if (policy.quicEnabled && (policy.quicPort == 0 || uh.dstPort() == policy.quicPort))
+        {
+            const(ubyte)[] qRem = headView[ETH_HLEN + ihlBytes + UDP_HLEN .. $];
+            if (qRem.length == 0)
+                return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+            immutable ubyte b0 = qRem[0];
+            if ((b0 & 0xC0) == 0x40)
+            {
+                if (qRem.length >= 1 + QUIC_DCID_LEN)
+                {
+                    ClassifyVerdict qTier;
+                    if (verifyQuicDcidTag(policy, qRem[1 .. 1 + QUIC_DCID_LEN], nowMs, qTier))
+                    {
+                        policy.stats.quicDcidValid += 1;
+                        return finalizeVerdict(policy, qTier, nowMs);
+                    }
+                }
+                policy.stats.quicDcidInvalid += 1;
+                return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+            }
+            if ((b0 & 0xC0) == 0xC0)
+            {
+                if ((b0 & 0x30) == 0x00)
+                {
+                    uint qVer;
+                    const(ubyte)[] origDcid;
+                    const(ubyte)[] clientScid;
+                    const(ubyte)[] rTok;
+                    if (!parseQuicInitialPrefix(qRem, qVer, origDcid, clientScid, rTok))
+                        return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+                    if (policy.loadLevel >= 2)
+                    {
+                        if (rTok.length == QUIC_RETRY_TOKEN_LEN
+                                && verifyQuicRetryToken(policy, tuple, origDcid, rTok, nowMs))
+                        {
+                            policy.stats.quicRetryValid += 1;
+                            return finalizeVerdict(policy, ClassifyVerdict.high, nowMs);
+                        }
+                        if (rTok.length > 0)
+                            policy.stats.quicRetryInvalid += 1;
+                        return finalizeVerdict(policy, ClassifyVerdict.low, nowMs);
+                    }
+                }
+                return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
+            }
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
         }
 
         if (policy.requireUdpToken)
@@ -751,4 +1376,173 @@ unittest
     assert(classifyPacket(p, tcpBuf[0 .. ackLen], ackLen, 10_000) == ClassifyVerdict.drop);
     assert(p.stats.rateLimited == 1);
     assert(classifyPacket(p, tcpBuf[0 .. ackLen], ackLen, 10_100) == ClassifyVerdict.normal);
+}
+
+@("Stateless SipHash-2-4 SYN cookies encode MSS, honor one epoch grace, and rotate keys")
+unittest
+{
+    PolicyState p;
+    static immutable ubyte[16] k1 = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+    ];
+    static immutable ubyte[16] k2 = [
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    ];
+    p.installKey(1, k1, 0);
+    p.synCookieEnabled = true;
+    p.setLoadLevel(2);
+
+    immutable ubyte[4] srcIp = [192, 0, 2, 10];
+    immutable ubyte[4] dstIp = [10, 0, 2, 15];
+    auto tup = FlowTuple.fromBytes(dstIp, 443, srcIp, 52000, IPPROTO_TCP);
+
+    uint cookie;
+    assert(generateSynCookie(p, tup, 0x12345678U, 1460, 10_000UL, cookie));
+    ushort mssOut;
+    assert(verifySynCookie(p, tup, 0x12345678U, cookie, 10_000UL, mssOut));
+    assert(mssOut == 1460);
+
+    // One epoch later (+64s) still verifies; two epochs later (+128s) expires.
+    assert(verifySynCookie(p, tup, 0x12345678U, cookie, 10_000UL + SYN_COOKIE_EPOCH_MS, mssOut));
+    assert(!verifySynCookie(p, tup, 0x12345678U, cookie, 10_000UL + 2 * SYN_COOKIE_EPOCH_MS, mssOut));
+
+    // Wrong 4-tuple or wrong client ISN fails.
+    auto wrongTup = FlowTuple.fromBytes(dstIp, 443, srcIp, 52001, IPPROTO_TCP);
+    assert(!verifySynCookie(p, wrongTup, 0x12345678U, cookie, 10_000UL, mssOut));
+    assert(!verifySynCookie(p, tup, 0x12345679U, cookie, 10_000UL, mssOut));
+
+    // Key rotation preserves old key during grace window.
+    p.rotateKey(2, k2, 20_000UL, 30_000UL);
+    assert(verifySynCookie(p, tup, 0x12345678U, cookie, 45_000UL, mssOut));
+    assert(!verifySynCookie(p, tup, 0x12345678U, cookie, 55_000UL, mssOut));
+
+    // Build 58-byte SYN-ACK frame from pure SYN and verify classifyPacket upgrades ACK.
+    ubyte[128] synBuf;
+    immutable size_t synLen = buildTestTcpFrame(srcIp, 52000, dstIp, 443, TCP_SYN, synBuf[]);
+    ubyte[128] synAckBuf;
+    immutable size_t synAckLen = buildStatelessSynCookieFrame(p, synBuf[0 .. synLen], 20_000UL, synAckBuf[]);
+    assert(synAckLen == SYN_COOKIE_FRAME_LEN);
+    assert(p.stats.synCookieSent == 1);
+
+    PacketSlice rps = PacketSlice(synAckBuf[0 .. synAckLen]);
+    EthHeader reh;
+    Ipv4Header rih;
+    TcpHeader rth;
+    assert(parseEthHeader(rps, reh));
+    assert(parseIpv4Header(rps, rih));
+    assert(parseTcpHeader(rps, rth));
+    assert(rth.isSyn() && rth.isAck());
+    assert(internetChecksum(synAckBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]) == 0);
+    assert(transportChecksum(dstIp, srcIp, IPPROTO_TCP,
+            synAckBuf[ETH_HLEN + IPV4_HLEN_MIN .. synAckLen]) == 0);
+
+    // Completing client ACK carrying rth.seqNum() + 1 classifies as high.
+    ubyte[128] ackBuf;
+    immutable size_t ackLen = buildTestTcpFrame(srcIp, 52000, dstIp, 443, TCP_ACK, ackBuf[]);
+    // Patch seq = 1 (clientIsn 0 + 1) and ack = rth.seqNum() + 1 matching helper buildTestTcpFrame(seq=0).
+    writeU32BE(ackBuf[ETH_HLEN + IPV4_HLEN_MIN + 4 .. ETH_HLEN + IPV4_HLEN_MIN + 8], 1U);
+    writeU32BE(ackBuf[ETH_HLEN + IPV4_HLEN_MIN + 8 .. ETH_HLEN + IPV4_HLEN_MIN + 12], rth.seqNum() + 1U);
+    assert(classifyPacket(p, ackBuf[0 .. ackLen], ackLen, 20_500UL) == ClassifyVerdict.high);
+    assert(p.stats.synCookieValid == 1);
+}
+
+@("QUIC short-header DCID roaming, forged CID drop, and stateless Retry <= 96 bytes")
+unittest
+{
+    PolicyState p;
+    static immutable ubyte[16] qKey = [
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02,
+        0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+    ];
+    p.installKey(7, qKey, 0);
+    p.quicEnabled = true;
+    p.quicPort = 443;
+    p.setLoadLevel(2);
+
+    ubyte[QUIC_DCID_LEN] dcid;
+    assert(writeQuicDcidTag(dcid[], ClassifyVerdict.high, 7, 0x4242, qKey));
+    ubyte[24] shortPayload;
+    shortPayload[0] = 0x43; // QUIC short header (Fixed Bit=1, Form=0)
+    shortPayload[1 .. 1 + QUIC_DCID_LEN] = dcid[];
+    shortPayload[1 + QUIC_DCID_LEN .. $] = 0x99;
+
+    immutable ubyte[4] dstIp = [10, 0, 2, 15];
+    immutable ubyte[4] wifiIp = [192, 0, 2, 11];
+    immutable ubyte[4] cellIp = [198, 51, 100, 77];
+
+    ubyte[128] qBuf;
+    // Wi-Fi IP classifies high, and roaming to 5G IP + new sport stays high.
+    size_t l1 = buildTestUdpFrame(wifiIp, 51000, dstIp, 443, shortPayload[], qBuf[]);
+    assert(classifyPacket(p, qBuf[0 .. l1], l1, 10_000) == ClassifyVerdict.high);
+    size_t l2 = buildTestUdpFrame(cellIp, 62001, dstIp, 443, shortPayload[], qBuf[]);
+    assert(classifyPacket(p, qBuf[0 .. l2], l2, 10_500) == ClassifyVerdict.high);
+    assert(p.stats.quicDcidValid == 2);
+
+    // Forged 1-bit flip in DCID MAC drops immediately.
+    shortPayload[15] ^= 0x01;
+    size_t lBad = buildTestUdpFrame(cellIp, 62001, dstIp, 443, shortPayload[], qBuf[]);
+    assert(classifyPacket(p, qBuf[0 .. lBad], lBad, 10_600) == ClassifyVerdict.drop);
+    assert(p.stats.quicDcidInvalid == 1);
+
+    // QUIC Initial without token triggers Retry <= 96 bytes whose token admits Initial #2.
+    static immutable ubyte[8] origDcidSeed = [1, 2, 3, 4, 5, 6, 7, 8];
+    static immutable ubyte[8] clientScidSeed = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    ubyte[40] init1;
+    size_t idx = 0;
+    init1[idx++] = 0xC3; // Long Header Initial
+    writeU32BE(init1[idx .. idx + 4], 1); // QUIC v1
+    idx += 4;
+    init1[idx++] = 8; // origDCID len
+    init1[idx .. idx + 8] = origDcidSeed[];
+    idx += 8;
+    init1[idx++] = 8; // client SCID len
+    init1[idx .. idx + 8] = clientScidSeed[];
+    idx += 8;
+    init1[idx++] = 0; // token len = 0
+
+    size_t lInit1 = buildTestUdpFrame(wifiIp, 51111, dstIp, 443, init1[0 .. idx], qBuf[]);
+    assert(classifyPacket(p, qBuf[0 .. lInit1], lInit1, 20_000) == ClassifyVerdict.drop);
+
+    ubyte[128] retryBuf;
+    size_t retryLen = buildStatelessQuicRetryFrame(p, qBuf[0 .. lInit1], 20_000, retryBuf[]);
+    assert(retryLen > 0 && retryLen <= 96);
+    assert(p.stats.quicRetrySent == 1);
+
+    // Extract server SCID + token from Retry payload and construct client Initial #2.
+    immutable size_t qOff = ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN;
+    assert((retryBuf[qOff] & 0xF0) == 0xF0);
+    immutable ubyte dcidOutLen = retryBuf[qOff + 5];
+    assert(dcidOutLen == 8);
+    immutable size_t scidOff = qOff + 6 + dcidOutLen;
+    immutable ubyte scidOutLen = retryBuf[scidOff];
+    assert(scidOutLen == QUIC_RETRY_SCID_LEN);
+    const(ubyte)[] serverScid = retryBuf[scidOff + 1 .. scidOff + 1 + scidOutLen];
+    const(ubyte)[] rTok = retryBuf[scidOff + 1 + scidOutLen .. scidOff + 1 + scidOutLen + QUIC_RETRY_TOKEN_LEN];
+
+    ubyte[64] init2;
+    size_t j = 0;
+    init2[j++] = 0xC3;
+    writeU32BE(init2[j .. j + 4], 1);
+    j += 4;
+    init2[j++] = cast(ubyte) serverScid.length;
+    init2[j .. j + serverScid.length] = serverScid[];
+    j += serverScid.length;
+    init2[j++] = 8;
+    init2[j .. j + 8] = clientScidSeed[];
+    j += 8;
+    init2[j++] = QUIC_RETRY_TOKEN_LEN;
+    init2[j .. j + QUIC_RETRY_TOKEN_LEN] = rTok[];
+    j += QUIC_RETRY_TOKEN_LEN;
+
+    size_t lInit2 = buildTestUdpFrame(wifiIp, 51111, dstIp, 443, init2[0 .. j], qBuf[]);
+    assert(classifyPacket(p, qBuf[0 .. lInit2], lInit2, 20_500) == ClassifyVerdict.high);
+    assert(p.stats.quicRetryValid == 1);
+
+    // Forged Retry token fails verification and drops at loadLevel 2.
+    init2[j - 1] ^= 0xFF;
+    size_t lInitBadTok = buildTestUdpFrame(wifiIp, 51111, dstIp, 443, init2[0 .. j], qBuf[]);
+    assert(classifyPacket(p, qBuf[0 .. lInitBadTok], lInitBadTok, 20_500) == ClassifyVerdict.drop);
+    assert(p.stats.quicRetryInvalid == 1);
 }
