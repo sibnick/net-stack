@@ -203,31 +203,31 @@ private bool errName(string s, out SocketError e) pure @nogc nothrow
     return true;
 }
 
-private bool stateName(string s, out ShimTcpState st, out bool none) pure @nogc nothrow
+private bool stateName(string s, out TcpState st, out bool none) pure @nogc nothrow
 {
     none = s == "none";
     if (none)
         return true;
     if (s == "closed")
-        st = ShimTcpState.closed;
+        st = TcpState.CLOSED;
     else if (s == "listen")
-        st = ShimTcpState.listen;
+        st = TcpState.LISTEN;
     else if (s == "synSent")
-        st = ShimTcpState.synSent;
+        st = TcpState.SYN_SENT;
     else if (s == "synRcvd")
-        st = ShimTcpState.synRcvd;
+        st = TcpState.SYN_RECEIVED;
     else if (s == "established")
-        st = ShimTcpState.established;
+        st = TcpState.ESTABLISHED;
     else if (s == "finWait1")
-        st = ShimTcpState.finWait1;
+        st = TcpState.FIN_WAIT_1;
     else if (s == "finWait2")
-        st = ShimTcpState.finWait2;
+        st = TcpState.FIN_WAIT_2;
     else if (s == "closing")
-        st = ShimTcpState.closing;
+        st = TcpState.CLOSING;
     else if (s == "closeWait")
-        st = ShimTcpState.closeWait;
+        st = TcpState.CLOSE_WAIT;
     else if (s == "lastAck")
-        st = ShimTcpState.lastAck;
+        st = TcpState.LAST_ACK;
     else
         return false;
     return true;
@@ -254,30 +254,32 @@ private string errText(SocketError e) pure @nogc nothrow
     }
 }
 
-private string stateText(ShimTcpState st) pure @nogc nothrow
+private string stateText(TcpState st) pure @nogc nothrow
 {
     final switch (st)
     {
-    case ShimTcpState.closed:
+    case TcpState.CLOSED:
         return "closed";
-    case ShimTcpState.listen:
+    case TcpState.LISTEN:
         return "listen";
-    case ShimTcpState.synSent:
+    case TcpState.SYN_SENT:
         return "synSent";
-    case ShimTcpState.synRcvd:
+    case TcpState.SYN_RECEIVED:
         return "synRcvd";
-    case ShimTcpState.established:
+    case TcpState.ESTABLISHED:
         return "established";
-    case ShimTcpState.finWait1:
+    case TcpState.FIN_WAIT_1:
         return "finWait1";
-    case ShimTcpState.finWait2:
+    case TcpState.FIN_WAIT_2:
         return "finWait2";
-    case ShimTcpState.closing:
+    case TcpState.CLOSING:
         return "closing";
-    case ShimTcpState.closeWait:
+    case TcpState.CLOSE_WAIT:
         return "closeWait";
-    case ShimTcpState.lastAck:
+    case TcpState.LAST_ACK:
         return "lastAck";
+    case TcpState.TIME_WAIT:
+        return "timeWait";
     }
 }
 
@@ -564,10 +566,10 @@ private struct Replay
         else if (cmd == "state")
         {
             expect(n == 3, "state wants fd name");
-            ShimTcpState st;
+            TcpState st;
             bool none;
             expect(stateName(tok[2], st, none), "bad state name");
-            ShimTcpState got;
+            TcpState got;
             bool open = tbl.stateOf(cast(int) parseLong(tok[1]), got);
             if (none)
                 expect(!open, "descriptor should be closed");

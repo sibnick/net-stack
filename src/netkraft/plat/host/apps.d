@@ -139,13 +139,13 @@ private:
         {
             if (conns[k].fd < 0)
                 continue;
-            ShimTcpState st;
+            TcpState st;
             if (!tbl.stateOf(conns[k].fd, st))
             {
                 conns[k] = ConnSlot.init;
                 continue;
             }
-            if (conns[k].needsSyn && st == ShimTcpState.synSent)
+            if (conns[k].needsSyn && st == TcpState.SYN_SENT)
             {
                 // The first SYN met an unresolved ARP entry. Keep
                 // asking connectPoll until the SYN frame itself (not
@@ -163,14 +163,14 @@ private:
                     conns[k] = ConnSlot.init;
                 continue;
             }
-            if (st == ShimTcpState.established && !conns[k].flushed)
+            if (st == TcpState.ESTABLISHED && !conns[k].flushed)
             {
                 conns[k].flushed = true;
                 if (conns[k].dataLen > 0)
                     echoBytes(conns[k].fd, conns[k].data[0 .. conns[k].dataLen], nowMs, sink, ctx);
             }
-            else if (st != ShimTcpState.synSent && st != ShimTcpState.synRcvd
-                    && st != ShimTcpState.established)
+            else if (st != TcpState.SYN_SENT && st != TcpState.SYN_RECEIVED
+                    && st != TcpState.ESTABLISHED)
                 conns[k] = ConnSlot.init; // closed, reset, or closing
         }
     }

@@ -47,7 +47,9 @@ import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits,
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, SlotFreeList, nextPow2AtLeast;
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint, TcpEndpointT;
-import netkraft.net.tcp.model_output : ModelSegment, ModelSockState, ModelTimerOutcome,
+import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn, FlatSegmentOut,
+    FlatSocketState, FlatTransitionResult, ModelSegment, ModelSockState, ModelTimerOutcome,
+    flatInitSocketState, modelDeliverDrop, modelDeliverIn1, modelDeliverSegment, modelEvalRst,
     modelOutputSegment, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
 import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
@@ -57,11 +59,13 @@ import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS,
     TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UdpEndpoint, UdpEndpointT, UdpPacket, UDP_MAX_DATAGRAM;
 import netkraft.net.wire.checksum : tcpChecksum, transportChecksum;
-import netkraft.net.wire.endian : writeU16BE;
+import netkraft.net.wire.endian : readU32BE, writeU16BE;
 import netkraft.net.wire.headers : IPPROTO_TCP, Ipv4Header, TCP_ACK, TCP_FIN,
     TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
-import netkraft.proto.types : RexmtMode, TcpState;
+import netkraft.proto.types : RexmtMode;
+public import netkraft.proto.types : TcpState;
+import netkraft.meta.config : TargetArch;
 
 @safe @nogc nothrow:
 
@@ -143,22 +147,6 @@ enum : ubyte
     READY_READABLE = 1,
     READY_WRITABLE = 2,
     READY_ERROR = 4,
-}
-
-/// Socket-level connection state of one TCP descriptor. Names follow
-/// RFC 793 Section 3.2.
-enum ShimTcpState : ubyte
-{
-    closed,
-    listen,
-    synSent,
-    synRcvd,
-    established,
-    finWait1,
-    finWait2,
-    closing,
-    closeWait,
-    lastAck,
 }
 
 /// One UDP descriptor: the UdpEndpoint slot (or -1 before bind) plus
@@ -285,7 +273,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     @safe @nogc nothrow:
         bool used;
         bool appClosed; // close(2) ran; slot remains only to finish FIN exchange
-        ShimTcpState state;
+        TcpState state;
         bool didBind; // an explicit bind already named the local quad
         ubyte[4] localIp; // all-zero is the wildcard (ANY) address
         ushort localPort;
@@ -464,7 +452,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (!resolveTcp(fd, tidx))
                 return SocketError.invalid;
             TcpSlot* s = &tslots[tidx];
-            if (s.state != ShimTcpState.closed || s.hasPeer || s.didBind)
+            if (s.state != TcpState.CLOSED || s.hasPeer || s.didBind)
                 return SocketError.invalid;
             ushort chosen = port;
             if (chosen == 0)
@@ -505,7 +493,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (!resolveTcp(fd, idx))
             return SocketError.invalid;
         TcpSlot* s = &tslots[idx];
-        if (s.state == ShimTcpState.listen)
+        if (s.state == TcpState.LISTEN)
         {
             // Re-listen(2) on a listening socket is legal: Linux
             // updates the backlog and reports success. nginx does
@@ -517,7 +505,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             s.backlogLimit = repeat;
             return SocketError.ok;
         }
-        if (s.state != ShimTcpState.closed)
+        if (s.state != TcpState.CLOSED)
             return SocketError.invalid;
         if (s.localPort == 0)
         {
@@ -528,7 +516,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             addPortRef(p);
         }
         s.didBind = true;
-        s.state = ShimTcpState.listen;
+        s.state = TcpState.LISTEN;
         tcpListenMap.insert(listenKey(s.localIp, s.localPort), idx);
         size_t want = backlog > 0 ? cast(size_t) backlog : LISTEN_BACKLOG_MAX;
         if (want > LISTEN_BACKLOG_MAX)
@@ -563,7 +551,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (!resolveTcp(fd, tidx))
             return SocketError.invalid;
         TcpSlot* s = &tslots[tidx];
-        if (s.state != ShimTcpState.closed || s.hasPeer)
+        if (s.state != TcpState.CLOSED || s.hasPeer)
             return SocketError.invalid;
         if (s.localPort == 0)
         {
@@ -584,7 +572,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.rcvNxt = SeqForeign(0);
         s.sndWnd = 0;
         s.sinceMs = nowMs;
-        s.state = ShimTcpState.synSent;
+        s.state = TcpState.SYN_SENT;
         size_t n;
         immutable SegSend r = sendSlotSegment(*s, TCP_SYN, s.sndNxt.raw - 1, 0,
                 true, null, nowMs, txFrameBuf, n);
@@ -594,7 +582,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // No route or over MTU: fail now. An ARP-pending route
             // left the ARP request in txFrameBuf; connectPoll retries
             // the SYN after the peer resolves.
-            s.state = ShimTcpState.closed;
+            s.state = TcpState.CLOSED;
             s.hasPeer = false;
             releaseRings(*s);
             return SocketError.invalid;
@@ -618,11 +606,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (!resolveTcp(fd, idx))
             return SocketError.invalid;
         TcpSlot* s = &tslots[idx];
-        if (s.softError != SocketError.ok && s.state == ShimTcpState.closed)
+        if (s.softError != SocketError.ok && s.state == TcpState.CLOSED)
             return s.softError;
-        if (s.state == ShimTcpState.established)
+        if (s.state == TcpState.ESTABLISHED)
             return SocketError.ok;
-        if (s.state != ShimTcpState.synSent)
+        if (s.state != TcpState.SYN_SENT)
             return SocketError.invalid;
         size_t n;
         sendSlotSegment(*s, TCP_SYN, s.sndNxt.raw - 1, 0, true, null, nowMs, txFrameBuf, n);
@@ -640,7 +628,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (!resolveTcp(fd, idx))
             return SocketError.invalid;
         TcpSlot* s = &tslots[idx];
-        if (s.state != ShimTcpState.listen)
+        if (s.state != TcpState.LISTEN)
             return SocketError.invalid;
         if (s.blCount == 0)
             return SocketError.wouldBlock;
@@ -710,9 +698,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return s.softError;
         if (!s.hasPeer)
             return SocketError.invalid;
-        if (s.state == ShimTcpState.synSent || s.state == ShimTcpState.synRcvd)
+        if (s.state == TcpState.SYN_SENT || s.state == TcpState.SYN_RECEIVED)
             return SocketError.wouldBlock; // handshake still open
-        if (s.state != ShimTcpState.established)
+        if (s.state != TcpState.ESTABLISHED)
             return SocketError.closed;
         immutable size_t space = s.txRing.length - s.txCount;
         if (space == 0)
@@ -782,9 +770,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.ok; // EOF: zero-length read
         if (s.softError != SocketError.ok)
             return s.softError;
-        if (s.state == ShimTcpState.established || s.state == ShimTcpState.synRcvd
-                || s.state == ShimTcpState.synSent
-                || s.state == ShimTcpState.finWait1 || s.state == ShimTcpState.finWait2)
+        if (s.state == TcpState.ESTABLISHED || s.state == TcpState.SYN_RECEIVED
+                || s.state == TcpState.SYN_SENT
+                || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2)
             return SocketError.wouldBlock;
         return SocketError.closed;
     }
@@ -812,7 +800,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.invalid;
         TcpSlot* s = &tslots[tidx];
         size_t flen;
-        if (s.state == ShimTcpState.listen)
+        if (s.state == TcpState.LISTEN)
         {
             foreach (k; 0 .. s.blCount)
                 releaseSlot(s.backlog[(s.blHead + k) % LISTEN_BACKLOG_MAX]);
@@ -821,7 +809,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         if (s.hasPeer)
         {
-            if (s.state == ShimTcpState.established || s.state == ShimTcpState.closeWait)
+            if (s.state == TcpState.ESTABLISHED || s.state == TcpState.CLOSE_WAIT)
             {
                 if (!s.finSent)
                 {
@@ -831,8 +819,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     s.sndNxt = s.sndNxt.add(1);
                     txLen = flen;
                 }
-                s.state = s.state == ShimTcpState.established
-                    ? ShimTcpState.finWait1 : ShimTcpState.lastAck;
+                s.state = s.state == TcpState.ESTABLISHED
+                    ? TcpState.FIN_WAIT_1 : TcpState.LAST_ACK;
                 s.appClosed = true;
                 s.osSockHandle = null;
                 s.tt_keep.clear();
@@ -841,7 +829,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 syncTimerBit(tidx);
                 return SocketError.ok;
             }
-            if (s.state == ShimTcpState.synSent || s.state == ShimTcpState.synRcvd)
+            if (s.state == TcpState.SYN_SENT || s.state == TcpState.SYN_RECEIVED)
             {
                 sendSlotSegment(*s, TCP_RST, s.sndNxt.raw, 0, false, null,
                         nowMs, txFrameBuf, flen);
@@ -876,11 +864,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte bits = 0;
         if (s.softError != SocketError.ok)
             bits |= READY_READABLE | READY_ERROR; // drain the error
-        else if (s.state == ShimTcpState.established && s.txCount < s.txRing.length)
+        else if (s.state == TcpState.ESTABLISHED && s.txCount < s.txRing.length)
             bits |= READY_WRITABLE; // send would buffer now
         if (s.rxCount > 0 || s.eofSeen)
             bits |= READY_READABLE;
-        if (s.state == ShimTcpState.listen && s.blCount > 0)
+        if (s.state == TcpState.LISTEN && s.blCount > 0)
             bits |= READY_READABLE;
         return bits;
     }
@@ -904,7 +892,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Connection state of an open TCP descriptor.
-    bool stateOf(int fd, out ShimTcpState st) const
+    bool stateOf(int fd, out TcpState st) const
     {
         int tidx;
         if (!resolveTcp(fd, tidx))
@@ -1058,7 +1046,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     size_t backlogWaiting(int fd) const
     {
         int tidx;
-        if (!resolveTcp(fd, tidx) || tslots[tidx].state != ShimTcpState.listen)
+        if (!resolveTcp(fd, tidx) || tslots[tidx].state != TcpState.LISTEN)
             return 0;
         return tslots[tidx].blCount;
     }
@@ -1073,9 +1061,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         size_t expired;
         foreach (i, ref s; tslots)
-            if (s.used && s.state == ShimTcpState.synSent && nowMs >= s.sinceMs + timeoutMs)
+            if (s.used && s.state == TcpState.SYN_SENT && nowMs >= s.sinceMs + timeoutMs)
             {
-                s.state = ShimTcpState.closed;
+                s.state = TcpState.CLOSED;
                 s.softError = SocketError.timeout;
                 s.tt_rexmt.clear();
                 s.tt_persist.clear();
@@ -1206,7 +1194,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (idx < 0 || idx >= MAX_TCP_SOCKETS)
             return;
         const TcpSlot* s = &tslots[idx];
-        immutable bool want = s.used && s.state != ShimTcpState.closed
+        immutable bool want = s.used && s.state != TcpState.CLOSED
             && (s.tt_rexmt.armed || s.tt_persist.armed || s.tt_keep.armed);
         immutable size_t w = cast(size_t) idx >> 6;
         immutable ulong mask = 1UL << (cast(uint) idx & 63u);
@@ -1332,7 +1320,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return;
         if (s.hasPeer)
             tcpConnMap.remove(connKey(s.localIp, s.localPort, s.peerIp, s.peerPort));
-        if (s.state == ShimTcpState.listen)
+        if (s.state == TcpState.LISTEN)
             tcpListenMap.remove(listenKey(s.localIp, s.localPort));
         if (s.localPort != 0)
             remPortRef(s.localPort);
@@ -1382,42 +1370,6 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         issCounter += 1000;
         return issCounter;
-    }
-
-    /// Compute the segment the synthesized model output relations
-    /// produce for this slot (ticket 531cc82d4b). The snapshot exposes
-    /// the slot's send sequence numbers and both rings;
-    /// tcp_output_really picks the header and payload and
-    /// enqueue_or_fail_sock routes the result. The model only
-    /// computes: the shim's sendSlotSegment puts the computed segment
-    /// on the wire, so ARP and transmit bookkeeping stay single-shot.
-    /// Returns false when the model drops the segment or a premise
-    /// cannot resolve, so the caller can fall back.
-    private static TcpState toProtoTcpState(ShimTcpState st) pure @nogc nothrow
-    {
-        final switch (st)
-        {
-        case ShimTcpState.closed:
-            return TcpState.CLOSED;
-        case ShimTcpState.listen:
-            return TcpState.LISTEN;
-        case ShimTcpState.synSent:
-            return TcpState.SYN_SENT;
-        case ShimTcpState.synRcvd:
-            return TcpState.SYN_RECEIVED;
-        case ShimTcpState.established:
-            return TcpState.ESTABLISHED;
-        case ShimTcpState.finWait1:
-            return TcpState.FIN_WAIT_1;
-        case ShimTcpState.finWait2:
-            return TcpState.FIN_WAIT_2;
-        case ShimTcpState.closing:
-            return TcpState.CLOSING;
-        case ShimTcpState.closeWait:
-            return TcpState.CLOSE_WAIT;
-        case ShimTcpState.lastAck:
-            return TcpState.LAST_ACK;
-        }
     }
 
     private ModelSockState makeModelSockState(ref TcpSlot s, ulong nowMs, bool probe) const
@@ -1545,7 +1497,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         frameLen = 0;
         TcpSlot* s = &tslots[tidx];
-        if (s.state != ShimTcpState.established || s.txCount == s.txSent)
+        if (s.state != TcpState.ESTABLISHED || s.txCount == s.txSent)
             return false;
         immutable uint inflight = s.sndNxt.raw - s.sndUna.raw - (s.synAcked ? 0 : 1);
         immutable uint room = s.sndWnd >= inflight ? s.sndWnd - inflight : 0;
@@ -1639,7 +1591,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.tt_keep.clear();
         s.keepProbes = 0;
         s.persistIntvlMs = 0;
-        s.state = ShimTcpState.closed;
+        s.state = TcpState.CLOSED;
         s.softError = SocketError.timeout;
         s.rxCount = 0;
         s.txCount = 0;
@@ -1656,7 +1608,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         frameLen = 0;
         if (!s.synAcked)
         {
-            if (s.state == ShimTcpState.synRcvd)
+            if (s.state == TcpState.SYN_RECEIVED)
             {
                 // Child: the SYN,ACK is outstanding; repeat it.
                 sendSlotSegment(s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
@@ -1689,7 +1641,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private size_t tickSlot(int idx, ulong nowMs, ubyte[] txFrameBuf, ref size_t txLen)
     {
         TcpSlot* s = &tslots[idx];
-        if (!s.used || s.state == ShimTcpState.closed)
+        if (!s.used || s.state == TcpState.CLOSED)
             return 0;
         RttInf ri = shimRttInf();
         size_t flen;
@@ -1703,19 +1655,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ModelTimerOutcome outcome;
             if (s.tt_rexmt.shift > TCP_MAXRXTSHIFT)
             {
-                modelTickRexmt(q, toProtoTcpState(s.state), s.tt_rexmt, outcome);
+                modelTickRexmt(q, s.state, s.tt_rexmt, outcome);
                 dropTimedOut(idx);
                 return 1;
             }
             RexmtTimer evalTt = s.tt_rexmt;
-            if (s.state == ShimTcpState.synRcvd && evalTt.shift >= 3)
+            if (s.state == TcpState.SYN_RECEIVED && evalTt.shift >= 3)
                 evalTt.shift = 2;
-            else if (s.state == ShimTcpState.synSent && evalTt.shift >= TCP_MAXRXTSHIFT - 1)
+            else if (s.state == TcpState.SYN_SENT && evalTt.shift >= TCP_MAXRXTSHIFT - 1)
                 evalTt.shift = cast(ubyte)(TCP_MAXRXTSHIFT - 2);
             else if (evalTt.shift >= TCP_MAXRXTSHIFT)
                 evalTt.shift = cast(ubyte)(TCP_MAXRXTSHIFT - 1);
 
-            if (modelTickRexmt(q, toProtoTcpState(s.state), evalTt, outcome)
+            if (modelTickRexmt(q, s.state, evalTt, outcome)
                     && outcome.matched && outcome.hasSegment
                     && (!s.synAcked || outcome.seg.dataLen > 0 || s.txSent == 0))
             {
@@ -1770,7 +1722,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // from the peer (any matched segment) resets the probe count.
         if (s.tt_keep.armed && s.tt_keep.expires(nowMs))
         {
-            if (s.state != ShimTcpState.established)
+            if (s.state != TcpState.ESTABLISHED)
             {
                 s.tt_keep.clear();
                 syncTimerBit(idx);
@@ -1837,8 +1789,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             s.tt_rexmt.clear();
         else if (s.tt_rexmt.armed)
             armShimRexmt(s.tt_rexmt, s.tt_rexmt.mode, s.tt_rexmt.shift, nowMs);
-        if (s.synAcked && s.state == ShimTcpState.synRcvd)
-            s.state = ShimTcpState.established;
+        if (s.synAcked && s.state == TcpState.SYN_RECEIVED)
+            s.state = TcpState.ESTABLISHED;
     }
 
     private static bool isWildcardIp(const ref ubyte[4] ip) pure @nogc nothrow
@@ -1980,42 +1932,181 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return -1;
     }
 
-    /// Socket-level TCP input (RFC 793 Section 3.2 event list, at the
-    /// granularity this layer needs): RST, LISTEN SYN, handshake
-    /// completion, acknowledgements, SYN retransmits, in-window data
-    /// into the endpoint reassembly buffer, and FIN. Writes at most
-    /// one reply frame and reports its length. Data and FIN in one
-    /// segment is out of scope: the host peers this layer serves send
-    /// data and FIN in separate segments.
+    private FlatSegmentIn makeFlatSegIn(const ref Ipv4Header ipHdr, const ref TcpHeader th,
+            const ref RcvOptions ro, const(ubyte)[] data) const pure @nogc nothrow
+    {
+        FlatSegmentIn f;
+        f.hasSrcIp = true;
+        f.srcIp = readU32BE(ipHdr.srcAddr);
+        f.hasDstIp = true;
+        f.dstIp = readU32BE(ipHdr.dstAddr);
+        f.hasSrcPort = true;
+        f.srcPort = th.srcPort();
+        f.hasDstPort = true;
+        f.dstPort = th.dstPort();
+        f.seq = th.seqNum();
+        f.ack = th.ackNum();
+        f.flags = th.flags;
+        f.win = th.window();
+        f.urp = th.urgentPtr();
+        f.hasMss = ro.hasMss;
+        f.mss = ro.mss;
+        f.hasWs = ro.hasWs;
+        f.ws = ro.ws;
+        f.hasTs = ro.hasTs;
+        f.tsVal = ro.tsval;
+        f.tsEcr = ro.tsecr;
+        f.data = data;
+        return f;
+    }
+
+    private FlatSocketState makeFlatSlotState(const ref TcpSlot s, ulong nowMs) const pure @nogc nothrow
+    {
+        FlatSocketState fs = flatInitSocketState(TargetArch.bsd, 1);
+        ubyte[4] lip = s.localIp;
+        if (isWildcardIp(lip) && stack_ !is null)
+            lip = stack_.config.localIp;
+        fs.st = s.state;
+        fs.hasLocalIp = !isWildcardIp(lip);
+        fs.localIp = readU32BE(lip);
+        fs.hasLocalPort = s.localPort != 0;
+        fs.localPort = s.localPort;
+        fs.hasPeerIp = s.hasPeer;
+        fs.peerIp = readU32BE(s.peerIp);
+        fs.hasPeerPort = s.hasPeer;
+        fs.peerPort = s.peerPort;
+        fs.hasFid = !s.appClosed;
+        fs.finSent = s.finSent;
+        fs.cantsndmore = s.finSent || s.appClosed;
+        fs.cantrcvmore = s.eofSeen;
+        fs.immediateAck = true;
+        fs.pawsWindowTicks = TCPTV_PAWS_MS;
+        fs.nowTicks = nowMs;
+
+        if (stack_ !is null)
+        {
+            fs.hasLocalIf = true;
+            fs.localIfIp = readU32BE(stack_.config.localIp);
+            fs.localNetmask = readU32BE(stack_.config.netmask);
+        }
+
+        immutable uint freeBytes = cast(uint)(s.rxRing.length > s.rxCount
+                ? s.rxRing.length - s.rxCount : 0);
+        immutable uint bufLen = s.rxRing.length > 0 ? cast(uint) s.rxRing.length : RX_RING_BYTES;
+        fs.rcvBuf = bufLen > 65_535u ? 65_535u : bufLen;
+        fs.rcvqLen = cast(uint) s.rxCount;
+
+        fs.cb.iss = SeqLocal(s.iss);
+        fs.cb.snd_una = s.sndUna;
+        fs.cb.snd_nxt = s.sndNxt;
+        fs.cb.snd_max = s.sndNxt;
+        fs.cb.snd_wnd = s.sndWnd;
+        fs.cb.rcv_nxt = s.rcvNxt;
+        fs.cb.irs = s.rcvNxt;
+        fs.cb.rcv_wnd = freeBytes > 65_535u ? 65_535u : freeBytes;
+        fs.cb.rcv_adv = s.rcvNxt.add(fs.cb.rcv_wnd);
+        fs.cb.last_ack_sent = s.rcvNxt;
+        fs.cb.t_maxseg = POSIX_TCP_MSS;
+        fs.cb.tt_rexmt = s.tt_rexmt;
+        fs.cb.tt_keep = s.tt_keep;
+        if (s.tsRecentOpen)
+        {
+            fs.cb.ts_recent.open(s.tsRecent);
+            fs.tsRecentAgeStart = s.tsRecentOpenedAt;
+        }
+        if (s.txRing.length > 0)
+        {
+            if (s.txHead + s.txCount <= s.txRing.length)
+                fs.sndq = s.txRing[s.txHead .. s.txHead + s.txCount];
+            else
+            {
+                fs.sndq = s.txRing[s.txHead .. $];
+                fs.sndq2 = s.txRing[0 .. s.txHead + s.txCount - s.txRing.length];
+            }
+        }
+        return fs;
+    }
+
+    /// Opens a passive child descriptor from a verified `deliver_in_1` output state.
+    private size_t spawnPassiveChild(int listenIdx, ref const(FlatSocketState) childFs,
+            ulong nowMs, ubyte[] txFrameBuf)
+    {
+        TcpSlot* s = &tslots[listenIdx];
+        if (s.blCount >= s.backlogLimit)
+            return 0;
+        immutable int childIdx = findFreeTcpIdx();
+        if (childIdx < 0)
+            return 0;
+        TcpSlot* c = &tslots[childIdx];
+        *c = TcpSlot.init;
+        if (!acquireRings(*c))
+        {
+            tcpFree.release(childIdx);
+            return 0;
+        }
+        c.used = true;
+        c.state = TcpState.SYN_RECEIVED;
+        c.localIp = s.localIp;
+        c.localPort = s.localPort;
+        writeU16BE(c.peerIp[0 .. 2], cast(ushort)(childFs.peerIp >> 16));
+        writeU16BE(c.peerIp[2 .. 4], cast(ushort)(childFs.peerIp & 0xFFFFu));
+        c.peerPort = childFs.peerPort;
+        c.hasPeer = true;
+        c.iss = nextIss();
+        c.sndUna = SeqLocal(c.iss);
+        c.sndNxt = SeqLocal(c.iss + 1);
+        c.rcvNxt = childFs.cb.rcv_nxt;
+        c.sndWnd = childFs.cb.snd_wnd;
+        c.sinceMs = nowMs;
+        if (childFs.cb.ts_recent.open_)
+        {
+            c.tsRecent = cast(uint) childFs.cb.ts_recent.openedAt;
+            c.tsRecentOpen = true;
+            c.tsRecentOpenedAt = childFs.tsRecentAgeStart;
+        }
+        addPortRef(c.localPort);
+        tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
+        ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) childIdx);
+        if (rb !is null)
+            rb.reset(c.rcvNxt);
+        size_t flen;
+        sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw, true,
+                null, nowMs, txFrameBuf, flen);
+        armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
+        syncTimerBit(childIdx);
+        s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
+        s.blCount += 1;
+        return flen;
+    }
+
+    /// Socket-level TCP input routed through flat CTFE `deliver_in_1/2/3/4`
+    /// and RFC 5961 RST evaluation. Writes at most one reply frame.
     private size_t tcpSlotEvent(int idx, bool isListener, const ref Ipv4Header ipHdr,
             const ref TcpHeader th, const ref RcvOptions ro, const(ubyte)[] data,
             ulong nowMs, ubyte[] txFrameBuf)
     {
         TcpSlot* s = &tslots[idx];
+        FlatSegmentIn fseg = makeFlatSegIn(ipHdr, th, ro, data);
 
-        // RST: RFC 5961 section 3.2 placement rules (ticket
-        // f65db2b4ed). A RST at the exact next expected octet closes
-        // the connection; an in-window RST off the edge gets one
-        // challenge ACK and changes no state; an off-window RST drops
-        // silently. A RST never reaches a listener or closed quad,
-        // and no RST is ever answered.
+        // RST: RFC 5961 section 3.2 placement rules via flatEvalRst (ticket 325b4ac12b).
         if (th.isRst())
         {
-            if (isListener || s.state == ShimTcpState.closed || s.state == ShimTcpState.listen)
+            if (isListener)
                 return 0;
-            immutable SeqForeign rstSeq = SeqForeign(th.seqNum());
-            immutable uint rcvWnd = cast(uint)(s.rxRing.length > s.rxCount
-                    ? s.rxRing.length - s.rxCount : 0);
-            if (rstSeq == s.rcvNxt)
+            FlatSocketState fs = makeFlatSlotState(*s, nowMs);
+            FlatSegmentOut fsegOut;
+            FlatTransitionResult fres;
+            immutable FlatRstAction act = modelEvalRst(fs, fseg, fsegOut, fres);
+            if (act == FlatRstAction.reset)
             {
                 if (s.appClosed)
                 {
                     releaseSlot(idx);
                     return 0;
                 }
-                s.softError = s.state == ShimTcpState.synSent
+                s.softError = s.state == TcpState.SYN_SENT
                     ? SocketError.connRefused : SocketError.closed;
-                s.state = ShimTcpState.closed;
+                s.state = TcpState.CLOSED;
                 s.rxHead = 0;
                 s.rxCount = 0;
                 s.txHead = 0;
@@ -2029,29 +2120,17 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 clearTimerBit(idx);
                 return 0;
             }
-            if (recvAcceptable(s.rcvNxt, rcvWnd, rstSeq, 1))
+            if (act == FlatRstAction.challengeAck && fres.hasSegmentOut)
             {
-                // Challenge ACK: report the current receive state,
-                // change nothing (RFC 5961 section 3.2).
                 size_t flen;
                 sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
                         false, null, nowMs, txFrameBuf, flen);
                 return flen;
             }
-            return 0; // off-window: silent discard
+            return 0;
         }
 
-        // PAWS, RFC 7323 section 4.2.4.2 (ticket f206c3baa3): a live
-        // slot keeps ts_recent through the shared option layer. A
-        // segment stamped older than the open window drops whole; a
-        // newer value past the 32-bit wrap accepts. The listener has
-        // no window yet, so it is exempt.
-        if (!isListener && !pawsAccept(s.tsRecent, s.tsRecentOpen,
-                s.tsRecentOpenedAt, ro.hasTs, ro.tsval, nowMs, TCPTV_PAWS_MS))
-            return 0;
-
-        // LISTEN: a SYN creates the child descriptor, answers
-        // SYN,ACK, and joins the accept backlog (BSD early accept).
+        // LISTEN: route passive-open SYN through flat deliver_in_1.
         if (isListener)
         {
             if (!th.isSyn())
@@ -2062,110 +2141,85 @@ struct SocketTableT(SocketLimits L = TestLimits)
                         th.srcPort(), 0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
                 return flen;
             }
-            if (s.blCount >= s.backlogLimit)
-                return 0; // backlog full: drop the SYN, client retries
-            immutable int childIdx = findFreeTcpIdx();
-            if (childIdx < 0)
-                return 0; // no descriptor: drop the SYN
-            TcpSlot* c = &tslots[childIdx];
-            *c = TcpSlot.init;
-            if (!acquireRings(*c))
-            {
-                tcpFree.release(childIdx);
-                return 0; // no ring buffer available: drop the SYN
-            }
-            c.used = true;
-            c.state = ShimTcpState.synRcvd;
-            c.localIp = s.localIp;
-            c.localPort = s.localPort;
-            c.peerIp = ipHdr.srcAddr;
-            c.peerPort = th.srcPort();
-            c.hasPeer = true;
-            c.iss = nextIss();
-            c.sndUna = SeqLocal(c.iss);
-            c.sndNxt = SeqLocal(c.iss + 1);
-            c.rcvNxt = SeqForeign(th.seqNum() + 1);
-            c.sndWnd = th.window();
-            c.sinceMs = nowMs;
-            addPortRef(c.localPort);
-            tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
-            ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) childIdx);
-            if (rb !is null)
-                rb.reset(c.rcvNxt);
-            size_t flen;
-            sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw, true,
-                    null, nowMs, txFrameBuf, flen);
-            // The SYN,ACK is outstanding until the final ACK (the
-            // model's accept path arms tt_rexmt with RexmtSyn).
-            armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
-            syncTimerBit(childIdx);
-            s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
-            s.blCount += 1;
-            return flen;
+            FlatSocketState fsL = makeFlatSlotState(*s, nowMs);
+            fsL.st = TcpState.LISTEN;
+            fsL.hasFid = true;
+            fsL.listenBacklog = cast(uint) s.blCount;
+            fsL.listenBacklogMax = cast(uint) s.backlogLimit;
+            fsL.nextIss = issCounter + 1000;
+            fsL.rcvBuf = RX_RING_BYTES > 65_535u ? 65_535u : RX_RING_BYTES;
+            fsL.cb.t_advmss.present = true;
+            fsL.cb.t_advmss.value = POSIX_TCP_MSS;
+            FlatSocketState childFs;
+            FlatSegmentOut fsegOut;
+            immutable FlatTransitionResult fres = modelDeliverIn1(fsL, fseg, childFs, fsegOut);
+            if (!fres.matched || !fres.spawnedChild)
+                return 0;
+            return spawnPassiveChild(idx, childFs, nowMs, txFrameBuf);
         }
 
-        // Any peer segment on a live quad counts as peer activity: restart
-        // the keep-alive idle timer and clear the probe count (BSD
-        // keep-alive input reset).
+        // Active slot: dispatch deliver_in_2 (SYN_SENT) or deliver_in_3 (connected).
+        FlatSocketState fs = makeFlatSlotState(*s, nowMs);
+        FlatSegmentOut fsegOut;
+        immutable FlatTransitionResult fres = modelDeliverSegment(fs, fseg, fsegOut);
+        if (!fres.matched || fres.pawsDropped)
+            return 0;
+
+        if (fs.cb.ts_recent.open_)
+        {
+            s.tsRecent = cast(uint) fs.cb.ts_recent.openedAt;
+            s.tsRecentOpen = true;
+            s.tsRecentOpenedAt = fs.tsRecentAgeStart;
+        }
+
         s.keepProbes = 0;
         s.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
         syncTimerBit(idx);
 
-        // Simultaneous open (RFC 793 SYN-SENT, step 4): a bare peer
-        // SYN crosses our own SYN. Repeat the outstanding SYN octet
-        // as a SYN,ACK that acknowledges the peer SYN, and step the
-        // connect socket to SYN-RECEIVED. The peer's final ACK then
-        // completes the handshake on the existing accept path, and
-        // the already-armed SYN retransmit timer covers a lost
-        // SYN,ACK through the rexmitSlot synRcvd branch.
-        if (s.state == ShimTcpState.synSent && th.isSyn() && !th.isAck())
+        // SYN_SENT -> ESTABLISHED or SYN_RECEIVED (deliver_in_2).
+        if (s.state == TcpState.SYN_SENT)
         {
-            s.rcvNxt = SeqForeign(th.seqNum() + 1);
+            s.rcvNxt = fs.cb.rcv_nxt;
             ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
             if (rb !is null)
                 rb.reset(s.rcvNxt);
-            s.state = ShimTcpState.synRcvd;
-            size_t flen;
+            if (fres.ackAdvanced)
+            {
+                s.sndWnd = fs.cb.snd_wnd;
+                advanceAck(*s, th.ackNum(), nowMs);
+            }
+            s.state = fres.nextState;
+            syncTimerBit(idx);
+            size_t flen = 0;
+            if (fres.hasSegmentOut)
+                sendSlotSegment(*s, fsegOut.flags, fsegOut.seq, fsegOut.ack,
+                        fsegOut.hasMss, null, nowMs, txFrameBuf, flen);
+            return flen;
+        }
+
+        // SYN_RECEIVED bare SYN retransmit: repeat SYN,ACK.
+        if (s.state == TcpState.SYN_RECEIVED && th.isSyn() && !th.isAck())
+        {
+            size_t flen = 0;
             sendSlotSegment(*s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
                     s.rcvNxt.raw, true, null, nowMs, txFrameBuf, flen);
             return flen;
         }
 
-        // SYN,ACK completes an active connect.
-        if (s.state == ShimTcpState.synSent && th.isSyn() && th.isAck())
-        {
-            if (th.ackNum() != s.sndUna.raw + 1)
-                return 0; // not our SYN
-            s.rcvNxt = SeqForeign(th.seqNum() + 1);
-            ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
-            if (rb !is null)
-                rb.reset(s.rcvNxt);
-            s.sndWnd = th.window();
-            advanceAck(*s, th.ackNum(), nowMs);
-            s.state = ShimTcpState.established;
-            syncTimerBit(idx);
-            size_t flen;
-            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
-                    null, nowMs, txFrameBuf, flen);
-            return flen;
-        }
-
-        // Acknowledgements advance sndUna and refresh the window.
+        // Acknowledgements advance sndUna, refresh window, and drive persist/FIN-ACK.
         if (th.isAck())
         {
             advanceAck(*s, th.ackNum(), nowMs);
             syncTimerBit(idx);
             if (th.ackNum() == s.sndNxt.raw)
-                s.sndWnd = th.window();
+                s.sndWnd = fs.cb.snd_wnd;
             if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
             {
-                armPersist(*s, nowMs); // peer closed the window: probe later
+                armPersist(*s, nowMs);
                 syncTimerBit(idx);
             }
             else if (s.tt_persist.armed && s.sndWnd > 0)
             {
-                // Peer reopened the window: stop probing and release
-                // the queued bytes.
                 s.tt_persist.clear();
                 s.persistIntvlMs = 0;
                 syncTimerBit(idx);
@@ -2173,36 +2227,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 if (flushSegment(idx, nowMs, txFrameBuf, flen))
                     return flen;
             }
-            if (s.finSent && th.ackNum() == s.sndNxt.raw)
+            if (fres.closeSocket)
             {
-                if (s.state == ShimTcpState.finWait1)
-                    s.state = ShimTcpState.finWait2;
-                else if (s.state == ShimTcpState.closing)
-                {
-                    enterTimeWait(idx, nowMs);
-                    return 0;
-                }
-                else if (s.state == ShimTcpState.lastAck)
-                {
-                    releaseSlot(idx);
-                    return 0;
-                }
+                releaseSlot(idx);
+                return 0;
+            }
+            if (fres.nextState == TcpState.TIME_WAIT && s.state == TcpState.CLOSING)
+            {
+                enterTimeWait(idx, nowMs);
+                return 0;
             }
         }
 
-        // SYN retransmit during SYN-RECEIVED: repeat the SYN,ACK.
-        if (s.state == ShimTcpState.synRcvd && th.isSyn() && !th.isAck())
-        {
-            size_t flen;
-            sendSlotSegment(*s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
-                    s.rcvNxt.raw, true, null, nowMs, txFrameBuf, flen);
-            return flen;
-        }
-
-        // In-window data: reassemble, then acknowledge.
-        if (data.length > 0 && (s.state == ShimTcpState.established
-                || s.state == ShimTcpState.synRcvd
-                || s.state == ShimTcpState.finWait1 || s.state == ShimTcpState.finWait2))
+        // In-window / reassembled data delivery through per-slot ReassemblyBuf.
+        if (data.length > 0 && (s.state == TcpState.ESTABLISHED
+                || s.state == TcpState.SYN_RECEIVED
+                || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2))
         {
             ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
             if (rb !is null)
@@ -2214,54 +2254,30 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 rb.insert(SeqForeign(th.seqNum()), data, cast(uint) free, &sink.put);
                 s.rcvNxt = rb.rcvNxt;
             }
-            size_t flen;
-            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
-                    null, nowMs, txFrameBuf, flen);
-            return flen;
         }
 
-        // FIN: acknowledge, record EOF, step the close state machine.
-        immutable SeqForeign finSeq = SeqForeign(th.seqNum() + cast(uint) data.length);
-        if (th.isFin() && finSeq == s.rcvNxt)
+        if (fres.finReassembled)
         {
-            s.rcvNxt = s.rcvNxt.add(1);
+            if (data.length == 0)
+                s.rcvNxt = s.rcvNxt.add(1);
             ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
             if (rb !is null)
                 rb.rcvNxt = s.rcvNxt;
             s.eofSeen = true;
-            size_t flen = 0;
-            if (s.state == ShimTcpState.established || s.state == ShimTcpState.synRcvd)
-            {
-                s.state = ShimTcpState.closeWait;
-                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
-                        false, null, nowMs, txFrameBuf, flen);
-            }
-            else if (s.state == ShimTcpState.finWait1)
-            {
-                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
-                        false, null, nowMs, txFrameBuf, flen);
-                s.state = ShimTcpState.closing;
-            }
-            else if (s.state == ShimTcpState.finWait2)
-            {
-                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
-                        false, null, nowMs, txFrameBuf, flen);
-                enterTimeWait(idx, nowMs);
-            }
-            return flen;
         }
-        if (th.isFin() && finSeq.add(1) == s.rcvNxt
-                && (s.state == ShimTcpState.closing || s.state == ShimTcpState.lastAck))
-        {
-            size_t flen = 0;
+
+        s.state = fres.nextState == TcpState.TIME_WAIT ? TcpState.FIN_WAIT_2 : fres.nextState;
+        size_t flen = 0;
+        if (fres.hasSegmentOut)
             sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
                     false, null, nowMs, txFrameBuf, flen);
-            return flen;
-        }
-        return 0;
+        if (fres.nextState == TcpState.TIME_WAIT)
+            enterTimeWait(idx, nowMs);
+        return flen;
     }
 
-    /// TCP half of ingest: verify, match, and dispatch one segment.
+    /// TCP half of ingest: verify checksum/options, apply deliver_in_4 drops,
+    /// match 4-tuple/TIME_WAIT/listener, and dispatch via flat CTFE rules.
     private size_t handleTcp(const ref Ipv4DispatchResult dres, ulong nowMs, ubyte[] txFrameBuf)
     {
         const(ubyte)[] segBytes = dres.payload;
@@ -2278,23 +2294,27 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return 0;
         const(ubyte)[] data = segBytes[hlen .. $];
 
-        // Policy for hostile traffic (ticket 1b632cfb7c): a segment
-        // that is not unicast to this host never gets an answer, so
-        // broadcast and multicast probes cannot pull out a listener
-        // SYN,ACK or a closed-port RST (ticket 2aa4de0971). SYN with
-        // FIN is malformed and drops before socket lookup, in every
-        // state (ticket ae42848824).
+        // Broadcast/multicast silence (ticket 2aa4de0971), deliver_in_4 drop,
+        // and SYN+FIN discard (ticket ae42848824) before socket lookup.
         if (dres.ipHdr.dstAddr != stack_.config.localIp)
             return 0;
-        if (th.isSyn() && th.isFin())
-            return 0;
 
-        // Parse the option area once here; the PAWS test in
-        // tcpSlotEvent reads the timestamp out of it (ticket
-        // f206c3baa3).
         RcvOptions ro;
         if (hlen > TCP_HLEN_MIN)
             parseOptions(segBytes[TCP_HLEN_MIN .. hlen], ro);
+
+        FlatSegmentIn fseg = makeFlatSegIn(dres.ipHdr, th, ro, data);
+        FlatSocketState dropFs = flatInitSocketState(TargetArch.bsd, 1);
+        dropFs.hasLocalIf = true;
+        dropFs.localIfIp = readU32BE(stack_.config.localIp);
+        dropFs.localNetmask = readU32BE(stack_.config.netmask);
+        dropFs.nowTicks = nowMs;
+        immutable FlatTransitionResult dropRes = modelDeliverDrop(dropFs, fseg);
+        if (dropRes.matched && dropRes.dropSegment)
+            return 0;
+
+        if (th.isSyn() && th.isFin())
+            return 0;
 
         int midx = tcpMatchSlot(dres.ipHdr.srcAddr, th.srcPort(),
                 dres.ipHdr.dstAddr, th.dstPort());
@@ -2313,16 +2333,44 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             else
             {
+                FlatSocketState twFs = flatInitSocketState(TargetArch.bsd, 1);
+                twFs.st = TcpState.TIME_WAIT;
+                ubyte[4] twLip = isWildcardIp(tw.localIp) ? dres.ipHdr.dstAddr : tw.localIp;
+                twFs.hasLocalIp = true;
+                twFs.localIp = readU32BE(twLip);
+                twFs.hasLocalPort = true;
+                twFs.localPort = tw.localPort;
+                twFs.hasPeerIp = true;
+                twFs.peerIp = readU32BE(tw.peerIp);
+                twFs.hasPeerPort = true;
+                twFs.peerPort = tw.peerPort;
+                twFs.hasLocalIf = true;
+                twFs.localIfIp = readU32BE(stack_.config.localIp);
+                twFs.cb.snd_una = SeqLocal(tw.sndNxt);
+                twFs.cb.snd_nxt = SeqLocal(tw.sndNxt);
+                twFs.cb.snd_max = SeqLocal(tw.sndNxt);
+                twFs.cb.rcv_nxt = SeqForeign(tw.rcvNxt);
+                twFs.cb.tt_2msl.arm(tw.expireMs);
+                twFs.nowTicks = nowMs;
+                twFs.pawsWindowTicks = TCPTV_PAWS_MS;
+                twFs.immediateAck = true;
+                if (tw.tsRecentOpen)
+                {
+                    twFs.cb.ts_recent.open(tw.tsRecent);
+                    twFs.tsRecentAgeStart = tw.tsRecentOpenedAt;
+                }
+
+                // RFC 1122 SYN reuse via flat deliver_in_1 in TIME_WAIT.
                 if (th.isSyn() && !th.isAck())
                 {
                     int lidx = tcpMatchListener(dres.ipHdr.dstAddr, th.dstPort());
-                    if (lidx >= 0 && SeqForeign(th.seqNum()).gt(SeqForeign(tw.rcvNxt)))
+                    if (lidx >= 0)
                     {
-                        uint tmpTs = tw.tsRecent;
-                        bool tmpOpen = tw.tsRecentOpen;
-                        ulong tmpAt = tw.tsRecentOpenedAt;
-                        if (!tw.tsRecentOpen || pawsAccept(tmpTs, tmpOpen, tmpAt,
-                                ro.hasTs, ro.tsval, nowMs, TCPTV_PAWS_MS))
+                        FlatSocketState dummyOut;
+                        FlatSegmentOut unusedSeg;
+                        immutable FlatTransitionResult reuseRes = modelDeliverIn1(twFs, fseg,
+                                dummyOut, unusedSeg);
+                        if (reuseRes.matched && reuseRes.timeWaitReuse)
                         {
                             twRemove(twIdx);
                             return tcpSlotEvent(lidx, true, dres.ipHdr, th, ro, data,
@@ -2332,15 +2380,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 }
                 if (th.isRst())
                     return 0; // RFC 1337: ignore RST in TIME_WAIT
-                if (tw.tsRecentOpen && !pawsAccept(tw.tsRecent, tw.tsRecentOpen,
-                        tw.tsRecentOpenedAt, ro.hasTs, ro.tsval, nowMs, TCPTV_PAWS_MS))
+
+                FlatSegmentOut twOut;
+                immutable FlatTransitionResult twRes = modelDeliverSegment(twFs, fseg, twOut);
+                if (!twRes.matched || twRes.pawsDropped)
                     return 0;
-                if (th.isFin() || th.seqNum() != tw.rcvNxt || data.length > 0 || th.isSyn())
+                if (twFs.cb.ts_recent.open_)
+                {
+                    tw.tsRecent = cast(uint) twFs.cb.ts_recent.openedAt;
+                    tw.tsRecentOpen = true;
+                    tw.tsRecentOpenedAt = twFs.tsRecentAgeStart;
+                }
+                if (twRes.hasSegmentOut)
                 {
                     size_t flen;
-                    ubyte[4] srcIp = isWildcardIp(tw.localIp) ? dres.ipHdr.dstAddr : tw.localIp;
-                    buildTcpSegment(srcIp, tw.peerIp, tw.localPort, tw.peerPort,
-                            tw.sndNxt, tw.rcvNxt, TCP_ACK, 0, false, null, nowMs,
+                    buildTcpSegment(twLip, tw.peerIp, tw.localPort, tw.peerPort,
+                            twOut.seq, twOut.ack, twOut.flags, twOut.win, false, null, nowMs,
                             txFrameBuf, flen);
                     tw.expireMs = nowMs + TCPTV_2MSL_TICKS;
                     twUnlink(twIdx);
@@ -2524,16 +2579,16 @@ unittest
     assert(t.recv(s, buf[], n) == SocketError.closed); // never connected
     assert(t.send(s, buf[], 0, dummy[], n, txLen) == SocketError.invalid);
     assert(t.softError(s) == SocketError.ok);
-    ShimTcpState st;
-    assert(t.stateOf(s, st) && st == ShimTcpState.closed);
+    TcpState st;
+    assert(t.stateOf(s, st) && st == TcpState.CLOSED);
     assert(t.bind(s, ip, 8080) == SocketError.ok);
     assert(t.bind(s, ip, 8081) == SocketError.invalid); // already bound
     assert(t.listen(s, 2) == SocketError.ok);
-    assert(t.stateOf(s, st) && st == ShimTcpState.listen);
+    assert(t.stateOf(s, st) && st == TcpState.LISTEN);
     // Re-listen updates the backlog and reports success, like Linux:
     // nginx's configure pass calls listen again on its listeners.
     assert(t.listen(s, 511) == SocketError.ok);
-    assert(t.stateOf(s, st) && st == ShimTcpState.listen);
+    assert(t.stateOf(s, st) && st == TcpState.LISTEN);
     assert(t.recv(s, buf[], n) == SocketError.closed); // listener: not connected
     assert(t.close(s, 0, dummy[], txLen) == SocketError.ok);
 }

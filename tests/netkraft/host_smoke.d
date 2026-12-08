@@ -121,8 +121,8 @@ unittest
         }
 
         // Connector: send once established, then collect the echo.
-        ShimTcpState st;
-        if (!sent && rt.tbl.stateOf(connFd, st) && st == ShimTcpState.established)
+        TcpState st;
+        if (!sent && rt.tbl.stateOf(connFd, st) && st == TcpState.ESTABLISHED)
         {
             sent = true;
             emitBytes(rt, connFd, cast(const(ubyte)[]) PAYLOAD, now);
