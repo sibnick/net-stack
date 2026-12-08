@@ -8,10 +8,15 @@ module netkraft.flow_sharding;
 import core.stdc.stdlib : free, malloc;
 import core.stdc.string : memcpy;
 import core.thread : Thread;
+import core.time : dur;
 import netkraft.meta.config : SocketLimits, TestLimits;
-import netkraft.net.flow_steer : FlowSteerKind, FlowSteerResult,
-    classifyFlowFrame, shardForTuple;
+import netkraft.net.classify : ClassifyVerdict, PolicyState, UDP_TOKEN_LEN,
+    writeUdpToken;
+import netkraft.net.flow_steer : DEFAULT_RSS_KEY, FlowSteerConfig,
+    FlowSteerKind, FlowSteerMode, FlowSteerResult, SYMMETRIC_RSS_KEY,
+    classifyFlowFrame, classifyFlowFrameWithConfig, shardForTuple;
 import netkraft.net.flow_table : FlowTuple;
+import netkraft.net.ipv4.arp : buildArpRequest;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
@@ -33,12 +38,13 @@ import netkraft.posix.epoll : EPOLL_IN, EPOLL_OUT, POLL_IN, POLL_NVAL,
     POLL_OUT, glueEpollEvents, glueFcntlSetFl, gluePollOne;
 import netkraft.posix.shard : ShardSet, SocketShard, SocketShardT,
     WAKE_POLLIN, WAKE_POLLOUT;
-import netkraft.posix.socket : E_BADF, READY_READABLE, SocketError, SocketTable,
-    SocketType, bridgeAccept, bridgeBind, bridgeClose, bridgeConnect,
-    bridgeCreateOnShard, bridgeGetPeerName, bridgeGetSockHandle,
-    bridgeGetSockHandleOnShard, bridgeGetSockName, bridgeGetSockOptError,
-    bridgeListen, bridgeRecvFrom, bridgeSendTo, bridgeSetSockHandle,
-    bridgeSetSockHandleOnShard, posixShardCount, posixShardForFd,
+import netkraft.posix.socket : E_BADF, E_INVAL, READY_READABLE, SocketError,
+    SocketTable, SocketType, bindThreadToPosixShard, bridgeAccept, bridgeBind,
+    bridgeClose, bridgeConnect, bridgeCreate, bridgeCreateOnShard,
+    bridgeGetPeerName, bridgeGetSockHandle, bridgeGetSockHandleOnShard,
+    bridgeGetSockName, bridgeGetSockOptError, bridgeListen, bridgeRecvFrom,
+    bridgeSendTo, bridgeSetSockHandle, bridgeSetSockHandleOnShard,
+    currentThreadPosixShard, posixShardCount, posixShardForFd,
     registerPosixShard, resetPosixBridge, routePosixWake,
     routePosixWakeOnShard;
 
@@ -961,6 +967,189 @@ private int flushShard3(const(ubyte)* d, size_t l) @trusted @nogc nothrow
     assert(posixShardCount() == 0);
 }
 
+@("sharding: outbound UDP connect and sendTo steer ephemeral ports to owning shard")
+@safe @nogc nothrow unittest
+{
+    FlowSteerConfig[2] cfgs = [
+        FlowSteerConfig.defaultSoftware(),
+        FlowSteerConfig.toeplitz(NUM_QUEUES, SYMMETRIC_RSS_KEY, 128),
+    ];
+
+    foreach (ref sc; cfgs)
+    {
+        auto set = allocInit!(ShardSet!NUM_QUEUES)();
+        scope (exit) freePtr(set);
+        auto cfg = defaultGuestCfg();
+        assert((*set).init(NUM_QUEUES, cfg, sc));
+        foreach (ushort q; 0 .. NUM_QUEUES)
+        {
+            set.shard(q).stack.arp.update(PEER_IP, PEER_MAC, 1);
+            set.shard(q).stack.arp.update(GUEST_IP, GUEST_MAC, 1);
+        }
+
+        ubyte[256] frame;
+        ubyte[1514] txBuf;
+        ubyte[64] rxPayload;
+        static immutable ubyte[6] connReq = ['u', 'c', 'o', 'n', 'n', '!'];
+        static immutable ubyte[6] sendToReq = ['u', 's', 'e', 'n', 'd', '!'];
+
+        foreach (ushort q; 0 .. NUM_QUEUES)
+        {
+            // Connected UDP socket picks a shard-steered ephemeral source port.
+            int ufdConn = set.shard(q).table.socket(SocketType.dgram);
+            assert(ufdConn >= q * SocketTable.NDESCRIPTORS);
+            size_t txLen;
+            assert(set.shard(q).table.connect(ufdConn, PEER_IP, 9001, 10, txBuf[],
+                    txLen) == SocketError.ok);
+            immutable ushort portConn = set.shard(q).table.localPortOf(ufdConn);
+            assert(portConn >= 49152);
+
+            size_t written;
+            assert(set.shard(q).table.send(ufdConn, connReq[], 11, txBuf[],
+                    written, txLen) == SocketError.ok);
+            assert(written == connReq.length && txLen > 0);
+
+            immutable size_t r1Len = buildUdpWire(GUEST_MAC, PEER_MAC, PEER_IP,
+                    GUEST_IP, 9001, portConn, connReq[], frame[]);
+            immutable FlowSteerResult sr1 = set.classify(frame[0 .. r1Len]);
+            assert(sr1.kind == FlowSteerKind.flowUdp && sr1.shard == q);
+            ushort targetShard;
+            assert(set.ingestSteered(frame[0 .. r1Len], 12, txBuf[], targetShard) == 0);
+            assert(targetShard == q);
+            assert(set.shard(q).stats.rxMissteered == 0);
+
+            size_t n;
+            ubyte[4] srcIp;
+            ushort srcPort;
+            assert(set.shard(q).table.recvFrom(ufdConn, rxPayload[], n, srcIp,
+                    srcPort) == SocketError.ok);
+            assert(srcIp == PEER_IP && srcPort == 9001 && rxPayload[0 .. n] == connReq[]);
+
+            // Unconnected UDP sendTo also picks a shard-steered ephemeral port.
+            int ufdSendTo = set.shard(q).table.socket(SocketType.dgram);
+            assert(ufdSendTo >= q * SocketTable.NDESCRIPTORS);
+            assert(set.shard(q).table.sendTo(ufdSendTo, PEER_IP, 9002,
+                    sendToReq[], 13, txBuf[], written, txLen) == SocketError.ok);
+            assert(written == sendToReq.length && txLen > 0);
+            immutable ushort portSendTo = set.shard(q).table.localPortOf(ufdSendTo);
+            assert(portSendTo >= 49152 && portSendTo != portConn);
+
+            immutable size_t r2Len = buildUdpWire(GUEST_MAC, PEER_MAC, PEER_IP,
+                    GUEST_IP, 9002, portSendTo, sendToReq[], frame[]);
+            immutable FlowSteerResult sr2 = set.classify(frame[0 .. r2Len]);
+            assert(sr2.kind == FlowSteerKind.flowUdp && sr2.shard == q);
+            assert(set.ingestSteered(frame[0 .. r2Len], 14, txBuf[], targetShard) == 0);
+            assert(targetShard == q);
+            assert(set.shard(q).stats.rxMissteered == 0);
+
+            assert(set.shard(q).table.recvFrom(ufdSendTo, rxPayload[], n, srcIp,
+                    srcPort) == SocketError.ok);
+            assert(srcIp == PEER_IP && srcPort == 9002 && rxPayload[0 .. n] == sendToReq[]);
+        }
+    }
+}
+
+@("sharding: Toeplitz symmetric/asymmetric RSS and hardwareRss bypass")
+@safe @nogc nothrow unittest
+{
+    ubyte[40][2] rssKeys = [SYMMETRIC_RSS_KEY, DEFAULT_RSS_KEY];
+    foreach (kIdx, ref rssKey; rssKeys)
+    {
+        auto set = allocInit!(ShardSet!NUM_QUEUES)();
+        scope (exit) freePtr(set);
+        auto cfg = defaultGuestCfg();
+        FlowSteerConfig sc = FlowSteerConfig.toeplitz(NUM_QUEUES, rssKey, 128);
+        assert((*set).init(NUM_QUEUES, cfg, sc));
+        foreach (ushort q; 0 .. NUM_QUEUES)
+        {
+            set.shard(q).stack.arp.update(PEER_IP, PEER_MAC, 1);
+            set.shard(q).stack.arp.update(GUEST_IP, GUEST_MAC, 1);
+        }
+
+        ubyte[256] frame;
+        ubyte[1514] txBuf;
+        foreach (ushort q; 0 .. NUM_QUEUES)
+        {
+            int tfd = set.shard(q).table.socket(SocketType.stream);
+            immutable ushort remotePort = cast(ushort)(8080 + q);
+            size_t txLen;
+            assert(set.shard(q).table.connect(tfd, PEER_IP, remotePort, 10,
+                    txBuf[], txLen) == SocketError.wouldBlock);
+            assert(txLen > 0);
+
+            immutable ushort lport = set.shard(q).table.localPortOf(tfd);
+            assert(lport >= 49152);
+            uint cliIss, una, nxt, rnxt;
+            assert(set.shard(q).table.seqOf(tfd, cliIss, una, nxt, rnxt));
+            immutable size_t saLen = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP,
+                    GUEST_IP, remotePort, lport, 5000U + q, cliIss + 1U,
+                    TCP_SYN | TCP_ACK, 8192, null, frame[]);
+            immutable FlowSteerResult sr = set.classify(frame[0 .. saLen]);
+            assert(sr.kind == FlowSteerKind.flowTcp && sr.shard == q);
+
+            if (kIdx == 0)
+            {
+                // Symmetric RSS key routes forward and reverse directions to same shard.
+                ubyte[256] fwdFrame;
+                immutable size_t fwdLen = buildTcpWire(PEER_MAC, GUEST_MAC,
+                        GUEST_IP, PEER_IP, lport, remotePort, 1001U, 0,
+                        TCP_SYN, 8192, null, fwdFrame[]);
+                assert(set.classify(fwdFrame[0 .. fwdLen]).shard == q);
+            }
+
+            ushort targetShard;
+            immutable size_t ackLen = set.ingestSteered(frame[0 .. saLen], 15,
+                    txBuf[], targetShard);
+            assert(targetShard == q && ackLen > 0);
+            assert(set.shard(q).stats.rxMissteered == 0);
+        }
+    }
+
+    // hardwareRss trusts NIC queue placement and clears missteered accounting.
+    auto hwSet = allocInit!(ShardSet!NUM_QUEUES)();
+    scope (exit) freePtr(hwSet);
+    auto cfg = defaultGuestCfg();
+    auto hwCfg = FlowSteerConfig.hardwareTrust();
+    assert((*hwSet).init(NUM_QUEUES, cfg, hwCfg));
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        hwSet.shard(q).stack.arp.update(PEER_IP, PEER_MAC, 1);
+        hwSet.shard(q).stack.arp.update(GUEST_IP, GUEST_MAC, 1);
+    }
+    int[NUM_QUEUES] udpFds;
+    int[NUM_QUEUES] tcpListenFds;
+    setupEchoListeners(*hwSet, udpFds, tcpListenFds);
+
+    ushort portForShard3 = 0;
+    foreach (ushort p; 50000 .. 52000)
+    {
+        auto tup = FlowTuple.fromBytes(GUEST_IP, ECHO_PORT, PEER_IP, p, IPPROTO_UDP);
+        if (shardForTuple(tup, NUM_QUEUES) == 3)
+        {
+            portForShard3 = p;
+            break;
+        }
+    }
+    assert(portForShard3 != 0);
+
+    static immutable ubyte[4] hwMsg = ['h', 'w', 'r', 's'];
+    ubyte[128] hwFrame;
+    ubyte[1514] hwTx;
+    immutable size_t hwLen = buildUdpWire(GUEST_MAC, PEER_MAC, PEER_IP,
+            GUEST_IP, portForShard3, ECHO_PORT, hwMsg[], hwFrame[]);
+    hwSet.shard(0).ingest(hwFrame[0 .. hwLen], 20, hwTx[]);
+    assert(hwSet.shard(0).stats.rxMissteered == 0);
+    assert(hwSet.shard(0).stats.rxFrames == 1);
+
+    ubyte[16] recvBuf;
+    size_t n;
+    ubyte[4] sip;
+    ushort sport;
+    assert(hwSet.shard(0).table.recvFrom(udpFds[0], recvBuf[], n, sip,
+            sport) == SocketError.ok);
+    assert(recvBuf[0 .. n] == hwMsg[]);
+}
+
 } // @safe @nogc nothrow
 
 // ---------------------------------------------------------------------------
@@ -1180,5 +1369,437 @@ private class ShardWorkerThread : Thread
     foreach (ushort q; 0 .. NUM_QUEUES)
         assert(wargs[q].passed);
 
+    shim.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: TSan concurrent cross-shard ARP propagation
+// ---------------------------------------------------------------------------
+
+private struct ArpLearnWorkerArgs
+{
+    SocketShard* shard;
+    NetdevQueueT!32* queue;
+    bool doSend;
+    bool passed;
+}
+
+private class ArpLearnWorkerThread : Thread
+{
+    ArpLearnWorkerArgs* arg;
+
+    this(ArpLearnWorkerArgs* a)
+    {
+        super(&run, 128 * 1024 * 1024);
+        arg = a;
+    }
+
+    private void run()
+    {
+        static immutable ubyte[4] learnedIp = [10, 0, 2, 77];
+        static immutable ubyte[6] learnedMac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x77];
+        static immutable ubyte[6] payload = ['a', 'r', 'p', '-', 'o', 'k'];
+
+        ubyte[6] mac;
+        bool resolved = false;
+        ulong nowMs = 100;
+        foreach (iter; 0 .. 2000)
+        {
+            nowMs = 100 + iter;
+            if (arg.shard.drainQueueRx(*arg.queue, nowMs) != 0)
+                return;
+            if (arg.shard.flushQueueTx(*arg.queue) != 0)
+                return;
+            if (arg.shard.stack.arp.lookup(learnedIp, nowMs, mac) && mac == learnedMac)
+            {
+                resolved = true;
+                break;
+            }
+            Thread.sleep(dur!"usecs"(100));
+        }
+        if (!resolved)
+            return;
+
+        if (arg.doSend)
+        {
+            int fd = arg.shard.table.socket(SocketType.dgram);
+            if (fd < 0)
+                return;
+            ubyte[256] txBuf;
+            size_t written;
+            size_t txLen;
+            if (arg.shard.table.sendTo(fd, learnedIp, 7777, payload[], nowMs + 1,
+                    txBuf[], written, txLen) != SocketError.ok)
+                return;
+            if (written != payload.length || txLen == 0)
+                return;
+        }
+        arg.passed = true;
+    }
+}
+
+@("sharding: concurrent threads propagate learned ARP mappings lock-free")
+@system unittest
+{
+    auto nic = allocInit!MockQueueNic();
+    scope (exit) freePtr(nic);
+    UkNetdevOps ops = makeMockNicOps(*nic);
+    auto shim = allocInit!NetdevShim();
+    scope (exit) freePtr(shim);
+    shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert((*shim).init(64, 64, NUM_QUEUES, NUM_QUEUES));
+    assert(shim.start());
+
+    static struct QueueArray
+    {
+        NetdevQueueT!32[NUM_QUEUES] items;
+    }
+    auto queuesPtr = allocInit!QueueArray();
+    scope (exit) freePtr(queuesPtr);
+    auto queues = queuesPtr.items[];
+    foreach (ushort q; 0 .. NUM_QUEUES)
+        assert(shim.bindQueue(q, queues[q]));
+
+    auto set = allocInit!(ShardSet!NUM_QUEUES)();
+    scope (exit) freePtr(set);
+    auto cfg = defaultGuestCfg();
+    assert((*set).init(NUM_QUEUES, cfg));
+
+    static immutable ubyte[4] learnedIp = [10, 0, 2, 77];
+    static immutable ubyte[6] learnedMac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x77];
+    ubyte[64] arpFrame;
+    size_t arpLen;
+    assert(buildArpRequest(learnedIp, learnedMac, GUEST_IP, arpFrame[], arpLen));
+    assert(nic.rxWire[0].push(arpFrame[0 .. arpLen], 0, 0));
+
+    ArpLearnWorkerArgs[NUM_QUEUES] wargs;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        wargs[q].shard = &set.shard(q);
+        wargs[q].queue = &queues[q];
+        wargs[q].doSend = q > 0;
+        wargs[q].passed = false;
+    }
+
+    Thread[NUM_QUEUES] threads;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        threads[q] = new ArpLearnWorkerThread(&wargs[q]);
+        threads[q].start();
+    }
+    foreach (ushort q; 0 .. NUM_QUEUES)
+        threads[q].join();
+    foreach (ushort q; 0 .. NUM_QUEUES)
+        assert(wargs[q].passed);
+
+    shim.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: TSan POSIX bridge thread shard affinity enforcement
+// ---------------------------------------------------------------------------
+
+private struct AffinityBridgeArgs
+{
+    ushort shardId;
+    WakeLog* wakeLog;
+    bool passed;
+}
+
+private class AffinityBridgeThread : Thread
+{
+    AffinityBridgeArgs* arg;
+
+    this(AffinityBridgeArgs* a)
+    {
+        super(&run, 128 * 1024 * 1024);
+        arg = a;
+    }
+
+    private void run()
+    {
+        if (!bindThreadToPosixShard(arg.shardId))
+            return;
+        scope (exit) bindThreadToPosixShard(-1);
+        if (currentThreadPosixShard() != arg.shardId)
+            return;
+
+        int fd = bridgeCreate(2); // SOCK_DGRAM
+        if (fd < 0 || posixShardForFd(fd) != arg.shardId)
+            return;
+
+        ubyte[4] anyIp = [0, 0, 0, 0];
+        if (bridgeBind(fd, anyIp.ptr, ECHO_PORT) != 0)
+            return;
+        if (glueFcntlSetFl(fd, 0) != 0)
+            return;
+        if (gluePollOne(fd) != POLL_OUT || glueEpollEvents(fd) != EPOLL_OUT)
+            return;
+
+        static immutable ubyte[4] ping = ['a', 'f', 'i', 'n'];
+        if (bridgeSendTo(fd, PEER_IP.ptr, 51234, ping.ptr, ping.length,
+                30) != ping.length)
+            return;
+        if (!routePosixWake(fd, WAKE_POLLIN, 0))
+            return;
+        if (arg.wakeLog.count != 1 || arg.wakeLog.entries[0].shardId != arg.shardId
+                || arg.wakeLog.entries[0].fd != fd)
+            return;
+
+        // Access to a foreign shard descriptor fails for this bound thread.
+        immutable ushort foreignQ = cast(ushort)((arg.shardId + 1) % NUM_QUEUES);
+        immutable int foreignFd = foreignQ * SocketTable.NDESCRIPTORS;
+        if (glueFcntlSetFl(foreignFd, 0) != -E_BADF)
+            return;
+        if (gluePollOne(foreignFd) != POLL_NVAL)
+            return;
+        if (glueEpollEvents(foreignFd) != 0)
+            return;
+        if (routePosixWake(foreignFd, WAKE_POLLIN, 0))
+            return;
+
+        if (bridgeClose(fd, 40) != 0)
+            return;
+        arg.passed = true;
+    }
+}
+
+@("sharding: POSIX bridge enforces thread-bound shard ownership under TSan")
+@system unittest
+{
+    resetWakeLogs();
+    auto set = allocInit!(ShardSet!NUM_QUEUES)();
+    scope (exit) freePtr(set);
+    auto cfg = defaultGuestCfg();
+    assert((*set).init(NUM_QUEUES, cfg));
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        set.shard(q).stack.arp.update(PEER_IP, PEER_MAC, 1);
+        set.shard(q).stack.arp.update(GUEST_IP, GUEST_MAC, 1);
+    }
+
+    static immutable flushes = [
+        &flushShard0, &flushShard1, &flushShard2, &flushShard3,
+    ];
+    assert(set.registerAllWithBridge(flushes[], &recordWake, null));
+    scope (exit) resetPosixBridge();
+
+    // Multi-shard bridge rejects unbound socket creation.
+    assert(currentThreadPosixShard() == -1);
+    assert(bridgeCreate(2) == -E_INVAL);
+
+    AffinityBridgeArgs[NUM_QUEUES] wargs;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        wargs[q].shardId = q;
+        wargs[q].wakeLog = &testWakeLogs[q];
+        wargs[q].passed = false;
+    }
+
+    Thread[NUM_QUEUES] threads;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        threads[q] = new AffinityBridgeThread(&wargs[q]);
+        threads[q].start();
+    }
+    foreach (ushort q; 0 .. NUM_QUEUES)
+        threads[q].join();
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        assert(wargs[q].passed);
+        assert(testFlushCounts[q] == 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: TSan per-shard PolicyState ownership and packet classification
+// ---------------------------------------------------------------------------
+
+private struct PolicyWorkerArgs
+{
+    SocketShard* shard;
+    NetdevQueueT!32* queue;
+    PolicyState* policy;
+    int udpFd;
+    bool passed;
+}
+
+private class PolicyWorkerThread : Thread
+{
+    PolicyWorkerArgs* arg;
+
+    this(PolicyWorkerArgs* a)
+    {
+        super(&run, 128 * 1024 * 1024);
+        arg = a;
+    }
+
+    private void run()
+    {
+        ulong nowMs = 10;
+        if (arg.shard.drainQueueRx(*arg.queue, nowMs) != 0)
+            return;
+        if (arg.shard.flushQueueTx(*arg.queue) != 0)
+            return;
+
+        if (arg.policy.stats.tokenValid != 1)
+            return;
+        if (arg.policy.stats.verdictCounts[ClassifyVerdict.drop] != 1)
+            return;
+
+        ubyte[64] rxBuf;
+        size_t n;
+        ubyte[4] srcIp;
+        ushort srcPort;
+        if (arg.shard.table.recvFrom(arg.udpFd, rxBuf[], n, srcIp,
+                srcPort) != SocketError.ok)
+            return;
+        if (n != UDP_TOKEN_LEN + 2 || rxBuf[UDP_TOKEN_LEN .. UDP_TOKEN_LEN + 2] != "ok")
+            return;
+        if (arg.shard.table.recvFrom(arg.udpFd, rxBuf[], n, srcIp,
+                srcPort) != SocketError.wouldBlock)
+            return;
+
+        arg.passed = true;
+    }
+}
+
+@("sharding: per-shard PolicyState clones isolate multi-queue classification under TSan")
+@system unittest
+{
+    auto nic = allocInit!MockQueueNic();
+    scope (exit) freePtr(nic);
+    UkNetdevOps ops = makeMockNicOps(*nic);
+    auto shim = allocInit!NetdevShim();
+    scope (exit) freePtr(shim);
+    shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert((*shim).init(64, 64, NUM_QUEUES, NUM_QUEUES));
+    assert(shim.start());
+
+    static struct QueueArray
+    {
+        NetdevQueueT!32[NUM_QUEUES] items;
+    }
+    auto queuesPtr = allocInit!QueueArray();
+    scope (exit) freePtr(queuesPtr);
+    auto queues = queuesPtr.items[];
+
+    auto tpl = allocInit!PolicyState();
+    scope (exit) freePtr(tpl);
+    tpl.udpTokenEnabled = true;
+    tpl.requireUdpToken = true;
+    static immutable ubyte[16] tokenKey = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+        0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+    ];
+    tpl.installKey(1, tokenKey);
+    tpl.configureBucket(ClassifyVerdict.normal, 100, 100, 0);
+
+    // Multi-queue bindQueue without per-queue policy stays null despite shim policy.
+    shim.attachPolicy(tpl);
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        assert(shim.bindQueue(q, queues[q]));
+        assert(queues[q].activePolicy() is null);
+    }
+
+    auto set = allocInit!(ShardSet!NUM_QUEUES)();
+    scope (exit) freePtr(set);
+    auto cfg = defaultGuestCfg();
+    assert((*set).init(NUM_QUEUES, cfg));
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        set.shard(q).stack.arp.update(PEER_IP, PEER_MAC, 1);
+        set.shard(q).stack.arp.update(GUEST_IP, GUEST_MAC, 1);
+    }
+    int[NUM_QUEUES] udpFds;
+    int[NUM_QUEUES] tcpListenFds;
+    setupEchoListeners(*set, udpFds, tcpListenFds);
+
+    PolicyState*[NUM_QUEUES] pols;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        pols[q] = allocInit!PolicyState();
+        pols[q].copyConfigFrom(*tpl);
+    }
+    scope (exit)
+    {
+        foreach (ushort q; 0 .. NUM_QUEUES)
+            freePtr(pols[q]);
+    }
+
+    // Reject aliased PolicyState pointers in both NetdevShim and ShardSet.
+    assert(shim.bindQueuePolicy(0, pols[0]));
+    assert(!shim.bindQueuePolicy(1, pols[0]));
+    PolicyState*[NUM_QUEUES] aliasedPols = [pols[0], pols[0], pols[2], pols[3]];
+    assert(!set.attachPerShardPolicies(aliasedPols[]));
+
+    assert(set.attachPerShardPolicies(pols[], queues));
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        assert(queues[q].activePolicy() == pols[q]);
+        assert(set.shard(q).activePolicy() == pols[q]);
+    }
+
+    // Find one UDP source port per shard and inject one valid token + one flood packet.
+    ushort[NUM_QUEUES] udpPorts;
+    ushort cand = 50000;
+    size_t found = 0;
+    while (found < NUM_QUEUES && cand < 60000)
+    {
+        auto tup = FlowTuple.fromBytes(GUEST_IP, ECHO_PORT, PEER_IP, cand, IPPROTO_UDP);
+        immutable ushort q = shardForTuple(tup, NUM_QUEUES);
+        if (udpPorts[q] == 0)
+        {
+            udpPorts[q] = cand;
+            found += 1;
+        }
+        cand += 1;
+    }
+    assert(found == NUM_QUEUES);
+
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        auto tokTuple = FlowTuple.fromBytes(GUEST_IP, ECHO_PORT, PEER_IP,
+                udpPorts[q], IPPROTO_UDP);
+        ubyte[UDP_TOKEN_LEN + 2] tokPayload;
+        assert(writeUdpToken(tokPayload[0 .. UDP_TOKEN_LEN], tokTuple,
+                ClassifyVerdict.normal, 1, 0, tokenKey));
+        tokPayload[UDP_TOKEN_LEN] = 'o';
+        tokPayload[UDP_TOKEN_LEN + 1] = 'k';
+
+        ubyte[256] frame;
+        immutable size_t goodLen = buildUdpWire(GUEST_MAC, PEER_MAC, PEER_IP,
+                GUEST_IP, udpPorts[q], ECHO_PORT, tokPayload[], frame[]);
+        assert(nic.rxWire[q].push(frame[0 .. goodLen], 0, 0));
+
+        static immutable ubyte[4] badPayload = ['j', 'u', 'n', 'k'];
+        immutable size_t badLen = buildUdpWire(GUEST_MAC, PEER_MAC, PEER_IP,
+                GUEST_IP, udpPorts[q], ECHO_PORT, badPayload[], frame[]);
+        assert(nic.rxWire[q].push(frame[0 .. badLen], 0, 0));
+    }
+
+    PolicyWorkerArgs[NUM_QUEUES] wargs;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        wargs[q].shard = &set.shard(q);
+        wargs[q].queue = &queues[q];
+        wargs[q].policy = pols[q];
+        wargs[q].udpFd = udpFds[q];
+        wargs[q].passed = false;
+    }
+
+    Thread[NUM_QUEUES] threads;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        threads[q] = new PolicyWorkerThread(&wargs[q]);
+        threads[q].start();
+    }
+    foreach (ushort q; 0 .. NUM_QUEUES)
+        threads[q].join();
+    foreach (ushort q; 0 .. NUM_QUEUES)
+        assert(wargs[q].passed);
+
+    assert(tpl.stats.tokenValid == 0);
     shim.stop();
 }

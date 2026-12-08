@@ -26,7 +26,8 @@ version (Unikraft)
 }
 else
 {
-    private __gshared ulong hostTickCounter = 0;
+    // Thread-local fallback counter keeps concurrent host tests lock-free.
+    private ulong hostTickCounter = 0;
 
     private ulong hostFallbackMonotonicNs() @trusted @nogc nothrow
     {

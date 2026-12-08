@@ -275,6 +275,7 @@ struct NetdevShim
     private UkAllocator[MAX_QUEUE_SLOTS] txPools;
     private bool[MAX_QUEUE_SLOTS] rxPoolBound;
     private bool[MAX_QUEUE_SLOTS] txPoolBound;
+    private PolicyState*[MAX_QUEUE_SLOTS] rxPolicies;
     private ubyte[6] cachedMac;
     private ushort cachedMtu = 1500;
     private bool initialized;
@@ -303,6 +304,7 @@ struct NetdevShim
         txPools = (UkAllocator[MAX_QUEUE_SLOTS]).init;
         rxPoolBound = false;
         txPoolBound = false;
+        rxPolicies = (PolicyState*[MAX_QUEUE_SLOTS]).init;
     }
 
     /// Binds a dedicated allocator pool to RX queue qid for the next init().
@@ -490,15 +492,43 @@ struct NetdevShim
         return txQueueCount;
     }
 
+    /// Binds a private PolicyState to queue qid without aliasing other queues.
+    bool bindQueuePolicy(ushort qid, PolicyState* p) @trusted
+    {
+        if (qid >= MAX_QUEUE_SLOTS)
+            return false;
+        if (p !is null)
+        {
+            foreach (other; 0 .. MAX_QUEUE_SLOTS)
+            {
+                if (other != qid && rxPolicies[other] == p)
+                    return false;
+            }
+        }
+        rxPolicies[qid] = p;
+        return true;
+    }
+
     /// Binds one single-owner queue handle to queueId in place.
-    /// The caller must initialize the shim before calling bindQueue.
+    /// Multi-queue shims require a private PolicyState per queue instead of sharing one.
     bool bindQueue(size_t RingCap = DEFAULT_RING_CAPACITY)(ushort queueId,
-            ref NetdevQueueT!RingCap outQueue) @trusted
+            ref NetdevQueueT!RingCap outQueue, PolicyState* queuePolicy = null) @trusted
     {
         if (!initialized || queueId >= rxQueueCount || queueId >= txQueueCount)
             return false;
+        PolicyState* chosenPolicy = queuePolicy;
+        if (chosenPolicy !is null)
+        {
+            if (!bindQueuePolicy(queueId, chosenPolicy))
+                return false;
+        }
+        else if (rxPolicies[queueId] !is null)
+            chosenPolicy = rxPolicies[queueId];
+        else if (rxQueueCount == 1)
+            chosenPolicy = policy;
         UkAllocator qTxAlloc = txPoolBound[queueId] ? txPools[queueId] : alloc;
-        outQueue.bindFromShim(ops, devInfo, qTxAlloc, clock, queueId, policy, maxInspectPerPoll);
+        outQueue.bindFromShim(ops, devInfo, qTxAlloc, clock, queueId,
+                chosenPolicy, maxInspectPerPoll);
         return true;
     }
 
@@ -884,10 +914,16 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         return ioError;
     }
 
-    /// Attaches or detaches an early-drop PolicyState for this queue.
+    /// Attaches or detaches a private early-drop PolicyState owned solely by this queue.
     void attachPolicy(PolicyState* p) @trusted
     {
         policy = p;
+    }
+
+    /// Returns the attached PolicyState pointer, or null when inactive.
+    const(PolicyState)* activePolicy() const
+    {
+        return policy;
     }
 
     /// Sets the RX inspection budget per poll cycle (0 restores default).

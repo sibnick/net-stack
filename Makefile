@@ -51,7 +51,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
 
 all: $(LIB_TARGET)
 
@@ -124,6 +124,11 @@ test-sharding:
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/flow_sharding.d -of=$(BUILD_DIR)/netkraft_sharding
 	$(BUILD_DIR)/netkraft_sharding
+
+test-sharding-tsan:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -fsanitize=thread -main $(SRCS) tests/netkraft/flow_sharding.d -of=$(BUILD_DIR)/netkraft_sharding_tsan
+	$(BUILD_DIR)/netkraft_sharding_tsan
 
 # Single conformance-suite entry point: one PASS/FAIL line per group.
 conformance:

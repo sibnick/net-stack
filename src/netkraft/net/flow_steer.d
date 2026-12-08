@@ -6,7 +6,7 @@
 module netkraft.net.flow_steer;
 
 import netkraft.net.flow_table : FlowTuple, mixFlowHash;
-import netkraft.net.wire.endian : readU16BE;
+import netkraft.net.wire.endian : readU16BE, writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader,
     ICMP_DEST_UNREACH, ICMP_HLEN, ICMP_TIME_EXCEEDED, IPPROTO_ICMP,
     IPPROTO_TCP, IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_HLEN_MIN,
@@ -21,6 +21,84 @@ enum ulong DEFAULT_FLOW_STEER_SEED = 0x9E37_79B9_7F4A_7C15UL;
 
 /// Maximum shard count supported by the steering layer.
 enum ushort MAX_FLOW_SHARDS = 16;
+
+/// Toeplitz RSS key length in bytes (standard 40-byte NDIS / DPDK / ENA key).
+enum size_t RSS_KEY_LEN = 40;
+
+/// Maximum RSS indirection table (RETA) entries supported.
+enum size_t RSS_RETA_MAX = 128;
+
+/// Standard asymmetric Microsoft/DPDK/ENA 40-byte RSS Toeplitz key.
+static immutable ubyte[RSS_KEY_LEN] DEFAULT_RSS_KEY = [
+    0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2,
+    0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0,
+    0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4,
+    0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30, 0xf2, 0x0c,
+    0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
+];
+
+/// Symmetric 40-byte Toeplitz key giving identical hashes for both directions.
+static immutable ubyte[RSS_KEY_LEN] SYMMETRIC_RSS_KEY = [
+    0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a,
+    0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a,
+    0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a,
+    0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a,
+    0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a, 0x6d, 0x5a,
+];
+
+/// Steering mode controlling how packet hashes and hardware queues align.
+enum FlowSteerMode : ubyte
+{
+    softwareMix = 0,
+    toeplitzRss = 1,
+    hardwareRss = 2,
+}
+
+/// Steering policy and RSS indirection table configuration for a shard set.
+struct FlowSteerConfig
+{
+@safe @nogc nothrow pure:
+    FlowSteerMode mode = FlowSteerMode.softwareMix;
+    ulong seed = DEFAULT_FLOW_STEER_SEED;
+    ubyte[RSS_KEY_LEN] rssKey = SYMMETRIC_RSS_KEY;
+    ushort[RSS_RETA_MAX] reta;
+    ushort retaSize = 0;
+
+    /// Returns the default software symmetric hash configuration.
+    static FlowSteerConfig defaultSoftware(ulong hashSeed = DEFAULT_FLOW_STEER_SEED)
+    {
+        FlowSteerConfig cfg;
+        cfg.mode = FlowSteerMode.softwareMix;
+        cfg.seed = hashSeed;
+        return cfg;
+    }
+
+    /// Returns a Toeplitz RSS configuration with round-robin RETA entries.
+    static FlowSteerConfig toeplitz(ushort shardCount,
+            const ref ubyte[RSS_KEY_LEN] key = SYMMETRIC_RSS_KEY,
+            ushort retaLen = RSS_RETA_MAX)
+    {
+        FlowSteerConfig cfg;
+        cfg.mode = FlowSteerMode.toeplitzRss;
+        cfg.rssKey = key;
+        if (shardCount > 0 && retaLen > 0 && retaLen <= RSS_RETA_MAX
+                && (retaLen & (retaLen - 1)) == 0)
+        {
+            cfg.retaSize = retaLen;
+            foreach (i; 0 .. retaLen)
+                cfg.reta[i] = cast(ushort)(i % shardCount);
+        }
+        return cfg;
+    }
+
+    /// Returns a mode that trusts NIC hardware RSS queue steering directly.
+    static FlowSteerConfig hardwareTrust()
+    {
+        FlowSteerConfig cfg;
+        cfg.mode = FlowSteerMode.hardwareRss;
+        return cfg;
+    }
+}
 
 /// Packet class assigned by the five-tuple flow classifier.
 enum FlowSteerKind : ubyte
@@ -88,9 +166,79 @@ ushort shardForTuple(const FlowTuple t, ushort shardCount,
     return shardForHash(symmetricFlowHash(t, seed), shardCount);
 }
 
-/// Classifies one Ethernet frame and selects its target shard.
-FlowSteerResult classifyFlowFrame(const(ubyte)[] frame, ushort shardCount,
-        ulong seed = DEFAULT_FLOW_STEER_SEED)
+/// Computes the standard 32-bit MSB-first NDIS Toeplitz hash over input bytes.
+uint toeplitzHash(const(ubyte)[] input, const ref ubyte[RSS_KEY_LEN] key)
+{
+    uint result = 0;
+    uint keyWord = (cast(uint) key[0] << 24)
+        | (cast(uint) key[1] << 16)
+        | (cast(uint) key[2] << 8)
+        | cast(uint) key[3];
+    size_t keyByte = 4;
+
+    foreach (b; input)
+    {
+        foreach_reverse (bit; 0 .. 8)
+        {
+            if (((b >> bit) & 1) != 0)
+                result ^= keyWord;
+            immutable ubyte nextBit = keyByte < key.length
+                ? cast(ubyte)((key[keyByte] >> bit) & 1) : 0;
+            keyWord = (keyWord << 1) | nextBit;
+        }
+        if (keyByte < key.length)
+            keyByte += 1;
+    }
+    return result;
+}
+
+/// Computes a 32-bit Toeplitz RSS hash over big-endian IPv4 addresses and ports.
+uint toeplitzHashIpv4L4(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
+        ushort srcPort, ushort dstPort,
+        const ref ubyte[RSS_KEY_LEN] key = SYMMETRIC_RSS_KEY)
+{
+    ubyte[12] input;
+    input[0 .. 4] = srcIp[];
+    input[4 .. 8] = dstIp[];
+    writeU16BE(input[8 .. 10], srcPort);
+    writeU16BE(input[10 .. 12], dstPort);
+    return toeplitzHash(input[], key);
+}
+
+/// Maps a 64-bit flow hash to a shard index using RETA when configured.
+ushort shardForHashWithConfig(ulong hash, ushort shardCount,
+        const ref FlowSteerConfig cfg)
+{
+    if (shardCount <= 1)
+        return 0;
+    if (cfg.retaSize > 0 && cfg.retaSize <= RSS_RETA_MAX
+            && (cfg.retaSize & (cfg.retaSize - 1)) == 0)
+    {
+        immutable size_t idx = cast(size_t) hash & (cfg.retaSize - 1);
+        return cast(ushort)(cfg.reta[idx] % shardCount);
+    }
+    return cast(ushort)(hash % shardCount);
+}
+
+/// Maps a directional packet five-tuple to its target shard under cfg.
+ushort shardForDirectionalFlow(const ref ubyte[4] srcIp, ushort srcPort,
+        const ref ubyte[4] dstIp, ushort dstPort, ubyte proto,
+        ushort shardCount, const ref FlowSteerConfig cfg)
+{
+    if (shardCount <= 1 || cfg.mode == FlowSteerMode.hardwareRss)
+        return 0;
+    if (cfg.mode == FlowSteerMode.toeplitzRss)
+    {
+        immutable uint h = toeplitzHashIpv4L4(srcIp, dstIp, srcPort, dstPort, cfg.rssKey);
+        return shardForHashWithConfig(h, shardCount, cfg);
+    }
+    FlowTuple tup = FlowTuple.fromBytes(dstIp, dstPort, srcIp, srcPort, proto);
+    return shardForTuple(tup, shardCount, cfg.seed);
+}
+
+/// Classifies one Ethernet frame and selects its target shard with cfg.
+FlowSteerResult classifyFlowFrameWithConfig(const(ubyte)[] frame, ushort shardCount,
+        const ref FlowSteerConfig cfg)
 {
     FlowSteerResult res;
     PacketSlice ps = PacketSlice(frame);
@@ -145,8 +293,22 @@ FlowSteerResult classifyFlowFrame(const(ubyte)[] frame, ushort shardCount,
                 ip.srcAddr, th.srcPort(), IPPROTO_TCP);
         res.kind = FlowSteerKind.flowTcp;
         res.tuple = canonicalSymmetricTuple(tup);
-        res.hash = symmetricFlowHash(tup, seed);
-        res.shard = shardForHash(res.hash, shardCount);
+        if (cfg.mode == FlowSteerMode.toeplitzRss)
+        {
+            res.hash = toeplitzHashIpv4L4(ip.srcAddr, ip.dstAddr,
+                    th.srcPort(), th.dstPort(), cfg.rssKey);
+            res.shard = shardForHashWithConfig(res.hash, shardCount, cfg);
+        }
+        else if (cfg.mode == FlowSteerMode.hardwareRss)
+        {
+            res.hash = 0;
+            res.shard = 0;
+        }
+        else
+        {
+            res.hash = symmetricFlowHash(tup, cfg.seed);
+            res.shard = shardForHash(res.hash, shardCount);
+        }
         return res;
     }
 
@@ -159,8 +321,22 @@ FlowSteerResult classifyFlowFrame(const(ubyte)[] frame, ushort shardCount,
                 ip.srcAddr, uh.srcPort(), IPPROTO_UDP);
         res.kind = FlowSteerKind.flowUdp;
         res.tuple = canonicalSymmetricTuple(tup);
-        res.hash = symmetricFlowHash(tup, seed);
-        res.shard = shardForHash(res.hash, shardCount);
+        if (cfg.mode == FlowSteerMode.toeplitzRss)
+        {
+            res.hash = toeplitzHashIpv4L4(ip.srcAddr, ip.dstAddr,
+                    uh.srcPort(), uh.dstPort(), cfg.rssKey);
+            res.shard = shardForHashWithConfig(res.hash, shardCount, cfg);
+        }
+        else if (cfg.mode == FlowSteerMode.hardwareRss)
+        {
+            res.hash = 0;
+            res.shard = 0;
+        }
+        else
+        {
+            res.hash = symmetricFlowHash(tup, cfg.seed);
+            res.shard = shardForHash(res.hash, shardCount);
+        }
         return res;
     }
 
@@ -189,8 +365,22 @@ FlowSteerResult classifyFlowFrame(const(ubyte)[] frame, ushort shardCount,
                                 innerIp.dstAddr, innerDstPort, innerIp.protocol);
                         res.kind = FlowSteerKind.icmpErrorFlow;
                         res.tuple = canonicalSymmetricTuple(tup);
-                        res.hash = symmetricFlowHash(tup, seed);
-                        res.shard = shardForHash(res.hash, shardCount);
+                        if (cfg.mode == FlowSteerMode.toeplitzRss)
+                        {
+                            res.hash = toeplitzHashIpv4L4(innerIp.dstAddr, innerIp.srcAddr,
+                                    innerDstPort, innerSrcPort, cfg.rssKey);
+                            res.shard = shardForHashWithConfig(res.hash, shardCount, cfg);
+                        }
+                        else if (cfg.mode == FlowSteerMode.hardwareRss)
+                        {
+                            res.hash = 0;
+                            res.shard = 0;
+                        }
+                        else
+                        {
+                            res.hash = symmetricFlowHash(tup, cfg.seed);
+                            res.shard = shardForHash(res.hash, shardCount);
+                        }
                         return res;
                     }
                 }
@@ -204,16 +394,24 @@ FlowSteerResult classifyFlowFrame(const(ubyte)[] frame, ushort shardCount,
     return res;
 }
 
-/// Picks the first free-range ephemeral port that steers to targetShard.
-/// Returns 0 when no port in [firstPort, lastPort] matches targetShard.
-ushort pickSteeredEphemeralPort(const ref ubyte[4] localIp, const ref ubyte[4] peerIp,
-        ushort peerPort, ubyte proto, ushort targetShard, ushort shardCount,
-        ushort startPort, ushort firstPort, ushort lastPort,
+/// Classifies one Ethernet frame and selects its target shard.
+FlowSteerResult classifyFlowFrame(const(ubyte)[] frame, ushort shardCount,
         ulong seed = DEFAULT_FLOW_STEER_SEED)
+{
+    FlowSteerConfig cfg = FlowSteerConfig.defaultSoftware(seed);
+    return classifyFlowFrameWithConfig(frame, shardCount, cfg);
+}
+
+/// Picks the first ephemeral port whose inbound reply steers to targetShard.
+/// Returns 0 when no port in [firstPort, lastPort] matches targetShard.
+ushort pickSteeredEphemeralPortWithConfig(const ref ubyte[4] localIp,
+        const ref ubyte[4] peerIp, ushort peerPort, ubyte proto,
+        ushort targetShard, ushort shardCount, ushort startPort,
+        ushort firstPort, ushort lastPort, const ref FlowSteerConfig cfg)
 {
     if (firstPort > lastPort)
         return 0;
-    if (shardCount <= 1)
+    if (shardCount <= 1 || cfg.mode == FlowSteerMode.hardwareRss)
     {
         if (startPort >= firstPort && startPort <= lastPort)
             return startPort;
@@ -226,12 +424,24 @@ ushort pickSteeredEphemeralPort(const ref ubyte[4] localIp, const ref ubyte[4] p
     ushort cur = (startPort >= firstPort && startPort <= lastPort) ? startPort : firstPort;
     foreach (_; 0 .. span)
     {
-        FlowTuple tup = FlowTuple.fromBytes(localIp, cur, peerIp, peerPort, proto);
-        if (shardForTuple(tup, shardCount, seed) == targetShard)
+        if (shardForDirectionalFlow(peerIp, peerPort, localIp, cur, proto,
+                shardCount, cfg) == targetShard)
             return cur;
         cur = cur == lastPort ? firstPort : cast(ushort)(cur + 1);
     }
     return 0;
+}
+
+/// Picks the first free-range ephemeral port that steers to targetShard.
+/// Returns 0 when no port in [firstPort, lastPort] matches targetShard.
+ushort pickSteeredEphemeralPort(const ref ubyte[4] localIp, const ref ubyte[4] peerIp,
+        ushort peerPort, ubyte proto, ushort targetShard, ushort shardCount,
+        ushort startPort, ushort firstPort, ushort lastPort,
+        ulong seed = DEFAULT_FLOW_STEER_SEED)
+{
+    FlowSteerConfig cfg = FlowSteerConfig.defaultSoftware(seed);
+    return pickSteeredEphemeralPortWithConfig(localIp, peerIp, peerPort, proto,
+            targetShard, shardCount, startPort, firstPort, lastPort, cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -459,4 +669,58 @@ unittest
             0, 1, 49152, 49152, 65535) == 49152);
     assert(pickSteeredEphemeralPort(localIp, peerIp, 80, IPPROTO_TCP,
             4, 4, 49152, 49152, 65535) == 0);
+}
+
+@("Toeplitz RSS matches Microsoft NDIS vectors and steers asymmetric and symmetric flows")
+unittest
+{
+    // Official Microsoft NDIS RSS IPv4+TCP 5-tuple test vectors.
+    static struct NdisVec
+    {
+        ubyte[4] srcIp;
+        ushort srcPort;
+        ubyte[4] dstIp;
+        ushort dstPort;
+        uint wantHash;
+    }
+
+    static immutable NdisVec[4] vecs = [
+        NdisVec([199, 92, 111, 2], 14230, [65, 69, 140, 83], 4739, 0xc626_b0eau),
+        NdisVec([24, 19, 198, 95], 12898, [12, 22, 207, 184], 38024, 0x5c2b_394au),
+        NdisVec([38, 27, 205, 30], 48228, [209, 142, 163, 6], 2217, 0xafc7_327fu),
+        NdisVec([153, 39, 163, 191], 44251, [202, 188, 127, 2], 1303, 0x10e8_28a2u),
+    ];
+    foreach (v; vecs)
+        assert(toeplitzHashIpv4L4(v.srcIp, v.dstIp, v.srcPort, v.dstPort,
+                DEFAULT_RSS_KEY) == v.wantHash);
+
+    // Symmetric Toeplitz key hashes both directions identically.
+    static immutable ubyte[4] guest = [10, 0, 2, 15];
+    static immutable ubyte[4] peer = [10, 0, 2, 2];
+    ubyte[128] fwd;
+    ubyte[128] rev;
+    immutable size_t fLen = buildTestTcpFrame(peer, 41234, guest, 7, fwd[]);
+    immutable size_t rLen = buildTestTcpFrame(guest, 7, peer, 41234, rev[]);
+    FlowSteerConfig symCfg = FlowSteerConfig.toeplitz(4, SYMMETRIC_RSS_KEY, 128);
+    FlowSteerResult sf = classifyFlowFrameWithConfig(fwd[0 .. fLen], 4, symCfg);
+    FlowSteerResult sr = classifyFlowFrameWithConfig(rev[0 .. rLen], 4, symCfg);
+    assert(sf.kind == FlowSteerKind.flowTcp && sf.hash == sr.hash && sf.shard == sr.shard);
+
+    // Asymmetric DEFAULT_RSS_KEY + RETA picks outbound ephemeral ports whose replies hit targetShard.
+    FlowSteerConfig asymCfg = FlowSteerConfig.toeplitz(4, DEFAULT_RSS_KEY, 128);
+    foreach (ushort target; 0 .. 4)
+    {
+        ushort p = pickSteeredEphemeralPortWithConfig(guest, peer, 443, IPPROTO_UDP,
+                target, 4, 49152, 49152, 65535, asymCfg);
+        assert(p >= 49152);
+        ubyte[128] reply;
+        immutable size_t repLen = buildTestUdpFrame(peer, 443, guest, p, reply[]);
+        FlowSteerResult repRes = classifyFlowFrameWithConfig(reply[0 .. repLen], 4, asymCfg);
+        assert(repRes.kind == FlowSteerKind.flowUdp && repRes.shard == target);
+    }
+
+    // hardwareTrust mode leaves shard selection to the NIC.
+    FlowSteerConfig hwCfg = FlowSteerConfig.hardwareTrust();
+    FlowSteerResult hwRes = classifyFlowFrameWithConfig(fwd[0 .. fLen], 4, hwCfg);
+    assert(hwRes.kind == FlowSteerKind.flowTcp && hwRes.shard == 0);
 }

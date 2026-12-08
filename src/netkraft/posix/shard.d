@@ -5,13 +5,19 @@
 /// pump drives each shard against one pinned queue without locks.
 module netkraft.posix.shard;
 
+import core.atomic : MemoryOrder, atomicLoad, atomicStore;
 import netkraft.meta.config : SocketLimits, TestLimits;
 import netkraft.net.classify : PolicyState;
-import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerResult,
-    MAX_FLOW_SHARDS, classifyFlowFrame;
+import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig,
+    FlowSteerMode, FlowSteerResult, MAX_FLOW_SHARDS,
+    classifyFlowFrameWithConfig;
+import netkraft.net.ipv4.arp : ArpCache;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpointT;
 import netkraft.net.udp.endpoint : UdpEndpointT;
+import netkraft.net.wire.headers : ARP_HTYPE_ETHER, ArpHeader, ETH_HLEN,
+    ETH_P_ARP, ETH_P_IP, EthHeader, parseArpHeader, parseEthHeader;
+import netkraft.net.wire.slice : PacketSlice;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:
@@ -53,6 +59,113 @@ struct ShardStats
     ulong wakeEvents;
 }
 
+/// Resolved IP-to-MAC mapping propagated across shards.
+struct ArpUpdate
+{
+    ubyte[4] ipAddr;
+    ubyte[6] macAddr;
+    ulong updatedMs;
+}
+
+/// Lock-free single-producer single-consumer ring for cross-shard ARP updates.
+struct ArpSpscRing(size_t Capacity = 16)
+{
+    static assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0,
+            "ArpSpscRing Capacity must be a power of two >= 2.");
+
+    private enum size_t MASK = Capacity - 1;
+    private ArpUpdate[Capacity] slots;
+    align(64) private shared size_t head;
+    align(64) private shared size_t tail;
+
+    /// Resets head and tail cursors during single-thread initialization.
+    void reset() @trusted @nogc nothrow
+    {
+        atomicStore!(MemoryOrder.raw)(head, 0);
+        atomicStore!(MemoryOrder.raw)(tail, 0);
+    }
+
+    /// Pushes one ARP update from the producer shard. Returns false if full.
+    bool push(const ref ArpUpdate upd) @trusted @nogc nothrow
+    {
+        immutable size_t t = atomicLoad!(MemoryOrder.raw)(tail);
+        immutable size_t h = atomicLoad!(MemoryOrder.acq)(head);
+        if ((t - h) >= Capacity)
+            return false;
+        slots[t & MASK] = upd;
+        atomicStore!(MemoryOrder.rel)(tail, t + 1);
+        return true;
+    }
+
+    /// Pops one ARP update for the consumer shard. Returns false if empty.
+    bool pop(out ArpUpdate upd) @trusted @nogc nothrow
+    {
+        immutable size_t h = atomicLoad!(MemoryOrder.raw)(head);
+        immutable size_t t = atomicLoad!(MemoryOrder.acq)(tail);
+        if (h == t)
+            return false;
+        upd = slots[h & MASK];
+        atomicStore!(MemoryOrder.rel)(head, h + 1);
+        return true;
+    }
+}
+
+/// Matrix of SPSC rings propagating learned ARP mappings across active shards.
+struct ArpPropagationBusT(ushort MaxShards = MAX_FLOW_SHARDS)
+{
+    static assert(MaxShards >= 1 && MaxShards <= MAX_FLOW_SHARDS);
+
+@safe @nogc nothrow:
+    private ArpSpscRing!16[MaxShards][MaxShards] rings;
+    private ushort shardCount;
+
+    /// Initializes the bus for count active shards.
+    void init(ushort count) @trusted
+    {
+        shardCount = count <= MaxShards ? count : MaxShards;
+        foreach (s; 0 .. shardCount)
+            foreach (d; 0 .. shardCount)
+                rings[s][d].reset();
+    }
+
+    /// Publishes an IP-to-MAC mapping from sourceShard to all peer shards.
+    void publishFrom(ushort sourceShard, const ref ubyte[4] ip,
+            const ref ubyte[6] mac, ulong nowMs) @trusted
+    {
+        if (sourceShard >= shardCount || shardCount <= 1)
+            return;
+        ArpUpdate upd = ArpUpdate(ip, mac, nowMs);
+        foreach (ushort dst; 0 .. shardCount)
+        {
+            if (dst != sourceShard)
+                rings[sourceShard][dst].push(upd);
+        }
+    }
+
+    /// Drains all queued ARP updates into targetShard's local ArpCache.
+    size_t drainTo(ushort targetShard, ref ArpCache cache) @trusted
+    {
+        if (targetShard >= shardCount || shardCount <= 1)
+            return 0;
+        size_t applied = 0;
+        foreach (ushort src; 0 .. shardCount)
+        {
+            if (src == targetShard)
+                continue;
+            ArpUpdate upd;
+            while (rings[src][targetShard].pop(upd))
+            {
+                cache.update(upd.ipAddr, upd.macAddr, upd.updatedMs);
+                applied += 1;
+            }
+        }
+        return applied;
+    }
+}
+
+/// Default ARP propagation bus sizing up to MAX_FLOW_SHARDS shards.
+alias ArpPropagationBus = ArpPropagationBusT!MAX_FLOW_SHARDS;
+
 /// Single-owner socket shard owning its stack, endpoints, and descriptor range.
 struct SocketShardT(SocketLimits L = TestLimits)
 {
@@ -70,15 +183,25 @@ struct SocketShardT(SocketLimits L = TestLimits)
     ushort shardCount = 1;
     ushort queueId;
     ulong steerSeed = DEFAULT_FLOW_STEER_SEED;
+    FlowSteerConfig steerCfg;
     bool strictSteering = true;
     bool initialized;
     ShardStats stats;
     PosixWakeFn wakeFn;
     void* wakeCtx;
+    private ArpPropagationBus* arpBus_;
 
     /// Initializes this shard in place for shard id of totalShards.
     bool init(ushort id, ushort totalShards, const ref Ipv4Config cfg,
             ulong seed = DEFAULT_FLOW_STEER_SEED)
+    {
+        FlowSteerConfig sc = FlowSteerConfig.defaultSoftware(seed);
+        return init(id, totalShards, cfg, sc);
+    }
+
+    /// Initializes this shard in place with an explicit FlowSteerConfig.
+    bool init(ushort id, ushort totalShards, const ref Ipv4Config cfg,
+            const ref FlowSteerConfig steerConfig)
     {
         if (totalShards == 0 || totalShards > MAX_FLOW_SHARDS || id >= totalShards)
             return false;
@@ -86,16 +209,45 @@ struct SocketShardT(SocketLimits L = TestLimits)
         stats = ShardStats.init;
         if (!stack.init(cfg))
             return false;
-        if (!table.configureShard(id, totalShards, seed))
+        if (!table.configureShardWithConfig(id, totalShards, steerConfig))
             return false;
         if (!table.link(&stack, &udp, &tcp))
             return false;
         shardId = id;
         shardCount = totalShards;
         queueId = id;
-        steerSeed = seed;
+        steerSeed = steerConfig.seed;
+        steerCfg = steerConfig;
         initialized = true;
         return true;
+    }
+
+    /// Updates the steering configuration on this shard and its socket table.
+    void setSteerConfig(const ref FlowSteerConfig cfg)
+    {
+        steerCfg = cfg;
+        steerSeed = cfg.seed;
+        table.setSteerConfig(cfg);
+    }
+
+    /// Returns the active steering configuration of this shard.
+    ref const(FlowSteerConfig) steerConfig() const return
+    {
+        return steerCfg;
+    }
+
+    /// Attaches or detaches the lock-free cross-shard ARP propagation bus.
+    void attachArpBus(ArpPropagationBus* bus) @trusted
+    {
+        arpBus_ = bus;
+    }
+
+    /// Drains any ARP entries learned by peer shards into this shard's cache.
+    size_t syncArpUpdates() @trusted
+    {
+        if (!initialized || arpBus_ is null)
+            return 0;
+        return arpBus_.drainTo(shardId, stack.arp);
     }
 
     /// Returns the first descriptor owned by this shard.
@@ -125,10 +277,16 @@ struct SocketShardT(SocketLimits L = TestLimits)
             setPosixShardWake(shardId, fn, ctx);
     }
 
-    /// Attaches or detaches a shared PolicyState for this shard's SocketTable.
+    /// Attaches or detaches a private PolicyState owned solely by this shard.
     void attachPolicy(PolicyState* policy) @trusted
     {
         table.attachPolicy(policy);
+    }
+
+    /// Returns the attached PolicyState pointer, or null when inactive.
+    const(PolicyState)* activePolicy() const
+    {
+        return table.activePolicy();
     }
 
     /// Registers this shard and its descriptor range with the POSIX bridge.
@@ -139,14 +297,14 @@ struct SocketShardT(SocketLimits L = TestLimits)
         return registerPosixShard!L(shardId, &table, flush, wakeFn, wakeCtx);
     }
 
-    /// Ingests one Ethernet frame, rejecting mis-steered flows when strictSteering is true.
+    /// Ingests one Ethernet frame, enforcing steering rules unless in hardwareRss mode.
     size_t ingest(const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf)
     {
         if (!initialized)
             return 0;
-        if (shardCount > 1)
+        if (shardCount > 1 && steerCfg.mode != FlowSteerMode.hardwareRss)
         {
-            immutable FlowSteerResult sr = classifyFlowFrame(rxFrame, shardCount, steerSeed);
+            immutable FlowSteerResult sr = classifyFlowFrameWithConfig(rxFrame, shardCount, steerCfg);
             if (strictSteering && sr.isFlow() && sr.shard != shardId)
             {
                 stats.rxMissteered += 1;
@@ -157,7 +315,25 @@ struct SocketShardT(SocketLimits L = TestLimits)
         immutable size_t txLen = table.ingest(rxFrame, nowMs, txFrameBuf);
         if (txLen > 0)
             stats.txFrames += 1;
+        if (arpBus_ !is null && shardCount > 1)
+            propagateLearnedArp(rxFrame, nowMs);
         return txLen;
+    }
+
+    private void propagateLearnedArp(const(ubyte)[] rxFrame, ulong nowMs) @trusted
+    {
+        PacketSlice ps = PacketSlice(rxFrame);
+        EthHeader eth;
+        if (!parseEthHeader(ps, eth) || eth.etherType() != ETH_P_ARP)
+            return;
+        ArpHeader ah;
+        if (!parseArpHeader(ps, ah))
+            return;
+        if (ah.htype() != ARP_HTYPE_ETHER || ah.ptype() != ETH_P_IP
+                || ah.hlen != 6 || ah.plen != 4)
+            return;
+        if (stack.arp.hasEntry(ah.spa))
+            arpBus_.publishFrom(shardId, ah.spa, ah.sha, nowMs);
     }
 
     /// Scans only this shard's descriptor range and delivers wake transitions.
@@ -201,6 +377,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
     {
         if (!initialized || queue.queueId() != queueId)
             return -1;
+        syncArpUpdates();
         queue.pollRx(maxBurst);
         if (queue.hasIoError())
             return -3;
@@ -276,22 +453,66 @@ struct ShardSetT(SocketLimits L = TestLimits, ushort MaxShards = 4)
 
 @safe @nogc nothrow:
     SocketShardT!L[MaxShards] shards;
+    ArpPropagationBus arpBus;
     ushort activeCount;
     ulong steerSeed = DEFAULT_FLOW_STEER_SEED;
+    FlowSteerConfig steerCfg;
 
     /// Initializes shardCount shards in place over the shared IPv4 config.
     bool init(ushort shardCount, const ref Ipv4Config cfg,
             ulong seed = DEFAULT_FLOW_STEER_SEED)
     {
+        FlowSteerConfig sc = FlowSteerConfig.defaultSoftware(seed);
+        return init(shardCount, cfg, sc);
+    }
+
+    /// Initializes shardCount shards in place with an explicit FlowSteerConfig.
+    bool init(ushort shardCount, const ref Ipv4Config cfg,
+            const ref FlowSteerConfig steerConfig) @trusted
+    {
         if (shardCount == 0 || shardCount > MaxShards)
             return false;
         activeCount = shardCount;
-        steerSeed = seed;
+        steerSeed = steerConfig.seed;
+        steerCfg = steerConfig;
+        arpBus.init(shardCount);
         foreach (ushort id; 0 .. shardCount)
         {
-            if (!shards[id].init(id, shardCount, cfg, seed))
+            if (!shards[id].init(id, shardCount, cfg, steerConfig))
                 return false;
+            shards[id].attachArpBus(&arpBus);
         }
+        return true;
+    }
+
+    /// Attaches one private PolicyState instance per active shard.
+    /// Returns false if policies has too few entries or reuses a pointer.
+    bool attachPerShardPolicies(PolicyState*[] policies) @trusted
+    {
+        if (policies.length < activeCount)
+            return false;
+        foreach (ushort i; 0 .. activeCount)
+        {
+            if (policies[i] is null)
+                continue;
+            foreach (ushort j; cast(ushort)(i + 1) .. activeCount)
+            {
+                if (policies[j] == policies[i])
+                    return false;
+            }
+        }
+        foreach (ushort id; 0 .. activeCount)
+            shards[id].attachPolicy(policies[id]);
+        return true;
+    }
+
+    /// Attaches one private PolicyState instance to each shard and its queue.
+    bool attachPerShardPolicies(Q)(PolicyState*[] policies, Q[] queues) @trusted
+    {
+        if (queues.length < activeCount || !attachPerShardPolicies(policies))
+            return false;
+        foreach (ushort id; 0 .. activeCount)
+            queues[id].attachPolicy(policies[id]);
         return true;
     }
 
@@ -323,7 +544,7 @@ struct ShardSetT(SocketLimits L = TestLimits, ushort MaxShards = 4)
     /// Classifies an inbound Ethernet frame without mutating any shard.
     FlowSteerResult classify(const(ubyte)[] rxFrame) const pure
     {
-        return classifyFlowFrame(rxFrame, activeCount, steerSeed);
+        return classifyFlowFrameWithConfig(rxFrame, activeCount, steerCfg);
     }
 
     /// Classifies rxFrame and steers it into the owning shard.
@@ -337,13 +558,12 @@ struct ShardSetT(SocketLimits L = TestLimits, ushort MaxShards = 4)
         if (activeCount == 1)
             return shards[0].ingest(rxFrame, nowMs, txFrameBuf);
 
-        immutable FlowSteerResult sr = classifyFlowFrame(rxFrame, activeCount, steerSeed);
+        immutable FlowSteerResult sr = classifyFlowFrameWithConfig(rxFrame, activeCount, steerCfg);
         if (sr.isArp())
         {
             immutable size_t txLen = shards[0].ingest(rxFrame, nowMs, txFrameBuf);
-            ubyte[64] discard;
             foreach (ushort id; 1 .. activeCount)
-                shards[id].ingest(rxFrame, nowMs, discard[]);
+                shards[id].syncArpUpdates();
             targetShard = 0;
             return txLen;
         }
