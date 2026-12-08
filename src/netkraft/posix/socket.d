@@ -46,7 +46,9 @@ import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits,
     RuntimeLimits, isValidSocketLimits;
 import netkraft.net.classify : ClassifyVerdict, PolicyState,
     generateSynCookie, verifySynCookie;
-import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, MAX_FLOW_SHARDS, shardForTuple;
+import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig,
+    FlowSteerMode, MAX_FLOW_SHARDS, pickSteeredEphemeralPortWithConfig,
+    shardForDirectionalFlow, shardForTuple;
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, SlotFreeList, nextPow2AtLeast;
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint, TcpEndpointT;
@@ -60,11 +62,13 @@ import netkraft.net.tcp.congestion : CcState;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal, recvAcceptable;
 import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS,
     TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, UnitTimer, startRexmtTimer;
-import netkraft.net.udp.endpoint : UdpEndpoint, UdpEndpointT, UdpPacket, UDP_MAX_DATAGRAM;
+import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
+    UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
 import netkraft.net.wire.checksum : tcpChecksum, transportChecksum;
 import netkraft.net.wire.endian : readU32BE, writeU16BE;
-import netkraft.net.wire.headers : IPPROTO_TCP, Ipv4Header, TCP_ACK, TCP_FIN,
-    TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
+import netkraft.net.wire.headers : IPPROTO_TCP, IPPROTO_UDP, Ipv4Header, TCP_ACK,
+    TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader,
+    parseTcpHeader, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.proto.types : RexmtMode;
 public import netkraft.proto.types : TcpState;
@@ -361,6 +365,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private ulong[TIMER_WORDS] activeTimerBits;
     private size_t activeTimerCount;
     private ushort nextEphemeral = POSIX_TCP_EPHEMERAL_FIRST;
+    private ushort nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
     private uint issCounter = 1000;
     private CongestionAlgo ccAlgo = CongestionAlgo.newReno;
     private PolicyState* policy_;
@@ -368,6 +373,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private ushort shardId_ = 0;
     private ushort shardCount_ = 1;
     private ulong steerSeed_ = DEFAULT_FLOW_STEER_SEED;
+    private FlowSteerConfig steerCfg_;
 
     /// Base descriptor number owned by this table.
     int descriptorBase() const pure
@@ -423,6 +429,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// Assigns a shard id, shard count, and non-overlapping descriptor range.
     bool configureShard(ushort id, ushort totalShards, ulong seed = DEFAULT_FLOW_STEER_SEED)
     {
+        FlowSteerConfig cfg = FlowSteerConfig.defaultSoftware(seed);
+        return configureShardWithConfig(id, totalShards, cfg);
+    }
+
+    /// Assigns a shard id, shard count, descriptor range, and steering policy.
+    bool configureShardWithConfig(ushort id, ushort totalShards,
+            const ref FlowSteerConfig cfg)
+    {
         if (totalShards == 0 || totalShards > MAX_FLOW_SHARDS || id >= totalShards
                 || hasOpenDescriptors())
             return false;
@@ -432,8 +446,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
         fdBase_ = cast(int) base64;
         shardId_ = id;
         shardCount_ = totalShards;
-        steerSeed_ = seed;
+        steerSeed_ = cfg.seed;
+        steerCfg_ = cfg;
         return true;
+    }
+
+    /// Updates the steering configuration used for outbound ephemeral port picks.
+    void setSteerConfig(const ref FlowSteerConfig cfg)
+    {
+        steerCfg_ = cfg;
+        steerSeed_ = cfg.seed;
+    }
+
+    /// Returns the active steering configuration of this table.
+    ref const(FlowSteerConfig) steerConfig() const return
+    {
+        return steerCfg_;
     }
 
     /// Attach or detach the shared PolicyState for SYN cookies and flow control.
@@ -674,7 +702,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (resolveUdp(fd, uidx))
         {
             UdpSlot* u = &uslots[uidx];
-            if (u.endpointSlot < 0 && bindUdpImplicit(*u) < 0)
+            if (u.endpointSlot < 0 && bindUdpImplicit(*u, ip, port) < 0)
                 return SocketError.full;
             u.peerIp = ip;
             u.peerPort = port;
@@ -815,7 +843,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             UdpSlot* u = &uslots[uidx];
             if (data.length > UDP_MAX_DATAGRAM)
                 return SocketError.invalid;
-            if (u.endpointSlot < 0 && bindUdpImplicit(*u) < 0)
+            if (u.endpointSlot < 0 && bindUdpImplicit(*u, ip, port) < 0)
                 return SocketError.full;
             bool arpPending;
             if (!udp_.send(*stack_, u.endpointSlot, ip, port, data, nowMs,
@@ -1499,6 +1527,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private ushort pickSteeredTcpPort(const ref ubyte[4] localIp,
             const ref ubyte[4] peerIp, ushort peerPort)
     {
+        if (steerCfg_.mode == FlowSteerMode.hardwareRss)
+            return pickTcpPort();
         ubyte[4] srcIp = localIp;
         if (isWildcardIp(srcIp) && stack_ !is null)
             srcIp = stack_.config.localIp;
@@ -1510,22 +1540,53 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 : cast(ushort)(port + 1);
             if (tcpPortTaken(port))
                 continue;
-            auto tup = connKey(srcIp, port, peerIp, peerPort);
-            if (shardForTuple(tup, shardCount_, steerSeed_) == shardId_)
+            if (shardForDirectionalFlow(peerIp, peerPort, srcIp, port,
+                    IPPROTO_TCP, shardCount_, steerCfg_) == shardId_)
                 return port;
         }
         return 0;
     }
 
-    private int bindUdpImplicit(ref UdpSlot u)
+    private int bindUdpImplicit(ref UdpSlot u, const ref ubyte[4] peerIp, ushort peerPort)
     {
-        immutable int slot = udp_.bind(0);
-        if (slot >= 0)
+        if (shardCount_ <= 1 || steerCfg_.mode == FlowSteerMode.hardwareRss)
         {
-            u.endpointSlot = slot;
-            u.localPort = udp_.localPortAt(slot);
+            immutable int slot = udp_.bind(0);
+            if (slot >= 0)
+            {
+                u.endpointSlot = slot;
+                u.localPort = udp_.localPortAt(slot);
+            }
+            return slot;
         }
-        return slot;
+        ubyte[4] srcIp = u.localIp;
+        if (isWildcardIp(srcIp) && stack_ !is null)
+            srcIp = stack_.config.localIp;
+        ushort firstChosen = 0;
+        foreach (attempt; 0 .. udp_.MAX_SOCKETS + 1)
+        {
+            ushort chosen = pickSteeredEphemeralPortWithConfig(srcIp, peerIp, peerPort,
+                    IPPROTO_UDP, shardId_, shardCount_, nextUdpEphemeral,
+                    UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST, steerCfg_);
+            if (chosen == 0)
+                return -1;
+            nextUdpEphemeral = chosen == UDP_EPHEMERAL_LAST ? UDP_EPHEMERAL_FIRST
+                : cast(ushort)(chosen + 1);
+            if (attempt == 0)
+                firstChosen = chosen;
+            else if (chosen == firstChosen)
+                return -1;
+            if (udp_.boundIndexFor(chosen) >= 0)
+                continue;
+            immutable int slot = udp_.bind(chosen);
+            if (slot >= 0)
+            {
+                u.endpointSlot = slot;
+                u.localPort = udp_.localPortAt(slot);
+            }
+            return slot;
+        }
+        return -1;
     }
 
     /// Deterministic initial sequence numbers (a counter step of
@@ -2980,7 +3041,8 @@ alias PosixWakeFn = void function(int shardId, int fd, int evset, int evclr,
         void* wakeCtx) @trusted @nogc nothrow;
 
 /// Per-shard binding record owned by the POSIX bridge.
-private struct PosixShardBinding
+/// Cache-line aligned so concurrent shard threads share no cache lines.
+align(64) private struct PosixShardBinding
 {
     void* ctx;
     const(PosixGlueOps)* ops;
@@ -2999,7 +3061,29 @@ private struct PosixShardBinding
 private __gshared PosixShardBinding[POSIX_MAX_SHARDS] shardBindings;
 private __gshared ushort registeredShardCount;
 private __gshared int registeredFdStride;
-private __gshared uint bridgeCreateCursor;
+
+// Thread-local shard affinity (0 = unbound, shardId + 1 = bound shard).
+private int threadBoundShardPlusOne = 0;
+
+/// Binds the calling thread exclusively to shardId, or unbinds when shardId < 0.
+bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
+{
+    if (shardId < 0)
+    {
+        threadBoundShardPlusOne = 0;
+        return true;
+    }
+    if (shardId >= POSIX_MAX_SHARDS || !shardBindings[shardId].active)
+        return false;
+    threadBoundShardPlusOne = shardId + 1;
+    return true;
+}
+
+/// Returns the calling thread's bound shard id, or -1 when unbound.
+int currentThreadPosixShard() @trusted @nogc nothrow
+{
+    return threadBoundShardPlusOne - 1;
+}
 
 private void recomputeBridgeLayout() @trusted @nogc nothrow
 {
@@ -3052,7 +3136,7 @@ void resetPosixBridge() @trusted @nogc nothrow
     }
     registeredShardCount = 0;
     registeredFdStride = 0;
-    bridgeCreateCursor = 0;
+    threadBoundShardPlusOne = 0;
 }
 
 /// Registers type-erased operations for shardId over descriptor range [fdBase, fdEnd).
@@ -3158,6 +3242,9 @@ private PosixShardBinding* bindingForFd(int fd) @trusted @nogc nothrow
     immutable int sid = posixShardForFd(fd);
     if (sid < 0)
         return null;
+    immutable int bound = currentThreadPosixShard();
+    if (bound >= 0 && sid != bound)
+        return null;
     PosixShardBinding* b = &shardBindings[sid];
     if (!b.active || b.ctx is null || b.ops is null)
         return null;
@@ -3169,6 +3256,9 @@ bool routePosixWake(int fd, int evset, int evclr) @trusted @nogc nothrow
 {
     immutable int sid = posixShardForFd(fd);
     if (sid < 0)
+        return false;
+    immutable int bound = currentThreadPosixShard();
+    if (bound >= 0 && sid != bound)
         return false;
     return routePosixWakeOnShard(sid, fd, evset, evclr);
 }
@@ -3229,7 +3319,8 @@ int bridgeCreateOnShard(int shardId, int type) @trusted @nogc nothrow
     return fd < 0 ? -E_NOBUFS : fd;
 }
 
-/// Creates a socket descriptor on the sole active shard or round-robin across shards.
+/// Creates a socket descriptor on the bound thread shard or the sole active shard.
+/// Returns -E_INVAL when multiple shards are registered and the thread is unbound.
 int bridgeCreate(int type) @trusted @nogc nothrow
 {
     if (registeredShardCount == 0)
@@ -3237,21 +3328,19 @@ int bridgeCreate(int type) @trusted @nogc nothrow
     SocketType kind;
     if (!socketTypeOf(type, kind))
         return -E_NOTSUP;
-    immutable uint start = registeredShardCount == 1
-        ? 0U : (bridgeCreateCursor % POSIX_MAX_SHARDS);
-    if (registeredShardCount > 1)
-        bridgeCreateCursor += 1;
-    foreach (step; 0 .. POSIX_MAX_SHARDS)
+    immutable int bound = currentThreadPosixShard();
+    if (bound >= 0)
+        return bridgeCreateOnShard(bound, type);
+    if (registeredShardCount == 1)
     {
-        immutable uint idx = (start + step) % POSIX_MAX_SHARDS;
-        PosixShardBinding* b = &shardBindings[idx];
-        if (!b.active || b.ctx is null || b.ops is null)
-            continue;
-        int fd = b.ops.socketFn(b.ctx, kind);
-        if (fd >= 0)
-            return fd;
+        foreach (i; 0 .. POSIX_MAX_SHARDS)
+        {
+            if (shardBindings[i].active)
+                return bridgeCreateOnShard(cast(int) i, type);
+        }
+        return -E_AFNOSUPPORT;
     }
-    return -E_NOBUFS;
+    return -E_INVAL;
 }
 
 /// Binds descriptor fd through its owning shard.
@@ -3501,6 +3590,16 @@ version (Unikraft)
     extern (C) int netkraft_posix_create_on_shard(int shardId, int type) @trusted
     {
         return bridgeCreateOnShard(shardId, type);
+    }
+
+    extern (C) int netkraft_posix_bind_thread_shard(int shardId) @trusted
+    {
+        return bindThreadToPosixShard(shardId) ? 0 : -E_INVAL;
+    }
+
+    extern (C) int netkraft_posix_thread_shard() @trusted
+    {
+        return currentThreadPosixShard();
     }
 
     extern (C) void netkraft_posix_set_sock_handle(int fd, void* handle) @trusted

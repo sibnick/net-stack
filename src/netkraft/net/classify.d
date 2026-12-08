@@ -415,6 +415,29 @@ struct PolicyStateT(size_t MaxFlows = DEFAULT_POLICY_FLOWS)
     {
         buckets[tier].configure(cap, ratePerSec, nowMs);
     }
+
+    /// Copies control-plane configuration into a private shard PolicyState.
+    /// Leaves flow overrides and statistics reset so no mutable state is shared.
+    void copyConfigFrom(const ref PolicyStateT!MaxFlows src) pure
+    {
+        loadLevel = src.loadLevel;
+        udpTokenEnabled = src.udpTokenEnabled;
+        requireUdpToken = src.requireUdpToken;
+        synCookieEnabled = src.synCookieEnabled;
+        quicEnabled = src.quicEnabled;
+        quicPort = src.quicPort;
+        replayWindowSec = src.replayWindowSec;
+        maxFutureSkewSec = src.maxFutureSkewSec;
+        keys = src.keys;
+        foreach (i, ref b; buckets)
+        {
+            b = src.buckets[i];
+            if (b.configured)
+                b.tokens = b.capacity;
+        }
+        flows.clear();
+        stats = PolicyStats.init;
+    }
 }
 
 /// Default PolicyState capacity (1024 concurrent flow overrides).
