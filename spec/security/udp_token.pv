@@ -1,0 +1,134 @@
+(* NetKraft Phase 1 UDP fast-path token Dolev-Yao model (ProVerif).
+   Matches src/netkraft/net/classify.d:
+     [version:1B][tier:1B][keyId:2B][tsSec:4B][mac:8B]
+     mac = SipHash-2-4(key, peerIp || localIp || peerPort || localPort
+                            || ver || tier || keyId || tsSec)
+   Verifies tier unforgeability, tuple binding, replay-window checks,
+   and keyId key-rotation isolation under old key compromise. *)
+
+free c: channel.
+
+type key.
+type keyid.
+type tier.
+type ip.
+type port.
+type ts.
+type ver.
+type epoch.
+
+(* Ideal keyed SipHash-2-4 MAC for Phase 1 UDP tokens. *)
+fun udp_mac(key, ip, ip, port, port, ver, tier, keyid, ts): bitstring.
+
+(* Protocol constants. *)
+const VER1: ver.
+const TIER_CONTROL: tier.
+const TIER_HIGH: tier.
+const TIER_NORMAL: tier.
+const TIER_LOW: tier.
+
+(* Rotating key identifiers. *)
+const KID1: keyid.
+const KID2: keyid.
+
+(* Discrete time epochs and timestamps. *)
+const E1: epoch.
+const E2: epoch.
+const TS_EXPIRED: ts.
+const TS1: ts.
+const TS2: ts.
+const TS_FUTURE: ts.
+
+(* Security events. *)
+event IssueUdpToken(ip, ip, port, port, ver, tier, keyid, ts).
+event AcceptUdpToken(ip, ip, port, port, ver, tier, keyid, ts, epoch).
+event KeyCompromised(keyid).
+event ValidWindow(ts, epoch).
+
+(* 1. Tier and tuple unforgeability for uncompromised keys. *)
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid, t: ts, e: epoch;
+    event(AcceptUdpToken(src, dst, sp, dp, v, tr, kid, t, e)) ==>
+    event(IssueUdpToken(src, dst, sp, dp, v, tr, kid, t)) || event(KeyCompromised(kid)).
+
+(* 2. Key-rotation isolation: KID1 compromise does not forge KID2 tokens. *)
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, t: ts, e: epoch;
+    event(AcceptUdpToken(src, dst, sp, dp, v, tr, KID2, t, e)) ==>
+    event(IssueUdpToken(src, dst, sp, dp, v, tr, KID2, t)).
+
+(* 3. Replay-window enforcement. *)
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid, t: ts, e: epoch;
+    event(AcceptUdpToken(src, dst, sp, dp, v, tr, kid, t, e)) ==> event(ValidWindow(t, e)).
+
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid;
+    event(AcceptUdpToken(src, dst, sp, dp, v, tr, kid, TS1, E2)) ==> false.
+
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid, e: epoch;
+    event(AcceptUdpToken(src, dst, sp, dp, v, tr, kid, TS_EXPIRED, e)) ==> false.
+
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid, e: epoch;
+    event(AcceptUdpToken(src, dst, sp, dp, v, tr, kid, TS_FUTURE, e)) ==> false.
+
+(* 4. Expired or revoked key KID1 is rejected in E2 even after compromise. *)
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, t: ts;
+    event(AcceptUdpToken(src, dst, sp, dp, v, tr, KID1, t, E2)) ==> false.
+
+(* Issue a token with an explicit tier and timestamp. *)
+let EmitToken(src: ip, dst: ip, sp: port, dp: port, tr: tier, kid: keyid, k: key, t: ts) =
+    event IssueUdpToken(src, dst, sp, dp, VER1, tr, kid, t);
+    let mac = udp_mac(k, src, dst, sp, dp, VER1, tr, kid, t) in
+    out(c, (src, dst, sp, dp, VER1, tr, kid, t, mac)).
+
+(* Honest issuer: gives attacker low/normal tokens for any tuple, plus honest high/control tokens. *)
+let Issuer(k1: key, k2: key, ipClient: ip, ipServer: ip, pClient: port, pServer: port) =
+    (
+        in(c, (src: ip, dst: ip, sp: port, dp: port));
+        EmitToken(src, dst, sp, dp, TIER_LOW, KID1, k1, TS1)
+    )
+    |
+    (
+        in(c, (src: ip, dst: ip, sp: port, dp: port));
+        EmitToken(src, dst, sp, dp, TIER_NORMAL, KID2, k2, TS2)
+    )
+    |
+    EmitToken(ipClient, ipServer, pClient, pServer, TIER_HIGH, KID1, k1, TS1)
+    |
+    EmitToken(ipClient, ipServer, pClient, pServer, TIER_HIGH, KID2, k2, TS1)
+    |
+    EmitToken(ipClient, ipServer, pClient, pServer, TIER_HIGH, KID2, k2, TS2)
+    |
+    EmitToken(ipClient, ipServer, pClient, pServer, TIER_CONTROL, KID2, k2, TS2).
+
+(* Stateless classifier checking version, tier, replay window, active key, and MAC. *)
+let Verifier(k1: key, k2: key) =
+    in(c, (src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid, t: ts, mac: bitstring, e: epoch));
+    if v = VER1 then
+    if (tr = TIER_CONTROL || tr = TIER_HIGH || tr = TIER_NORMAL || tr = TIER_LOW) then
+    if ((e = E1 && t = TS1) || (e = E2 && t = TS2)) then
+    event ValidWindow(t, e);
+    if (kid = KID1 && e = E1) then
+    (
+        if mac = udp_mac(k1, src, dst, sp, dp, v, tr, kid, t) then
+        event AcceptUdpToken(src, dst, sp, dp, v, tr, kid, t, e);
+        out(c, tr)
+    )
+    else if (kid = KID2) then
+    (
+        if mac = udp_mac(k2, src, dst, sp, dp, v, tr, kid, t) then
+        event AcceptUdpToken(src, dst, sp, dp, v, tr, kid, t, e);
+        out(c, tr)
+    ).
+
+process
+    new k1: key;
+    new k2: key;
+    new ipClient: ip;
+    new ipServer: ip;
+    new pClient: port;
+    new pServer: port;
+    out(c, (ipClient, ipServer, pClient, pServer));
+    (* Model compromise of rotated-out key k1 (KID1). *)
+    (event KeyCompromised(KID1); out(c, k1))
+    |
+    !Issuer(k1, k2, ipClient, ipServer, pClient, pServer)
+    |
+    !Verifier(k1, k2)

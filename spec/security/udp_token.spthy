@@ -1,0 +1,121 @@
+/* NetKraft Phase 1 UDP fast-path token Dolev-Yao model (Tamarin).
+   Matches src/netkraft/net/classify.d:
+     [version:1B][tier:1B][keyId:2B][tsSec:4B][mac:8B]
+     mac = SipHash-2-4(key, peerIp || localIp || peerPort || localPort
+                            || ver || tier || keyId || tsSec)
+*/
+
+theory NetKraftUdpToken
+begin
+
+functions:
+    udp_mac/9,
+    ver1/0,
+    tier_control/0,
+    tier_high/0,
+    tier_normal/0,
+    tier_low/0,
+    e1/0,
+    e2/0,
+    ts_expired/0,
+    ts1/0,
+    ts2/0,
+    ts_future/0
+
+restriction OnlyOnce:
+    "All tag #i #j. Once(tag) @ #i & Once(tag) @ #j ==> #i = #j"
+
+restriction OnlyActiveKey:
+    "All kid #i #j. UseKey(kid) @ #i & KeyRevoked(kid) @ #j ==> #i < #j"
+
+rule InitStaticPolicy:
+    [ ]
+  --[ Once('init') ]->
+    [ !ValidTier(tier_control)
+    , !ValidTier(tier_high)
+    , !ValidTier(tier_normal)
+    , !ValidTier(tier_low)
+    , !ValidWindow(ts1, e1)
+    , !ValidWindow(ts2, e2)
+    ]
+
+rule RegisterKey:
+    [ Fr(~kid), Fr(~k) ]
+  --[ KeyRegistered(~kid) ]->
+    [ !PolicyKey(~kid, ~k), Out(~kid) ]
+
+rule RevokeKey:
+    [ !PolicyKey(~kid, ~k) ]
+  --[ KeyRevoked(~kid) ]->
+    [ ]
+
+rule CompromiseKey:
+    [ !PolicyKey(~kid, ~k) ]
+  --[ KeyCompromised(~kid) ]->
+    [ Out(~k) ]
+
+rule IssueUdpToken:
+    [ !PolicyKey(~kid, ~k)
+    , !ValidTier(tr)
+    , In(<src, dst, sp, dp, t>)
+    ]
+  --[ IssueUdpToken(src, dst, sp, dp, ver1, tr, ~kid, t)
+    , UseKey(~kid)
+    ]->
+    [ Out(<src, dst, sp, dp, ver1, tr, ~kid, t, udp_mac(~k, src, dst, sp, dp, ver1, tr, ~kid, t)>) ]
+
+rule VerifyUdpToken:
+    [ !PolicyKey(~kid, ~k)
+    , !ValidTier(tr)
+    , !ValidWindow(t, e)
+    , In(<src, dst, sp, dp, ver1, tr, ~kid, t, udp_mac(~k, src, dst, sp, dp, ver1, tr, ~kid, t)>)
+    ]
+  --[ AcceptUdpToken(src, dst, sp, dp, ver1, tr, ~kid, t, e)
+    , UseKey(~kid)
+    , ValidWindowUsed(t, e)
+    ]->
+    [ Out(tr) ]
+
+lemma executable_honest_token:
+    exists-trace
+    "Ex src dst sp dp kid #i #j.
+        IssueUdpToken(src, dst, sp, dp, ver1, tier_high, kid, ts1) @ #i
+      & AcceptUdpToken(src, dst, sp, dp, ver1, tier_high, kid, ts1, e1) @ #j
+      & not (Ex #c. KeyCompromised(kid) @ #c)"
+
+lemma executable_key_rotation:
+    exists-trace
+    "Ex src dst sp dp kid1 kid2 #i #j #k #r.
+        KeyCompromised(kid1) @ #i
+      & KeyRevoked(kid1) @ #r
+      & IssueUdpToken(src, dst, sp, dp, ver1, tier_high, kid2, ts2) @ #j
+      & AcceptUdpToken(src, dst, sp, dp, ver1, tier_high, kid2, ts2, e2) @ #k
+      & not (kid1 = kid2)
+      & not (Ex #c. KeyCompromised(kid2) @ #c)"
+
+lemma tier_and_tuple_unforgeability:
+    "All src dst sp dp v tr kid t e #i.
+        AcceptUdpToken(src, dst, sp, dp, v, tr, kid, t, e) @ #i
+      ==> (Ex #j. IssueUdpToken(src, dst, sp, dp, v, tr, kid, t) @ #j & #j < #i)
+        | (Ex #c. KeyCompromised(kid) @ #c & #c < #i)"
+
+lemma key_rotation_isolation:
+    "All src dst sp dp v tr kid1 kid2 t e #i #c.
+        AcceptUdpToken(src, dst, sp, dp, v, tr, kid2, t, e) @ #i
+      & KeyCompromised(kid1) @ #c
+      & not (kid1 = kid2)
+      ==> (Ex #j. IssueUdpToken(src, dst, sp, dp, v, tr, kid2, t) @ #j & #j < #i)
+        | (Ex #c2. KeyCompromised(kid2) @ #c2)"
+
+lemma revoked_key_rejected:
+    "All src dst sp dp v tr kid t e #i #r.
+        AcceptUdpToken(src, dst, sp, dp, v, tr, kid, t, e) @ #i
+      & KeyRevoked(kid) @ #r
+      ==> #i < #r"
+
+lemma replay_window_enforcement:
+    "All src dst sp dp v tr kid t e #i.
+        AcceptUdpToken(src, dst, sp, dp, v, tr, kid, t, e) @ #i
+      ==> ((t = ts1 & e = e1) | (t = ts2 & e = e2))"
+
+end
