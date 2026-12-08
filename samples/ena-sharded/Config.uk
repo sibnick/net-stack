@@ -1,0 +1,8 @@
+menuconfig APPENASHARDED
+	bool "NetKraft multi-queue ENA validation sample"
+	default y
+	select LIBNETKRAFT
+	select LIBENA
+	select LIBPOSIX_SOCKET
+	select LIBPOSIX_SOCKET_POLLED
+	select LIBPOSIX_POLL

@@ -1,0 +1,535 @@
+/// Multi-queue AWS ENA guest driver and per-CPU shard runtime.
+module netkraft.ena_sharded;
+
+version (Unikraft)  : import core.atomic : MemoryOrder, atomicLoad, atomicStore;
+import netkraft.meta.config : RuntimeLimits;
+import netkraft.net.flow_steer : FlowSteerConfig;
+import netkraft.net.ipv4.arp : buildArpRequest;
+import netkraft.net.ipv4.dispatch : Ipv4Config;
+import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
+import netkraft.plat.unikraft.clock : PlatformClock;
+import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevQueue,
+    NetdevShim, UkNetdevOps;
+import netkraft.posix.shard : ShardSetT;
+import netkraft.posix.socket : bridgeClose, bridgeCreateOnShard,
+    posixShardCount, posixShardForFd, READY_READABLE, SocketError, SocketType;
+
+@safe @nogc nothrow:
+
+private enum ushort HTTP_PORT = 8080;
+private enum ushort SHARD_COUNT = 2;
+private enum size_t REQ_BUF_CAP = 1024;
+private enum size_t MAX_CHILDREN = RuntimeLimits.maxTcp;
+private static immutable ubyte[4] ANY_IP = [0, 0, 0, 0];
+private static immutable ubyte[4] LOCAL_IP = [172, 31, 16, 153];
+private static immutable ubyte[4] NETMASK = [255, 255, 240, 0];
+private static immutable ubyte[4] GATEWAY_IP = [172, 31, 16, 1];
+
+private extern (C) @nogc nothrow
+{
+    void* netkraft_ena_core_alloc(uint cpu);
+    void* netkraft_uk_alloc_get_default();
+    void* netkraft_uk_malloc(void* a, size_t size);
+    void* netkraft_uk_calloc(void* a, size_t nmemb, size_t size);
+    void* netkraft_uk_memalign(void* a, size_t alignment, size_t size);
+    void netkraft_uk_free(void* a, void* ptr);
+}
+
+private void* enaAllocFn(void* ctx, size_t size) @system @nogc nothrow
+{
+    return netkraft_uk_malloc(ctx, size);
+}
+
+private void* enaCallocFn(void* ctx, size_t nmemb, size_t size) @system @nogc nothrow
+{
+    return netkraft_uk_calloc(ctx, nmemb, size);
+}
+
+private void* enaMemalignFn(void* ctx, size_t alignment, size_t size) @system @nogc nothrow
+{
+    return netkraft_uk_memalign(ctx, alignment, size);
+}
+
+private void enaFreeFn(void* ctx, void* ptr) @system @nogc nothrow
+{
+    netkraft_uk_free(ctx, ptr);
+}
+
+private UkAllocator wrapAlloc(void* raw) @trusted
+{
+    UkAllocOps ops;
+    ops.ctx = raw;
+    ops.allocFn = &enaAllocFn;
+    ops.callocFn = &enaCallocFn;
+    ops.memalignFn = &enaMemalignFn;
+    ops.freeFn = &enaFreeFn;
+    return UkAllocator.fromOps(ops);
+}
+
+/// Cache-aligned per-shard state owned exclusively by one CPU and queue.
+align(64) private struct ShardWorkerState
+{
+    ubyte[2048] rxBuf;
+    ubyte[2048] txBuf;
+    ubyte[512] tmpBuf;
+    ubyte[512] respBuf;
+    int listenFd = -1;
+    int[MAX_CHILDREN] children;
+    ushort[MAX_CHILDREN] rxLen;
+    uint[MAX_CHILDREN] connReqs;
+    ubyte[REQ_BUF_CAP][MAX_CHILDREN] reqBuf;
+    size_t childCount;
+
+    ulong localRxFrames;
+    ulong localTxFrames;
+    ulong localArpRx;
+    ulong localArpSynced;
+    ulong localTcpAccepted;
+    ulong localHttpServed;
+    ulong localIoErrors;
+    bool arpProbeSent;
+
+    shared ulong rxFrames;
+    shared ulong txFrames;
+    shared ulong arpRx;
+    shared ulong arpSynced;
+    shared ulong tcpAccepted;
+    shared ulong httpServed;
+    shared ulong ioErrors;
+}
+
+private __gshared NetdevShim device;
+private __gshared PlatformClock clock;
+private __gshared NetdevQueue[SHARD_COUNT] queues;
+private __gshared ShardSetT!(RuntimeLimits, SHARD_COUNT) shardSet;
+private __gshared ShardWorkerState[SHARD_COUNT] workers;
+
+/// Initializes ENA with 2 queues, 2 SocketShardT instances, and port 8080 listeners.
+extern (C) int netkraft_ena_init(ushort numShards) @trusted
+{
+    if (numShards != SHARD_COUNT)
+        return -1;
+
+    UkNetdevOps ops;
+    if (!bindUnikraftNetdev(0, ops))
+        return -2;
+
+    clock = PlatformClock.createDefault();
+    device.setDriver(ops, UkAllocator.createDefault(), clock);
+
+    foreach (ushort q; 0 .. SHARD_COUNT)
+    {
+        void* rawAlloc = netkraft_ena_core_alloc(q);
+        if (rawAlloc is null)
+            return -3;
+        UkAllocator qAlloc = wrapAlloc(rawAlloc);
+        if (!device.bindRxQueuePool(q, qAlloc) || !device.bindTxQueuePool(q, qAlloc))
+            return -4;
+    }
+
+    if (!device.init(128, 128, SHARD_COUNT, SHARD_COUNT))
+        return -5;
+    if (!device.start())
+        return -6;
+
+    foreach (ushort q; 0 .. SHARD_COUNT)
+    {
+        if (!device.bindQueue(q, queues[q]))
+            return -7;
+    }
+
+    Ipv4Config cfg;
+    cfg.localIp = LOCAL_IP;
+    cfg.netmask = NETMASK;
+    cfg.gateway = GATEWAY_IP;
+    cfg.localMac = device.macAddress();
+    cfg.mtu = device.mtu();
+
+    FlowSteerConfig steerCfg = FlowSteerConfig.hardwareTrust();
+    if (!shardSet.init(SHARD_COUNT, cfg, steerCfg))
+        return -9;
+    if (!shardSet.registerAllWithBridge())
+        return -10;
+
+    if (posixShardCount() != SHARD_COUNT)
+        return -11;
+    if (shardSet.shard(0).fdEnd() != shardSet.shard(1).fdBase())
+        return -12;
+    if (posixShardForFd(shardSet.shard(0).fdBase()) != 0)
+        return -13;
+    if (posixShardForFd(shardSet.shard(1).fdBase()) != 1)
+        return -14;
+
+    int probe0 = bridgeCreateOnShard(0, 1);
+    int probe1 = bridgeCreateOnShard(1, 1);
+    if (probe0 < shardSet.shard(0).fdBase() || probe0 >= shardSet.shard(0).fdEnd())
+        return -15;
+    if (probe1 < shardSet.shard(1).fdBase() || probe1 >= shardSet.shard(1).fdEnd())
+        return -16;
+    if (posixShardForFd(probe0) != 0 || posixShardForFd(probe1) != 1)
+        return -17;
+    if (bridgeClose(probe0, 0) != 0 || bridgeClose(probe1, 0) != 0)
+        return -18;
+
+    foreach (ushort s; 0 .. SHARD_COUNT)
+    {
+        auto sh = &shardSet.shard(s);
+        int lfd = sh.table.socket(SocketType.stream);
+        if (lfd < 0)
+            return -20;
+        if (sh.table.bind(lfd, ANY_IP, HTTP_PORT) != SocketError.ok)
+            return -21;
+        if (sh.table.listen(lfd, cast(int) sh.table.LISTEN_BACKLOG_MAX) != SocketError.ok)
+            return -22;
+        workers[s].listenFd = lfd;
+    }
+
+    return 0;
+}
+
+/// Runs one poll, ingest, timer, HTTP service, and flush cycle on one shard.
+extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
+{
+    if (sid >= SHARD_COUNT)
+        return -1;
+
+    auto sh = &shardSet.shard(sid);
+    auto q = &queues[sid];
+    auto w = &workers[sid];
+
+    immutable ulong synced = sh.syncArpUpdates();
+    if (synced > 0)
+    {
+        w.localArpSynced += synced;
+        atomicStore!(MemoryOrder.raw)(w.arpSynced, w.localArpSynced);
+    }
+
+    q.pollRx(32);
+    if (q.hasIoError())
+    {
+        w.localIoErrors += 1;
+        atomicStore!(MemoryOrder.raw)(w.ioErrors, w.localIoErrors);
+        return -3;
+    }
+
+    if (sid == 0 && !w.arpProbeSent)
+    {
+        w.arpProbeSent = true;
+        size_t arpLen;
+        immutable ubyte[6] srcMac = device.macAddress();
+        if (buildArpRequest(LOCAL_IP, srcMac, GATEWAY_IP, w.txBuf[], arpLen) && arpLen > 0)
+        {
+            w.localTxFrames += 1;
+            if (!q.stageTxBatched(w.txBuf[0 .. arpLen]))
+                return -4;
+        }
+    }
+
+    ulong nowMs = clock.monotonicMs();
+    size_t len;
+    ulong tsNs;
+    while (q.recvPacket(w.rxBuf[], len, tsNs))
+    {
+        immutable ulong pktMs = tsNs / 1_000_000UL;
+        if (pktMs > nowMs)
+            nowMs = pktMs;
+        w.localRxFrames += 1;
+        if (len >= 14 && w.rxBuf[12] == 0x08 && w.rxBuf[13] == 0x06)
+            w.localArpRx += 1;
+
+        immutable size_t txLen = sh.ingest(w.rxBuf[0 .. len], nowMs, w.txBuf[]);
+        if (txLen > 0)
+        {
+            w.localTxFrames += 1;
+            if (!q.stageTxBatched(w.txBuf[0 .. txLen]))
+                return -4;
+        }
+    }
+
+    if (sh.tickShardTimers(*q, nowMs) != 0)
+        return -4;
+
+    if (!serviceHttpShard(sid, cpuId, *sh, *q, *w, nowMs))
+        return -4;
+
+    if (sh.flushQueueTx(*q) != 0)
+        return -4;
+
+    sh.deliverReadiness();
+
+    atomicStore!(MemoryOrder.raw)(w.rxFrames, w.localRxFrames);
+    atomicStore!(MemoryOrder.raw)(w.txFrames, w.localTxFrames);
+    atomicStore!(MemoryOrder.raw)(w.arpRx, w.localArpRx);
+    atomicStore!(MemoryOrder.raw)(w.tcpAccepted, w.localTcpAccepted);
+    atomicStore!(MemoryOrder.raw)(w.httpServed, w.localHttpServed);
+    return 0;
+}
+
+/// Copies atomic stat counters for shard sid into caller pointers.
+extern (C) void netkraft_ena_get_stats(ushort sid, ulong* rx, ulong* tx,
+        ulong* arpRx, ulong* arpSync, ulong* tcpAcc, ulong* httpOk, ulong* ioerr) @trusted
+{
+    if (sid >= SHARD_COUNT)
+        return;
+
+    auto w = &workers[sid];
+    *rx = atomicLoad!(MemoryOrder.raw)(w.rxFrames);
+    *tx = atomicLoad!(MemoryOrder.raw)(w.txFrames);
+    *arpRx = atomicLoad!(MemoryOrder.raw)(w.arpRx);
+    *arpSync = atomicLoad!(MemoryOrder.raw)(w.arpSynced);
+    *tcpAcc = atomicLoad!(MemoryOrder.raw)(w.tcpAccepted);
+    *httpOk = atomicLoad!(MemoryOrder.raw)(w.httpServed);
+    *ioerr = atomicLoad!(MemoryOrder.raw)(w.ioErrors);
+}
+
+private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
+        ref ShardWorkerState w, ulong nowMs) @trusted
+{
+    if (w.listenFd >= 0)
+    {
+        while ((sh.table.ready(w.listenFd) & READY_READABLE) != 0)
+        {
+            int child;
+            ubyte[4] peerIp;
+            ushort peerPort;
+            if (sh.table.accept(w.listenFd, child, peerIp, peerPort) != SocketError.ok)
+                break;
+            if (w.childCount < MAX_CHILDREN)
+            {
+                immutable size_t idx = w.childCount++;
+                w.children[idx] = child;
+                w.rxLen[idx] = 0;
+                w.connReqs[idx] = 0;
+                w.localTcpAccepted += 1;
+            }
+            else
+            {
+                size_t closeTx;
+                sh.table.close(child, nowMs, w.txBuf[], closeTx);
+                if (closeTx > 0)
+                {
+                    w.localTxFrames += 1;
+                    if (!q.stageTxBatched(w.txBuf[0 .. closeTx]))
+                        return false;
+                }
+            }
+        }
+    }
+
+    size_t idx = 0;
+    while (idx < w.childCount)
+    {
+        immutable int fd = w.children[idx];
+        bool done = false;
+
+        while ((sh.table.ready(fd) & READY_READABLE) != 0)
+        {
+            size_t n;
+            immutable auto err = sh.table.recv(fd, w.tmpBuf[], n);
+            if (err == SocketError.ok && n > 0)
+            {
+                immutable size_t avail = REQ_BUF_CAP - w.rxLen[idx];
+                if (n > avail)
+                {
+                    done = true;
+                    break;
+                }
+                w.reqBuf[idx][w.rxLen[idx] .. w.rxLen[idx] + n] = w.tmpBuf[0 .. n];
+                w.rxLen[idx] = cast(ushort)(w.rxLen[idx] + n);
+
+                immutable size_t hdrEnd = findHeaderEnd(w.reqBuf[idx][0 .. w.rxLen[idx]]);
+                if (hdrEnd > 0)
+                {
+                    immutable bool closeConn = wantsClose(w.reqBuf[idx][0 .. hdrEnd]);
+                    w.connReqs[idx] += 1;
+                    w.localHttpServed += 1;
+
+                    immutable size_t respLen = buildHttpResponse(
+                            w.respBuf[], sid, cpuId, sid, w.connReqs[idx],
+                            w.localHttpServed, closeConn);
+                    size_t wrote, txLen;
+                    immutable auto sendErr = sh.table.send(fd, w.respBuf[0 .. respLen],
+                            nowMs, w.txBuf[], wrote, txLen);
+                    if (txLen > 0)
+                    {
+                        w.localTxFrames += 1;
+                        if (!q.stageTxBatched(w.txBuf[0 .. txLen]))
+                            return false;
+                    }
+                    if (sendErr != SocketError.ok || wrote < respLen)
+                    {
+                        done = true;
+                        break;
+                    }
+
+                    if (closeConn)
+                    {
+                        done = true;
+                        break;
+                    }
+
+                    immutable size_t rem = w.rxLen[idx] - hdrEnd;
+                    if (rem > 0)
+                    {
+                        foreach (k; 0 .. rem)
+                            w.reqBuf[idx][k] = w.reqBuf[idx][hdrEnd + k];
+                    }
+                    w.rxLen[idx] = cast(ushort) rem;
+                }
+                continue;
+            }
+
+            if (err == SocketError.ok || err == SocketError.closed
+                    || err == SocketError.connRefused || err == SocketError.timeout)
+                done = true;
+            break;
+        }
+
+        if (done)
+        {
+            size_t closeTx;
+            sh.table.close(fd, nowMs, w.txBuf[], closeTx);
+            if (closeTx > 0)
+            {
+                w.localTxFrames += 1;
+                if (!q.stageTxBatched(w.txBuf[0 .. closeTx]))
+                    return false;
+            }
+            removeChild(w, idx);
+            continue;
+        }
+        idx += 1;
+    }
+    return true;
+}
+
+private void removeChild(ref ShardWorkerState w, size_t idx) @safe @nogc nothrow
+{
+    foreach (j; idx .. w.childCount - 1)
+    {
+        w.children[j] = w.children[j + 1];
+        w.rxLen[j] = w.rxLen[j + 1];
+        w.connReqs[j] = w.connReqs[j + 1];
+        w.reqBuf[j][] = w.reqBuf[j + 1][];
+    }
+    w.childCount -= 1;
+}
+
+private size_t findHeaderEnd(const(ubyte)[] data) pure @safe @nogc nothrow
+{
+    if (data.length < 4)
+        return 0;
+    foreach (i; 0 .. data.length - 3)
+    {
+        if (data[i] == '\r' && data[i + 1] == '\n'
+                && data[i + 2] == '\r' && data[i + 3] == '\n')
+            return i + 4;
+    }
+    return 0;
+}
+
+private ubyte asciiLower(ubyte c) pure @safe @nogc nothrow
+{
+    if (c >= 'A' && c <= 'Z')
+        return cast(ubyte)(c + ('a' - 'A'));
+    return c;
+}
+
+private bool containsCi(const(ubyte)[] hay, string needle) pure @safe @nogc nothrow
+{
+    if (needle.length == 0 || hay.length < needle.length)
+        return false;
+    foreach (i; 0 .. hay.length - needle.length + 1)
+    {
+        bool match = true;
+        foreach (j; 0 .. needle.length)
+        {
+            if (asciiLower(hay[i + j]) != asciiLower(cast(ubyte) needle[j]))
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+            return true;
+    }
+    return false;
+}
+
+private bool wantsClose(const(ubyte)[] hdr) pure @safe @nogc nothrow
+{
+    if (containsCi(hdr, "connection: close"))
+        return true;
+    if (containsCi(hdr, "http/1.0") && !containsCi(hdr, "connection: keep-alive"))
+        return true;
+    return false;
+}
+
+private size_t appendStr(ubyte[] dst, size_t pos, string s) pure @safe @nogc nothrow
+{
+    foreach (c; s)
+    {
+        if (pos >= dst.length)
+            return pos;
+        dst[pos++] = cast(ubyte) c;
+    }
+    return pos;
+}
+
+private size_t appendUlong(ubyte[] dst, size_t pos, ulong val) pure @safe @nogc nothrow
+{
+    ubyte[24] rev;
+    size_t n = 0;
+    if (val == 0)
+        rev[n++] = '0';
+    else
+    {
+        ulong v = val;
+        while (v > 0)
+        {
+            rev[n++] = cast(ubyte)('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    foreach_reverse (i; 0 .. n)
+    {
+        if (pos >= dst.length)
+            return pos;
+        dst[pos++] = rev[i];
+    }
+    return pos;
+}
+
+private size_t buildHttpResponse(ubyte[] dst, ushort sid, uint cpuId, ushort qid,
+        uint connReq, ulong totalServed, bool closeConn) pure @safe @nogc nothrow
+{
+    ubyte[128] bodyBuf;
+    size_t blen = 0;
+    blen = appendStr(bodyBuf[], blen, "shard=");
+    blen = appendUlong(bodyBuf[], blen, sid);
+    blen = appendStr(bodyBuf[], blen, " cpu=");
+    blen = appendUlong(bodyBuf[], blen, cpuId);
+    blen = appendStr(bodyBuf[], blen, " qid=");
+    blen = appendUlong(bodyBuf[], blen, qid);
+    blen = appendStr(bodyBuf[], blen, " req=");
+    blen = appendUlong(bodyBuf[], blen, connReq);
+    blen = appendStr(bodyBuf[], blen, " total=");
+    blen = appendUlong(bodyBuf[], blen, totalServed);
+    blen = appendStr(bodyBuf[], blen, "\n");
+
+    size_t pos = 0;
+    pos = appendStr(dst, pos, "HTTP/1.1 200 OK\r\n");
+    pos = appendStr(dst, pos, "Content-Type: text/plain\r\n");
+    pos = appendStr(dst, pos, "Content-Length: ");
+    pos = appendUlong(dst, pos, blen);
+    pos = appendStr(dst, pos, "\r\n");
+    pos = appendStr(dst, pos, closeConn ? "Connection: close\r\n" : "Connection: keep-alive\r\n");
+    pos = appendStr(dst, pos, "\r\n");
+    foreach (i; 0 .. blen)
+    {
+        if (pos >= dst.length)
+            break;
+        dst[pos++] = bodyBuf[i];
+    }
+    return pos;
+}
