@@ -1,0 +1,8 @@
+$(eval $(call addlib,appenasharded))
+
+APPENASHARDED_SRCS-y += $(APPENASHARDED_BASE)/main.c
+APPENASHARDED_OBJS-y += $(APPENASHARDED_BUILD)/guest_ena.o
+
+$(APPENASHARDED_BUILD)/guest_ena.o: $(APPENASHARDED_BASE)/guest_ena.d $(if $(LIBNETKRAFT_BASE),$(shell find $(LIBNETKRAFT_BASE)/src -name '*.d'))
+	@mkdir -p $(@D)
+	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
