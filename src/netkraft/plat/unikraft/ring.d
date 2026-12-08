@@ -189,6 +189,192 @@ struct PacketRing(size_t Capacity = DEFAULT_RING_CAPACITY)
     }
 }
 
+
+/// Receive priority tier matching ClassifyVerdict non-drop classes.
+enum RxTier : ubyte
+{
+    control = 0,
+    high = 1,
+    normal = 2,
+    low = 3,
+}
+
+/// Number of priority RX tiers in TieredRxRings.
+enum size_t NUM_RX_TIERS = 4;
+
+/// Fixed-capacity tiered RX ring set with priority and weighted fairness drain.
+struct TieredRxRings(size_t Capacity = DEFAULT_RING_CAPACITY)
+{
+@safe @nogc nothrow pure:
+    enum ubyte DEFAULT_HIGH_WEIGHT = 8;
+    enum ubyte DEFAULT_NORMAL_WEIGHT = 2;
+
+    private PacketRing!Capacity[NUM_RX_TIERS] rings;
+    private ubyte highRun;
+    private ubyte normalRun;
+    private ubyte highWeight = DEFAULT_HIGH_WEIGHT;
+    private ubyte normalWeight = DEFAULT_NORMAL_WEIGHT;
+
+    /// Sets consecutive high and normal drain limits before yielding one round.
+    void setWeights(ubyte highW, ubyte normalW)
+    {
+        highWeight = highW == 0 ? 1 : highW;
+        normalWeight = normalW == 0 ? 1 : normalW;
+        highRun = 0;
+        normalRun = 0;
+    }
+
+    /// Returns the slot capacity per tier ring.
+    size_t tierCapacity() const
+    {
+        return Capacity;
+    }
+
+    /// Returns queued packet count in one tier.
+    size_t count(RxTier tier) const
+    {
+        return rings[tier].count();
+    }
+
+    /// Returns total queued packets across all tiers.
+    size_t totalCount() const
+    {
+        size_t total = 0;
+        foreach (i; 0 .. NUM_RX_TIERS)
+            total += rings[i].count();
+        return total;
+    }
+
+    /// Returns free slots in one tier.
+    size_t available(RxTier tier) const
+    {
+        return rings[tier].available();
+    }
+
+    /// Returns true when all tier rings are empty.
+    bool empty() const
+    {
+        foreach (i; 0 .. NUM_RX_TIERS)
+            if (!rings[i].empty())
+                return false;
+        return true;
+    }
+
+    /// Returns true when the given tier ring is full.
+    bool tierFull(RxTier tier) const
+    {
+        return rings[tier].full();
+    }
+
+    /// Returns true when every tier ring is full.
+    bool allFull() const
+    {
+        foreach (i; 0 .. NUM_RX_TIERS)
+            if (!rings[i].full())
+                return false;
+        return true;
+    }
+
+    /// Resets all tier rings and scheduler counters.
+    void reset()
+    {
+        foreach (i; 0 .. NUM_RX_TIERS)
+            rings[i].reset();
+        highRun = 0;
+        normalRun = 0;
+    }
+
+    /// Pushes a packet copy into the selected tier ring.
+    bool push(RxTier tier, const(ubyte)[] pkt, ulong tsNs = 0, ushort headroom = 0)
+    {
+        return rings[tier].push(pkt, tsNs, headroom);
+    }
+
+    private bool selectPopTier(out RxTier chosen) const
+    {
+        if (!rings[RxTier.control].empty())
+        {
+            chosen = RxTier.control;
+            return true;
+        }
+
+        immutable bool hasNormal = !rings[RxTier.normal].empty();
+        immutable bool hasLow = !rings[RxTier.low].empty();
+        immutable bool hasLower = hasNormal || hasLow;
+
+        if (!rings[RxTier.high].empty() && (!hasLower || highRun < highWeight))
+        {
+            chosen = RxTier.high;
+            return true;
+        }
+        if (hasNormal && (!hasLow || normalRun < normalWeight))
+        {
+            chosen = RxTier.normal;
+            return true;
+        }
+        if (hasLow)
+        {
+            chosen = RxTier.low;
+            return true;
+        }
+        if (!rings[RxTier.high].empty())
+        {
+            chosen = RxTier.high;
+            return true;
+        }
+        if (hasNormal)
+        {
+            chosen = RxTier.normal;
+            return true;
+        }
+        return false;
+    }
+
+    /// Pops the next scheduled packet into dst and reports its tier.
+    bool popCopy(ubyte[] dst, out size_t outLen, out ulong tsNs, out RxTier outTier)
+    {
+        RxTier tier;
+        if (!selectPopTier(tier))
+            return false;
+        if (!rings[tier].popCopy(dst, outLen, tsNs))
+            return false;
+
+        final switch (tier)
+        {
+        case RxTier.control:
+            break;
+        case RxTier.high:
+            if (!rings[RxTier.normal].empty() || !rings[RxTier.low].empty())
+                highRun++;
+            else
+                highRun = 0;
+            break;
+        case RxTier.normal:
+            if (rings[RxTier.low].empty())
+            {
+                highRun = 0;
+                normalRun = 0;
+            }
+            else
+                normalRun++;
+            break;
+        case RxTier.low:
+            highRun = 0;
+            normalRun = 0;
+            break;
+        }
+        outTier = tier;
+        return true;
+    }
+
+    /// Pops the next scheduled packet into dst.
+    bool popCopy(ubyte[] dst, out size_t outLen, out ulong tsNs)
+    {
+        RxTier ignored;
+        return popCopy(dst, outLen, tsNs, ignored);
+    }
+}
+
 unittest
 {
     PacketRing!4 ring;
@@ -239,4 +425,65 @@ unittest
 
     ring.reset();
     assert(ring.empty());
+}
+
+
+@("TieredRxRings schedules control first, prioritizes high, and prevents starvation")
+unittest
+{
+    TieredRxRings!8 tiered;
+    ubyte[64] outBuf;
+    size_t len;
+    ulong ts;
+    RxTier tier;
+
+    // Low arrives first, then high, then control. Drain order must be control, high, low.
+    ubyte[4] pLow = [3, 0, 0, 1];
+    ubyte[4] pHigh = [1, 0, 0, 2];
+    ubyte[4] pCtrl = [0, 0, 0, 3];
+    assert(tiered.push(RxTier.low, pLow[], 10));
+    assert(tiered.push(RxTier.high, pHigh[], 20));
+    assert(tiered.push(RxTier.control, pCtrl[], 30));
+    assert(tiered.totalCount() == 3);
+
+    assert(tiered.popCopy(outBuf[], len, ts, tier));
+    assert(tier == RxTier.control && outBuf[0 .. len] == pCtrl[]);
+    assert(tiered.popCopy(outBuf[], len, ts, tier));
+    assert(tier == RxTier.high && outBuf[0 .. len] == pHigh[]);
+    assert(tiered.popCopy(outBuf[], len, ts, tier));
+    assert(tier == RxTier.low && outBuf[0 .. len] == pLow[]);
+    assert(tiered.empty());
+
+    // Fill low completely; high and control must still push freely.
+    foreach (i; 0 .. 8)
+    {
+        ubyte[2] fill = [0xAA, cast(ubyte) i];
+        assert(tiered.push(RxTier.low, fill[], i));
+    }
+    assert(tiered.tierFull(RxTier.low));
+    assert(!tiered.allFull());
+    assert(!tiered.push(RxTier.low, pLow[], 99));
+    assert(tiered.push(RxTier.high, pHigh[], 100));
+    assert(tiered.popCopy(outBuf[], len, ts, tier));
+    assert(tier == RxTier.high && outBuf[0 .. len] == pHigh[]);
+    tiered.reset();
+    assert(tiered.empty());
+
+    // Weighted round avoids starvation under sustained high load (weights 2 high, 1 normal, 1 low).
+    tiered.setWeights(2, 1);
+    foreach (i; 0 .. 5)
+    {
+        ubyte[2] h = [1, cast(ubyte) i];
+        ubyte[2] n = [2, cast(ubyte) i];
+        ubyte[2] l = [3, cast(ubyte) i];
+        assert(tiered.push(RxTier.high, h[], i));
+        assert(tiered.push(RxTier.normal, n[], i));
+        assert(tiered.push(RxTier.low, l[], i));
+    }
+    RxTier[4] expected = [RxTier.high, RxTier.high, RxTier.normal, RxTier.low];
+    foreach (k, expTier; expected)
+    {
+        assert(tiered.popCopy(outBuf[], len, ts, tier));
+        assert(tier == expTier);
+    }
 }

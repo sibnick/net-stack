@@ -1,9 +1,14 @@
 module netkraft.guest;
 
 version (Unikraft)  : import netkraft.meta.config : RuntimeLimits;
+import netkraft.net.classify : computeUdpTokenMac, ctEq64, PolicyState,
+    readU64BE, UDP_TOKEN_LEN, UDP_TOKEN_VERSION;
+import netkraft.net.flow_table : FlowTuple;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpointT;
 import netkraft.net.udp.endpoint : UdpEndpointT;
+import netkraft.net.wire.endian : readU16BE, readU32BE;
+import netkraft.net.wire.headers : IPPROTO_UDP;
 import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
@@ -35,8 +40,17 @@ private __gshared ubyte[2048] echoBuffer;
 /// addresses the UDP echo with a datagram and the TCP echo with a full
 /// handshake, one data exchange, and an orderly close.
 private enum ushort ECHO_PORT = 7;
+private enum ushort DDOS_CTRL_PORT = 7007;
+private enum ushort DDOS_GATE_KEY_ID = 1;
+private static immutable ubyte[16] DDOS_GATE_KEY = [
+    0x6e, 0x65, 0x74, 0x6b, 0x72, 0x61, 0x66, 0x74,
+    0x64, 0x64, 0x6f, 0x73, 0x6b, 0x65, 0x79, 0x31,
+];
+private static immutable ubyte[4] GUEST_LOCAL_IP = [10, 0, 2, 15];
 
+private __gshared PolicyState ddosPolicy;
 private __gshared int udpEchoFd = -1;
+private __gshared int ddosCtrlFd = -1;
 private __gshared int tcpListenFd = -1;
 private __gshared int[table.MAX_TCP_SOCKETS] tcpChildren;
 private __gshared size_t childCount;
@@ -173,9 +187,19 @@ extern (C) int netkraft_guest_init() @trusted
     size_t probeTx;
     table.close(probe, clock.monotonicMs(), txBuffer[], probeTx);
 
+    // Prepare shared DDoS PolicyState for authenticated QEMU benchmark control
+    // while leaving device.activePolicy() null at boot for baseline conformance.
+    ddosPolicy.udpTokenEnabled = true;
+    ddosPolicy.installKey(DDOS_GATE_KEY_ID, DDOS_GATE_KEY, 0);
+
     // UDP echo listener on port 7.
     udpEchoFd = table.socket(SocketType.dgram);
     if (udpEchoFd < 0 || table.bind(udpEchoFd, ANY_IP, ECHO_PORT) != SocketError.ok)
+        return -5;
+
+    // Authenticated DDoS control socket on port 7007.
+    ddosCtrlFd = table.socket(SocketType.dgram);
+    if (ddosCtrlFd < 0 || table.bind(ddosCtrlFd, ANY_IP, DDOS_CTRL_PORT) != SocketError.ok)
         return -5;
 
     // TCP echo listener on port 7.
@@ -218,6 +242,7 @@ extern (C) int netkraft_guest_poll() @trusted
             return -4;
 
     serviceUdp(nowMs);
+    serviceDdosCtrl(nowMs);
     serviceTcp(nowMs);
     if (device.txPending() > 0 && device.flushAllTx() == 0)
         return -4;
@@ -260,6 +285,54 @@ private void serviceUdp(ulong nowMs) @trusted
         if (!stageOut(txLen))
             return;
     }
+}
+
+private void serviceDdosCtrl(ulong nowMs) @trusted
+{
+    if (ddosCtrlFd < 0 || (table.ready(ddosCtrlFd) & READY_READABLE) == 0)
+        return;
+
+    size_t n;
+    ubyte[4] srcIp;
+    ushort srcPort;
+    if (table.recvFrom(ddosCtrlFd, echoBuffer[], n, srcIp, srcPort) != SocketError.ok
+            || n < UDP_TOKEN_LEN + 2)
+        return;
+
+    if (echoBuffer[0] != UDP_TOKEN_VERSION)
+        return;
+    ushort keyId;
+    uint tsSec;
+    readU16BE(echoBuffer[2 .. 4], keyId);
+    readU32BE(echoBuffer[4 .. 8], tsSec);
+    if (keyId != DDOS_GATE_KEY_ID)
+        return;
+    immutable ulong macGot = readU64BE(echoBuffer[8 .. 16]);
+    auto tup = FlowTuple.fromBytes(GUEST_LOCAL_IP, DDOS_CTRL_PORT, srcIp, srcPort, IPPROTO_UDP);
+    immutable ulong macWant = computeUdpTokenMac(tup, echoBuffer[0],
+            echoBuffer[1], keyId, tsSec, DDOS_GATE_KEY);
+    if (!ctEq64(macGot, macWant))
+        return;
+
+    immutable ubyte cmd = echoBuffer[UDP_TOKEN_LEN];
+    immutable ubyte arg = echoBuffer[UDP_TOKEN_LEN + 1];
+    if (cmd == cast(ubyte) 'O')
+    {
+        ddosPolicy.setLoadLevel(arg);
+        device.attachPolicy(&ddosPolicy);
+    }
+    else if (cmd == cast(ubyte) 'F')
+    {
+        ddosPolicy.setLoadLevel(0);
+        device.attachPolicy(null);
+    }
+    else
+        return;
+
+    static immutable ubyte[2] okReply = [cast(ubyte) 'O', cast(ubyte) 'K'];
+    size_t wrote, txLen;
+    table.sendTo(ddosCtrlFd, srcIp, srcPort, okReply[], nowMs, txBuffer[], wrote, txLen);
+    stageOut(txLen);
 }
 
 private void serviceTcp(ulong nowMs) @trusted
