@@ -3,6 +3,7 @@ module netkraft.posix;
 
 public import netkraft.posix.socket;
 public import netkraft.posix.epoll;
+public import netkraft.posix.shard;
 
 @safe @nogc nothrow:
 

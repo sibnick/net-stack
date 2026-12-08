@@ -138,71 +138,67 @@ int pollArray(const SocketTable* table, const int[] fds, short[] reventsOut) @no
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// posix_netsock glue binding (host-tested; one table for every view)
+// posix_netsock glue binding (host-tested; delegates to sharded bridge)
 // ---------------------------------------------------------------------------
 
-// The posix_netsock library calls through one bound table. The stack
-// owner binds it once at init, through netkraft_posix_register, so the
-// socket, poll, epoll, and fcntl views always agree. The extern(C)
-// entry points below are two-line mappings onto these functions, so
-// the host tests cover all of the logic.
-
-// __gshared: process-wide state. See the note in netkraft.posix.socket.
-private __gshared void* glueCtx;
-private __gshared const(PosixGlueOps)* glueOps;
+// The posix_netsock library calls through the sharded bridge in
+// netkraft.posix.socket. Single-table callers register shard 0 via
+// bindGlueTable or registerPosixTable; multi-shard callers register each
+// shard with registerPosixShard. The extern(C) entry points below map
+// directly to these functions, so host tests cover all logic.
 
 /// Bind any type-erased descriptor table operations for poll/epoll/fcntl.
 void bindGlueOps(void* ctx, const(PosixGlueOps)* ops) @trusted
 {
-    glueCtx = ctx;
-    glueOps = ops;
+    resetPosixBridge();
+    if (ctx !is null && ops !is null)
+        registerPosixShardOps(0, ctx, ops, 0, int.max);
 }
 
 /// Bind a parameterized descriptor table for poll/epoll/fcntl.
 void bindGlueTableT(SocketLimits L)(SocketTableT!L* table) @trusted
 {
-    if (table is null)
-    {
-        bindGlueOps(null, null);
-        return;
-    }
-    bindGlueOps(cast(void*) table, posixGlueOpsFor!L());
+    resetPosixBridge();
+    if (table !is null)
+        registerPosixShard!L(0, table);
 }
 
 /// Bind the descriptor table the C entry points drive. Passing null
 /// unbinds; every query then reports the descriptor as gone.
-/// @trusted: __gshared access. One owner binds; readers only take the
-/// pointer value, which is word-sized and never torn.
 void bindGlueTable(SocketTable* table) @trusted
 {
     bindGlueTableT!TestLimits(table);
 }
 
-/// fcntl(fd, F_SETFL, flags) for the bound table: accept non-blocking
-/// mode, -EBADF for a descriptor the table does not hold open.
+/// fcntl(fd, F_SETFL, flags) for the bound shard: accept non-blocking
+/// mode, -EBADF for a descriptor no shard holds open.
 int glueFcntlSetFl(int fd, int flags) @nogc nothrow @trusted
 {
-    if (glueCtx is null || glueOps is null || !glueOps.isOpenFn(glueCtx, fd))
+    if (!bridgeIsOpen(fd))
         return -E_BADF;
     return 0;
 }
 
-/// poll/pollout readiness for the bound table (POLL* bits).
+/// poll/pollout readiness for the bound shard (POLL* bits).
 short gluePollOne(int fd) @nogc nothrow @trusted
 {
-    if (glueCtx is null || glueOps is null)
+    ubyte readiness;
+    bool open;
+    bool eof;
+    if (!bridgeQueryReadiness(fd, readiness, open, eof))
         return POLL_NVAL;
-    return pollEvents(glueOps.readyFn(glueCtx, fd),
-            glueOps.isOpenFn(glueCtx, fd), glueOps.atEofFn(glueCtx, fd));
+    return pollEvents(readiness, open, eof);
 }
 
-/// epoll readiness for the bound table (EPOLL* bits).
+/// epoll readiness for the bound shard (EPOLL* bits).
 uint glueEpollEvents(int fd) @nogc nothrow @trusted
 {
-    if (glueCtx is null || glueOps is null)
+    ubyte readiness;
+    bool open;
+    bool eof;
+    if (!bridgeQueryReadiness(fd, readiness, open, eof))
         return 0;
-    return epollEvents(glueOps.readyFn(glueCtx, fd),
-            glueOps.isOpenFn(glueCtx, fd), glueOps.atEofFn(glueCtx, fd));
+    return epollEvents(readiness, open, eof);
 }
 
 version (Unikraft)

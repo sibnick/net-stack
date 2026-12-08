@@ -46,6 +46,7 @@ import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits,
     RuntimeLimits, isValidSocketLimits;
 import netkraft.net.classify : ClassifyVerdict, PolicyState,
     generateSynCookie, verifySynCookie;
+import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, MAX_FLOW_SHARDS, shardForTuple;
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, SlotFreeList, nextPow2AtLeast;
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint, TcpEndpointT;
@@ -363,6 +364,77 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private uint issCounter = 1000;
     private CongestionAlgo ccAlgo = CongestionAlgo.newReno;
     private PolicyState* policy_;
+    private int fdBase_ = 0;
+    private ushort shardId_ = 0;
+    private ushort shardCount_ = 1;
+    private ulong steerSeed_ = DEFAULT_FLOW_STEER_SEED;
+
+    /// Base descriptor number owned by this table.
+    int descriptorBase() const pure
+    {
+        return fdBase_;
+    }
+
+    /// Exclusive upper descriptor bound owned by this table.
+    int descriptorEnd() const pure
+    {
+        return fdBase_ + NDESCRIPTORS;
+    }
+
+    /// Shard index assigned to this table.
+    ushort shardId() const pure
+    {
+        return shardId_;
+    }
+
+    /// Total active shard count configured for this table.
+    ushort shardCount() const pure
+    {
+        return shardCount_;
+    }
+
+    /// Returns true when fd falls inside this table's descriptor range.
+    bool ownsDescriptor(int fd) const pure
+    {
+        return fd >= fdBase_ && fd < fdBase_ + NDESCRIPTORS;
+    }
+
+    /// Returns true when any UDP or TCP slot is currently open.
+    bool hasOpenDescriptors() const pure
+    {
+        foreach (ref u; uslots)
+            if (u.used)
+                return true;
+        foreach (ref s; tslots)
+            if (s.used)
+                return true;
+        return false;
+    }
+
+    /// Sets the descriptor base offset while no slots are open.
+    bool setDescriptorBase(int base)
+    {
+        if (base < 0 || base > int.max - NDESCRIPTORS || hasOpenDescriptors())
+            return false;
+        fdBase_ = base;
+        return true;
+    }
+
+    /// Assigns a shard id, shard count, and non-overlapping descriptor range.
+    bool configureShard(ushort id, ushort totalShards, ulong seed = DEFAULT_FLOW_STEER_SEED)
+    {
+        if (totalShards == 0 || totalShards > MAX_FLOW_SHARDS || id >= totalShards
+                || hasOpenDescriptors())
+            return false;
+        immutable long base64 = cast(long) id * cast(long) NDESCRIPTORS;
+        if (base64 > int.max - NDESCRIPTORS)
+            return false;
+        fdBase_ = cast(int) base64;
+        shardId_ = id;
+        shardCount_ = totalShards;
+        steerSeed_ = seed;
+        return true;
+    }
 
     /// Attach or detach the shared PolicyState for SYN cookies and flow control.
     void attachPolicy(PolicyState* policy) @trusted
@@ -491,14 +563,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             uslots[i] = UdpSlot.init;
             uslots[i].used = true;
             uslots[i].endpointSlot = -1;
-            return FD_UDP_BASE + i;
+            return fdBase_ + FD_UDP_BASE + i;
         }
         immutable int i = tcpFree.alloc();
         if (i < 0)
             return -1;
         tslots[i] = TcpSlot.init;
         tslots[i].used = true;
-        return FD_TCP_BASE + i;
+        return fdBase_ + FD_TCP_BASE + i;
     }
 
     /// bind(2). UDP delegates to the endpoint bind table (a port in
@@ -617,7 +689,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.invalid;
         if (s.localPort == 0)
         {
-            ushort p = pickTcpPort();
+            ushort p = shardCount_ <= 1 ? pickTcpPort() : pickSteeredTcpPort(s.localIp, ip, port);
             if (p == 0)
                 return SocketError.full;
             s.localPort = p;
@@ -698,7 +770,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.blHead = (s.blHead + 1) % LISTEN_BACKLOG_MAX;
         s.blCount -= 1;
         TcpSlot* c = &tslots[child];
-        newFd = FD_TCP_BASE + child;
+        newFd = fdBase_ + FD_TCP_BASE + child;
         peerIp = c.peerIp;
         peerPort = c.peerPort;
         return SocketError.ok;
@@ -1206,13 +1278,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
     private bool resolveUdp(int fd, out int idx) const
     {
-        idx = fd - FD_UDP_BASE;
+        if (fd < fdBase_)
+        {
+            idx = -1;
+            return false;
+        }
+        idx = (fd - fdBase_) - FD_UDP_BASE;
         return idx >= 0 && idx < MAX_UDP_SOCKETS && uslots[idx].used;
     }
 
     private bool resolveTcp(int fd, out int idx) const
     {
-        idx = fd - FD_TCP_BASE;
+        if (fd < fdBase_)
+        {
+            idx = -1;
+            return false;
+        }
+        idx = (fd - fdBase_) - FD_TCP_BASE;
         return idx >= 0 && idx < MAX_TCP_SOCKETS && tslots[idx].used && !tslots[idx].appClosed;
     }
 
@@ -1409,6 +1491,27 @@ struct SocketTableT(SocketLimits L = TestLimits)
             nextEphemeral = port == POSIX_TCP_EPHEMERAL_LAST ? POSIX_TCP_EPHEMERAL_FIRST : cast(
                     ushort)(port + 1);
             if (!tcpPortTaken(port))
+                return port;
+        }
+        return 0;
+    }
+
+    private ushort pickSteeredTcpPort(const ref ubyte[4] localIp,
+            const ref ubyte[4] peerIp, ushort peerPort)
+    {
+        ubyte[4] srcIp = localIp;
+        if (isWildcardIp(srcIp) && stack_ !is null)
+            srcIp = stack_.config.localIp;
+        enum uint RANGE = POSIX_TCP_EPHEMERAL_LAST - POSIX_TCP_EPHEMERAL_FIRST + 1;
+        foreach (_; 0 .. RANGE)
+        {
+            ushort port = nextEphemeral;
+            nextEphemeral = port == POSIX_TCP_EPHEMERAL_LAST ? POSIX_TCP_EPHEMERAL_FIRST
+                : cast(ushort)(port + 1);
+            if (tcpPortTaken(port))
+                continue;
+            auto tup = connKey(srcIp, port, peerIp, peerPort);
+            if (shardForTuple(tup, shardCount_, steerSeed_) == shardId_)
                 return port;
         }
         return 0;
@@ -2866,52 +2969,516 @@ bool socketTypeOf(int type, out SocketType kind) pure @nogc nothrow
     return false;
 }
 
+/// Maximum shards supported by the POSIX bridge.
+enum ushort POSIX_MAX_SHARDS = MAX_FLOW_SHARDS;
+
+/// Sink that stages one emitted Ethernet frame onto the netdev.
+alias GlueFlush = int function(const(ubyte)* data, size_t len) @trusted @nogc nothrow;
+
+/// Callback that delivers readiness wake events for one shard descriptor.
+alias PosixWakeFn = void function(int shardId, int fd, int evset, int evclr,
+        void* wakeCtx) @trusted @nogc nothrow;
+
+/// Per-shard binding record owned by the POSIX bridge.
+private struct PosixShardBinding
+{
+    void* ctx;
+    const(PosixGlueOps)* ops;
+    GlueFlush flush;
+    PosixWakeFn wake;
+    void* wakeCtx;
+    int fdBase;
+    int fdEnd;
+    ushort shardId;
+    bool active;
+    ubyte[2048] txScratch;
+}
+
+// __gshared: process-wide shard table read by the POSIX C driver across threads.
+// Each shard slot maps to a disjoint descriptor range and uses its own txScratch.
+private __gshared PosixShardBinding[POSIX_MAX_SHARDS] shardBindings;
+private __gshared ushort registeredShardCount;
+private __gshared int registeredFdStride;
+private __gshared uint bridgeCreateCursor;
+
+private void recomputeBridgeLayout() @trusted @nogc nothrow
+{
+    ushort count = 0;
+    foreach (i; 0 .. POSIX_MAX_SHARDS)
+    {
+        if (shardBindings[i].active)
+            count += 1;
+    }
+    registeredShardCount = count;
+    if (count == 0)
+    {
+        registeredFdStride = 0;
+        return;
+    }
+
+    immutable int firstEnd = shardBindings[0].fdEnd;
+    if (!shardBindings[0].active || shardBindings[0].fdBase != 0 || firstEnd <= 0)
+    {
+        registeredFdStride = 0;
+        return;
+    }
+    foreach (i; 0 .. count)
+    {
+        const PosixShardBinding* b = &shardBindings[i];
+        if (!b.active || b.fdBase != cast(int) i * firstEnd
+                || b.fdEnd != cast(int)(i + 1) * firstEnd)
+        {
+            registeredFdStride = 0;
+            return;
+        }
+    }
+    registeredFdStride = firstEnd;
+}
+
+/// Clears all registered POSIX shard bindings.
+void resetPosixBridge() @trusted @nogc nothrow
+{
+    foreach (i; 0 .. POSIX_MAX_SHARDS)
+    {
+        shardBindings[i].ctx = null;
+        shardBindings[i].ops = null;
+        shardBindings[i].flush = null;
+        shardBindings[i].wake = null;
+        shardBindings[i].wakeCtx = null;
+        shardBindings[i].fdBase = 0;
+        shardBindings[i].fdEnd = 0;
+        shardBindings[i].shardId = 0;
+        shardBindings[i].active = false;
+    }
+    registeredShardCount = 0;
+    registeredFdStride = 0;
+    bridgeCreateCursor = 0;
+}
+
+/// Registers type-erased operations for shardId over descriptor range [fdBase, fdEnd).
+bool registerPosixShardOps(ushort shardId, void* ctx, const(PosixGlueOps)* ops,
+        int fdBase, int fdEnd, GlueFlush flush = null,
+        PosixWakeFn wake = null, void* wakeCtx = null) @trusted @nogc nothrow
+{
+    if (shardId >= POSIX_MAX_SHARDS || ctx is null || ops is null
+            || fdBase < 0 || fdEnd <= fdBase)
+        return false;
+    foreach (i; 0 .. POSIX_MAX_SHARDS)
+    {
+        if (i == shardId || !shardBindings[i].active)
+            continue;
+        if (fdBase < shardBindings[i].fdEnd && shardBindings[i].fdBase < fdEnd)
+            return false;
+    }
+    PosixShardBinding* b = &shardBindings[shardId];
+    b.ctx = ctx;
+    b.ops = ops;
+    b.flush = flush;
+    b.wake = wake;
+    b.wakeCtx = wakeCtx;
+    b.fdBase = fdBase;
+    b.fdEnd = fdEnd;
+    b.shardId = shardId;
+    b.active = true;
+    recomputeBridgeLayout();
+    return true;
+}
+
+/// Registers a parameterized SocketTableT!L instance on shardId.
+/// Passing a null table clears the binding for shardId.
+bool registerPosixShard(SocketLimits L)(ushort shardId, SocketTableT!L* table,
+        GlueFlush flush = null, PosixWakeFn wake = null, void* wakeCtx = null) @trusted
+{
+    if (shardId >= POSIX_MAX_SHARDS)
+        return false;
+    if (table is null)
+    {
+        PosixShardBinding* b = &shardBindings[shardId];
+        b.ctx = null;
+        b.ops = null;
+        b.flush = null;
+        b.wake = null;
+        b.wakeCtx = null;
+        b.fdBase = 0;
+        b.fdEnd = 0;
+        b.shardId = 0;
+        b.active = false;
+        recomputeBridgeLayout();
+        return true;
+    }
+    PosixWakeFn effWake = wake;
+    version (Unikraft)
+    {
+        if (effWake is null)
+            effWake = &ukDefaultWake;
+    }
+    return registerPosixShardOps(shardId, cast(void*) table, posixGlueOpsFor!L(),
+            table.descriptorBase(), table.descriptorEnd(), flush, effWake, wakeCtx);
+}
+
+/// Updates the wake callback and context for an active shard binding.
+bool setPosixShardWake(ushort shardId, PosixWakeFn wake, void* wakeCtx = null) @trusted @nogc nothrow
+{
+    if (shardId >= POSIX_MAX_SHARDS || !shardBindings[shardId].active)
+        return false;
+    shardBindings[shardId].wake = wake;
+    shardBindings[shardId].wakeCtx = wakeCtx;
+    return true;
+}
+
+/// Returns the number of currently registered shards.
+int posixShardCount() @trusted @nogc nothrow
+{
+    return cast(int) registeredShardCount;
+}
+
+/// Resolves the shard index that owns descriptor fd, or -1 if unmapped.
+int posixShardForFd(int fd) @trusted @nogc nothrow
+{
+    if (fd < 0 || registeredShardCount == 0)
+        return -1;
+    if (registeredFdStride > 0)
+    {
+        immutable int q = fd / registeredFdStride;
+        if (q >= 0 && q < POSIX_MAX_SHARDS && shardBindings[q].active
+                && fd >= shardBindings[q].fdBase && fd < shardBindings[q].fdEnd)
+            return q;
+    }
+    foreach (i; 0 .. POSIX_MAX_SHARDS)
+    {
+        const PosixShardBinding* b = &shardBindings[i];
+        if (b.active && fd >= b.fdBase && fd < b.fdEnd)
+            return cast(int) i;
+    }
+    return -1;
+}
+
+private PosixShardBinding* bindingForFd(int fd) @trusted @nogc nothrow
+{
+    immutable int sid = posixShardForFd(fd);
+    if (sid < 0)
+        return null;
+    PosixShardBinding* b = &shardBindings[sid];
+    if (!b.active || b.ctx is null || b.ops is null)
+        return null;
+    return b;
+}
+
+/// Routes a wake event for fd to the wake callback on its owning shard.
+bool routePosixWake(int fd, int evset, int evclr) @trusted @nogc nothrow
+{
+    immutable int sid = posixShardForFd(fd);
+    if (sid < 0)
+        return false;
+    return routePosixWakeOnShard(sid, fd, evset, evclr);
+}
+
+/// Routes a wake event on shardId after verifying shardId owns fd.
+bool routePosixWakeOnShard(int shardId, int fd, int evset, int evclr) @trusted @nogc nothrow
+{
+    if (shardId < 0 || shardId >= POSIX_MAX_SHARDS || fd < 0)
+        return false;
+    PosixShardBinding* b = &shardBindings[shardId];
+    if (!b.active || fd < b.fdBase || fd >= b.fdEnd || b.wake is null)
+        return false;
+    b.wake(shardId, fd, evset, evclr, b.wakeCtx);
+    return true;
+}
+
+/// Registers a single SocketTableT!L instance on shard 0 for the C driver.
+void registerPosixTable(SocketLimits L)(SocketTableT!L* table, GlueFlush flush) @trusted
+{
+    resetPosixBridge();
+    if (table is null)
+        return;
+    registerPosixShard!L(0, table, flush);
+}
+
+private void pushShard(PosixShardBinding* b, size_t txLen) @trusted @nogc nothrow
+{
+    if (txLen != 0 && b !is null && b.flush !is null)
+        b.flush(b.txScratch.ptr, txLen);
+}
+
+private ubyte[4] fromPtr(const(ubyte)* p) @trusted @nogc nothrow
+{
+    ubyte[4] a;
+    foreach (i, ref b; a)
+        b = p[i];
+    return a;
+}
+
+private void toPtr(ubyte* dst, const ref ubyte[4] src) @trusted @nogc nothrow
+{
+    foreach (i; 0 .. 4)
+        dst[i] = src[i];
+}
+
+/// Creates a socket descriptor on shardId through the registered bridge.
+int bridgeCreateOnShard(int shardId, int type) @trusted @nogc nothrow
+{
+    if (registeredShardCount == 0 || shardId < 0 || shardId >= POSIX_MAX_SHARDS)
+        return -E_AFNOSUPPORT;
+    PosixShardBinding* b = &shardBindings[shardId];
+    if (!b.active || b.ctx is null || b.ops is null)
+        return -E_AFNOSUPPORT;
+    SocketType kind;
+    if (!socketTypeOf(type, kind))
+        return -E_NOTSUP;
+    int fd = b.ops.socketFn(b.ctx, kind);
+    return fd < 0 ? -E_NOBUFS : fd;
+}
+
+/// Creates a socket descriptor on the sole active shard or round-robin across shards.
+int bridgeCreate(int type) @trusted @nogc nothrow
+{
+    if (registeredShardCount == 0)
+        return -E_AFNOSUPPORT;
+    SocketType kind;
+    if (!socketTypeOf(type, kind))
+        return -E_NOTSUP;
+    immutable uint start = registeredShardCount == 1
+        ? 0U : (bridgeCreateCursor % POSIX_MAX_SHARDS);
+    if (registeredShardCount > 1)
+        bridgeCreateCursor += 1;
+    foreach (step; 0 .. POSIX_MAX_SHARDS)
+    {
+        immutable uint idx = (start + step) % POSIX_MAX_SHARDS;
+        PosixShardBinding* b = &shardBindings[idx];
+        if (!b.active || b.ctx is null || b.ops is null)
+            continue;
+        int fd = b.ops.socketFn(b.ctx, kind);
+        if (fd >= 0)
+            return fd;
+    }
+    return -E_NOBUFS;
+}
+
+/// Binds descriptor fd through its owning shard.
+int bridgeBind(int fd, const(ubyte)* ip, int port) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null || ip is null)
+        return -E_BADF;
+    ubyte[4] a = fromPtr(ip);
+    return errOf(b.ops.bindFn(b.ctx, fd, a, cast(ushort) port));
+}
+
+/// Places descriptor fd in LISTEN state through its owning shard.
+int bridgeListen(int fd, int backlog) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    return errOf(b.ops.listenFn(b.ctx, fd, backlog));
+}
+
+/// Accepts one child connection on descriptor fd through its owning shard.
+int bridgeAccept(int fd, ubyte* peerIp, int* peerPort) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    int child;
+    ubyte[4] pip;
+    ushort pport;
+    immutable SocketError e = b.ops.acceptFn(b.ctx, fd, child, pip, pport);
+    if (e != SocketError.ok)
+        return errOf(e);
+    if (peerIp !is null)
+        toPtr(peerIp, pip);
+    if (peerPort !is null)
+        *peerPort = pport;
+    return child;
+}
+
+/// Initiates a non-blocking connect on fd through its owning shard.
+int bridgeConnect(int fd, const(ubyte)* ip, int port, ulong curMs) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null || ip is null)
+        return -E_BADF;
+    ubyte[4] a = fromPtr(ip);
+    size_t txLen;
+    immutable SocketError e = b.ops.connectFn(b.ctx, fd, a, cast(ushort) port,
+            curMs, b.txScratch[], txLen);
+    pushShard(b, txLen);
+    return connectErrOf(e);
+}
+
+/// Sends bytes on fd through its owning shard and per-shard TX scratch buffer.
+long bridgeSendTo(int fd, const(ubyte)* ip, int port,
+        const(ubyte)* data, size_t len, ulong curMs) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    ubyte[4] a;
+    if (ip !is null)
+        a = fromPtr(ip);
+    size_t written, txLen;
+    const(ubyte)[] slice = (data !is null && len > 0) ? data[0 .. len] : null;
+    immutable SocketError e = b.ops.sendToFn(b.ctx, fd, a, cast(ushort) port,
+            slice, curMs, b.txScratch[], written, txLen);
+    pushShard(b, txLen);
+    return e == SocketError.ok ? cast(long) written : errOf(e);
+}
+
+/// Receives bytes from fd through its owning shard.
+long bridgeRecvFrom(int fd, ubyte* buf, size_t len,
+        ubyte* srcIp, int* srcPort) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    size_t n;
+    ubyte[4] sip;
+    ushort sport;
+    ubyte[] slice = (buf !is null && len > 0) ? buf[0 .. len] : null;
+    immutable SocketError e = b.ops.recvFromFn(b.ctx, fd, slice, n, sip, sport);
+    if (e == SocketError.ok)
+    {
+        if (srcIp !is null)
+            toPtr(srcIp, sip);
+        if (srcPort !is null)
+            *srcPort = sport;
+        return cast(long) n;
+    }
+    if (e == SocketError.closed && b.ops.atEofFn(b.ctx, fd))
+        return 0;
+    return errOf(e);
+}
+
+/// Closes fd through its owning shard and flushes any FIN/RST frame.
+int bridgeClose(int fd, ulong curMs) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    size_t txLen;
+    immutable SocketError e = b.ops.closeFn(b.ctx, fd, curMs, b.txScratch[], txLen);
+    pushShard(b, txLen);
+    return errOf(e);
+}
+
+/// Reads the local endpoint of fd through its owning shard.
+int bridgeGetSockName(int fd, ubyte* ip, int* port) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    ubyte[4] lip;
+    ushort lport;
+    if (!b.ops.localOfFn(b.ctx, fd, lip, lport))
+        return -E_NOTCONN;
+    toPtr(ip, lip);
+    *port = lport;
+    return 0;
+}
+
+/// Reads the peer endpoint of fd through its owning shard.
+int bridgeGetPeerName(int fd, ubyte* ip, int* port) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    ubyte[4] pip;
+    ushort pport;
+    if (!b.ops.peerOfFn(b.ctx, fd, pip, pport))
+        return -E_NOTCONN;
+    toPtr(ip, pip);
+    *port = pport;
+    return 0;
+}
+
+/// Reads positive SO_ERROR for fd, or a negative errno if fd is invalid.
+int bridgeGetSockOptError(int fd) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null || !b.ops.isOpenFn(b.ctx, fd))
+        return -E_BADF;
+    return errnoOf(b.ops.softErrorFn(b.ctx, fd));
+}
+
+/// Stores the opaque OS socket handle inside fd's owning shard slot.
+void bridgeSetSockHandle(int fd, void* handle) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b !is null)
+        b.ops.setOsSockHandleFn(b.ctx, fd, handle);
+}
+
+/// Reads the opaque OS socket handle from fd's owning shard slot.
+void* bridgeGetSockHandle(int fd) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return null;
+    return b.ops.osSockHandleOfFn(b.ctx, fd);
+}
+
+/// Stores the opaque OS socket handle on shardId after verifying ownership.
+void bridgeSetSockHandleOnShard(int shardId, int fd, void* handle) @trusted @nogc nothrow
+{
+    if (shardId < 0 || shardId >= POSIX_MAX_SHARDS || fd < 0)
+        return;
+    PosixShardBinding* b = &shardBindings[shardId];
+    if (!b.active || b.ctx is null || b.ops is null || fd < b.fdBase || fd >= b.fdEnd)
+        return;
+    b.ops.setOsSockHandleFn(b.ctx, fd, handle);
+}
+
+/// Reads the opaque OS socket handle on shardId after verifying ownership.
+void* bridgeGetSockHandleOnShard(int shardId, int fd) @trusted @nogc nothrow
+{
+    if (shardId < 0 || shardId >= POSIX_MAX_SHARDS || fd < 0)
+        return null;
+    PosixShardBinding* b = &shardBindings[shardId];
+    if (!b.active || b.ctx is null || b.ops is null || fd < b.fdBase || fd >= b.fdEnd)
+        return null;
+    return b.ops.osSockHandleOfFn(b.ctx, fd);
+}
+
+/// Queries whether descriptor fd is currently open in its owning shard.
+bool bridgeIsOpen(int fd) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return false;
+    return b.ops.isOpenFn(b.ctx, fd);
+}
+
+/// Queries readiness, open status, and EOF state for fd from its owning shard.
+bool bridgeQueryReadiness(int fd, out ubyte readiness, out bool open, out bool eof) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+    {
+        readiness = 0;
+        open = false;
+        eof = false;
+        return false;
+    }
+    readiness = b.ops.readyFn(b.ctx, fd);
+    open = b.ops.isOpenFn(b.ctx, fd);
+    eof = b.ops.atEofFn(b.ctx, fd);
+    return true;
+}
+
 version (Unikraft)
 {
     extern (C) @nogc nothrow ulong ukplat_monotonic_clock();
+    extern (C) @nogc nothrow void netkraft_posix_wake_shard(int shardId, int fd, int evset, int evclr);
 
-    // __gshared: D globals are thread-local by default. The kernel reads
-    // these from every guest thread; after execve each thread gets the
-    // guest ELF's TLS block, so a TLS copy here would read null. The
-    // stack is process-wide state, not per-thread state.
-    private __gshared void* glueCtx;
-    private __gshared const(PosixGlueOps)* glueOps;
-    private __gshared ubyte[2048] glueTx;
-
-    /// Sink that stages one emitted Ethernet frame onto the netdev. The
-    /// guest installs it at init, so connect/send/close reach the wire.
-    alias GlueFlush = int function(const(ubyte)* data, size_t len);
-    private __gshared GlueFlush glueFlush;
+    private void ukDefaultWake(int shardId, int fd, int evset, int evclr,
+            void* ctx) @trusted @nogc nothrow
+    {
+        netkraft_posix_wake_shard(shardId, fd, evset, evclr);
+    }
 
     private ulong nowMs() @trusted
     {
         return ukplat_monotonic_clock() / 1_000_000UL;
-    }
-
-    private void push(size_t txLen) @trusted
-    {
-        if (txLen != 0 && glueFlush !is null)
-            glueFlush(glueTx.ptr, txLen);
-    }
-
-    /// Register any parameterized SocketTableT!L instance and frame sink
-    /// that the C socket driver drives.
-    void registerPosixTable(SocketLimits L)(SocketTableT!L* table, GlueFlush flush) @trusted
-    {
-        import netkraft.posix.epoll : bindGlueOps;
-
-        if (table is null)
-        {
-            glueCtx = null;
-            glueOps = null;
-            glueFlush = flush;
-            bindGlueOps(null, null);
-            return;
-        }
-        glueCtx = cast(void*) table;
-        glueOps = posixGlueOpsFor!L();
-        glueFlush = flush;
-        bindGlueOps(glueCtx, glueOps);
     }
 
     /// Register the default TestLimits descriptor table and frame sink
@@ -2921,165 +3488,91 @@ version (Unikraft)
         registerPosixTable!TestLimits(table, flush);
     }
 
+    extern (C) int netkraft_posix_fd_shard(int fd) @trusted
+    {
+        return posixShardForFd(fd);
+    }
+
+    extern (C) int netkraft_posix_shard_count() @trusted
+    {
+        return posixShardCount();
+    }
+
+    extern (C) int netkraft_posix_create_on_shard(int shardId, int type) @trusted
+    {
+        return bridgeCreateOnShard(shardId, type);
+    }
+
     extern (C) void netkraft_posix_set_sock_handle(int fd, void* handle) @trusted
     {
-        if (glueCtx !is null && glueOps !is null)
-            glueOps.setOsSockHandleFn(glueCtx, fd, handle);
+        bridgeSetSockHandle(fd, handle);
     }
 
     extern (C) void* netkraft_posix_get_sock_handle(int fd) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return null;
-        return glueOps.osSockHandleOfFn(glueCtx, fd);
+        return bridgeGetSockHandle(fd);
     }
 
-    private ubyte[4] fromPtr(const(ubyte)* p) @trusted
+    extern (C) void netkraft_posix_set_sock_handle_on_shard(int shardId, int fd, void* handle) @trusted
     {
-        ubyte[4] a;
-        foreach (i, ref b; a)
-            b = p[i];
-        return a;
+        bridgeSetSockHandleOnShard(shardId, fd, handle);
     }
 
-    private void toPtr(ubyte* dst, const ref ubyte[4] src) @trusted
+    extern (C) void* netkraft_posix_get_sock_handle_on_shard(int shardId, int fd) @trusted
     {
-        foreach (i; 0 .. 4)
-            dst[i] = src[i];
+        return bridgeGetSockHandleOnShard(shardId, fd);
     }
 
     extern (C) int netkraft_posix_create(int type) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_AFNOSUPPORT;
-        // Decode the low nibble so SOCK_STREAM with SOCK_NONBLOCK or
-        // SOCK_CLOEXEC still creates a stream socket; reject every
-        // type this table does not implement.
-        SocketType kind;
-        if (!socketTypeOf(type, kind))
-            return -E_NOTSUP;
-        int fd = glueOps.socketFn(glueCtx, kind);
-        return fd < 0 ? -E_NOBUFS : fd;
+        return bridgeCreate(type);
     }
 
     extern (C) int netkraft_posix_bind(int fd, const(ubyte)* ip, int port) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        ubyte[4] a = fromPtr(ip);
-        return errOf(glueOps.bindFn(glueCtx, fd, a, cast(ushort) port));
+        return bridgeBind(fd, ip, port);
     }
 
     extern (C) int netkraft_posix_listen(int fd, int backlog) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        return errOf(glueOps.listenFn(glueCtx, fd, backlog));
+        return bridgeListen(fd, backlog);
     }
 
     extern (C) int netkraft_posix_accept(int fd, ubyte* peerIp, int* peerPort) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        int child;
-        ubyte[4] pip;
-        ushort pport;
-        immutable SocketError e = glueOps.acceptFn(glueCtx, fd, child, pip, pport);
-        if (e != SocketError.ok)
-            return errOf(e);
-        if (peerIp !is null)
-            toPtr(peerIp, pip);
-        if (peerPort !is null)
-            *peerPort = pport;
-        return child;
+        return bridgeAccept(fd, peerIp, peerPort);
     }
 
     extern (C) int netkraft_posix_connect(int fd, const(ubyte)* ip, int port) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        ubyte[4] a = fromPtr(ip);
-        size_t txLen;
-        immutable SocketError e = glueOps.connectFn(glueCtx, fd, a, cast(ushort) port,
-                nowMs(), glueTx[], txLen);
-        push(txLen);
-        // The shim is non-blocking: a handshake in flight reads as
-        // EINPROGRESS, as POSIX requires for connect(2).
-        return connectErrOf(e);
+        return bridgeConnect(fd, ip, port, nowMs());
     }
 
     extern (C) long netkraft_posix_sendto(int fd, const(ubyte)* ip, int port,
             const(ubyte)* data, size_t len) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        ubyte[4] a;
-        if (ip !is null)
-            a = fromPtr(ip);
-        size_t written, txLen;
-        immutable SocketError e = glueOps.sendToFn(glueCtx, fd, a, cast(ushort) port,
-                data[0 .. len], nowMs(), glueTx[], written, txLen);
-        push(txLen);
-        return e == SocketError.ok ? cast(long) written : errOf(e);
+        return bridgeSendTo(fd, ip, port, data, len, nowMs());
     }
 
     extern (C) long netkraft_posix_recvfrom(int fd, ubyte* buf, size_t len,
             ubyte* srcIp, int* srcPort) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        size_t n;
-        ubyte[4] sip;
-        ushort sport;
-        immutable SocketError e = glueOps.recvFromFn(glueCtx, fd, buf[0 .. len], n, sip, sport);
-        if (e == SocketError.ok)
-        {
-            if (srcIp !is null)
-                toPtr(srcIp, sip);
-            if (srcPort !is null)
-                *srcPort = sport;
-            return cast(long) n;
-        }
-        // A drained peer FIN reads as a zero-length return (EOF).
-        if (e == SocketError.closed && glueOps.atEofFn(glueCtx, fd))
-            return 0;
-        return errOf(e);
+        return bridgeRecvFrom(fd, buf, len, srcIp, srcPort);
     }
 
     extern (C) int netkraft_posix_close(int fd) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        size_t txLen;
-        immutable SocketError e = glueOps.closeFn(glueCtx, fd, nowMs(), glueTx[], txLen);
-        push(txLen);
-        return errOf(e);
+        return bridgeClose(fd, nowMs());
     }
 
     extern (C) int netkraft_posix_getsockname(int fd, ubyte* ip, int* port) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        ubyte[4] lip;
-        ushort lport;
-        if (!glueOps.localOfFn(glueCtx, fd, lip, lport))
-            return -E_NOTCONN;
-        toPtr(ip, lip);
-        *port = lport;
-        return 0;
+        return bridgeGetSockName(fd, ip, port);
     }
 
     extern (C) int netkraft_posix_getpeername(int fd, ubyte* ip, int* port) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        ubyte[4] pip;
-        ushort pport;
-        if (!glueOps.peerOfFn(glueCtx, fd, pip, pport))
-            return -E_NOTCONN;
-        toPtr(ip, pip);
-        *port = pport;
-        return 0;
+        return bridgeGetPeerName(fd, ip, port);
     }
 
     /// SO_ERROR channel for getsockopt(2). Returns the sticky error as
@@ -3088,10 +3581,6 @@ version (Unikraft)
     /// a negative errno the C driver reports instead.
     extern (C) int netkraft_posix_getsockopt_error(int fd) @trusted
     {
-        if (glueCtx is null || glueOps is null)
-            return -E_BADF;
-        if (!glueOps.isOpenFn(glueCtx, fd))
-            return -E_BADF;
-        return errnoOf(glueOps.softErrorFn(glueCtx, fd));
+        return bridgeGetSockOptError(fd);
     }
 }

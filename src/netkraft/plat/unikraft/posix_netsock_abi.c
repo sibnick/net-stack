@@ -61,6 +61,10 @@ extern int netkraft_posix_getpeername(int fd, unsigned char *ip, int *port);
 extern int netkraft_posix_getsockopt_error(int fd);
 extern void netkraft_posix_set_sock_handle(int fd, void *handle);
 extern void *netkraft_posix_get_sock_handle(int fd);
+extern int netkraft_posix_fd_shard(int fd);
+extern int netkraft_posix_shard_count(void);
+extern void *netkraft_posix_get_sock_handle_on_shard(int shard_id, int fd);
+void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr);
 
 /* D readiness entry points from the epoll/poll/fcntl bridge. */
 extern int uk_posix_fcntl_setfl(int fd, int flags);
@@ -89,19 +93,33 @@ static void nk_track(posix_sock *sock)
 		netkraft_posix_set_sock_handle(fd, sock);
 }
 
-void netkraft_posix_wake(int fd, int evset, int evclr)
+void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr)
 {
 	posix_sock *f;
 
-	if (fd < 0)
+	if (shard_id < 0 || fd < 0)
 		return;
-	f = (posix_sock *) netkraft_posix_get_sock_handle(fd);
+	if (netkraft_posix_fd_shard(fd) != shard_id)
+		return;
+	f = (posix_sock *) netkraft_posix_get_sock_handle_on_shard(shard_id, fd);
 	if (!f)
 		return;
 	if (evset)
 		uk_file_event_set(f, (uk_pollevent) evset);
 	if (evclr)
 		uk_file_event_clear(f, (uk_pollevent) evclr);
+}
+
+void netkraft_posix_wake(int fd, int evset, int evclr)
+{
+	int shard_id;
+
+	if (fd < 0)
+		return;
+	shard_id = netkraft_posix_fd_shard(fd);
+	if (shard_id < 0)
+		return;
+	netkraft_posix_wake_shard(shard_id, fd, evset, evclr);
 }
 
 static int nk_ipv4(const struct sockaddr *addr, socklen_t len,
