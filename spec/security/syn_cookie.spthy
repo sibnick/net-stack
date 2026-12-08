@@ -1,0 +1,162 @@
+/* NetKraft Phase 2 stateless TCP SYN-cookie Dolev-Yao model (Tamarin).
+   Matches src/netkraft/net/classify.d:
+     cookieIsn = (epoch5 << 27) | (mssIdx << 24) | (mac & 0x00FFFFFF)
+     mac = SipHash-2-4(key, "NKSC" || peerIp || localIp || peerPort
+                            || localPort || clientIsn || epoch5 || mssIdx)
+*/
+
+theory NetKraftSynCookie
+begin
+
+functions:
+    syn_mac/9,
+    succ/1,
+    prev/1,
+    nksc/0,
+    ep0/0,
+    ep1/0,
+    ep2/0,
+    mss_small/0,
+    mss_std/0,
+    victim_ip/0
+
+equations:
+    prev(succ(x)) = x
+
+restriction OnlyOnce:
+    "All tag #i #j. Once(tag) @ #i & Once(tag) @ #j ==> #i = #j"
+
+restriction OnlyActiveKey:
+    "All k #i #j. UseKey(k) @ #i & KeyRevoked(k) @ #j ==> #i < #j"
+
+restriction NotVictimIp:
+    "All x #i. NotVictim(x) @ #i ==> not (x = victim_ip)"
+
+rule InitEpochs:
+    [ ]
+  --[ Once('init_epochs') ]->
+    [ !ValidEpoch(ep0)
+    , !ValidEpoch(ep1)
+    , !ValidEpoch(ep2)
+    , !ValidMss(mss_small)
+    , !ValidMss(mss_std)
+    , !AcceptEpoch(ep0, ep1)
+    , !AcceptEpoch(ep1, ep1)
+    , !AcceptEpoch(ep1, ep2)
+    , !AcceptEpoch(ep2, ep2)
+    ]
+
+rule RegisterKey:
+    [ Fr(~k) ]
+  --[ KeyRegistered(~k) ]->
+    [ !PolicyKey(~k) ]
+
+rule RevokeKey:
+    [ !PolicyKey(~k) ]
+  --[ KeyRevoked(~k) ]->
+    [ ]
+
+rule CompromiseKey:
+    [ !PolicyKey(~k) ]
+  --[ KeyCompromised(~k) ]->
+    [ Out(~k) ]
+
+rule ServerIssueSynCookie_Public:
+    [ !PolicyKey(~k)
+    , !ValidEpoch(ep)
+    , !ValidMss(m)
+    , In(<src, dst, sp, dp, cisn>)
+    ]
+  --[ IssueSynCookie(src, dst, sp, dp, cisn, ep, m)
+    , UseKey(~k)
+    , NotVictim(src)
+    ]->
+    [ Out(<ep, m, syn_mac(~k, nksc, src, dst, sp, dp, cisn, ep, m)>) ]
+
+rule VictimSendSyn:
+    [ Fr(~cisn)
+    , !ValidMss(m)
+    , In(<dst, sp, dp>)
+    ]
+  --[ VictimSyn(victim_ip, dst, sp, dp, ~cisn, m) ]->
+    [ VictimPending(dst, sp, dp, ~cisn, m)
+    , Out(~cisn)
+    ]
+
+rule ServerIssueSynCookie_Victim:
+    [ !PolicyKey(~k)
+    , !ValidEpoch(ep)
+    , !ValidMss(m)
+    , In(<dst, sp, dp, cisn>)
+    ]
+  --[ IssueSynCookie(victim_ip, dst, sp, dp, cisn, ep, m)
+    , UseKey(~k)
+    ]->
+    [ VictimReturnPath(dst, sp, dp, cisn, ep, m, syn_mac(~k, nksc, victim_ip, dst, sp, dp, cisn, ep, m)) ]
+
+rule VictimSendAck:
+    [ VictimPending(dst, sp, dp, cisn, m)
+    , VictimReturnPath(dst, sp, dp, cisn, ep, m, mac)
+    , !ValidEpoch(ep)
+    , !ValidMss(m)
+    ]
+  --[ VictimAck(victim_ip, dst, sp, dp, cisn, ep, m) ]->
+    [ Out(<succ(cisn), succ(<ep, m, mac>)>) ]
+
+rule ServerVerifyAck:
+    [ !PolicyKey(~k)
+    , !AcceptEpoch(ep, curEp)
+    , !ValidMss(m)
+    , In(<src, dst, sp, dp, succ(cisn), succ(<ep, m, syn_mac(~k, nksc, src, dst, sp, dp, cisn, ep, m)>)>)
+    ]
+  --[ AcceptSynCookie(src, dst, sp, dp, cisn, ep, m, curEp)
+    , UseKey(~k)
+    ]->
+    [ ]
+
+lemma executable_handshake_same_epoch:
+    exists-trace
+    "Ex src dst sp dp cisn m #i #j.
+        IssueSynCookie(src, dst, sp, dp, cisn, ep1, m) @ #i
+      & AcceptSynCookie(src, dst, sp, dp, cisn, ep1, m, ep1) @ #j
+      & not (Ex k #c. KeyCompromised(k) @ #c)"
+
+lemma executable_handshake_prior_epoch:
+    exists-trace
+    "Ex src dst sp dp cisn m #i #j.
+        IssueSynCookie(src, dst, sp, dp, cisn, ep0, m) @ #i
+      & AcceptSynCookie(src, dst, sp, dp, cisn, ep0, m, ep1) @ #j
+      & not (Ex k #c. KeyCompromised(k) @ #c)"
+
+lemma executable_victim_handshake:
+    exists-trace
+    "Ex dst sp dp cisn ep m #i #j #k.
+        VictimSyn(victim_ip, dst, sp, dp, cisn, m) @ #i
+      & VictimAck(victim_ip, dst, sp, dp, cisn, ep, m) @ #j
+      & AcceptSynCookie(victim_ip, dst, sp, dp, cisn, ep, m, ep) @ #k
+      & not (Ex key #c. KeyCompromised(key) @ #c)"
+
+lemma cookie_unforgeability_and_binding:
+    "All src dst sp dp cisn ep m curEp #i.
+        AcceptSynCookie(src, dst, sp, dp, cisn, ep, m, curEp) @ #i
+      ==> (Ex #j. IssueSynCookie(src, dst, sp, dp, cisn, ep, m) @ #j & #j < #i)
+        | (Ex k #c. KeyCompromised(k) @ #c & #c < #i)"
+
+lemma cross_client_replay_resistance:
+    "All dst sp dp cisn ep m curEp #i.
+        AcceptSynCookie(victim_ip, dst, sp, dp, cisn, ep, m, curEp) @ #i
+      ==> (Ex #j. VictimAck(victim_ip, dst, sp, dp, cisn, ep, m) @ #j & #j < #i)
+        | (Ex k #c. KeyCompromised(k) @ #c & #c < #i)"
+
+lemma epoch_window_enforcement:
+    "All src dst sp dp cisn m #i.
+        AcceptSynCookie(src, dst, sp, dp, cisn, ep0, m, ep2) @ #i ==> F"
+
+lemma revoked_key_rejected:
+    "All k src dst sp dp cisn ep m curEp #i #r.
+        AcceptSynCookie(src, dst, sp, dp, cisn, ep, m, curEp) @ #i
+      & UseKey(k) @ #i
+      & KeyRevoked(k) @ #r
+      ==> #i < #r"
+
+end

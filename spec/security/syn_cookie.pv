@@ -1,0 +1,159 @@
+(* NetKraft Phase 2 stateless TCP SYN-cookie Dolev-Yao model (ProVerif).
+   Matches src/netkraft/net/classify.d:
+     cookieIsn = (epoch5 << 27) | (mssIdx << 24) | (mac & 0x00FFFFFF)
+     mac = SipHash-2-4(key, "NKSC" || peerIp || localIp || peerPort
+                            || localPort || clientIsn || epoch5 || mssIdx)
+   Verifies cookie unforgeability, 4-tuple/ISN/MSS/epoch binding,
+   two-epoch expiry, post-expiry key isolation, and cross-client replay
+   resistance against an off-path attacker. *)
+
+free c: channel.
+free c_victim: channel [private].
+
+type key.
+type tag.
+type ip.
+type port.
+type seq.
+type epoch.
+type mss.
+
+(* Ideal keyed SipHash-2-4 MAC for Phase 2 SYN cookies. *)
+fun syn_mac(key, tag, ip, ip, port, port, seq, epoch, mss): bitstring.
+
+(* Cookie ISN format carrying epoch, MSS index, and MAC. *)
+fun cookie_isn(epoch, mss, bitstring): seq [data].
+
+(* TCP sequence increment (seq + 1) and inverse (seq - 1). *)
+fun succ(seq): seq.
+reduc forall x: seq; prev(succ(x)) = x.
+
+const NKSC: tag.
+const EP0: epoch.
+const EP1: epoch.
+const EP2: epoch.
+const MSS_SMALL: mss.
+const MSS_STD: mss.
+const ipVictim: ip.
+
+event IssueSynCookie(ip, ip, port, port, seq, epoch, mss).
+event VictimSyn(ip, ip, port, port, seq, mss).
+event VictimAck(ip, ip, port, port, seq, epoch, mss).
+event AcceptSynCookie(ip, ip, port, port, seq, epoch, mss, epoch).
+
+(* 1. Cookie unforgeability and 4-tuple, ISN, epoch, and MSS binding. *)
+query src: ip, dst: ip, sp: port, dp: port, cisn: seq, ep: epoch, m: mss, curEp: epoch;
+    event(AcceptSynCookie(src, dst, sp, dp, cisn, ep, m, curEp)) ==>
+    event(IssueSynCookie(src, dst, sp, dp, cisn, ep, m)).
+
+(* 2. Resistance to cross-client replay and off-path SYN spoofing. *)
+query dst: ip, sp: port, dp: port, cisn: seq, ep: epoch, m: mss, curEp: epoch;
+    event(AcceptSynCookie(ipVictim, dst, sp, dp, cisn, ep, m, curEp)) ==>
+    event(VictimAck(ipVictim, dst, sp, dp, cisn, ep, m)).
+
+(* 3. Two-epoch window enforcement: EP0 cookies expire by EP2. *)
+query src: ip, dst: ip, sp: port, dp: port, cisn: seq, m: mss;
+    event(AcceptSynCookie(src, dst, sp, dp, cisn, EP0, m, EP2)) ==> false.
+
+(* Issue SYN-ACK cookies on public channel for non-victim source IPs. *)
+let ServerIssuePublic(k1: key, k2: key) =
+    in(c, (src: ip, dst: ip, sp: port, dp: port, cisn: seq, m: mss));
+    if src <> ipVictim then
+    (
+        (
+            event IssueSynCookie(src, dst, sp, dp, cisn, EP0, m);
+            let cookie = cookie_isn(EP0, m, syn_mac(k1, NKSC, src, dst, sp, dp, cisn, EP0, m)) in
+            out(c, (src, dst, sp, dp, cookie, succ(cisn)))
+        )
+        |
+        (
+            event IssueSynCookie(src, dst, sp, dp, cisn, EP1, m);
+            let cookie = cookie_isn(EP1, m, syn_mac(k1, NKSC, src, dst, sp, dp, cisn, EP1, m)) in
+            out(c, (src, dst, sp, dp, cookie, succ(cisn)))
+        )
+        |
+        (
+            event IssueSynCookie(src, dst, sp, dp, cisn, EP1, m);
+            let cookie = cookie_isn(EP1, m, syn_mac(k2, NKSC, src, dst, sp, dp, cisn, EP1, m)) in
+            out(c, (src, dst, sp, dp, cookie, succ(cisn)))
+        )
+        |
+        (
+            event IssueSynCookie(src, dst, sp, dp, cisn, EP2, m);
+            let cookie = cookie_isn(EP2, m, syn_mac(k2, NKSC, src, dst, sp, dp, cisn, EP2, m)) in
+            out(c, (src, dst, sp, dp, cookie, succ(cisn)))
+        )
+    ).
+
+(* Deliver SYN-ACK cookies for ipVictim along the off-path return route. *)
+let ServerIssueVictim(k1: key, k2: key) =
+    in(c, (=ipVictim, dst: ip, sp: port, dp: port, cisn: seq, m: mss));
+    (
+        (
+            event IssueSynCookie(ipVictim, dst, sp, dp, cisn, EP0, m);
+            let cookie = cookie_isn(EP0, m, syn_mac(k1, NKSC, ipVictim, dst, sp, dp, cisn, EP0, m)) in
+            out(c_victim, (ipVictim, dst, sp, dp, cisn, cookie, succ(cisn)))
+        )
+        |
+        (
+            event IssueSynCookie(ipVictim, dst, sp, dp, cisn, EP1, m);
+            let cookie = cookie_isn(EP1, m, syn_mac(k2, NKSC, ipVictim, dst, sp, dp, cisn, EP1, m)) in
+            out(c_victim, (ipVictim, dst, sp, dp, cisn, cookie, succ(cisn)))
+        )
+        |
+        (
+            event IssueSynCookie(ipVictim, dst, sp, dp, cisn, EP2, m);
+            let cookie = cookie_isn(EP2, m, syn_mac(k2, NKSC, ipVictim, dst, sp, dp, cisn, EP2, m)) in
+            out(c_victim, (ipVictim, dst, sp, dp, cisn, cookie, succ(cisn)))
+        )
+    ).
+
+(* Honest off-path client ipVictim completes a three-way SYN-cookie handshake. *)
+let VictimClient(dst: ip, dp: port) =
+    new sp: port;
+    new cisn: seq;
+    let m = MSS_STD in
+    event VictimSyn(ipVictim, dst, sp, dp, cisn, m);
+    out(c, (ipVictim, dst, sp, dp, cisn, m));
+    in(c_victim, (=ipVictim, =dst, =sp, =dp, =cisn, cookie: seq, =succ(cisn)));
+    let cookie_isn(ep: epoch, =m, mac: bitstring) = cookie in
+    event VictimAck(ipVictim, dst, sp, dp, cisn, ep, m);
+    out(c, (ipVictim, dst, sp, dp, succ(cisn), succ(cookie))).
+
+(* Stateless classifier verifying ACK sequence numbers against active keys. *)
+let ServerVerify(k1: key, k2: key) =
+    in(c, (src: ip, dst: ip, sp: port, dp: port, seqAck: seq, ackAck: seq, curEp: epoch));
+    let cisn = prev(seqAck) in
+    let cookie = prev(ackAck) in
+    let cookie_isn(ep: epoch, m: mss, mac: bitstring) = cookie in
+    if curEp = EP1 then
+    (
+        if (ep = EP1 || ep = EP0) then
+        if (mac = syn_mac(k1, NKSC, src, dst, sp, dp, cisn, ep, m)
+            || mac = syn_mac(k2, NKSC, src, dst, sp, dp, cisn, ep, m)) then
+        event AcceptSynCookie(src, dst, sp, dp, cisn, ep, m, EP1);
+        out(c, m)
+    )
+    else if curEp = EP2 then
+    (
+        if (ep = EP2 || ep = EP1) then
+        if mac = syn_mac(k2, NKSC, src, dst, sp, dp, cisn, ep, m) then
+        event AcceptSynCookie(src, dst, sp, dp, cisn, ep, m, EP2);
+        out(c, m)
+    ).
+
+process
+    new k_expired: key;
+    new k1: key;
+    new k2: key;
+    new ipServer: ip;
+    new pServer: port;
+    (* Compromise an expired key k_expired to verify post-expiry isolation. *)
+    out(c, (k_expired, ipServer, pServer));
+    !ServerIssuePublic(k1, k2)
+    |
+    !ServerIssueVictim(k1, k2)
+    |
+    !VictimClient(ipServer, pServer)
+    |
+    !ServerVerify(k1, k2)

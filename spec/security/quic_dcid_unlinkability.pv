@@ -1,0 +1,90 @@
+(* NetKraft Phase 3 QUIC DCID roaming unlinkability model (ProVerif).
+   Checks observational equivalence across client IP/port roaming
+   (Wi-Fi -> 5G) within the same (tier, keyId) anonymity set when the
+   client switches to a fresh server-issued DCID upon path migration
+   (RFC 9000 Section 9.5).
+
+   Left world:  one client (traffic key skA) sends packet 1 from Wi-Fi
+                and roams to 5G with a fresh DCID tag and AEAD payload.
+   Right world: two independent clients (skA on Wi-Fi, skB on 5G) send
+                packets in the same (TIER_HIGH, KID) anonymity set.
+
+   An active Dolev-Yao attacker also probes the stateless classifier
+   ServerVerifier(k) with arbitrary packets and observes verdicts. *)
+
+free c: channel.
+
+type key.
+type keyid.
+type tier.
+type tag.
+type ver.
+type nonce.
+type ip.
+type port.
+type pnum.
+type tkey.
+type payload.
+type verdict.
+
+fun quic_dcid_mac(key, tag, ver, tier, keyid, nonce): bitstring.
+fun aead_enc(tkey, pnum, payload): bitstring.
+
+const NKQ1: tag.
+const VER1: ver.
+const TIER_CONTROL: tier.
+const TIER_HIGH: tier.
+const TIER_NORMAL: tier.
+const TIER_LOW: tier.
+const KID: keyid.
+const VERDICT_DROP: verdict.
+const VERDICT_HIGH: verdict.
+const VERDICT_OTHER: verdict.
+
+(* Stateless server classifier exposed to active attacker probes. *)
+let ServerVerifier(k: key) =
+    in(c, (src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid, n: nonce, mac: bitstring, pn: pnum, ct: bitstring));
+    if v = VER1 && kid = KID && mac = quic_dcid_mac(k, NKQ1, v, tr, kid, n) then
+    (
+        if tr = TIER_HIGH then
+            out(c, VERDICT_HIGH)
+        else if (tr = TIER_CONTROL || tr = TIER_NORMAL || tr = TIER_LOW) then
+            out(c, VERDICT_OTHER)
+        else
+            out(c, VERDICT_DROP)
+    )
+    else
+        out(c, VERDICT_DROP).
+
+process
+    new k: key;
+    new skA: tkey;
+    new skB: tkey;
+    new ipWifi: ip;
+    new portWifi: port;
+    new ipCell: ip;
+    new portCell: port;
+    new ipServer: ip;
+    new portServer: port;
+    out(c, (ipWifi, portWifi, ipCell, portCell, ipServer, portServer));
+    (
+        (
+            (* Packet 1 on Wi-Fi: always uses client A (skA) with fresh DCID1. *)
+            new n1: nonce;
+            new pn1: pnum;
+            new m1: payload;
+            let dcid1 = (VER1, TIER_HIGH, KID, n1, quic_dcid_mac(k, NKQ1, VER1, TIER_HIGH, KID, n1)) in
+            out(c, (ipWifi, ipServer, portWifi, portServer, dcid1, pn1, aead_enc(skA, pn1, m1)))
+        )
+        |
+        (
+            (* Packet 2 on 5G: roamed client A (choice left) vs distinct client B (choice right). *)
+            new n2: nonce;
+            new pn2: pnum;
+            new m2: payload;
+            let dcid2 = (VER1, TIER_HIGH, KID, n2, quic_dcid_mac(k, NKQ1, VER1, TIER_HIGH, KID, n2)) in
+            out(c, (ipCell, ipServer, portCell, portServer, dcid2, pn2, aead_enc(choice[skA, skB], pn2, m2)))
+        )
+        |
+        !ServerVerifier(k)
+    )

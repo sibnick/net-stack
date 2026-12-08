@@ -1,0 +1,193 @@
+(* NetKraft Phase 3 QUIC DCID tier tags and stateless Retry (ProVerif).
+   Matches src/netkraft/net/classify.d:
+     DCID tag: [ver:1B][tier:1B][keyId:2B][nonce:4B][mac:8B]
+       mac = SipHash-2-4(key, "NKQ1" || ver || tier || keyId || nonce)
+     Retry token: [ver:1B][keyId:2B][tsSec:4B][0:1B][mac:8B]
+       mac = SipHash-2-4(key, "NKQR" || peerIp || localIp || peerPort
+                              || localPort || keyId || tsSec || dcid)
+   Verifies DCID tag unforgeability, keyId key-rotation isolation,
+   post-expiry key rejection, Retry token unforgeability and 4-tuple/DCID
+   binding, and Retry replay-window enforcement. *)
+
+free c: channel.
+
+type key.
+type keyid.
+type tier.
+type tag.
+type ver.
+type nonce.
+type ip.
+type port.
+type ts.
+type epoch.
+type dcid_bytes.
+
+(* Domain-separated ideal SipHash-2-4 MACs. *)
+fun quic_dcid_mac(key, tag, ver, tier, keyid, nonce): bitstring.
+fun quic_retry_mac(key, tag, ip, ip, port, port, keyid, ts, dcid_bytes): bitstring.
+
+const NKQ1: tag.
+const NKQR: tag.
+const VER1: ver.
+const TIER_CONTROL: tier.
+const TIER_HIGH: tier.
+const TIER_NORMAL: tier.
+const TIER_LOW: tier.
+
+const KID1: keyid.
+const KID2: keyid.
+
+const E1: epoch.
+const E2: epoch.
+const TS_EXPIRED: ts.
+const TS1: ts.
+const TS2: ts.
+const TS_FUTURE: ts.
+
+event IssueQuicDcid(ver, tier, keyid, nonce).
+event AcceptQuicDcid(ip, ip, port, port, ver, tier, keyid, nonce, epoch).
+event IssueQuicRetry(ip, ip, port, port, keyid, ts, dcid_bytes).
+event AcceptQuicRetry(ip, ip, port, port, keyid, ts, dcid_bytes, epoch).
+event KeyCompromised(keyid).
+event ValidRetryWindow(ts, epoch).
+
+(* 1. DCID tier tag unforgeability for uncompromised keys. *)
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid, n: nonce, e: epoch;
+    event(AcceptQuicDcid(src, dst, sp, dp, v, tr, kid, n, e)) ==>
+    event(IssueQuicDcid(v, tr, kid, n)) || event(KeyCompromised(kid)).
+
+(* 2. DCID keyId key-rotation isolation under KID1 compromise. *)
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, n: nonce, e: epoch;
+    event(AcceptQuicDcid(src, dst, sp, dp, v, tr, KID2, n, e)) ==>
+    event(IssueQuicDcid(v, tr, KID2, n)).
+
+(* 3. Expired/revoked KID1 DCID tags are rejected in E2 even after compromise. *)
+query src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, n: nonce;
+    event(AcceptQuicDcid(src, dst, sp, dp, v, tr, KID1, n, E2)) ==> false.
+
+(* 4. Retry token unforgeability and 4-tuple + DCID binding under KID2. *)
+query src: ip, dst: ip, sp: port, dp: port, t: ts, odcid: dcid_bytes, e: epoch;
+    event(AcceptQuicRetry(src, dst, sp, dp, KID2, t, odcid, e)) ==>
+    event(IssueQuicRetry(src, dst, sp, dp, KID2, t, odcid)).
+
+(* 5. Retry token replay-window enforcement. *)
+query src: ip, dst: ip, sp: port, dp: port, kid: keyid, t: ts, odcid: dcid_bytes, e: epoch;
+    event(AcceptQuicRetry(src, dst, sp, dp, kid, t, odcid, e)) ==>
+    event(ValidRetryWindow(t, e)).
+
+query src: ip, dst: ip, sp: port, dp: port, kid: keyid, odcid: dcid_bytes;
+    event(AcceptQuicRetry(src, dst, sp, dp, kid, TS1, odcid, E2)) ==> false.
+
+query src: ip, dst: ip, sp: port, dp: port, kid: keyid, odcid: dcid_bytes, e: epoch;
+    event(AcceptQuicRetry(src, dst, sp, dp, kid, TS_EXPIRED, odcid, e)) ==> false.
+
+query src: ip, dst: ip, sp: port, dp: port, kid: keyid, odcid: dcid_bytes, e: epoch;
+    event(AcceptQuicRetry(src, dst, sp, dp, kid, TS_FUTURE, odcid, e)) ==> false.
+
+(* 6. Expired/revoked KID1 Retry tokens are rejected in E2 even after compromise. *)
+query src: ip, dst: ip, sp: port, dp: port, t: ts, odcid: dcid_bytes;
+    event(AcceptQuicRetry(src, dst, sp, dp, KID1, t, odcid, E2)) ==> false.
+
+(* Issue QUIC DCID tags: low/normal for oracle coverage, high/control for honest sessions. *)
+let IssueDcid(k1: key, k2: key) =
+    (
+        new n: nonce;
+        event IssueQuicDcid(VER1, TIER_LOW, KID1, n);
+        out(c, (VER1, TIER_LOW, KID1, n, quic_dcid_mac(k1, NKQ1, VER1, TIER_LOW, KID1, n)))
+    )
+    |
+    (
+        new n: nonce;
+        event IssueQuicDcid(VER1, TIER_NORMAL, KID2, n);
+        out(c, (VER1, TIER_NORMAL, KID2, n, quic_dcid_mac(k2, NKQ1, VER1, TIER_NORMAL, KID2, n)))
+    )
+    |
+    (
+        new n: nonce;
+        event IssueQuicDcid(VER1, TIER_HIGH, KID1, n);
+        out(c, (VER1, TIER_HIGH, KID1, n, quic_dcid_mac(k1, NKQ1, VER1, TIER_HIGH, KID1, n)))
+    )
+    |
+    (
+        new n: nonce;
+        event IssueQuicDcid(VER1, TIER_HIGH, KID2, n);
+        out(c, (VER1, TIER_HIGH, KID2, n, quic_dcid_mac(k2, NKQ1, VER1, TIER_HIGH, KID2, n)))
+    )
+    |
+    (
+        new n: nonce;
+        event IssueQuicDcid(VER1, TIER_CONTROL, KID2, n);
+        out(c, (VER1, TIER_CONTROL, KID2, n, quic_dcid_mac(k2, NKQ1, VER1, TIER_CONTROL, KID2, n)))
+    ).
+
+(* Issue stateless QUIC Retry tokens bound to 4-tuple and origDCID. *)
+let IssueRetry(k1: key, k2: key) =
+    in(c, (src: ip, dst: ip, sp: port, dp: port, odcid: dcid_bytes));
+    (
+        (
+            event IssueQuicRetry(src, dst, sp, dp, KID1, TS1, odcid);
+            out(c, (VER1, KID1, TS1, quic_retry_mac(k1, NKQR, src, dst, sp, dp, KID1, TS1, odcid)))
+        )
+        |
+        (
+            event IssueQuicRetry(src, dst, sp, dp, KID2, TS1, odcid);
+            out(c, (VER1, KID2, TS1, quic_retry_mac(k2, NKQR, src, dst, sp, dp, KID2, TS1, odcid)))
+        )
+        |
+        (
+            event IssueQuicRetry(src, dst, sp, dp, KID2, TS2, odcid);
+            out(c, (VER1, KID2, TS2, quic_retry_mac(k2, NKQR, src, dst, sp, dp, KID2, TS2, odcid)))
+        )
+    ).
+
+(* Stateless classifier verifying QUIC short-header DCID tags across roaming IPs. *)
+let VerifyDcid(k1: key, k2: key) =
+    in(c, (src: ip, dst: ip, sp: port, dp: port, v: ver, tr: tier, kid: keyid, n: nonce, mac: bitstring, e: epoch));
+    if v = VER1 then
+    if (tr = TIER_CONTROL || tr = TIER_HIGH || tr = TIER_NORMAL || tr = TIER_LOW) then
+    if (kid = KID1 && e = E1) then
+    (
+        if mac = quic_dcid_mac(k1, NKQ1, v, tr, kid, n) then
+        event AcceptQuicDcid(src, dst, sp, dp, v, tr, kid, n, e);
+        out(c, tr)
+    )
+    else if (kid = KID2) then
+    (
+        if mac = quic_dcid_mac(k2, NKQ1, v, tr, kid, n) then
+        event AcceptQuicDcid(src, dst, sp, dp, v, tr, kid, n, e);
+        out(c, tr)
+    ).
+
+(* Stateless classifier verifying QUIC Initial Retry tokens. *)
+let VerifyRetry(k1: key, k2: key) =
+    in(c, (src: ip, dst: ip, sp: port, dp: port, odcid: dcid_bytes, v: ver, kid: keyid, t: ts, mac: bitstring, e: epoch));
+    if v = VER1 then
+    if ((e = E1 && t = TS1) || (e = E2 && t = TS2)) then
+    event ValidRetryWindow(t, e);
+    if (kid = KID1 && e = E1) then
+    (
+        if mac = quic_retry_mac(k1, NKQR, src, dst, sp, dp, kid, t, odcid) then
+        event AcceptQuicRetry(src, dst, sp, dp, kid, t, odcid, e);
+        out(c, TIER_HIGH)
+    )
+    else if (kid = KID2) then
+    (
+        if mac = quic_retry_mac(k2, NKQR, src, dst, sp, dp, kid, t, odcid) then
+        event AcceptQuicRetry(src, dst, sp, dp, kid, t, odcid, e);
+        out(c, TIER_HIGH)
+    ).
+
+process
+    new k1: key;
+    new k2: key;
+    (* Compromise rotated-out key k1 (KID1). *)
+    (event KeyCompromised(KID1); out(c, k1))
+    |
+    !IssueDcid(k1, k2)
+    |
+    !IssueRetry(k1, k2)
+    |
+    !VerifyDcid(k1, k2)
+    |
+    !VerifyRetry(k1, k2)

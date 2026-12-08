@@ -1,0 +1,148 @@
+/* NetKraft Phase 3 QUIC DCID tier tags and stateless Retry (Tamarin).
+   Matches src/netkraft/net/classify.d:
+     DCID tag: [ver:1B][tier:1B][keyId:2B][nonce:4B][mac:8B]
+       mac = SipHash-2-4(key, "NKQ1" || ver || tier || keyId || nonce)
+     Retry token: [ver:1B][keyId:2B][tsSec:4B][0:1B][mac:8B]
+       mac = SipHash-2-4(key, "NKQR" || peerIp || localIp || peerPort
+                              || localPort || keyId || tsSec || dcid)
+*/
+
+theory NetKraftQuicDcid
+begin
+
+functions:
+    quic_dcid_mac/6,
+    quic_retry_mac/9,
+    nkq1/0,
+    nkqr/0,
+    ver1/0,
+    tier_control/0,
+    tier_high/0,
+    tier_normal/0,
+    tier_low/0,
+    e1/0,
+    e2/0,
+    ts_expired/0,
+    ts1/0,
+    ts2/0,
+    ts_future/0
+
+restriction OnlyOnce:
+    "All tag #i #j. Once(tag) @ #i & Once(tag) @ #j ==> #i = #j"
+
+restriction OnlyActiveKey:
+    "All kid #i #j. UseKey(kid) @ #i & KeyRevoked(kid) @ #j ==> #i < #j"
+
+rule InitStaticPolicy:
+    [ ]
+  --[ Once('init') ]->
+    [ !ValidTier(tier_control)
+    , !ValidTier(tier_high)
+    , !ValidTier(tier_normal)
+    , !ValidTier(tier_low)
+    , !ValidRetryWindow(ts1, e1)
+    , !ValidRetryWindow(ts2, e2)
+    ]
+
+rule RegisterKey:
+    [ Fr(~kid), Fr(~k) ]
+  --[ KeyRegistered(~kid) ]->
+    [ !PolicyKey(~kid, ~k), Out(~kid) ]
+
+rule RevokeKey:
+    [ !PolicyKey(~kid, ~k) ]
+  --[ KeyRevoked(~kid) ]->
+    [ ]
+
+rule CompromiseKey:
+    [ !PolicyKey(~kid, ~k) ]
+  --[ KeyCompromised(~kid) ]->
+    [ Out(~k) ]
+
+rule IssueQuicDcid:
+    [ !PolicyKey(~kid, ~k)
+    , !ValidTier(tr)
+    , Fr(~n)
+    ]
+  --[ IssueQuicDcid(ver1, tr, ~kid, ~n)
+    , UseKey(~kid)
+    ]->
+    [ Out(<ver1, tr, ~kid, ~n, quic_dcid_mac(~k, nkq1, ver1, tr, ~kid, ~n)>) ]
+
+rule VerifyQuicDcid:
+    [ !PolicyKey(~kid, ~k)
+    , !ValidTier(tr)
+    , In(<src, dst, sp, dp, ver1, tr, ~kid, n, quic_dcid_mac(~k, nkq1, ver1, tr, ~kid, n)>)
+    ]
+  --[ AcceptQuicDcid(src, dst, sp, dp, ver1, tr, ~kid, n)
+    , UseKey(~kid)
+    ]->
+    [ Out(tr) ]
+
+rule IssueQuicRetry:
+    [ !PolicyKey(~kid, ~k)
+    , In(<src, dst, sp, dp, t, odcid>)
+    ]
+  --[ IssueQuicRetry(src, dst, sp, dp, ~kid, t, odcid)
+    , UseKey(~kid)
+    ]->
+    [ Out(<ver1, ~kid, t, quic_retry_mac(~k, nkqr, src, dst, sp, dp, ~kid, t, odcid)>) ]
+
+rule VerifyQuicRetry:
+    [ !PolicyKey(~kid, ~k)
+    , !ValidRetryWindow(t, e)
+    , In(<src, dst, sp, dp, odcid, ver1, ~kid, t, quic_retry_mac(~k, nkqr, src, dst, sp, dp, ~kid, t, odcid)>)
+    ]
+  --[ AcceptQuicRetry(src, dst, sp, dp, ~kid, t, odcid, e)
+    , UseKey(~kid)
+    ]->
+    [ Out(tier_high) ]
+
+lemma executable_dcid_roaming:
+    exists-trace
+    "Ex ip1 ip2 dst sp1 sp2 dp kid n #i #j #k.
+        IssueQuicDcid(ver1, tier_high, kid, n) @ #i
+      & AcceptQuicDcid(ip1, dst, sp1, dp, ver1, tier_high, kid, n) @ #j
+      & AcceptQuicDcid(ip2, dst, sp2, dp, ver1, tier_high, kid, n) @ #k
+      & not (ip1 = ip2)
+      & not (Ex #c. KeyCompromised(kid) @ #c)"
+
+lemma executable_retry_token:
+    exists-trace
+    "Ex src dst sp dp kid odcid #i #j.
+        IssueQuicRetry(src, dst, sp, dp, kid, ts1, odcid) @ #i
+      & AcceptQuicRetry(src, dst, sp, dp, kid, ts1, odcid, e1) @ #j
+      & not (Ex #c. KeyCompromised(kid) @ #c)"
+
+lemma dcid_tag_unforgeability:
+    "All src dst sp dp v tr kid n #i.
+        AcceptQuicDcid(src, dst, sp, dp, v, tr, kid, n) @ #i
+      ==> (Ex #j. IssueQuicDcid(v, tr, kid, n) @ #j & #j < #i)
+        | (Ex #c. KeyCompromised(kid) @ #c & #c < #i)"
+
+lemma dcid_key_rotation_isolation:
+    "All src dst sp dp v tr kid1 kid2 n #i #c.
+        AcceptQuicDcid(src, dst, sp, dp, v, tr, kid2, n) @ #i
+      & KeyCompromised(kid1) @ #c
+      & not (kid1 = kid2)
+      ==> (Ex #j. IssueQuicDcid(v, tr, kid2, n) @ #j & #j < #i)
+        | (Ex #c2. KeyCompromised(kid2) @ #c2)"
+
+lemma dcid_revoked_key_rejected:
+    "All src dst sp dp v tr kid n #i #r.
+        AcceptQuicDcid(src, dst, sp, dp, v, tr, kid, n) @ #i
+      & KeyRevoked(kid) @ #r
+      ==> #i < #r"
+
+lemma retry_token_unforgeability_and_binding:
+    "All src dst sp dp kid t odcid e #i.
+        AcceptQuicRetry(src, dst, sp, dp, kid, t, odcid, e) @ #i
+      ==> (Ex #j. IssueQuicRetry(src, dst, sp, dp, kid, t, odcid) @ #j & #j < #i)
+        | (Ex #c. KeyCompromised(kid) @ #c & #c < #i)"
+
+lemma retry_replay_window_enforcement:
+    "All src dst sp dp kid t odcid e #i.
+        AcceptQuicRetry(src, dst, sp, dp, kid, t, odcid, e) @ #i
+      ==> ((t = ts1 & e = e1) | (t = ts2 & e = e2))"
+
+end

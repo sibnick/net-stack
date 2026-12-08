@@ -51,7 +51,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-flat-equiv conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
 
 all: $(LIB_TARGET)
 
@@ -86,6 +86,12 @@ test-spec: test-lem
 
 test-reference:
 	python3 tools/reference/lemref.py --check
+
+# Symbolic Dolev-Yao security proofs for DDoS schemes (ticket b3ea1b68e9).
+# Reports SKIP when proverif or tamarin-prover is missing so
+# make conformance stays hermetic.
+test-security-spec:
+	@bash spec/security/run.sh
 
 # Packet-replay reference gate: every expected byte in tests/packets is
 # re-derived from the RFC route in tools/reference/pktref.py. A trace
