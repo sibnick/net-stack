@@ -10,7 +10,8 @@ import netkraft.meta.compiler;
 import netkraft.meta.config;
 import netkraft.meta.flat;
 import netkraft.net.tcp;
-import netkraft.net.tcp.model_output : ModelSegment, ModelSockState, modelOutputSegment;
+import netkraft.net.tcp.model_output : ModelSegment, ModelSockState, ModelTimerOutcome,
+    modelOutputSegment, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
 import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG;
 
 @safe @nogc nothrow:
@@ -821,6 +822,7 @@ unittest
     fs.sndq = Q1[];
     fs.sndq2 = Q2[];
 
+    FlatSocketState fsOrig = fs;
     FlatSegmentOut fseg;
     assert(flatOutputSegment(fs, false, fseg));
     assert(fseg.seq == mseg.seq);
@@ -829,4 +831,67 @@ unittest
     assert(fseg.win == mseg.win);
     assert(fseg.dataLen == mseg.dataLen);
     assert(fseg.data[0 .. fseg.dataLen] == mseg.data[0 .. mseg.dataLen]);
+
+    // Also verify modelOutputSegment against reference arena Model.
+    Model m;
+    setupModelFromFlat(m, fsOrig);
+    Value sockM = m.mapVal(m.fields[HostField.socks], 0);
+    Value[5] oa = [
+        m.mkAtom("FreeBSD_4_6_RELEASE"), Value.fls(), m.mkNum(fsOrig.nowTicks),
+        m.fields[HostField.ifds], sockM
+    ];
+    Value r1 = m.atom("tcp_output_really", oa[]);
+    assert(r1.kind != Value.Kind.unknown);
+    Value outsegs = m.it.pool[r1.seqStart + 1];
+    Value msg = m.it.pool[outsegs.seqStart];
+    Value segV = m.it.pool[msg.seqStart];
+    assert(m.recGet(segV, "seq").num == mseg.seq);
+    assert(m.recGet(segV, "ack").num == mseg.ack);
+    assert(m.recGet(segV, "win").num == mseg.win);
+    assert(m.recGet(segV, "data").seqLen == mseg.dataLen);
+}
+
+@("model_output flat timer wrappers dispatch cleanly")
+unittest
+{
+    bool expired = false;
+    assert(!modelTick2Msl(300, 299, expired) && !expired);
+    assert(modelTick2Msl(300, 300, expired) && expired);
+
+    ModelSockState q;
+    q.localIp = [10, 0, 2, 15];
+    q.peerIp = [10, 0, 2, 2];
+    q.netmask = [255, 255, 255, 0];
+    q.localPort = 2000;
+    q.peerPort = 80;
+    q.iss = 1000;
+    q.sndUna = 1001;
+    q.sndNxt = 1001;
+    q.sndWnd = 0;
+    q.rcvNxt = 500;
+    q.rcvBuf = 2048;
+    q.rcvWnd = 2048;
+    q.tMaxseg = 1460;
+    q.nowMs = 6700;
+
+    ModelTimerOutcome pOut;
+    assert(modelTickPersist(q, 6700, true, pOut));
+    assert(pOut.matched && pOut.hasSegment && pOut.seg.dataLen == 0);
+    assert(pOut.seg.seq == 1001 && pOut.seg.ack == 500);
+
+    ModelTimerOutcome kOut;
+    assert(modelTickKeep(q, 6700, kOut));
+    assert(kOut.matched && kOut.hasSegment);
+
+    static immutable ubyte[2] PAY = ['h', 'i'];
+    q.sndNxt = 1003;
+    q.sndWnd = 4096;
+    q.sndq = PAY[];
+    q.nowMs = 22_600;
+    RexmtTimer rt;
+    rt.arm(RexmtMode.Rexmt, 0, 22_600);
+    ModelTimerOutcome rOut;
+    assert(modelTickRexmt(q, TcpState.ESTABLISHED, rt, rOut));
+    assert(rOut.matched && rOut.hasSegment && !rOut.closeSocket);
+    assert(rOut.seg.seq == 1001 && rOut.seg.dataLen == 2 && rOut.seg.data[0 .. 2] == PAY[]);
 }

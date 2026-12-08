@@ -1,51 +1,47 @@
 /**
- * Shim-to-model output bridge (ticket 531cc82d4b).
+ * Flat CTFE-synthesized model output and timer bridge (tickets 531cc82d4b, 372e7078a3).
  *
- * The POSIX shim's established-state output arms (keep-alive probe,
- * zero-window persist probe, and ACK/PSH data flush) no longer build
- * segments from hand-written BSD rules. Instead the shim snapshots the
- * socket, and this module runs the snapshot through the synthesized
- * model output relations: tcp_output_really (TCP1_auxFns.lem 1718)
- * computes the segment, and enqueue_or_fail_sock (TCP1_auxFns.lem
- * 2074) routes it and enqueues it on the out queue. The segment that
- * reaches the wire is the model's segment.
+ * The POSIX shim routes established-state output segments and timer
+ * expiries through the flat CTFE-generated HOL4/Lem transitions in
+ * `netkraft.meta.flat` (`tcp_output_really`, `enqueue_or_fail_sock`,
+ * `timer_tt_rexmt_1`, `timer_tt_rexmtsyn_1`, `timer_tt_persist_1`,
+ * `timer_tt_keep_1`, and `timer_tt_2msl_1`).
  *
- * The model only computes. The shim's transport still frames and
- * sends the result, so ARP and transmit bookkeeping stay single-shot.
- *
- * Scope: the model's output function only emits post-SYN segments
- * (SYN and RST are never set by tcp_output_really). The handshake,
- * close, reset, and RTO retransmit arms stay in the shim sequencer
- * until the model rules that cover them are synthesized.
+ * All state lives in caller-owned stack structs with zero global
+ * mutable state and zero arena `Value` maps.
  *
  * License: distributed under the terms in LICENSE.
  */
 
 module netkraft.net.tcp.model_output;
 
-import netkraft.meta.compiler;
-import netkraft.net.tcp;
-import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG;
+import netkraft.meta.compiler : RuleEvent;
+import netkraft.meta.config : TargetArch;
+import netkraft.meta.flat : FlatSegmentIn, FlatSegmentOut, FlatSocketState,
+    FlatTransitionResult, flatDispatchEvent, flatInitSocketState, flatOutputSegment;
+import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
+import netkraft.net.tcp.tcb : OptNat, RexmtTimer;
+import netkraft.net.wire.endian : readU32BE;
+import netkraft.proto.types : RexmtMode, TcpState;
 
-@trusted @nogc nothrow:
+@safe @nogc nothrow:
 
 /// The shim's pinned segment MSS: the model's cb.t_maxseg.
 enum POSIX_TCP_MSS_BYTES = 1460;
 
-/// One established-state output segment produced by the model
-/// relations, in the shape the shim's frame builder consumes.
+/// One output segment produced by the flat model relations,
+/// in the shape the shim's frame builder consumes.
 struct ModelSegment
 {
     uint seq; /// model snd_nxt' (TCP1_auxFns.lem 1814)
     uint ack; /// model rcv_nxt
-    ubyte flags; /// wire flag bits (the model sets ACK, PSH, FIN only)
+    ubyte flags; /// wire flag bits
     ushort win; /// scaled receive-window advertisement
     ubyte[POSIX_TCP_MSS_BYTES] data; /// payload bytes from the model sendq
     size_t dataLen; /// count of data bytes
 }
 
-/// BSD state snapshot of one established shim slot, as the model
-/// needs it. The shim owns the counters; the bridge never writes back.
+/// BSD state snapshot of one shim slot, as the model needs it.
 struct ModelSockState
 {
     ubyte[4] localIp;
@@ -67,255 +63,180 @@ struct ModelSockState
     bool probe; /// BSD window_probe: a closed send window still probes
 }
 
-/// The reusable model interpreter for shim output dispatch. One call
-/// rebuilds the whole host state, so no slot data survives between
-/// calls; the pool and field-name arenas restart at each call.
-private __gshared Model bridge;
+/// Outcome of one flat CTFE timer transition dispatch.
+struct ModelTimerOutcome
+{
+    bool matched;
+    bool closeSocket;
+    bool hasSegment;
+    bool hasMss;
+    ModelSegment seg;
+}
 
-/// Run the model output relations over one snapshot. Returns true
-/// with the model segment filled in when the segment routes and
-/// enqueues; false when the model drops it (no route, loopback on a
-/// BSD host) or a premise could not be resolved.
+/// Computes an output segment on caller-owned flat state. Returns true
+/// when the model routes and enqueues a segment, or false when it drops.
 bool modelOutputSegment(ref const ModelSockState q, out ModelSegment seg)
 {
     seg = ModelSegment.init;
     if (q.rcvBuf < q.rcvWnd || q.tMaxseg == 0)
         return false;
 
-    auto m = &bridge;
-    m.setup("FreeBSD_4_6_RELEASE"); // fresh host fields
-    m.it.sp = 0; // rebuild from an empty pool every call
-    m.it.nameSp = 0; // re-intern the per-call field names
-
-    immutable ulong lip = ipWord(q.localIp);
-    immutable ulong pip = ipWord(q.peerIp);
-    immutable ulong mask = ipWord(q.netmask);
-
-    // tcpcb: the model's fresh BSD control block with the shim's
-    // counters overlaid. Everything the output function reads is a
-    // field here (TCP1_auxFns.lem 1723-1749).
-    Value cb = m.atom("initial_cb", null);
-    if (cb.kind != Value.Kind.ctor)
+    FlatSocketState fs = buildFlatState(q, TcpState.ESTABLISHED);
+    FlatSegmentOut fseg;
+    if (!flatOutputSegment(fs, q.probe, fseg))
         return false;
-    static immutable string[10] OVER = [
-        "iss", "snd_una", "snd_nxt", "snd_max", "snd_wnd", "rcv_nxt",
-        "rcv_adv", "rcv_wnd", "t_maxseg", "last_ack_sent"
-    ];
-    Value[10] over = [
-        m.mkNum(q.iss), m.mkNum(q.sndUna), m.mkNum(q.sndNxt),
-        m.mkNum(q.sndNxt), m.mkNum(q.sndWnd), m.mkNum(q.rcvNxt),
-        m.mkNum(q.rcvNxt + q.rcvWnd), m.mkNum(q.rcvWnd), m.mkNum(q.tMaxseg),
-        m.mkNum(q.rcvNxt)
-    ];
-    foreach (k, f; OVER)
-    {
-        cb = m.recSet(cb, f, over[k]);
-        if (cb.kind == Value.Kind.unknown)
-            return false;
-    }
-
-    // Socket flags in record form: the receive buffer is the shim's
-    // receive ring, the boolean and time flags stay empty (the
-    // sockflags record of TCP1_preHostTypes.lem 132).
-    Value[2] rb = [m.mkAtom("SO_RCVBUF"), m.mkNum(q.rcvBuf)];
-    enum string[3] sfFields = ["b1", "n", "t"];
-    int[3] sfIds;
-    foreach (k, f; sfFields)
-        sfIds[k] = strId(f);
-    Value[3] sfArgs;
-    sfArgs[0] = m.mkCtor("FMap", null, null);
-    sfArgs[1] = m.mkCtor("FMap", null, rb[]);
-    sfArgs[2] = m.mkCtor("FMap", null, null);
-    Value sf = m.mkCtor("", sfIds, sfArgs[]);
-
-    // Send and receive queues. The sendq holds every octet from
-    // snd_una on (TCP1_auxFns.lem 1751: data' = DROP flight sndq);
-    // the receiveq stands for the bytes pending in the ring, and
-    // only its length is read (calculate_bsd_rcv_wnd, auxFns 445).
-    // The octets push straight into the model pool: a staging array
-    // here would put ~100 KB on the caller stack, and the Unikraft
-    // thread stacks are 64 KB.
-    Value sndqV = m.mkOctets(q.sndq, q.sndq2);
-    if (sndqV.kind == Value.Kind.unknown)
-        return false; // the model pool is exhausted
-    uint held = q.rcvBuf - q.rcvWnd;
-    Value rcvqV = m.mkZeroOctets(held);
-    if (rcvqV.kind == Value.Kind.unknown)
-        return false; // the model pool is exhausted
-
-    enum string[8] tcpFields = [
-            "st", "cb", "lis", "sndq", "sndurp", "rcvq", "rcvurp", "iobc"
-        ];
-    int[8] tcpIds;
-    foreach (k, f; tcpFields)
-        tcpIds[k] = strId(f);
-    Value[8] tcpArgs;
-    tcpArgs[0] = m.mkAtom("ESTABLISHED");
-    tcpArgs[1] = cb;
-    tcpArgs[2] = m.none();
-    tcpArgs[3] = sndqV;
-    tcpArgs[4] = m.none();
-    tcpArgs[5] = rcvqV;
-    tcpArgs[6] = m.none();
-    tcpArgs[7] = m.none();
-    Value tcpSock = m.mkCtor("", tcpIds, tcpArgs[]);
-
-    // The socket record (TCP1_hostTypes.lem Sock): fully bound quad,
-    // no error, no half-close (the shim checks these before dispatch).
-    enum string[10] sockFields = [
-            "fid", "is1", "is2", "ps1", "ps2", "sf", "es", "cantsndmore",
-            "cantrcvmore", "pr"
-        ];
-    int[10] sockIds;
-    foreach (k, f; sockFields)
-        sockIds[k] = strId(f);
-    Value[10] sockArgs;
-    sockArgs[0] = someVal(m, oneCtor(m, "FID", m.mkNum(0)));
-    sockArgs[1] = someVal(m, oneCtor(m, "IP", m.mkNum(lip)));
-    sockArgs[2] = someVal(m, oneCtor(m, "IP", m.mkNum(pip)));
-    sockArgs[3] = someVal(m, oneCtor(m, "Port", m.mkNum(q.localPort)));
-    sockArgs[4] = someVal(m, oneCtor(m, "Port", m.mkNum(q.peerPort)));
-    sockArgs[5] = sf;
-    sockArgs[6] = m.none();
-    sockArgs[7] = Value.fls();
-    sockArgs[8] = Value.fls();
-    sockArgs[9] = oneCtor(m, "TCP_PROTO", tcpSock);
-    Value sock = m.mkCtor("", sockIds, sockArgs[]);
-
-    // Interface and route tables in the shape the pinned timer traces
-    // use: one up interface owning the local address, one host route
-    // to the peer (test_outroute, TCP1_preHostTypes.lem 552).
-    Value[1] ipa = [oneCtor(m, "IP", m.mkNum(lip))];
-    Value ipset = m.mkList(ipa[]);
-    enum string[4] ifFields = ["ipset", "netmask", "primary", "up"];
-    int[4] ifIds;
-    foreach (k, f; ifFields)
-        ifIds[k] = strId(f);
-    Value[4] ifv = [
-        ipset, oneCtor(m, "NETMASK", m.mkNum(mask)),
-        oneCtor(m, "IP", m.mkNum(lip)), Value.tru()
-    ];
-    // ifds is a map from interface id to interface record, exactly the
-    // shape the pinned traces pin: (M (P (ETH 0) (R ...))).
-    Value[2] ifkv = [oneCtor(m, "ETH", m.mkNum(0)), m.mkCtor("", ifIds, ifv[])];
-    Value ifds = m.mkCtor("FMap", null, ifkv[]);
-    enum string[3] rtFields = ["destination_ip", "destination_netmask", "ifid"];
-    int[3] rtIds;
-    foreach (k, f; rtFields)
-        rtIds[k] = strId(f);
-    Value[3] rtv = [
-        oneCtor(m, "IP", m.mkNum(pip)),
-        oneCtor(m, "NETMASK", m.mkNum(0xFFFF_FFFFUL)),
-        oneCtor(m, "ETH", m.mkNum(0))
-    ];
-    Value[1] rtr = [m.mkCtor("", rtIds, rtv[])];
-    Value rttab = m.mkList(rtr[]);
-
-    Value[2] socksKv = [oneCtor(m, "SID", m.mkNum(0)), sock];
-    m.fields[HostField.socks] = m.mkCtor("FMap", null, socksKv[]);
-    m.fields[HostField.ifds] = ifds;
-    m.fields[HostField.rttab] = rttab;
-    m.fields[HostField.ticks] = m.mkNum(q.nowMs);
-    Value oq = m.mkList(null);
-    m.fields[HostField.oq] = oq;
-
-    Value arch = m.mkAtom("FreeBSD_4_6_RELEASE");
-
-    // Relation 1: the BSD output function computes (sock', outsegs).
-    Value[5] oa = [
-        arch, q.probe ? Value.tru(): Value.fls(), m.mkNum(q.nowMs), ifds, sock
-    ];
-    Value r1 = m.atom("tcp_output_really", oa[]);
-    Value sockOut = pairAt(r1, m, 0), outsegs = pairAt(r1, m, 1);
-    if (sockOut.kind == Value.Kind.unknown || outsegs.kind == Value.Kind.unknown)
-        return false;
-
-    // Relation 2: routing and enqueueing (rcvdsyn = F: the shim's
-    // output arms run on established sockets, never on a SYN
-    // receipt). The pair carries the rolled-back cb' and the queue.
-    Value[8] ea = [Value.fls(), arch, rttab, ifds, outsegs, oq, sock, sockOut];
-    Value r2 = m.atom("enqueue_or_fail_sock", ea[]);
-    Value oqPrime = pairAt(r2, m, 1);
-    if (!m.it.listShape(oqPrime) || oqPrime.seqLen != 1)
-        return false; // the model dropped the segment
-
-    // Extract the TCP segment from the enqueued message.
-    if (!m.it.listShape(outsegs) || outsegs.seqLen != 1)
-        return false;
-    Value msg = m.it.pool[outsegs.seqStart];
-    if (msg.kind != Value.Kind.ctor || msg.text != "TCP" || msg.seqLen != 1)
-        return false;
-    Value segV = m.it.pool[msg.seqStart];
-    return fillSegment(m, segV, seg);
-}
-
-/// Copy the model segment record into the wire-shaped output. Every
-/// flag the record leaves unset stays clear; unknown fields fail the
-/// dispatch rather than guess.
-private bool fillSegment(Model* m, Value segV, out ModelSegment seg)
-{
-    Value seq = m.recGet(segV, "seq"), ack = m.recGet(segV, "ack");
-    Value win = m.recGet(segV, "win"), data = m.recGet(segV, "data");
-    if (seq.kind != Value.Kind.num || ack.kind != Value.Kind.num || win.kind != Value.Kind.num)
-        return false;
-    seg.seq = cast(uint) seq.num;
-    seg.ack = cast(uint) ack.num;
-    seg.win = cast(ushort) win.num;
-    seg.flags = 0;
-    if (m.recGet(segV, "ACK").kind == Value.Kind.true_)
-        seg.flags |= TCP_ACK;
-    if (m.recGet(segV, "PSH").kind == Value.Kind.true_)
-        seg.flags |= TCP_PSH;
-    if (m.recGet(segV, "FIN").kind == Value.Kind.true_)
-        seg.flags |= TCP_FIN;
-    if (m.recGet(segV, "RST").kind == Value.Kind.true_)
-        seg.flags |= TCP_RST;
-    if (m.recGet(segV, "SYN").kind == Value.Kind.true_)
-        seg.flags |= TCP_SYN;
-    if (m.recGet(segV, "URG").kind == Value.Kind.true_)
-        seg.flags |= TCP_URG;
-    if (!m.it.listShape(data))
-        return false;
-    if (data.seqLen > seg.data.length)
-        return false;
-    foreach (k; 0 .. data.seqLen)
-    {
-        Value b = m.it.pool[data.seqStart + k];
-        if (b.kind != Value.Kind.num || b.num > 255)
-            return false;
-        seg.data[k] = cast(ubyte) b.num;
-    }
-    seg.dataLen = data.seqLen;
+    copyFlatSeg(fseg, seg);
     return true;
 }
 
-/// Big-endian IPv4 address as a model nat.
-private ulong ipWord(const(ubyte)[4] ip) pure @nogc nothrow
+/// Evaluates `timer_tt_2msl_1` on flat state for a TIME_WAIT deadline.
+bool modelTick2Msl(ulong expireMs, ulong nowMs, out bool expired)
 {
-    return (cast(ulong) ip[0] << 24) | (cast(ulong) ip[1] << 16) | (cast(ulong) ip[2] << 8) | ip[3];
+    FlatSocketState fs = flatInitSocketState(TargetArch.bsd, 1);
+    fs.st = TcpState.TIME_WAIT;
+    fs.cb.tt_2msl.arm(expireMs);
+    fs.nowTicks = nowMs;
+
+    FlatSegmentIn emptySeg;
+    FlatSegmentOut fseg;
+    immutable FlatTransitionResult res = flatDispatchEvent(fs, RuleEvent.timer_tt_2msl, emptySeg, fseg);
+    expired = res.matched && res.closeSocket;
+    return res.matched;
 }
 
-/// Wrap a value in Some (the socket record's option fields).
-private Value someVal(Model* m, Value v) @nogc nothrow
+/// Evaluates `timer_tt_rexmtsyn_1` or `timer_tt_rexmt_1` on flat state.
+bool modelTickRexmt(ref const ModelSockState q, TcpState st, ref const RexmtTimer tt,
+        out ModelTimerOutcome outcome)
 {
-    Value[1] a = [v];
-    return m.mkCtor("Some", null, a[]);
+    outcome = ModelTimerOutcome.init;
+    if (q.rcvBuf < q.rcvWnd || q.tMaxseg == 0)
+        return false;
+
+    FlatSocketState fs = buildFlatState(q, st);
+    fs.cb.t_advmss = OptNat.some(q.tMaxseg);
+    fs.cb.tt_rexmt = tt;
+    if (st == TcpState.SYN_RECEIVED)
+        fs.cb.tt_rexmt.mode = RexmtMode.Rexmt;
+
+    immutable RuleEvent ev = st == TcpState.SYN_SENT
+        ? RuleEvent.timer_tt_rexmtsyn : RuleEvent.timer_tt_rexmt;
+
+    FlatSegmentIn emptySeg;
+    FlatSegmentOut fseg;
+    immutable FlatTransitionResult res = flatDispatchEvent(fs, ev, emptySeg, fseg);
+    fillOutcome(res, fseg, outcome);
+    return res.matched;
 }
 
-/// One-argument constructor value (the model's option and address
-/// wrappers: FID, IP, Port, NETMASK, ETH, SID, TCP, TCP_PROTO).
-private Value oneCtor(Model* m, string nm, Value arg) @nogc nothrow
+/// Evaluates `timer_tt_persist_1` on flat state. Set `bareAck` when
+/// emitting a pure zero-window ACK without probing one payload byte.
+bool modelTickPersist(ref const ModelSockState q, ulong deadlineMs, bool bareAck,
+        out ModelTimerOutcome outcome)
 {
-    Value[1] a = [arg];
-    return m.mkCtor(nm, null, a[]);
+    outcome = ModelTimerOutcome.init;
+    if (q.rcvBuf < q.rcvWnd || q.tMaxseg == 0)
+        return false;
+
+    FlatSocketState fs = buildFlatState(q, TcpState.ESTABLISHED);
+    if (bareAck)
+    {
+        fs.sndq = null;
+        fs.sndq2 = null;
+    }
+    fs.cb.tt_rexmt.arm(RexmtMode.Persist, 0, deadlineMs);
+
+    FlatSegmentIn emptySeg;
+    FlatSegmentOut fseg;
+    immutable FlatTransitionResult res = flatDispatchEvent(fs, RuleEvent.timer_tt_persist,
+            emptySeg, fseg);
+    fillOutcome(res, fseg, outcome);
+    return res.matched;
 }
 
-/// Element k of a model pair value.
-private Value pairAt(Value p, Model* m, uint k) @nogc nothrow
+/// Evaluates `timer_tt_keep_1` on flat state.
+bool modelTickKeep(ref const ModelSockState q, ulong deadlineMs, out ModelTimerOutcome outcome)
 {
-    if (p.kind != Value.Kind.ctor && p.kind != Value.Kind.seq)
-        return Value.unknownV();
-    if (p.seqLen != 2 || k >= 2)
-        return Value.unknownV();
-    return m.it.pool[p.seqStart + k];
+    outcome = ModelTimerOutcome.init;
+    if (q.rcvBuf < q.rcvWnd || q.tMaxseg == 0)
+        return false;
+
+    FlatSocketState fs = buildFlatState(q, TcpState.ESTABLISHED);
+    fs.cb.tt_keep.arm(deadlineMs);
+
+    FlatSegmentIn emptySeg;
+    FlatSegmentOut fseg;
+    immutable FlatTransitionResult res = flatDispatchEvent(fs, RuleEvent.timer_tt_keep,
+            emptySeg, fseg);
+    fillOutcome(res, fseg, outcome);
+    return res.matched;
+}
+
+private FlatSocketState buildFlatState(ref const ModelSockState q, TcpState st) pure @nogc nothrow
+{
+    FlatSocketState fs = flatInitSocketState(TargetArch.bsd, 1);
+    immutable uint lip = readU32BE(q.localIp);
+    immutable uint pip = readU32BE(q.peerIp);
+    immutable uint mask = readU32BE(q.netmask);
+
+    // Clamp unscaled receive window to 65535 so tcp_output_really stays valid.
+    immutable uint rcvWnd = q.rcvWnd > 65_535u ? 65_535u : q.rcvWnd;
+    immutable uint rcvBuf = q.rcvBuf > 65_535u ? 65_535u : q.rcvBuf;
+    immutable uint safeBuf = rcvBuf < rcvWnd ? rcvWnd : rcvBuf;
+
+    fs.st = st;
+    fs.hasLocalIp = true;
+    fs.localIp = lip;
+    fs.hasPeerIp = true;
+    fs.peerIp = pip;
+    fs.hasLocalPort = true;
+    fs.localPort = q.localPort;
+    fs.hasPeerPort = true;
+    fs.peerPort = q.peerPort;
+
+    fs.hasLocalIf = true;
+    fs.localIfIp = lip;
+    fs.localNetmask = mask;
+    fs.ifUp = true;
+    fs.hasRoute = true;
+
+    fs.cb.iss = SeqLocal(q.iss);
+    fs.cb.snd_una = SeqLocal(q.sndUna);
+    fs.cb.snd_nxt = SeqLocal(q.sndNxt);
+    fs.cb.snd_max = SeqLocal(q.sndNxt);
+    fs.cb.snd_wnd = q.sndWnd;
+    fs.cb.rcv_nxt = SeqForeign(q.rcvNxt);
+    fs.cb.rcv_adv = SeqForeign(q.rcvNxt + rcvWnd);
+    fs.cb.rcv_wnd = rcvWnd;
+    fs.cb.t_maxseg = q.tMaxseg;
+    fs.cb.last_ack_sent = SeqForeign(q.rcvNxt);
+
+    fs.rcvBuf = safeBuf;
+    fs.rcvqLen = safeBuf - rcvWnd;
+    fs.sndq = q.sndq;
+    fs.sndq2 = q.sndq2;
+    fs.nowTicks = q.nowMs;
+    return fs;
+}
+
+private void copyFlatSeg(ref const FlatSegmentOut src, out ModelSegment dst) pure @nogc nothrow
+{
+    dst.seq = src.seq;
+    dst.ack = src.ack;
+    dst.flags = src.flags;
+    dst.win = src.win;
+    immutable size_t n = src.dataLen <= dst.data.length ? src.dataLen : dst.data.length;
+    if (n > 0)
+        dst.data[0 .. n] = src.data[0 .. n];
+    dst.dataLen = n;
+}
+
+private void fillOutcome(ref const FlatTransitionResult res, ref const FlatSegmentOut fseg,
+        out ModelTimerOutcome outcome) pure @nogc nothrow
+{
+    outcome.matched = res.matched;
+    outcome.closeSocket = res.closeSocket;
+    outcome.hasSegment = res.hasSegmentOut;
+    outcome.hasMss = fseg.hasMss;
+    if (res.hasSegmentOut)
+        copyFlatSeg(fseg, outcome.seg);
 }

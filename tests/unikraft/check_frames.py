@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fail the build when a guest function needs more stack than a thread has.
 
-The Unikraft guest runs on thread stacks of CONFIG_STACK_SIZE_PAGE_ORDER
-pages (256 KB today; the default was 64 KB). The model interpreter used
-to stage list elements in big stack arrays. A 100 KB frame overflowed
+The Unikraft guest runs on standard 64 KB thread stacks after flat CTFE
+synthesis [Ticket 372e7078a3]. The arena model interpreter used to
+stage list elements in big stack arrays. A 100 KB frame overflowed
 the stack silently: without virtual memory there is no guard page, so
 the guest corrupted its heap and died in a jump to address zero
 [Ticket 531cc82d4b].
