@@ -200,9 +200,11 @@ extern (C) int netkraft_guest_poll() @trusted
         netkraft_lockstat_tick(nowMs);
     while (device.recvPacket(rxBuffer[], len, tsNs))
     {
-        nowMs = tsNs / 1_000_000;
+        immutable ulong pktMs = tsNs / 1_000_000;
+        if (pktMs > nowMs)
+            nowMs = pktMs;
         size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[]);
-        if (!flush(txLen))
+        if (!stageOut(txLen))
             return -4;
     }
 
@@ -212,26 +214,28 @@ extern (C) int netkraft_guest_poll() @trusted
     // transmits every concurrent expiry intact and ends when the
     // next pass with the same stamp returns zero.
     while (table.tickTimers(nowMs, txBuffer[], len) > 0)
-        if (!flush(len))
+        if (!stageOut(len))
             return -4;
 
     serviceUdp(nowMs);
     serviceTcp(nowMs);
+    if (device.txPending() > 0 && device.flushAllTx() == 0)
+        return -4;
     return 0;
 }
 
-private bool flush(size_t txLen) @trusted
+private bool stageOut(size_t txLen) @trusted
 {
     if (txLen == 0)
         return true;
-    return device.stageTx(txBuffer[0 .. txLen]) && device.flushTx() >= 1;
+    return device.stageTxBatched(txBuffer[0 .. txLen]);
 }
 
 /// Frame sink the posix_netsock bridge calls to emit one Ethernet
 /// frame onto the netdev. Returns 1 when the frame left the shim.
 private int glueFlush(const ubyte* data, size_t len) @trusted
 {
-    return device.stageTx(data[0 .. len]) && device.flushTx() >= 1 ? 1 : 0;
+    return device.stageTxBatched(data[0 .. len]) && device.flushAllTx() >= 1 ? 1 : 0;
 }
 
 /// Echo one datagram per poll to the sender. The UDP RX ring is four
@@ -253,7 +257,7 @@ private void serviceUdp(ulong nowMs) @trusted
         size_t wrote, txLen;
         table.sendTo(udpEchoFd, srcIp, srcPort, echoBuffer[0 .. n], nowMs,
                 txBuffer[], wrote, txLen);
-        if (!flush(txLen))
+        if (!stageOut(txLen))
             return;
     }
 }
@@ -286,7 +290,7 @@ private void serviceTcp(ulong nowMs) @trusted
             {
                 size_t wrote, txLen;
                 table.send(fd, echoBuffer[0 .. n], nowMs, txBuffer[], wrote, txLen);
-                if (!flush(txLen))
+                if (!stageOut(txLen))
                     return;
                 continue;
             }
@@ -300,7 +304,7 @@ private void serviceTcp(ulong nowMs) @trusted
         {
             size_t txLen;
             table.close(fd, nowMs, txBuffer[], txLen);
-            if (!flush(txLen))
+            if (!stageOut(txLen))
                 return;
             removeChild(idx);
             continue;
