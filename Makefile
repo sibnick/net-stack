@@ -51,7 +51,7 @@ PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-flat-equiv conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
 
 all: $(LIB_TARGET)
 
@@ -133,6 +133,16 @@ conformance:
 	if [ $$fail -eq 0 ]; then echo "CONFORMANCE PASS (7 groups)"; \
 	else echo "CONFORMANCE FAIL"; fi; \
 	exit $$fail
+
+
+# Flat CTFE equivalence gate (ticket dcbb49d00f): replays all 14 Netsem
+# traces with flat-vs-arena cross-checks, all 7 RFC packet traces, unit
+# equivalence vectors, and Phase 7 external suites.
+test-flat-equiv: test-reference test-netsem-replay test-packet-replay conformance-external
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/flat_synth.d -of=$(BUILD_DIR)/netkraft_flat_synth
+	$(BUILD_DIR)/netkraft_flat_synth
+	@echo "FLAT-EQUIV PASS"
 
 test-qemu-host:
 	python3 -B tests/unikraft/test_qemu_gate.py

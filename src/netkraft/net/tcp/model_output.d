@@ -17,8 +17,10 @@ module netkraft.net.tcp.model_output;
 
 import netkraft.meta.compiler : RuleEvent;
 import netkraft.meta.config : TargetArch;
-import netkraft.meta.flat : FlatSegmentIn, FlatSegmentOut, FlatSocketState,
-    FlatTransitionResult, flatDispatchEvent, flatInitSocketState, flatOutputSegment;
+public import netkraft.meta.flat : FlatRstAction, FlatSegmentIn, FlatSegmentOut,
+    FlatSocketState, FlatTransitionResult, flatInitSocketState;
+import netkraft.meta.flat : flatDeliverDrop, flatDeliverPassiveOpen, flatDeliverSegment,
+    flatDispatchEvent, flatEvalRst, flatOutputSegment;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
 import netkraft.net.tcp.tcb : OptNat, RexmtTimer;
 import netkraft.net.wire.endian : readU32BE;
@@ -239,4 +241,32 @@ private void fillOutcome(ref const FlatTransitionResult res, ref const FlatSegme
     outcome.hasMss = fseg.hasMss;
     if (res.hasSegmentOut)
         copyFlatSeg(fseg, outcome.seg);
+}
+
+/// Evaluates `deliver_in_4` drop predicates on flat interface/segment state.
+FlatTransitionResult modelDeliverDrop(ref FlatSocketState fs, ref const(FlatSegmentIn) fseg)
+{
+    return flatDeliverDrop(fs, fseg);
+}
+
+/// Evaluates an inbound RST segment through RFC 5961 section 3.2 and RFC 1337.
+FlatRstAction modelEvalRst(ref FlatSocketState fs, ref const(FlatSegmentIn) fseg,
+        out FlatSegmentOut segOut, out FlatTransitionResult res)
+{
+    res = FlatTransitionResult.init;
+    return flatEvalRst(fs, fseg, segOut, res);
+}
+
+/// Evaluates `deliver_in_1` passive open in LISTEN or SYN reuse in TIME_WAIT.
+FlatTransitionResult modelDeliverIn1(ref const(FlatSocketState) listenSock,
+        ref const(FlatSegmentIn) fseg, out FlatSocketState childSock, out FlatSegmentOut segOut)
+{
+    return flatDeliverPassiveOpen(listenSock, fseg, childSock, segOut);
+}
+
+/// Evaluates `deliver_in_2` / `deliver_in_3` on connected, SYN_SENT, or TIME_WAIT flat state.
+FlatTransitionResult modelDeliverSegment(ref FlatSocketState fs, ref const(FlatSegmentIn) fseg,
+        out FlatSegmentOut segOut)
+{
+    return flatDeliverSegment(fs, fseg, segOut);
 }

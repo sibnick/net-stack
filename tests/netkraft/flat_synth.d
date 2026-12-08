@@ -9,10 +9,20 @@ module netkraft.flat_synth;
 import netkraft.meta.compiler;
 import netkraft.meta.config;
 import netkraft.meta.flat;
+import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp;
+import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.tcp.model_output : ModelSegment, ModelSockState, ModelTimerOutcome,
     modelOutputSegment, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
-import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG;
+import netkraft.net.udp.endpoint : UdpEndpoint;
+import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
+import netkraft.net.wire.endian : readU16BE, readU32BE, writeU16BE, writeU32BE;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP,
+    IPV4_FLAG_DF, IPV4_HLEN_MIN, Ipv4Header, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH,
+    TCP_RST, TCP_SYN, TCP_URG, TcpHeader, parseIpv4Header, parseTcpHeader,
+    writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
+import netkraft.posix.socket : SocketError, SocketTable, SocketType;
 
 @safe @nogc nothrow:
 
@@ -23,7 +33,7 @@ import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, 
 static assert(flatSynthReport.passed);
 static assert(flatSynthReport.compilerVerified);
 static assert(flatSynthReport.loweringErrors == 0);
-static assert(flatSynthReport.loweredRules == 9);
+static assert(flatSynthReport.loweredRules == 12);
 static assert(flatSynthReport.unresolvedConflicts == 0);
 static assert(flatSynthReport.sourceOrderPreserved);
 
@@ -894,4 +904,281 @@ unittest
     assert(modelTickRexmt(q, TcpState.ESTABLISHED, rt, rOut));
     assert(rOut.matched && rOut.hasSegment && !rOut.closeSocket);
     assert(rOut.seg.seq == 1001 && rOut.seg.dataLen == 2 && rOut.seg.data[0 .. 2] == PAY[]);
+}
+
+
+@("flat deliver_in_1/2/3 and RST rules match HOL4 semantics across states")
+unittest
+{
+    enum uint LIP = (10u << 24) | 1u;
+    enum uint PIP = (10u << 24) | 2u;
+
+    // 1. deliver_in_1 passive open in LISTEN -> SYN_RECEIVED child + SYN,ACK.
+    FlatSocketState lis = flatInitSocketState(TargetArch.bsd, 1);
+    lis.st = TcpState.LISTEN;
+    lis.hasLocalIp = true;
+    lis.localIp = LIP;
+    lis.hasLocalPort = true;
+    lis.localPort = 8080;
+    lis.localIfIp = LIP;
+    lis.localNetmask = 0xFF00_0000u;
+    lis.nextIss = 5000;
+    lis.listenBacklog = 0;
+    lis.listenBacklogMax = 4;
+    lis.cb.t_advmss = OptNat.some(1460);
+
+    FlatSegmentIn syn;
+    syn.srcIp = PIP;
+    syn.dstIp = LIP;
+    syn.srcPort = 40000;
+    syn.dstPort = 8080;
+    syn.seq = 9000;
+    syn.flags = TCP_SYN;
+    syn.win = 16384;
+
+    FlatSocketState child;
+    FlatSegmentOut synAck;
+    auto r1 = flatDeliverPassiveOpen(lis, syn, child, synAck);
+    assert(r1.matched && r1.ruleId == "deliver_in_1" && r1.spawnedChild);
+    assert(r1.nextState == TcpState.SYN_RECEIVED && r1.hasSegmentOut);
+    assert(synAck.flags == (TCP_SYN | TCP_ACK) && synAck.seq == 5000 && synAck.ack == 9001);
+
+    // 2. deliver_in_3 final ACK promotes child SYN_RECEIVED -> ESTABLISHED.
+    FlatSegmentIn finAckHandshake;
+    finAckHandshake.srcIp = PIP;
+    finAckHandshake.dstIp = LIP;
+    finAckHandshake.srcPort = 40000;
+    finAckHandshake.dstPort = 8080;
+    finAckHandshake.seq = 9001;
+    finAckHandshake.ack = 5001;
+    finAckHandshake.flags = TCP_ACK;
+    finAckHandshake.win = 16384;
+
+    FlatSegmentOut ackOut;
+    auto r3 = flatDeliverSegment(child, finAckHandshake, ackOut);
+    assert(r3.matched && r3.ruleId == "deliver_in_3" && !r3.hasSegmentOut);
+    assert(child.st == TcpState.ESTABLISHED && child.cb.snd_una.raw == 5001);
+
+    // 3. deliver_in_2 simultaneous open (bare SYN in SYN_SENT -> SYN_RECEIVED).
+    FlatSocketState sim = flatInitSocketState(TargetArch.bsd, 1);
+    sim.st = TcpState.SYN_SENT;
+    sim.hasLocalIp = true;
+    sim.localIp = LIP;
+    sim.hasLocalPort = true;
+    sim.localPort = 3000;
+    sim.hasPeerIp = true;
+    sim.peerIp = PIP;
+    sim.hasPeerPort = true;
+    sim.peerPort = 80;
+    sim.localIfIp = LIP;
+    sim.cb.iss = SeqLocal(2000);
+    sim.cb.snd_una = SeqLocal(2000);
+    sim.cb.snd_nxt = SeqLocal(2001);
+    sim.cb.snd_max = SeqLocal(2001);
+
+    FlatSegmentIn peerSyn;
+    peerSyn.srcIp = PIP;
+    peerSyn.dstIp = LIP;
+    peerSyn.srcPort = 80;
+    peerSyn.dstPort = 3000;
+    peerSyn.seq = 7000;
+    peerSyn.flags = TCP_SYN;
+    peerSyn.win = 8192;
+
+    FlatSegmentOut simOut;
+    auto rSim = flatDeliverSegment(sim, peerSyn, simOut);
+    assert(rSim.matched && rSim.ruleId == "deliver_in_2" && rSim.hasSegmentOut);
+    assert(sim.st == TcpState.SYN_RECEIVED);
+    assert(simOut.flags == (TCP_SYN | TCP_ACK) && simOut.seq == 2000 && simOut.ack == 7001);
+
+    // 4. RFC 5961 RST placement: off-edge in-window draws challenge ACK, edge resets.
+    FlatSegmentIn offRst;
+    offRst.srcIp = PIP;
+    offRst.dstIp = LIP;
+    offRst.srcPort = 40000;
+    offRst.dstPort = 8080;
+    offRst.seq = 9010;
+    offRst.flags = TCP_RST | TCP_ACK;
+    FlatTransitionResult rstRes;
+    FlatSegmentOut rstOut;
+    assert(flatEvalRst(child, offRst, rstOut, rstRes) == FlatRstAction.challengeAck);
+    assert(rstRes.hasSegmentOut && rstOut.flags == TCP_ACK && rstOut.ack == 9001);
+    assert(child.st == TcpState.ESTABLISHED);
+
+    FlatSegmentIn onRst = offRst;
+    onRst.seq = 9001;
+    rstRes = FlatTransitionResult.init;
+    assert(flatEvalRst(child, onRst, rstOut, rstRes) == FlatRstAction.reset);
+    assert(rstRes.closeSocket && child.st == TcpState.CLOSED);
+}
+
+private size_t buildTestTcpFrame(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
+        const(ubyte)[6] srcMac, const(ubyte)[6] dstMac, ushort sp, ushort dp,
+        uint seq, uint ack, ubyte flags, ushort win, const(ubyte)[] payload, ubyte[] outBuf)
+{
+    ubyte[TCP_HLEN_MIN + 256] tcpSeg;
+    TcpHeader th;
+    th.srcPort(sp);
+    th.dstPort(dp);
+    th.seqNum(seq);
+    th.ackNum(ack);
+    th.setDataOffset(5);
+    th.flags = flags;
+    th.window(win);
+    auto ts = MutPacketSlice(tcpSeg[0 .. TCP_HLEN_MIN]);
+    assert(writeTcpHeader(ts, th));
+    if (payload.length > 0)
+        tcpSeg[TCP_HLEN_MIN .. TCP_HLEN_MIN + payload.length] = payload[];
+    immutable size_t tcpLen = TCP_HLEN_MIN + payload.length;
+    writeU16BE(tcpSeg[16 .. 18], tcpChecksum(srcIp, dstIp, tcpSeg[0 .. tcpLen]));
+
+    EthHeader eh;
+    eh.dstMac = dstMac;
+    eh.srcMac = srcMac;
+    eh.etherType = ETH_P_IP;
+    auto es = MutPacketSlice(outBuf[0 .. ETH_HLEN]);
+    assert(writeEthHeader(es, eh));
+
+    Ipv4Header ih;
+    ih.versionIhl = 0x45;
+    ih.totalLength = cast(ushort)(IPV4_HLEN_MIN + tcpLen);
+    ih.identification = 1;
+    ih.setFlagsFragOffset(IPV4_FLAG_DF, 0);
+    ih.ttl = 64;
+    ih.protocol = IPPROTO_TCP;
+    ih.srcAddr = srcIp;
+    ih.dstAddr = dstIp;
+    ih.checksum(0);
+    auto is_ = MutPacketSlice(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
+    assert(writeIpv4Header(is_, ih));
+    writeU16BE(outBuf[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
+    outBuf[ETH_HLEN + IPV4_HLEN_MIN .. ETH_HLEN + IPV4_HLEN_MIN + tcpLen] = tcpSeg[0 .. tcpLen];
+    return ETH_HLEN + IPV4_HLEN_MIN + tcpLen;
+}
+
+@("TIME_WAIT lost-ACK retransmitted-FIN regression (flat + wire)")
+@trusted unittest
+{
+    // Part A: flat deliver_in_3 Case 4 in TIME_WAIT refreshes 2MSL and sends win=0 ACK.
+    enum uint LIP = (10u << 24) | (0u << 16) | (2u << 8) | 15u;
+    enum uint PIP = (10u << 24) | (0u << 16) | (2u << 8) | 2u;
+
+    FlatSocketState tw = flatInitSocketState(TargetArch.bsd, 1);
+    tw.relativeSlowTimer = true;
+    tw.st = TcpState.TIME_WAIT;
+    tw.hasLocalIp = true;
+    tw.localIp = LIP;
+    tw.hasLocalPort = true;
+    tw.localPort = 8080;
+    tw.hasPeerIp = true;
+    tw.peerIp = PIP;
+    tw.hasPeerPort = true;
+    tw.peerPort = 31337;
+    tw.localIfIp = LIP;
+    tw.cb.snd_una = SeqLocal(2002);
+    tw.cb.snd_nxt = SeqLocal(2002);
+    tw.cb.snd_max = SeqLocal(2002);
+    tw.cb.rcv_nxt = SeqForeign(700_002);
+    tw.cb.tt_2msl.arm(220 + 60_000);
+    tw.nowTicks = 20_220;
+
+    FlatSegmentIn retransFin;
+    retransFin.srcIp = PIP;
+    retransFin.dstIp = LIP;
+    retransFin.srcPort = 31337;
+    retransFin.dstPort = 8080;
+    retransFin.seq = 700_001;
+    retransFin.ack = 2002;
+    retransFin.flags = TCP_FIN | TCP_ACK;
+    retransFin.win = 16384;
+
+    FlatSegmentOut reAck;
+    auto twRes = flatDeliverSegment(tw, retransFin, reAck);
+    assert(twRes.matched && twRes.ruleId == "deliver_in_3" && twRes.hasSegmentOut);
+    assert(twRes.timeWaitRefresh);
+    assert(reAck.flags == TCP_ACK && reAck.win == 0 && reAck.seq == 2002 && reAck.ack == 700_002);
+    assert(tw.cb.tt_2msl.deadline == 20_220 + 60); // 60 * tickScale=1 in flatSlowTimer
+
+    // Part B: full Ipv4Stack + SocketTable wire path with dropped initial FIN-ACK.
+    static immutable ubyte[4] hostIp = [10, 0, 2, 15];
+    static immutable ubyte[4] mask = [255, 255, 255, 0];
+    static immutable ubyte[4] peerIp = [10, 0, 2, 2];
+    static immutable ubyte[6] hostMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    static immutable ubyte[6] peerMac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+
+    Ipv4Stack stack;
+    UdpEndpoint udp;
+    TcpEndpoint tcp;
+    SocketTable tbl;
+    Ipv4Config cfg;
+    cfg.localIp = hostIp;
+    cfg.netmask = mask;
+    cfg.gateway = peerIp;
+    cfg.localMac = hostMac;
+    cfg.mtu = 1500;
+    assert(stack.init(cfg));
+    stack.arp.update(peerIp, peerMac, 1);
+    assert(tbl.link(&stack, &udp, &tcp));
+
+    ubyte[256] rxBuf, txBuf;
+    int lfd = tbl.socket(SocketType.stream);
+    assert(lfd >= 0);
+    assert(tbl.bind(lfd, hostIp, 8080) == SocketError.ok);
+    assert(tbl.listen(lfd, 4) == SocketError.ok);
+
+    // Three-way handshake.
+    size_t rlen = buildTestTcpFrame(peerIp, hostIp, peerMac, hostMac, 31337, 8080,
+            700_000, 0, TCP_SYN, 16384, null, rxBuf[]);
+    size_t tlen = tbl.ingest(rxBuf[0 .. rlen], 100, txBuf[]);
+    assert(tlen > 0);
+    int cfd;
+    ubyte[4] accIp;
+    ushort accPort;
+    assert(tbl.accept(lfd, cfd, accIp, accPort) == SocketError.ok);
+
+    PacketSlice ps = PacketSlice(txBuf[ETH_HLEN .. tlen]);
+    Ipv4Header ihOut;
+    assert(parseIpv4Header(ps, ihOut));
+    TcpHeader thOut;
+    assert(parseTcpHeader(ps, thOut));
+    immutable uint hostIss = thOut.seqNum();
+
+    rlen = buildTestTcpFrame(peerIp, hostIp, peerMac, hostMac, 31337, 8080,
+            700_001, hostIss + 1, TCP_ACK, 16384, null, rxBuf[]);
+    assert(tbl.ingest(rxBuf[0 .. rlen], 110, txBuf[]) == 0);
+
+    // Active close -> FIN_WAIT_1 -> FIN_WAIT_2 -> TIME_WAIT (drop the emitted FIN-ACK!).
+    assert(tbl.close(cfd, 200, txBuf[], tlen) == SocketError.ok && tlen > 0);
+    rlen = buildTestTcpFrame(peerIp, hostIp, peerMac, hostMac, 31337, 8080,
+            700_001, hostIss + 2, TCP_ACK, 16384, null, rxBuf[]);
+    assert(tbl.ingest(rxBuf[0 .. rlen], 210, txBuf[]) == 0);
+
+    size_t finFrameLen = buildTestTcpFrame(peerIp, hostIp, peerMac, hostMac, 31337, 8080,
+            700_001, hostIss + 2, TCP_FIN | TCP_ACK, 16384, null, rxBuf[]);
+    tlen = tbl.ingest(rxBuf[0 .. finFrameLen], 220, txBuf[]);
+    assert(tlen > 0); // initial ACK emitted, then lost in transit!
+    assert(!tbl.isOpen(cfd));
+
+    // At t = 20_220, peer retransmits exact same FIN -> host re-ACKs (win 0) and refreshes 2MSL to 80_220.
+    tlen = tbl.ingest(rxBuf[0 .. finFrameLen], 20_220, txBuf[]);
+    assert(tlen > 0);
+    ps = PacketSlice(txBuf[ETH_HLEN .. tlen]);
+    assert(parseIpv4Header(ps, ihOut) && parseTcpHeader(ps, thOut));
+    assert((thOut.flags & TCP_ACK) != 0 && thOut.window() == 0);
+    assert(thOut.seqNum() == hostIss + 2 && thOut.ackNum() == 700_002);
+
+    // At t = 70_000 (past initial 60_220, before refreshed 80_220), 2MSL must NOT expire yet.
+    size_t dummyTx;
+    assert(tbl.tickTimers(70_000, txBuf[], dummyTx) == 0);
+    tlen = tbl.ingest(rxBuf[0 .. finFrameLen], 70_000, txBuf[]);
+    assert(tlen > 0); // refreshed again to 130_000!
+
+    // After t = 130_000, 2MSL expires cleanly and a follow-up FIN hits listener RST.
+    assert(tbl.tickTimers(130_000, txBuf[], dummyTx) == 0);
+    tlen = tbl.ingest(rxBuf[0 .. finFrameLen], 130_001, txBuf[]);
+    assert(tlen > 0);
+    ps = PacketSlice(txBuf[ETH_HLEN .. tlen]);
+    assert(parseIpv4Header(ps, ihOut) && parseTcpHeader(ps, thOut));
+    assert((thOut.flags & TCP_RST) != 0);
 }

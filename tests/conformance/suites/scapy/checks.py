@@ -551,6 +551,27 @@ def check_syn_flood(net):
         )
 
 
+
+
+def check_timewait_lost_ack_retrans_fin(net):
+    """Lost TIME_WAIT FIN-ACK triggers re-ACK on peer FIN retransmit."""
+    iss, irs = handshake(net, 50130)
+    send_data(net, 50130, irs, b"close")
+    if echoed(net) != b"close":
+        raise CheckFail("echo before FIN failed")
+    irs += 5
+    # Send FIN and check ACK + FIN close exchange, then simulate lost FIN-ACK by retransmitting FIN.
+    net.mark_now()
+    net.send(net.tcp(50130, ECHO_PORT, "FA", irs, iss + 1))
+    replies = net.answers()
+    if not any(TCP in f and "A" in str(f[TCP].flags) and f[TCP].ack == irs + 1 for f in replies):
+        raise CheckFail("peer FIN did not draw ACK")
+    # Retransmitted FIN at irs must still draw an ACK even if previous ACK was lost.
+    net.mark_now()
+    net.send(net.tcp(50130, ECHO_PORT, "FA", irs, iss + 1))
+    net.expect_one("retransmitted FIN re-ACK", want_ack(irs + 1))
+
+
 CHECKS = {
     "baseline_echo": check_baseline_echo,
     "rst_offedge_challenge": check_rst_offedge_challenge,
@@ -565,6 +586,7 @@ CHECKS = {
     "paws_old_drop": check_paws_old_drop,
     "paws_wrap_accept": check_paws_wrap_accept,
     "syn_flood": check_syn_flood,
+    "timewait_lost_ack_retrans_fin": check_timewait_lost_ack_retrans_fin,
 }
 
 

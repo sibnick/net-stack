@@ -3779,9 +3779,20 @@ int tokenize(string line, ref string[20000] toks) pure @nogc nothrow
     return cast(int) n;
 }
 
+/// Optional observer invoked right before `ev time`/`ev deliver` (`before = true`)
+/// and right after `expect <rule>` succeeds (`before = false`).
+alias TraceStepHook = void function(void* ctx, ref Model m, string kind,
+        string expRule, bool before) @trusted nothrow;
+
 /// One replay: parses a trace, drives the model, and reports the first
 /// mismatch. Returns true when every expectation holds.
 bool runTrace(string text, ref Sink diag) @trusted nothrow
+{
+    return runTraceObserved(text, diag, null, null);
+}
+
+/// Replay a trace while notifying an optional step observer.
+bool runTraceObserved(string text, ref Sink diag, TraceStepHook hook, void* hookCtx) @trusted nothrow
 {
     Model m;
     LineAgg agg;
@@ -3793,6 +3804,7 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
     uint nHoles;
     string expRule;
     string expRet; // "" = unchecked, "-" = none
+    string lastEvKind;
     struct Wit
     {
         string name;
@@ -3958,14 +3970,19 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
             }
             else if (kind == "time" && nt - pos == 1)
             {
+                if (hook !is null)
+                    hook(hookCtx, m, kind, "", true);
                 ulong t = 0;
                 if (parseNum(toks[pos], t))
                     ok = stepTime(&m, t);
             }
             else if (kind == "deliver")
             {
+                if (hook !is null)
+                    hook(hookCtx, m, kind, "", true);
                 ok = deliverStep(&m);
             }
+            lastEvKind = kind;
             m.it.unbindTo(top);
             evDone = true;
             evOk = ok;
@@ -4037,6 +4054,8 @@ bool runTrace(string text, ref Sink diag) @trusted nothrow
                 }
             }
             evDone = false;
+            if (hook !is null && (lastEvKind == "time" || lastEvKind == "deliver"))
+                hook(hookCtx, m, lastEvKind, expRule, false);
         }
         else if (kw == "snap" && nt >= 2)
         {

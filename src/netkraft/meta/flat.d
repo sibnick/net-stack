@@ -11,6 +11,7 @@ public import netkraft.proto.types;
 public import netkraft.net.tcp.tcb;
 import netkraft.meta.compiler;
 import netkraft.meta.config;
+import netkraft.net.tcp.options : pawsAccept;
 import netkraft.net.tcp.seq;
 import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG;
 
@@ -57,6 +58,16 @@ struct FlatSocketState
     uint tickScale = 1;
     bool relativeSlowTimer = false;
     TargetArch arch = TargetArch.bsd;
+
+    // Receive-path state for deliver_in_1 / deliver_in_2 / deliver_in_3.
+    ulong tsRecentAgeStart;
+    ulong pawsWindowTicks = 24UL * 86_400_000UL;
+    uint listenBacklog;
+    uint listenBacklogMax;
+    uint nextIss;
+    bool hasFid = true;
+    bool finSent;
+    bool immediateAck = false;
 }
 
 /// Caller-owned flat inbound TCP segment descriptor.
@@ -124,6 +135,28 @@ struct FlatTransitionResult
     bool hasSegmentOut;
     ulong outQueueDeadline;
     SoftError routeError = SoftError.none;
+
+    // Receive-path outcome flags populated by deliver_in_1 / 2 / 3 / RST.
+    bool spawnedChild;
+    bool pawsDropped;
+    bool ackAdvanced;
+    uint prevSndUna;
+    uint newSndUna;
+    bool finReassembled;
+    bool dataAccepted;
+    uint dataTrimOffset;
+    uint dataTrimLen;
+    bool dataOutOfOrder;
+    bool timeWaitRefresh;
+    bool timeWaitReuse;
+}
+
+/// Action chosen by RFC 5961 / RFC 1337 flat RST evaluation.
+enum FlatRstAction : ubyte
+{
+    drop,
+    reset,
+    challengeAck,
 }
 
 /// Compile-time synthesis report for the flat CTFE lowerer.
@@ -821,6 +854,571 @@ bool flatBuildBsdPhantomSegment(ref const(TcpCb) cb, ref const(FlatSocketState) 
     return true;
 }
 
+/// Updates `RttInf` for one measured RTT tick count (`update_rtt`, TCP1_auxFns.lem 760).
+private void flatUpdateRtt(ref RttInf ri, uint rtt) pure @nogc nothrow
+{
+    if (!ri.tf_srtt_valid)
+    {
+        ri.t_srtt = rtt;
+        ri.t_rttvar = rtt / 2;
+    }
+    ri.t_rttupdated++;
+    ri.tf_srtt_valid = true;
+    ri.t_lastrtt = rtt;
+    ri.t_lastshift = 0;
+    ri.t_wassyn = false;
+}
+
+/// Builds an empty pure-ACK control segment from `cb`.
+private void flatBuildAckSegment(ref const(FlatSocketState) sock, ref const(TcpCb) cb,
+        ushort winOverride, bool useOverride, out FlatSegmentOut segOut) pure @nogc nothrow
+{
+    segOut = FlatSegmentOut.init;
+    immutable ulong scaleWin = useOverride ? winOverride
+        : (cb.rcv_scale < 16 ? (cb.rcv_wnd >> cb.rcv_scale) : 0UL);
+    segOut.localIp = sock.localIp;
+    segOut.peerIp = sock.peerIp;
+    segOut.localPort = sock.localPort;
+    segOut.peerPort = sock.peerPort;
+    segOut.seq = cb.snd_nxt.raw;
+    segOut.ack = cb.rcv_nxt.raw;
+    segOut.flags = TCP_ACK;
+    segOut.win = cast(ushort)(scaleWin > 0xFFFFUL ? 0xFFFFu : scaleWin);
+    if (cb.tf_doing_tstmp)
+    {
+        segOut.hasTs = true;
+        segOut.tsVal = cast(uint) sock.nowTicks;
+        segOut.tsEcr = cb.ts_recent.open_ ? cast(uint) cb.ts_recent.openedAt : 0u;
+    }
+}
+
+/// Evaluates an inbound RST segment using RFC 5961 section 3.2 and RFC 1337.
+FlatRstAction flatEvalRst(ref FlatSocketState sock, ref const(FlatSegmentIn) segIn,
+        out FlatSegmentOut segOut, ref FlatTransitionResult res) pure @nogc nothrow
+{
+    segOut = FlatSegmentOut.init;
+    if ((segIn.flags & TCP_RST) == 0)
+        return FlatRstAction.drop;
+    if (sock.st == TcpState.CLOSED || sock.st == TcpState.LISTEN || sock.st == TcpState.TIME_WAIT)
+        return FlatRstAction.drop;
+
+    immutable SeqForeign rstSeq = SeqForeign(segIn.seq);
+    if (rstSeq == sock.cb.rcv_nxt)
+    {
+        immutable SoftError err = sock.st == TcpState.SYN_SENT
+            ? SoftError.ECONNREFUSED : SoftError.ECONNRESET;
+        sock = flatTcpClose(sock, res);
+        sock.error = err;
+        res.routeError = err;
+        res.matched = true;
+        res.nextState = TcpState.CLOSED;
+        return FlatRstAction.reset;
+    }
+    if (sock.st != TcpState.SYN_SENT && flatRecvAcceptable(sock.cb, rstSeq, 1))
+    {
+        flatBuildAckSegment(sock, sock.cb, 0, false, segOut);
+        res.hasSegmentOut = true;
+        res.matched = true;
+        res.nextState = sock.st;
+        return FlatRstAction.challengeAck;
+    }
+    return FlatRstAction.drop;
+}
+
+/// Flat HOL4 `deliver_in_1` transition: passive open in LISTEN and SYN reuse in TIME_WAIT.
+bool flatDeliverIn1Step(ref FlatSocketState sock, ref const(FlatSegmentIn) segIn,
+        ref FlatTransitionResult res, ref FlatSegmentOut segOut) pure @nogc nothrow
+{
+    segOut = FlatSegmentOut.init;
+    if (sock.st != TcpState.LISTEN && sock.st != TcpState.TIME_WAIT)
+        return false;
+    if ((segIn.flags & (TCP_SYN | TCP_ACK | TCP_RST | TCP_FIN)) != TCP_SYN)
+        return false;
+    if (!segIn.hasSrcIp || !segIn.hasDstIp || !segIn.hasSrcPort || !segIn.hasDstPort)
+        return false;
+    if (!flatIsLocalIp(sock, segIn.dstIp))
+        return false;
+    if (flatIsBroadOrMulticast(segIn.dstIp) || flatIsBroadOrMulticast(segIn.srcIp))
+        return false;
+    if (segIn.dstIp == segIn.srcIp && segIn.dstPort == segIn.srcPort)
+        return false;
+
+    if (sock.st == TcpState.TIME_WAIT)
+    {
+        if (!sock.hasPeerIp || !sock.hasPeerPort || !sock.hasLocalPort)
+            return false;
+        if (sock.peerIp != segIn.srcIp || sock.peerPort != segIn.srcPort
+                || sock.localPort != segIn.dstPort)
+            return false;
+        if (sock.hasLocalIp && sock.localIp != 0 && sock.localIp != segIn.dstIp)
+            return false;
+        if (!SeqForeign(segIn.seq).gt(sock.cb.rcv_nxt))
+            return false;
+        if (sock.cb.ts_recent.open_ && segIn.hasTs)
+        {
+            uint tsRec = cast(uint) sock.cb.ts_recent.openedAt;
+            bool tsOpen = true;
+            ulong tsAt = sock.tsRecentAgeStart;
+            if (!pawsAccept(tsRec, tsOpen, tsAt, true, segIn.tsVal, sock.nowTicks,
+                    sock.pawsWindowTicks))
+            {
+                res.pawsDropped = true;
+                return false;
+            }
+        }
+        sock = flatTcpClose(sock, res);
+        res.timeWaitReuse = true;
+        return true;
+    }
+
+    // LISTEN passive open.
+    if (sock.hasPeerIp || sock.hasPeerPort)
+        return false;
+    if (sock.hasLocalIp && sock.localIp != 0 && sock.localIp != segIn.dstIp)
+        return false;
+    if (sock.hasLocalPort && sock.localPort != segIn.dstPort)
+        return false;
+    if (sock.listenBacklogMax != 0 && sock.listenBacklog >= sock.listenBacklogMax)
+        return false;
+
+    FlatSocketState child = sock;
+    child.st = TcpState.SYN_RECEIVED;
+    child.hasLocalIp = true;
+    child.localIp = segIn.dstIp;
+    child.hasLocalPort = true;
+    child.localPort = segIn.dstPort;
+    child.hasPeerIp = true;
+    child.peerIp = segIn.srcIp;
+    child.hasPeerPort = true;
+    child.peerPort = segIn.srcPort;
+    child.hasFid = false;
+    child.listenBacklog = 0;
+    child.listenBacklogMax = 0;
+
+    TcpCb cb = initialTcpCb();
+    if (sock.tickScale > 1)
+    {
+        cb.t_rttinf.t_srtt = 3 * sock.tickScale;
+        cb.t_rttinf.t_rttmin = sock.tickScale;
+    }
+    immutable uint rcvWnd = sock.rcvBuf > 65_535u ? 65_535u : sock.rcvBuf;
+    cb.iss = SeqLocal(sock.nextIss);
+    cb.irs = SeqForeign(segIn.seq);
+    cb.rcv_nxt = SeqForeign(segIn.seq + 1);
+    cb.rcv_up = cb.rcv_nxt;
+    cb.rcv_wnd = rcvWnd;
+    cb.rcv_adv = cb.rcv_nxt.add(rcvWnd);
+    cb.last_ack_sent = cb.rcv_nxt;
+    cb.snd_una = cb.iss;
+    cb.snd_nxt = cb.iss.add(1);
+    cb.snd_max = cb.iss.add(1);
+    cb.snd_wnd = segIn.win;
+    cb.t_maxseg = sock.cb.t_maxseg;
+    cb.t_advmss = sock.cb.t_advmss;
+    cb.tt_keep.arm(flatSlowTimer(sock, FLAT_TCPTV_KEEP_IDLE));
+    cb.tt_rexmt = flatStartRexmtTimer(RexmtMode.RexmtSyn, sock.arch, 0, false,
+            cb.t_rttinf, sock.nowTicks, sock.tickScale);
+    if (segIn.hasTs)
+    {
+        cb.ts_recent.open(segIn.tsVal);
+        child.tsRecentAgeStart = sock.nowTicks;
+    }
+
+    child.cb = cb;
+    if (!flatBuildSynAckSegment(cb, child, segOut))
+        return false;
+
+    TcpCb cb0 = cb;
+    cb0.snd_nxt = cb.iss;
+    cb0.snd_max = cb.iss;
+    cb0.last_ack_sent = SeqForeign(0);
+    cb0.rcv_adv = SeqForeign(0);
+    TcpCb cbOut;
+    bool enqueued = false;
+    flatEnqueueOrFailCb(true, child, cb0, cb, segOut, true, cbOut, enqueued);
+    child.cb = cbOut;
+
+    sock = child;
+    res.spawnedChild = true;
+    res.hasSegmentOut = enqueued;
+    res.dropSegment = true;
+    return true;
+}
+
+/// Flat HOL4 `deliver_in_2` transition: active-open completion and simultaneous open in SYN_SENT.
+bool flatDeliverIn2Step(ref FlatSocketState sock, ref const(FlatSegmentIn) segIn,
+        ref FlatTransitionResult res, ref FlatSegmentOut segOut) pure @nogc nothrow
+{
+    segOut = FlatSegmentOut.init;
+    if (sock.st != TcpState.SYN_SENT)
+        return false;
+    if ((segIn.flags & TCP_SYN) == 0 || (segIn.flags & TCP_RST) != 0 || (segIn.flags & TCP_FIN) != 0)
+        return false;
+    if (!segIn.hasSrcIp || !segIn.hasDstIp || !segIn.hasSrcPort || !segIn.hasDstPort)
+        return false;
+    if (!sock.hasLocalIp || !sock.hasPeerIp || !sock.hasLocalPort || !sock.hasPeerPort)
+        return false;
+    if (segIn.srcIp != sock.peerIp || segIn.srcPort != sock.peerPort
+            || segIn.dstIp != sock.localIp || segIn.dstPort != sock.localPort)
+        return false;
+    if (!flatIsLocalIp(sock, segIn.dstIp)
+            || flatIsBroadOrMulticast(segIn.dstIp) || flatIsBroadOrMulticast(segIn.srcIp))
+        return false;
+
+    immutable bool hasAck = (segIn.flags & TCP_ACK) != 0;
+    if (hasAck)
+    {
+        if (!sock.cb.iss.lt(SeqLocal(segIn.ack)) || !SeqLocal(segIn.ack).leq(sock.cb.snd_max))
+            return false;
+    }
+
+    uint tsRecentVal = cast(uint) sock.cb.ts_recent.openedAt;
+    bool tsOpen = sock.cb.ts_recent.open_;
+    ulong tsAt = sock.tsRecentAgeStart;
+    if (segIn.hasTs)
+    {
+        if (!pawsAccept(tsRecentVal, tsOpen, tsAt, true, segIn.tsVal, sock.nowTicks,
+                sock.pawsWindowTicks))
+        {
+            res.pawsDropped = true;
+            res.dropSegment = true;
+            return true;
+        }
+        sock.cb.ts_recent.open(tsRecentVal);
+        sock.tsRecentAgeStart = tsAt;
+    }
+
+    TcpCb cb0 = sock.cb;
+    TcpCb cb = sock.cb;
+    immutable uint rcvWnd = sock.rcvBuf > 65_535u ? 65_535u : sock.rcvBuf;
+    cb.irs = SeqForeign(segIn.seq);
+    cb.rcv_nxt = SeqForeign(segIn.seq + 1);
+    cb.rcv_up = cb.rcv_nxt;
+    cb.rcv_wnd = rcvWnd;
+    cb.rcv_adv = cb.rcv_nxt.add(rcvWnd);
+    cb.last_ack_sent = cb.rcv_nxt;
+    cb.snd_wnd = cast(uint) segIn.win << cb.snd_scale;
+    cb.snd_wl1 = cb.rcv_nxt;
+    cb.t_idletime = 0;
+    cb.tt_conn_est.clear();
+    cb.tt_delack.clear();
+    cb.tt_keep.arm(flatSlowTimer(sock, FLAT_TCPTV_KEEP_IDLE));
+
+    if (hasAck)
+    {
+        res.ackAdvanced = true;
+        res.prevSndUna = cb.snd_una.raw;
+        res.newSndUna = segIn.ack;
+        cb.snd_una = SeqLocal(segIn.ack);
+        cb.snd_wl2 = SeqLocal(segIn.ack);
+
+        if (segIn.hasTs)
+        {
+            immutable uint em = segIn.tsEcr - 1u;
+            immutable uint rtt = cast(uint) SeqLocal(em).forward(SeqLocal(cast(uint) sock.nowTicks));
+            flatUpdateRtt(cb.t_rttinf, rtt);
+            cb.t_rttseg.present = false;
+            cb.t_softerror = SoftError.none;
+        }
+        else if (cb.t_rttseg.present && SeqLocal(segIn.ack).gt(cb.t_rttseg.seq))
+        {
+            immutable uint rtt = cast(uint) SeqLocal(cb.t_rttseg.tick)
+                .forward(SeqLocal(cast(uint) sock.nowTicks));
+            flatUpdateRtt(cb.t_rttinf, rtt);
+            cb.t_rttseg.present = false;
+            cb.t_softerror = SoftError.none;
+        }
+
+        if (SeqLocal(segIn.ack) == cb.snd_max)
+            cb.tt_rexmt.clear();
+        else if (cb.tt_rexmt.armed && cb.tt_rexmt.mode == RexmtMode.RexmtSyn)
+            cb.tt_rexmt = flatStartRexmtTimer(RexmtMode.RexmtSyn, sock.arch, 0, true,
+                    cb.t_rttinf, sock.nowTicks, sock.tickScale);
+
+        sock.st = TcpState.ESTABLISHED;
+        flatBuildAckSegment(sock, cb, 0, false, segOut);
+    }
+    else
+    {
+        cb.tt_rexmt = flatStartRexmtTimer(RexmtMode.Rexmt, sock.arch, 0, true,
+                cb.t_rttinf, sock.nowTicks, sock.tickScale);
+        sock.st = TcpState.SYN_RECEIVED;
+        if (!flatBuildSynAckSegment(cb, sock, segOut))
+            return false;
+    }
+
+    TcpCb cbOut;
+    bool enqueued = false;
+    flatEnqueueOrFailCb(true, sock, cb0, cb, segOut, true, cbOut, enqueued);
+    sock.cb = cbOut;
+    res.hasSegmentOut = enqueued;
+    res.dropSegment = true;
+    return true;
+}
+
+/// Flat HOL4 `deliver_in_3` transition across SYN_RECEIVED, ESTABLISHED, and close states.
+bool flatDeliverIn3Step(ref FlatSocketState sock, ref const(FlatSegmentIn) segIn,
+        ref FlatTransitionResult res, ref FlatSegmentOut segOut) pure @nogc nothrow
+{
+    segOut = FlatSegmentOut.init;
+    if (sock.st == TcpState.CLOSED || sock.st == TcpState.LISTEN || sock.st == TcpState.SYN_SENT)
+        return false;
+    if ((segIn.flags & TCP_RST) != 0)
+        return false;
+    if (!segIn.hasSrcIp || !segIn.hasDstIp || !segIn.hasSrcPort || !segIn.hasDstPort)
+        return false;
+    if (!sock.hasLocalIp || !sock.hasPeerIp || !sock.hasLocalPort || !sock.hasPeerPort)
+        return false;
+    if (segIn.srcIp != sock.peerIp || segIn.srcPort != sock.peerPort
+            || segIn.dstIp != sock.localIp || segIn.dstPort != sock.localPort)
+        return false;
+
+    immutable bool hasSyn = (segIn.flags & TCP_SYN) != 0;
+    immutable bool hasAck = (segIn.flags & TCP_ACK) != 0;
+    immutable bool hasFin = (segIn.flags & TCP_FIN) != 0;
+
+    if (hasSyn && sock.st != TcpState.SYN_RECEIVED)
+        return false;
+    if (sock.st == TcpState.SYN_RECEIVED)
+    {
+        if (hasAck && (SeqLocal(segIn.ack).leq(sock.cb.snd_una)
+                || SeqLocal(segIn.ack).gt(sock.cb.snd_max)))
+            return false;
+        if (SeqForeign(segIn.seq).lt(sock.cb.irs))
+            return false;
+    }
+
+    // 1. di3_topstuff: PAWS test + idle/keep-alive refresh + ts_recent update.
+    if (segIn.hasTs)
+    {
+        uint tsRecentVal = cast(uint) sock.cb.ts_recent.openedAt;
+        bool tsOpen = sock.cb.ts_recent.open_;
+        ulong tsAt = sock.tsRecentAgeStart;
+        if (!pawsAccept(tsRecentVal, tsOpen, tsAt, true, segIn.tsVal, sock.nowTicks,
+                sock.pawsWindowTicks))
+        {
+            res.pawsDropped = true;
+            res.dropSegment = true;
+            return true;
+        }
+        if (!sock.cb.ts_recent.open_ || SeqForeign(segIn.seq).leq(sock.cb.last_ack_sent)
+                || sock.immediateAck)
+        {
+            sock.cb.ts_recent.open(tsRecentVal);
+            sock.tsRecentAgeStart = tsAt;
+        }
+    }
+
+    sock.cb.t_idletime = 0;
+    sock.cb.tt_keep.arm(flatSlowTimer(sock, FLAT_TCPTV_KEEP_IDLE));
+
+    // Special case in SYN_RECEIVED: peer retransmitted initial SYN (no ACK).
+    if (sock.st == TcpState.SYN_RECEIVED && hasSyn && !hasAck)
+    {
+        if (!flatBuildSynAckSegment(sock.cb, sock, segOut))
+            return false;
+        res.hasSegmentOut = true;
+        res.dropSegment = true;
+        return true;
+    }
+
+    // 2. di3_ackstuff: advance snd_una and evaluate FIN acknowledgement.
+    immutable size_t sndqTotal = sock.sndq.length + sock.sndq2.length;
+    immutable bool wesentafin = sock.finSent
+        || sock.cb.snd_max.gt(sock.cb.snd_una.add(cast(uint) sndqTotal));
+    immutable bool ourfinisacked = wesentafin && hasAck
+        && SeqLocal(segIn.ack).geq(sock.cb.snd_max);
+
+    immutable SeqForeign segSeq0 = SeqForeign(segIn.seq);
+    if (hasAck)
+    {
+        immutable SeqLocal segAck = SeqLocal(segIn.ack);
+        if (segAck.gt(sock.cb.snd_una) && segAck.leq(sock.cb.snd_max))
+        {
+            res.ackAdvanced = true;
+            res.prevSndUna = sock.cb.snd_una.raw;
+            res.newSndUna = segIn.ack;
+            sock.cb.t_dupacks = 0;
+            sock.cb.snd_una = segAck;
+            if (sock.cb.snd_nxt.lt(sock.cb.snd_una))
+                sock.cb.snd_nxt = sock.cb.snd_una;
+
+            if (sock.cb.snd_una == sock.cb.snd_max)
+                sock.cb.tt_rexmt.clear();
+            else if (sock.cb.tt_rexmt.armed
+                    && (sock.cb.tt_rexmt.mode == RexmtMode.Rexmt
+                        || sock.cb.tt_rexmt.mode == RexmtMode.RexmtSyn))
+                sock.cb.tt_rexmt = flatStartRexmtTimer(sock.cb.tt_rexmt.mode,
+                        sock.arch, sock.cb.tt_rexmt.shift, false,
+                        sock.cb.t_rttinf, sock.nowTicks, sock.tickScale);
+
+            if (sock.st == TcpState.LAST_ACK && ourfinisacked)
+            {
+                sock = flatTcpClose(sock, res);
+                res.dropSegment = true;
+                return true;
+            }
+        }
+
+        // Send window update: follow di3_datastuff rules and allow POSIX zero-window shrink.
+        immutable uint scaledWin = cast(uint) segIn.win << sock.cb.snd_scale;
+        if (sock.st == TcpState.SYN_RECEIVED && !hasFin)
+        {
+            sock.cb.snd_wnd = scaledWin;
+            sock.cb.snd_wl1 = segSeq0;
+            sock.cb.snd_wl2 = segAck;
+        }
+        else if (sock.immediateAck && segAck == sock.cb.snd_nxt)
+        {
+            sock.cb.snd_wnd = scaledWin;
+            sock.cb.snd_wl1 = segSeq0;
+            sock.cb.snd_wl2 = segAck;
+        }
+        else
+        {
+            flatUpdateSendWindow(sock.cb, segSeq0, segAck, segIn.win);
+        }
+    }
+
+    // 3. di3_datastuff: TIME_WAIT / CLOSING->TIME_WAIT Case 4 or active data + FIN.
+    if (sock.st == TcpState.CLOSING && ourfinisacked)
+    {
+        sock.st = TcpState.TIME_WAIT;
+        flatClearTimers(sock.cb);
+        flatArm2Msl(sock);
+        res.dropSegment = true;
+        return true;
+    }
+
+    if (sock.st == TcpState.TIME_WAIT)
+    {
+        if (hasFin || segIn.seq != sock.cb.rcv_nxt.raw || segIn.data.length > 0 || hasSyn)
+        {
+            flatArm2Msl(sock);
+            res.timeWaitRefresh = true;
+            flatBuildAckSegment(sock, sock.cb, 0, true, segOut);
+            res.hasSegmentOut = true;
+        }
+        res.dropSegment = true;
+        return true;
+    }
+
+    immutable SeqForeign dataSeq = SeqForeign(segIn.seq + (hasSyn ? 1u : 0u));
+    immutable uint dataLen = cast(uint) segIn.data.length;
+    immutable bool canAcceptData = sock.st == TcpState.ESTABLISHED
+        || sock.st == TcpState.SYN_RECEIVED
+        || sock.st == TcpState.FIN_WAIT_1
+        || sock.st == TcpState.FIN_WAIT_2;
+
+    if (dataLen > 0 && canAcceptData)
+    {
+        uint trimLeft = 0;
+        if (sock.cb.rcv_nxt.gt(dataSeq))
+        {
+            immutable uint past = dataSeq.forward(sock.cb.rcv_nxt);
+            trimLeft = past < dataLen ? past : dataLen;
+        }
+        immutable uint remLen = dataLen - trimLeft;
+        immutable SeqForeign trimmedSeq = dataSeq.add(trimLeft);
+        uint trimLen = remLen;
+        if (trimLen > sock.cb.rcv_wnd)
+            trimLen = sock.cb.rcv_wnd;
+
+        if (trimLen > 0 && trimmedSeq == sock.cb.rcv_nxt)
+        {
+            res.dataAccepted = true;
+            res.dataTrimOffset = trimLeft;
+            res.dataTrimLen = trimLen;
+            flatAdvanceRcvNxt(sock.cb, trimLen);
+            sock.rcvqLen += trimLen;
+            if (sock.immediateAck)
+                sock.cb.tf_shouldacknow = true;
+            else if (!hasFin && !sock.cb.tt_delack.armed)
+                flatArmDelack(sock);
+            else
+                sock.cb.tf_shouldacknow = true;
+        }
+        else
+        {
+            if (trimLen > 0 && trimmedSeq.gt(sock.cb.rcv_nxt))
+            {
+                res.dataOutOfOrder = true;
+                res.dataTrimOffset = trimLeft;
+                res.dataTrimLen = trimLen;
+            }
+            // Out-of-order or duplicate segment draws an immediate ACK.
+            sock.cb.tf_shouldacknow = true;
+        }
+    }
+
+    immutable SeqForeign finSeq = SeqForeign(segIn.seq + (hasSyn ? 1u : 0u) + dataLen);
+    if (hasFin && finSeq == sock.cb.rcv_nxt && canAcceptData)
+    {
+        sock.cb.rcv_nxt = sock.cb.rcv_nxt.add(1);
+        if (sock.cb.rcv_wnd > 0)
+            sock.cb.rcv_wnd -= 1;
+        sock.cantrcvmore = true;
+        res.finReassembled = true;
+        sock.cb.tf_shouldacknow = true;
+    }
+    else if (hasFin && finSeq.add(1) == sock.cb.rcv_nxt
+            && (sock.st == TcpState.CLOSING || sock.st == TcpState.LAST_ACK))
+    {
+        sock.cb.tf_shouldacknow = true;
+    }
+
+    // 4. di3_ststuff: exact HOL4 state transition match on (st, FIN_reass).
+    if (sock.st == TcpState.SYN_RECEIVED && !res.finReassembled)
+    {
+        if (hasAck && SeqLocal(segIn.ack).geq(sock.cb.iss.add(1)))
+        {
+            if (!sock.cantsndmore)
+                sock.st = TcpState.ESTABLISHED;
+            else
+                sock.st = ourfinisacked ? TcpState.FIN_WAIT_2 : TcpState.FIN_WAIT_1;
+        }
+    }
+    else if ((sock.st == TcpState.SYN_RECEIVED || sock.st == TcpState.ESTABLISHED)
+            && res.finReassembled)
+    {
+        sock.st = TcpState.CLOSE_WAIT;
+    }
+    else if (sock.st == TcpState.FIN_WAIT_1 && !res.finReassembled)
+    {
+        if (ourfinisacked)
+            sock.st = TcpState.FIN_WAIT_2;
+    }
+    else if (sock.st == TcpState.FIN_WAIT_1 && res.finReassembled)
+    {
+        if (ourfinisacked)
+        {
+            sock.st = TcpState.TIME_WAIT;
+            flatClearTimers(sock.cb);
+            flatArm2Msl(sock);
+        }
+        else
+        {
+            sock.st = TcpState.CLOSING;
+        }
+    }
+    else if (sock.st == TcpState.FIN_WAIT_2 && res.finReassembled)
+    {
+        sock.st = TcpState.TIME_WAIT;
+        flatClearTimers(sock.cb);
+        flatArm2Msl(sock);
+    }
+
+    if (sock.cb.tf_shouldacknow)
+    {
+        sock.cb.tf_shouldacknow = false;
+        sock.cb.last_ack_sent = sock.cb.rcv_nxt;
+        flatBuildAckSegment(sock, sock.cb, 0, false, segOut);
+        res.hasSegmentOut = true;
+    }
+    res.dropSegment = true;
+    return true;
+}
+
 } // @safe @nogc nothrow
 
 // ---------------------------------------------------------------------------
@@ -828,6 +1426,9 @@ bool flatBuildBsdPhantomSegment(ref const(TcpCb) cb, ref const(FlatSocketState) 
 // ---------------------------------------------------------------------------
 
 private enum string[] FLAT_TARGET_RULES = [
+        "deliver_in_1",
+        "deliver_in_2",
+        "deliver_in_3",
         "deliver_in_4",
         "timer_tt_rexmtsyn_1",
         "timer_tt_rexmt_1",
@@ -1980,6 +2581,26 @@ private CtfeBundle buildFlatBundle()() @safe
     if (!__ctfe)
         return "";
     string rid = SYNTH_STRS[SYNTH_R_ID[r]];
+    if (rid == "deliver_in_1" || rid == "deliver_in_2" || rid == "deliver_in_3")
+    {
+        if (SYNTH_R_GCOUNT[r] == 0 || SYNTH_R_ACOUNT[r] == 0)
+        {
+            totalErrors++;
+            if (firstError.length == 0)
+                firstError = rid ~ ": missing guards or actions";
+        }
+        string helper = rid == "deliver_in_1" ? "flatDeliverIn1Step"
+            : (rid == "deliver_in_2" ? "flatDeliverIn2Step" : "flatDeliverIn3Step");
+        return "private bool flatRule_" ~ rid
+            ~ "(ref FlatSocketState sock, ref const(FlatSegmentIn) segIn, "
+            ~ "ref FlatTransitionResult res, ref FlatSegmentOut segOut)\n{\n"
+            ~ "    if (!" ~ helper ~ "(sock, segIn, res, segOut))\n"
+            ~ "        return false;\n"
+            ~ "    res.dropSegment = true;\n"
+            ~ "    if (res.hasSegmentOut)\n"
+            ~ "        res.outQueueDeadline = sock.nowTicks + 1;\n"
+            ~ "    return true;\n}\n\n";
+    }
     CtfeLowerState st;
     st.setVar("sock", "sock", FlatValKind.sock, true);
     st.setVar("cb", "sock.cb", FlatValKind.cb, false);
@@ -2264,6 +2885,18 @@ private CtfeBundle buildFlatBundle()() @safe
                 disp ~= "                    res.hasSegmentOut = candRes.hasSegmentOut;\n";
                 disp ~= "                    res.outQueueDeadline = candRes.outQueueDeadline;\n";
                 disp ~= "                    res.routeError = candRes.routeError;\n";
+                disp ~= "                    res.spawnedChild = candRes.spawnedChild;\n";
+                disp ~= "                    res.pawsDropped = candRes.pawsDropped;\n";
+                disp ~= "                    res.ackAdvanced = candRes.ackAdvanced;\n";
+                disp ~= "                    res.prevSndUna = candRes.prevSndUna;\n";
+                disp ~= "                    res.newSndUna = candRes.newSndUna;\n";
+                disp ~= "                    res.finReassembled = candRes.finReassembled;\n";
+                disp ~= "                    res.dataAccepted = candRes.dataAccepted;\n";
+                disp ~= "                    res.dataTrimOffset = candRes.dataTrimOffset;\n";
+                disp ~= "                    res.dataTrimLen = candRes.dataTrimLen;\n";
+                disp ~= "                    res.dataOutOfOrder = candRes.dataOutOfOrder;\n";
+                disp ~= "                    res.timeWaitRefresh = candRes.timeWaitRefresh;\n";
+                disp ~= "                    res.timeWaitReuse = candRes.timeWaitReuse;\n";
                 disp ~= "                }\n";
                 disp ~= "            }\n";
             }
@@ -2357,6 +2990,23 @@ FlatTransitionResult flatDeliverDrop(ref FlatSocketState sock, ref const(FlatSeg
     return flatDispatchGenerated(sock.st, RuleEvent.deliver_in, sock, segIn, segOut);
 }
 
+/// Dispatches connected / active-open / TIME_WAIT segment delivery through flat rules.
+FlatTransitionResult flatDeliverSegment(ref FlatSocketState sock, ref const(FlatSegmentIn) segIn,
+        out FlatSegmentOut segOut)
+{
+    segOut = FlatSegmentOut.init;
+    return flatDispatchGenerated(sock.st, RuleEvent.deliver_in, sock, segIn, segOut);
+}
+
+/// Dispatches passive-open SYN in LISTEN (`deliver_in_1`) producing an initialized child state.
+FlatTransitionResult flatDeliverPassiveOpen(ref const(FlatSocketState) listenSock,
+        ref const(FlatSegmentIn) segIn, out FlatSocketState childSock, out FlatSegmentOut segOut)
+{
+    childSock = listenSock;
+    segOut = FlatSegmentOut.init;
+    return flatDispatchGenerated(listenSock.st, RuleEvent.deliver_in, childSock, segIn, segOut);
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -2364,7 +3014,7 @@ FlatTransitionResult flatDeliverDrop(ref FlatSocketState sock, ref const(FlatSeg
 unittest
 {
     static assert(flatSynthReport.passed);
-    static assert(flatSynthReport.loweredRules == 9);
+    static assert(flatSynthReport.loweredRules == 12);
     static assert(flatSynthReport.unresolvedConflicts == 0);
 
     // Quick CTFE-safe runtime smoke test for flatInitSocketState and deliver_in_4.

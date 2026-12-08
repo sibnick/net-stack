@@ -82,8 +82,8 @@ private void establish(ref ShimEnv e, int srv, int cli, ulong t0)
     assert(e.tbl.connect(cli, e.localIp, port, t0, txBuf[], txLen) == SocketError.wouldBlock);
     assert(txLen > 0);
     feed(e.tbl, txBuf[0 .. txLen], t0, 4);
-    ShimTcpState st;
-    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.established);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.ESTABLISHED);
     assert(e.tbl.backlogWaiting(srv) == 1);
 }
 
@@ -282,8 +282,8 @@ unittest
     ushort peerPort;
     assert(e.tbl.accept(srv, acc, peer, peerPort) == SocketError.ok);
     assert(peer == e.localIp && peerPort == e.tbl.localPortOf(cli));
-    ShimTcpState st;
-    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.established);
+    TcpState st;
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.ESTABLISHED);
     int acc2;
     assert(e.tbl.accept(srv, acc2, peer, peerPort) == SocketError.wouldBlock);
     assert(acc2 == -1); // accept clears the out descriptor on wouldBlock
@@ -318,14 +318,14 @@ unittest
     assert((e.tbl.ready(acc) & READY_READABLE) != 0);
     assert((pollOne(&e.tbl, acc) & POLL_HUP) != 0);
     assert(e.tbl.recv(acc, buf[], n) == SocketError.ok && n == 0); // EOF
-    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.closeWait);
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.CLOSE_WAIT);
 
     // Server half closes too: its FIN lands on the ghost, not a reset.
     assert(e.tbl.close(acc, 107, txBuf[], txLen) == SocketError.ok);
     feed(e.tbl, txBuf[0 .. txLen], 108, 3);
     assert(!e.tbl.isOpen(acc));
-    ShimTcpState srvSt;
-    assert(e.tbl.stateOf(srv, srvSt) && srvSt == ShimTcpState.listen);
+    TcpState srvSt;
+    assert(e.tbl.stateOf(srv, srvSt) && srvSt == TcpState.LISTEN);
 
     // A new connection works after the first fully closed.
     int cli2 = e.tbl.socket(SocketType.stream);
@@ -378,9 +378,9 @@ unittest
     }
     // The third SYN found the backlog full (limit 2) and was dropped.
     assert(e.tbl.backlogWaiting(srv) == 2);
-    ShimTcpState st;
-    assert(e.tbl.stateOf(cli[0], st) && st == ShimTcpState.established);
-    assert(e.tbl.stateOf(cli[2], st) && st == ShimTcpState.synSent);
+    TcpState st;
+    assert(e.tbl.stateOf(cli[0], st) && st == TcpState.ESTABLISHED);
+    assert(e.tbl.stateOf(cli[2], st) && st == TcpState.SYN_SENT);
     assert(e.tbl.ready(cli[2]) == 0); // connecting: no readiness yet
 
     int acc;
@@ -551,8 +551,8 @@ private void handshakePeer(ref ShimEnv e, int cli, ulong t0, ushort window, ref 
             8099, e.tbl.localPortOf(cli), 40000, iss + 1, TCP_SYN | TCP_ACK, window, null, frame[]);
     assert(flen > 0);
     assert(e.tbl.ingest(frame[0 .. flen], t0 + 10, txBuf[]) > 0);
-    ShimTcpState st;
-    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.established);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.ESTABLISHED);
 }
 
 /// One pure ACK from the peer with sequence `peerSeq` and window `wnd`.
@@ -592,8 +592,8 @@ unittest
             8099, e.tbl.localPortOf(cli), 40000, iss + 1, TCP_SYN | TCP_ACK, 16384, null, frame[]);
     assert(flen > 0);
     assert(e.tbl.ingest(frame[0 .. flen], 1010, txBuf[]) > 0);
-    ShimTcpState st;
-    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.established);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.ESTABLISHED);
     assert(e.tbl.timersOf(cli, t));
     assert(!t.rexmtArmed);
     // The established descriptor starts the keep-alive idle clock at
@@ -627,8 +627,8 @@ unittest
     assert(flags == (TCP_SYN | TCP_ACK));
     assert(seq == iss); // the same SYN octet, re-acknowledged
     assert(ack == 31001); // the peer SYN is consumed
-    ShimTcpState st;
-    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.synRcvd);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.SYN_RECEIVED);
 
     // The SYN,ACK stays outstanding: the timer keeps running.
     ShimTimers t;
@@ -639,7 +639,7 @@ unittest
             e.tbl.localPortOf(cli), 31001, iss + 1, TCP_ACK, 16384, null, frame[]);
     assert(flen > 0);
     e.tbl.ingest(frame[0 .. flen], 1010, txBuf[]);
-    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.established);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.ESTABLISHED);
     assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed);
 
     // Data after the crossing SYN is in-window: the reassembly buffer
@@ -830,8 +830,8 @@ unittest
     assert(txLen == 0);
     assert(e.tbl.softError(cli) == SocketError.timeout);
     assert(e.tbl.ready(cli) == (READY_READABLE | READY_ERROR));
-    ShimTcpState st;
-    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.closed);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
     ubyte[8] buf;
     size_t n;
     assert(e.tbl.recv(cli, buf[], n) == SocketError.timeout);
@@ -875,8 +875,8 @@ unittest
     assert(txLen == 0);
     assert(e.tbl.softError(cli) == SocketError.timeout);
     assert((e.tbl.ready(cli) & READY_ERROR) != 0);
-    ShimTcpState st;
-    assert(e.tbl.stateOf(cli, st) && st == ShimTcpState.closed);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
     assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed && !t.keepArmed);
     ubyte[8] buf;
     size_t n;
@@ -1103,8 +1103,8 @@ private int wireEstablish(ref ShimEnv e, int srv, ulong t0, out uint iss, ushort
     ubyte[4] pip;
     ushort pport;
     assert(e.tbl.accept(srv, acc, pip, pport) == SocketError.ok);
-    ShimTcpState st;
-    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.established);
+    TcpState st;
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.ESTABLISHED);
     return acc;
 }
 
@@ -1127,13 +1127,13 @@ unittest
     uint iss;
     int acc = wireEstablish(e, srv, 10, iss, 30000);
     ubyte[1514] f, r;
-    ShimTcpState st;
+    TcpState st;
 
     // Off-window RST: silent discard, the connection stays alive.
     size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
             80, 1001 + 100000, iss + 1, TCP_RST | TCP_ACK, 4096, null, f[]);
     assert(e.tbl.ingest(f[0 .. n], 20, r[]) == 0);
-    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.established);
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.ESTABLISHED);
 
     // In-window RST off the edge: one challenge ACK, no state change.
     n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000, 80,
@@ -1144,13 +1144,13 @@ unittest
     ubyte qflags;
     tcpOf(r[0 .. rn], qseq, qack, qflags);
     assert(qflags == TCP_ACK && qseq == iss + 1 && qack == 1001);
-    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.established);
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.ESTABLISHED);
 
     // RST at the exact next octet: reset, and no frame answers a RST.
     n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000, 80,
             1001, iss + 1, TCP_RST | TCP_ACK, 4096, null, f[]);
     assert(e.tbl.ingest(f[0 .. n], 40, r[]) == 0);
-    assert(e.tbl.stateOf(acc, st) && st == ShimTcpState.closed);
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.CLOSED);
 }
 
 @("TCP shim: non-unicast probes and SYN+FIN drop before lookup (tickets 2aa4de0971, ae42848824)")
@@ -1322,9 +1322,9 @@ unittest
         ushort pport;
         assert(e.tbl.accept(srv, newFd, pip, pport) == SocketError.ok);
         accepted[i] = newFd;
-        ShimTcpState cst, sst;
-        assert(e.tbl.stateOf(clients[i], cst) && cst == ShimTcpState.established);
-        assert(e.tbl.stateOf(accepted[i], sst) && sst == ShimTcpState.established);
+        TcpState cst, sst;
+        assert(e.tbl.stateOf(clients[i], cst) && cst == TcpState.ESTABLISHED);
+        assert(e.tbl.stateOf(accepted[i], sst) && sst == TcpState.ESTABLISHED);
     }
     // 16 clients + 16 accepted peers exceed TestLimits (maxTcp == 8).
     assert(e.tbl.activeRingsCount() == 32);
