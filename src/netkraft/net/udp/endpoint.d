@@ -287,10 +287,12 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         if (stack.config.txChecksumOffload)
         {
             // Ticket f68a61f8b4: the negotiated device completes this
-            // checksum. Write the pseudo-header seed without the length
-            // term; the submit path sets the netbuf partial-checksum
-            // metadata so the device finishes the datagram checksum.
-            writeU16BE(buf[6 .. 8], partialChecksumSeed(stack.config.localIp, dstIp, IPPROTO_UDP));
+            // checksum. Write the pseudo-header seed with the
+            // datagram length term; the submit path sets the netbuf
+            // partial-checksum metadata so the device finishes the
+            // datagram checksum. The device does not add the length.
+            writeU16BE(buf[6 .. 8], partialChecksumSeed(stack.config.localIp,
+                    dstIp, IPPROTO_UDP, cast(ushort) udpLen));
         }
         else
         {

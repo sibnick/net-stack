@@ -81,14 +81,18 @@ uint pseudoHeaderSum(uint srcIpHost, uint dstIpHost, ubyte protocol, ushort leng
 }
 
 /// Returns the TX partial-checksum seed for an IPv4 transport frame:
-/// the folded pseudo-header sum without the length term. The ENA
-/// device rule for L4 checksum completion (meta_ctrl bit 17) adds the
-/// transport length itself and complements once, so the seed written
-/// into the TCP/UDP checksum field must exclude the length. Software
-/// verify and compute paths never use this value. [Ticket f68a61f8b4]
-ushort partialChecksumSeed(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp, ubyte protocol)
+/// the folded pseudo-header sum including the transport length term.
+/// EC2 wire capture proved the device rule: the device starts the L4
+/// checksum from the field value, adds the header and payload bytes,
+/// and complements once. It never adds the length word, so the seed
+/// written into the TCP/UDP checksum field must carry it. Frames
+/// observed without it failed on the wire by exactly the missing
+/// length. Software verify and compute paths never use this value.
+/// [Ticket f68a61f8b4]
+ushort partialChecksumSeed(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
+        ubyte protocol, ushort l4Length)
 {
-    return cast(ushort) foldCarries(pseudoHeaderSum(srcIp, dstIp, protocol, 0));
+    return cast(ushort) foldCarries(pseudoHeaderSum(srcIp, dstIp, protocol, l4Length));
 }
 
 /// Computes an IPv4 transport checksum over a pseudo-header and segment bytes.
@@ -178,17 +182,17 @@ unittest
     assert(tcpChecksum(srcIp, dstIp, tcpSeg[]) == 0);
 }
 
-@("partial checksum seed excludes the length and completes to the transport checksum")
+@("partial checksum seed carries the length and completes to the transport checksum")
 unittest
 {
     static immutable ubyte[4] srcIp = [192, 168, 0, 1];
     static immutable ubyte[4] dstIp = [192, 168, 0, 199];
 
-    // Folded address words plus protocol 6, without the length term:
-    // 0xC0A8 + 0x0001 + 0xC0A8 + 0x00C7 + 6 folds to 0x821F.
-    assert(partialChecksumSeed(srcIp, dstIp, 6) == 0x821F);
-    // Protocol 17 replaces the protocol term only.
-    assert(partialChecksumSeed(srcIp, dstIp, 17) == 0x822A);
+    // Folded address words plus protocol 6 fold to 0x821F. The seed
+    // adds the length term: 0x821F + 20 = 0x8233. [Ticket f68a61f8b4]
+    assert(partialChecksumSeed(srcIp, dstIp, 6, 20) == 0x8233);
+    // Protocol 17 replaces the protocol term only: 0x822A + 11 = 0x8235.
+    assert(partialChecksumSeed(srcIp, dstIp, 17, 11) == 0x8235);
 
     ubyte[20] tcpSeg = [
         0x30, 0x39, // src port 12345
@@ -201,10 +205,10 @@ unittest
         0x00,
         0x00 // urgent pointer
     ];
-    // The device adds the segment bytes and the transport length on
-    // top of the seed, then complements once. That must equal the
-    // software transport checksum. [Ticket f68a61f8b4]
-    ushort seed = partialChecksumSeed(srcIp, dstIp, 6);
-    assert(checksumFold(checksumAdd(seed,
-            tcpSeg[]) + cast(uint) tcpSeg.length) == tcpChecksum(srcIp, dstIp, tcpSeg[]));
+    // The device adds the segment bytes on top of the seed, then
+    // complements once. It does not add the length: the seed carries
+    // it. That must equal the software transport checksum.
+    // [Ticket f68a61f8b4]
+    ushort seed = partialChecksumSeed(srcIp, dstIp, 6, cast(ushort) tcpSeg.length);
+    assert(checksumFold(checksumAdd(seed, tcpSeg[])) == tcpChecksum(srcIp, dstIp, tcpSeg[]));
 }
