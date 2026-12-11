@@ -24,6 +24,8 @@ extern void netkraft_ena_get_stats(uint16_t sid, uint64_t *rx, uint64_t *tx,
 				   uint64_t *arp_rx, uint64_t *arp_sync,
 				   uint64_t *tcp_acc, uint64_t *http_ok,
 				   uint64_t *ioerr);
+extern void netkraft_ena_get_prof(uint16_t sid, uint64_t *rx, uint64_t *tmr,
+				  uint64_t *http, uint64_t *total);
 
 static struct uk_alloc *core_alloc[2];
 static volatile int shard1_ready;
@@ -194,6 +196,26 @@ int main(void)
 			       (unsigned long)arp1, (unsigned long)acc1,
 			       (unsigned long)http1, (unsigned long)sync1,
 			       (unsigned long)io1);
+
+			/* rdtsc pump buckets (ticket 5b38339046). The
+			 * plain build reports zero cycles; the
+			 * ProfRdtsc build reports calibrated TSC
+			 * cycles. other = total - rx - tmr - http. */
+			uint64_t prx0, pt0, ph0, ptot0, prx1, pt1, ph1, ptot1;
+			netkraft_ena_get_prof(0, &prx0, &pt0, &ph0, &ptot0);
+			netkraft_ena_get_prof(1, &prx1, &pt1, &ph1, &ptot1);
+			uint64_t po0 = (ptot0 > prx0 + pt0 + ph0) ?
+				ptot0 - prx0 - pt0 - ph0 : 0;
+			uint64_t po1 = (ptot1 > prx1 + pt1 + ph1) ?
+				ptot1 - prx1 - pt1 - ph1 : 0;
+			printf("NETKRAFT PROF "
+			       "s0(rx=%lu tmr=%lu http=%lu other=%lu total=%lu) "
+			       "s1(rx=%lu tmr=%lu http=%lu other=%lu total=%lu)\n",
+			       (unsigned long)prx0, (unsigned long)pt0,
+			       (unsigned long)ph0, (unsigned long)po0,
+			       (unsigned long)ptot0, (unsigned long)prx1,
+			       (unsigned long)pt1, (unsigned long)ph1,
+			       (unsigned long)po1, (unsigned long)ptot1);
 			fflush(stdout);
 		}
 	}
