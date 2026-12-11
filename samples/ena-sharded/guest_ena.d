@@ -70,7 +70,7 @@ align(64) private struct ShardWorkerState
 {
     ubyte[2048] rxBuf;
     ubyte[512] tmpBuf;
-    ubyte[512] respBuf;
+    ubyte[2048] respBuf; // fits one padded /big response (ticket f68a61f8b4)
     int listenFd = -1;
     int[MAX_CHILDREN] children;
     ushort[MAX_CHILDREN] rxLen;
@@ -487,8 +487,12 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                     w.connReqs[idx] += 1;
                     w.localHttpServed += 1;
 
-                    immutable size_t respLen = buildHttpResponse(w.respBuf[], sid,
-                            cpuId, sid, w.connReqs[idx], w.localHttpServed, closeConn);
+                    // Ticket f68a61f8b4: /big pads the body past one MSS so a
+                    // single send segments on the wire. The EC2 gate
+                    // needs multi-KB traffic for the TX seed path.
+                    immutable bool bigReq = containsCi(w.reqBuf[idx][0 .. hdrEnd], "get /big");
+                    immutable size_t respLen = buildHttpResponse(w.respBuf[], sid, cpuId, sid,
+                            w.connReqs[idx], w.localHttpServed, closeConn, bigReq ? 1792 : 0);
                     size_t wrote, txLen;
                     immutable auto sendErr = sh.table.send(fd,
                             w.respBuf[0 .. respLen], nowMs, sh.txBuf[], wrote, txLen);
@@ -654,7 +658,7 @@ private size_t appendUlong(ubyte[] dst, size_t pos, ulong val) pure @safe @nogc 
 }
 
 private size_t buildHttpResponse(ubyte[] dst, ushort sid, uint cpuId, ushort qid,
-        uint connReq, ulong totalServed, bool closeConn) pure @safe @nogc nothrow
+        uint connReq, ulong totalServed, bool closeConn, size_t padLen) pure @safe @nogc nothrow
 {
     ubyte[128] bodyBuf;
     size_t blen = 0;
@@ -669,12 +673,14 @@ private size_t buildHttpResponse(ubyte[] dst, ushort sid, uint cpuId, ushort qid
     blen = appendStr(bodyBuf[], blen, " total=");
     blen = appendUlong(bodyBuf[], blen, totalServed);
     blen = appendStr(bodyBuf[], blen, "\n");
+    if (padLen > 2040 - blen)
+        padLen = 2040 - blen; // one ring write, still multi-segment on the wire
 
     size_t pos = 0;
     pos = appendStr(dst, pos, "HTTP/1.1 200 OK\r\n");
     pos = appendStr(dst, pos, "Content-Type: text/plain\r\n");
     pos = appendStr(dst, pos, "Content-Length: ");
-    pos = appendUlong(dst, pos, blen);
+    pos = appendUlong(dst, pos, blen + padLen);
     pos = appendStr(dst, pos, "\r\n");
     pos = appendStr(dst, pos, closeConn ? "Connection: close\r\n" : "Connection: keep-alive\r\n");
     pos = appendStr(dst, pos, "\r\n");
@@ -683,6 +689,12 @@ private size_t buildHttpResponse(ubyte[] dst, ushort sid, uint cpuId, ushort qid
         if (pos >= dst.length)
             break;
         dst[pos++] = bodyBuf[i];
+    }
+    foreach (i; 0 .. padLen)
+    {
+        if (pos >= dst.length)
+            break;
+        dst[pos++] = 'x';
     }
     return pos;
 }
