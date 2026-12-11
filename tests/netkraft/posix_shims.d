@@ -1834,8 +1834,8 @@ unittest
 
     // RST drops accA: its timer clears and the cache keeps the stale
     // lower bound. Only accB stays armed.
-    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
-            30000, 80, 1001, issA + 1, TCP_RST, 4096, null, f[]);
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 1001, issA + 1, TCP_RST, 4096, null, f[]);
     e.tbl.ingest(f[0 .. n], 75011, r[]);
     assert(e.tbl.activeTimersCount() == 1);
 
@@ -1867,8 +1867,8 @@ unittest
 
     // Close into TIME_WAIT: the entry lands at 35 + 2MSL = 60035.
     assert(e.tbl.close(acc, 30, f[], txLen) == SocketError.ok);
-    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
-            30000, 80, 1001, iss + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 1001, iss + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
     assert(e.tbl.ingest(f[0 .. n], 35, r[]) > 0);
     assert(e.tbl.timeWaitCount() == 1);
     assert(e.tbl.activeTimersCount() == 0);
@@ -1881,4 +1881,67 @@ unittest
     assert(e.tbl.timeWaitCount() == 1);
     assert(e.tbl.tickTimers(60035, r[], txLen) == 0);
     assert(e.tbl.timeWaitCount() == 0);
+}
+
+// Dirty-FD readiness masks (ticket 583967efd0)
+
+@("Dirty-FD masks: marks, drain, and reuse generations")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = listenSrv(e);
+    ubyte[1514] f, r;
+    ubyte[64] buf;
+    size_t txLen, got;
+
+    // A completed handshake dirties the child and the listener.
+    uint iss;
+    int acc = wireEstablish(e, srv, 10, iss, 30000);
+    assert(e.tbl.hasPendingEvent(acc) && e.tbl.hasPendingEvent(srv));
+    assert(e.tbl.anyWakeEvents());
+
+    // The wake mask carries the child too; the shard-side drain
+    // consumes every bit.
+    bool sawAcc = false;
+    size_t wc = 0;
+    while (true)
+    {
+        immutable int i = e.tbl.nextWakeEvent(wc);
+        if (i < 0)
+            break;
+        sawAcc |= e.tbl.descriptorBase() + i == acc;
+        e.tbl.clearWakeEvent(i);
+    }
+    assert(sawAcc && !e.tbl.anyWakeEvents());
+
+    // One data segment re-dirties the child. Draining the ring and
+    // taking the event leaves the app mask empty.
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            80, 1001, iss + 1, TCP_ACK | TCP_PSH, 4096, cast(const(ubyte)[]) "X", f[]);
+    e.tbl.ingest(f[0 .. n], 40, r[]);
+    assert(e.tbl.hasPendingEvent(acc));
+    assert(e.tbl.recv(acc, buf[], got) == SocketError.ok && got == 1);
+    assert(e.tbl.takePendingEvent(acc));
+    assert(e.tbl.takePendingEvent(srv));
+    size_t pc = cast(size_t) e.tbl.descriptorBase();
+    assert(e.tbl.nextPendingEvent(pc) == -1);
+
+    // Closing dirties the closed fd: the wake pass must still see the
+    // ready() transition to zero.
+    assert(e.tbl.close(acc, 50, f[], txLen) == SocketError.ok);
+    assert(e.tbl.hasPendingEvent(acc) && e.tbl.anyWakeEvents());
+
+    // Index reuse reports a newer generation than any snapshot
+    // taken before the reuse. The never-connected socket lands on a
+    // fresh index (gen 1), closes it, and the next socket reuses it
+    // (gen 2).
+    int c1 = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.hasPendingEvent(c1));
+    immutable uint gen1 = e.tbl.fdGenOf(c1 - e.tbl.descriptorBase());
+    assert(gen1 == 1);
+    assert(e.tbl.close(c1, 60, f[], txLen) == SocketError.ok);
+    assert(e.tbl.hasPendingEvent(c1));
+    int c2 = e.tbl.socket(SocketType.stream);
+    assert(c2 == c1 && e.tbl.fdGenOf(c1 - e.tbl.descriptorBase()) == 2);
 }

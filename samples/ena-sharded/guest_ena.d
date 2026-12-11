@@ -106,9 +106,11 @@ private __gshared ShardWorkerState[SHARD_COUNT] workers;
 // rdtsc pump profile (ticket 5b38339046). Compiled in only with
 // -d-version=ProfRdtsc. Each bucket counts calibrated TSC cycles:
 // rx covers hold-retry, ARP sync, pollRx and ingest; tmr covers
-// tickShardTimers; http covers serviceHttpShard; total spans the
-// whole pass. The residual (total - rx - tmr - http) is flush,
-// readiness delivery and stats stores.
+// tickShardTimers; http covers serviceHttpShard; rdy covers
+// deliverReadiness; hscan covers the app event-gate tests on
+// children with no pending event; total spans the whole pass. The
+// residual (total - rx - tmr - http - rdy - hscan) is flush and
+// stats stores.
 version (ProfRdtsc)
 {
     extern (C) ulong netkraft_prof_rdtsc();
@@ -116,6 +118,8 @@ version (ProfRdtsc)
     __gshared ulong[SHARD_COUNT] profRx;
     __gshared ulong[SHARD_COUNT] profTmr;
     __gshared ulong[SHARD_COUNT] profHttp;
+    __gshared ulong[SHARD_COUNT] profRdy; // deliverReadiness (583967efd0)
+    __gshared ulong[SHARD_COUNT] profHscan; // app event-gate skips (583967efd0)
     __gshared ulong[SHARD_COUNT] profTotal;
     __gshared ulong profPairOverhead;
 
@@ -247,7 +251,10 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         q.flushAllTx();
         if (!sh.retryHeldTx(*q))
         {
+            version (ProfRdtsc) immutable ulong profRd0 = netkraft_prof_rdtsc();
             sh.deliverReadiness();
+            version (ProfRdtsc)
+                profAdd(profRdy[sid], profRd0, netkraft_prof_rdtsc(), 1);
             version (ProfRdtsc)
                 profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
             return 0;
@@ -326,7 +333,10 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
 
     sh.flushQueueTx(*q);
 
+    version (ProfRdtsc) immutable ulong profRd1 = netkraft_prof_rdtsc();
     sh.deliverReadiness();
+    version (ProfRdtsc)
+        profAdd(profRdy[sid], profRd1, netkraft_prof_rdtsc(), 1);
 
     atomicStore!(MemoryOrder.raw)(w.rxFrames, w.localRxFrames);
     atomicStore!(MemoryOrder.raw)(w.txFrames, w.localTxFrames);
@@ -356,10 +366,10 @@ extern (C) void netkraft_ena_get_stats(ushort sid, ulong* rx, ulong* tx,
 }
 
 /// Copies calibrated rdtsc bucket cycles for shard sid. The plain
-/// build reports zeros. See the profile block above (ticket
-/// 5b38339046).
+/// build reports zeros. See the profile block above (tickets
+/// 5b38339046 and 583967efd0).
 extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
-        ulong* http, ulong* total) @trusted
+        ulong* http, ulong* rdy, ulong* hscan, ulong* total) @trusted
 {
     version (ProfRdtsc)
     {
@@ -368,12 +378,16 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
             *rx = 0;
             *tmr = 0;
             *http = 0;
+            *rdy = 0;
+            *hscan = 0;
             *total = 0;
             return;
         }
         *rx = profRx[sid];
         *tmr = profTmr[sid];
         *http = profHttp[sid];
+        *rdy = profRdy[sid];
+        *hscan = profHscan[sid];
         *total = profTotal[sid];
         return;
     }
@@ -382,6 +396,8 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
         *rx = 0;
         *tmr = 0;
         *http = 0;
+        *rdy = 0;
+        *hscan = 0;
         *total = 0;
     }
 }
@@ -389,7 +405,10 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
 private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
         ref ShardWorkerState w, ulong nowMs) @trusted
 {
-    if (w.listenFd >= 0)
+    // Ticket 583967efd0: the table marks every descriptor whose
+    // readiness may have moved. The loop visits only marked
+    // descriptors and consumes the mark after it drains one.
+    if (w.listenFd >= 0 && sh.table.hasPendingEvent(w.listenFd))
     {
         while ((sh.table.ready(w.listenFd) & READY_READABLE) != 0)
         {
@@ -419,6 +438,7 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                 }
             }
         }
+        sh.table.takePendingEvent(w.listenFd); // backlog drained
     }
 
     size_t idx = 0;
@@ -426,6 +446,20 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
     {
         immutable int fd = w.children[idx];
         bool done = w.closePending[idx]; // a held FIN from the last pass
+
+        if (!done)
+        {
+            // Ticket 583967efd0: the gate test is the whole scan
+            // cost. The hscan bucket charges one pair to it.
+            version (ProfRdtsc) immutable ulong profHs0 = netkraft_prof_rdtsc();
+            if (!sh.table.hasPendingEvent(fd))
+            {
+                version (ProfRdtsc)
+                    profAdd(profHscan[sid], profHs0, netkraft_prof_rdtsc(), 1);
+                idx += 1; // no marked event: ready() cannot have moved
+                continue;
+            }
+        }
 
         while (!done && (sh.table.ready(fd) & READY_READABLE) != 0)
         {
@@ -512,6 +546,7 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
             removeChild(w, idx);
             continue;
         }
+        sh.table.takePendingEvent(fd); // drained: the ring reported wouldBlock
         idx += 1;
     }
     return true;

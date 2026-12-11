@@ -375,6 +375,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// skip. A fire-free full scan rebuilds it to the true minimum.
     /// ulong.max means no timer is armed or no arm is noted.
     private ulong nextTimerDeadlineMs = ulong.max;
+
+    /// Sticky per-descriptor event masks (ticket 583967efd0). A mark
+    /// says the descriptor readiness may have changed since the last
+    /// consumer pass. Two masks, one per consumer, because they run at
+    /// different points: the wake mask feeds deliverReadiness, and the
+    /// app mask feeds application event loops. The TX hold path wakes
+    /// without servicing the app loop, so one shared mask would let the
+    /// wake pass erase events the application has not seen. Marks land
+    /// on every site that can move ready(): slot alloc and release,
+    /// ingest, accept, recv, send, connect, close, and timer expiry.
+    private ulong[(NDESCRIPTORS + 63) / 64] wakeBits;
+    private ulong[(NDESCRIPTORS + 63) / 64] appBits;
+    private size_t wakeCount;
+    private size_t appCount;
+    /// Bumped whenever a slot index is taken. The readiness delta
+    /// tracks per-fd history, so a reused index must start from the
+    /// closed state. Consumers compare this to their own snapshot.
+    private uint[NDESCRIPTORS] fdGen;
     private ushort nextEphemeral = POSIX_TCP_EPHEMERAL_FIRST;
     private ushort nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
     private uint issCounter = 1000;
@@ -601,6 +619,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             uslots[i] = UdpSlot.init;
             uslots[i].used = true;
             uslots[i].endpointSlot = -1;
+            fdGen[FD_UDP_BASE + i] += 1;
+            markEvent(FD_UDP_BASE + i); // the fd resolved before; writable now
             return fdBase_ + FD_UDP_BASE + i;
         }
         immutable int i = tcpFree.alloc();
@@ -608,6 +628,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return -1;
         tslots[i] = TcpSlot.init;
         tslots[i].used = true;
+        fdGen[FD_TCP_BASE + i] += 1;
+        markEvent(FD_TCP_BASE + i);
         return fdBase_ + FD_TCP_BASE + i;
     }
 
@@ -722,6 +744,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int tidx;
         if (!resolveTcp(fd, tidx))
             return SocketError.invalid;
+        markEvent(FD_TCP_BASE + tidx); // state and error move on connect
         TcpSlot* s = &tslots[tidx];
         if (s.state != TcpState.CLOSED || s.hasPeer)
             return SocketError.invalid;
@@ -808,6 +831,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         immutable int child = s.backlog[s.blHead];
         s.blHead = (s.blHead + 1) % LISTEN_BACKLOG_MAX;
         s.blCount -= 1;
+        markEvent(FD_TCP_BASE + idx); // backlog depth moved
         TcpSlot* c = &tslots[child];
         newFd = fdBase_ + FD_TCP_BASE + child;
         peerIp = c.peerIp;
@@ -866,6 +890,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int tidx;
         if (!resolveTcp(fd, tidx))
             return SocketError.invalid;
+        markEvent(FD_TCP_BASE + tidx); // ring copy can flip writable
         TcpSlot* s = &tslots[tidx];
         if (s.softError != SocketError.ok)
             return s.softError;
@@ -914,6 +939,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int uidx;
         if (resolveUdp(fd, uidx))
         {
+            markEvent(FD_UDP_BASE + uidx); // pop can drop the queue to empty
             UdpSlot* u = &uslots[uidx];
             UdpPacket pkt;
             if (u.endpointSlot < 0 || !udp_.pop(u.endpointSlot, pkt))
@@ -928,6 +954,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int tidx;
         if (!resolveTcp(fd, tidx))
             return SocketError.invalid;
+        markEvent(FD_TCP_BASE + tidx); // drain can clear readable
         TcpSlot* s = &tslots[tidx];
         if (s.rxCount > 0)
         {
@@ -966,11 +993,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 udp_.close(u.endpointSlot);
             *u = UdpSlot.init;
             udpFree.release(uidx);
+            fdGen[FD_UDP_BASE + uidx] += 1;
+            markEvent(FD_UDP_BASE + uidx); // the fd stops resolving
             return SocketError.ok;
         }
         int tidx;
         if (!resolveTcp(fd, tidx))
             return SocketError.invalid;
+        markEvent(FD_TCP_BASE + tidx); // appClosed or release changes ready
         TcpSlot* s = &tslots[tidx];
         size_t flen;
         if (s.state == TcpState.LISTEN)
@@ -1043,6 +1073,83 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.state == TcpState.LISTEN && s.blCount > 0)
             bits |= READY_READABLE;
         return bits;
+    }
+
+    /// True when any descriptor carries an unconsumed wake transition.
+    bool anyWakeEvents() const pure nothrow
+    {
+        return wakeCount > 0;
+    }
+
+    /// Next descriptor-local index with a wake bit at or after the
+    /// cursor, or -1. The cursor advances for the caller.
+    int nextWakeEvent(ref size_t cursor) const pure nothrow
+    {
+        immutable int li = nextBit(wakeBits, cast(int) cursor, NDESCRIPTORS);
+        if (li >= 0)
+            cursor = cast(size_t) li + 1;
+        return li;
+    }
+
+    /// Consume one wake bit after its delta was delivered.
+    void clearWakeEvent(int fdLocal) pure @nogc nothrow
+    {
+        if (fdLocal < 0 || fdLocal >= NDESCRIPTORS)
+            return;
+        immutable size_t w = cast(size_t) fdLocal >> 6;
+        immutable ulong mask = 1UL << (cast(uint) fdLocal & 63u);
+        if ((wakeBits[w] & mask) != 0)
+        {
+            wakeBits[w] &= ~mask;
+            if (wakeCount > 0)
+                wakeCount -= 1;
+        }
+    }
+
+    /// True when the fd carries an app event nobody consumed yet.
+    bool hasPendingEvent(int fd) const pure nothrow
+    {
+        immutable int li = fd - fdBase_;
+        if (li < 0 || li >= NDESCRIPTORS)
+            return false;
+        return (appBits[cast(size_t) li >> 6] & (1UL << (cast(uint) li & 63u))) != 0;
+    }
+
+    /// Consume the app event of one fd. True when one was pending.
+    bool takePendingEvent(int fd) pure @nogc nothrow
+    {
+        immutable int li = fd - fdBase_;
+        if (li < 0 || li >= NDESCRIPTORS)
+            return false;
+        immutable size_t w = cast(size_t) li >> 6;
+        immutable ulong mask = 1UL << (cast(uint) li & 63u);
+        if ((appBits[w] & mask) == 0)
+            return false;
+        appBits[w] &= ~mask;
+        if (appCount > 0)
+            appCount -= 1;
+        return true;
+    }
+
+    /// Next absolute fd with a pending app event at or after the
+    /// cursor fd, or -1 (ticket 583967efd0 iteration helper).
+    int nextPendingEvent(ref size_t cursor) const pure nothrow
+    {
+        immutable int from = cursor >= fdBase_ ? cast(int)(cursor - fdBase_) : 0;
+        immutable int li = nextBit(appBits, from, NDESCRIPTORS);
+        if (li < 0)
+            return -1;
+        cursor = fdBase_ + li + 1;
+        return fdBase_ + li;
+    }
+
+    /// Slot generation of one descriptor-local index. Reused indices
+    /// report a newer value than any snapshot taken before the reuse.
+    uint fdGenOf(int fdLocal) const pure nothrow
+    {
+        if (fdLocal < 0 || fdLocal >= NDESCRIPTORS)
+            return 0;
+        return fdGen[fdLocal];
     }
 
     /// SO_ERROR: the sticky connection error (ok when none). Valid
@@ -1250,6 +1357,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 s.state = TcpState.CLOSED;
                 s.softError = SocketError.timeout;
+                markEvent(FD_TCP_BASE + cast(int) i);
                 s.tt_rexmt.clear();
                 s.tt_persist.clear();
                 s.tt_keep.clear();
@@ -1321,7 +1429,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 if (idx >= MAX_TCP_SOCKETS)
                     continue;
                 if (tickSlot(idx, nowMs, txFrameBuf, txLen) != 0)
+                {
+                    markEvent(FD_TCP_BASE + idx); // firing may move state or error
                     return 1;
+                }
                 const TcpSlot* s = &tslots[idx];
                 if (s.used && s.state != TcpState.CLOSED)
                 {
@@ -1352,6 +1463,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (dres.event == Ipv4RxEvent.deliverUdp)
         {
             auto r = udp_.receive(*stack_, rxFrame, dres, nowMs, txFrameBuf);
+            if (r.socketIndex >= 0)
+                markEvent(FD_UDP_BASE + r.socketIndex); // the queue may have grown
             return (r.icmpTx || r.quicRetryTx) ? r.txLen : 0;
         }
         if (dres.event == Ipv4RxEvent.deliverTcp)
@@ -1381,6 +1494,46 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         idx = (fd - fdBase_) - FD_TCP_BASE;
         return idx >= 0 && idx < MAX_TCP_SOCKETS && tslots[idx].used && !tslots[idx].appClosed;
+    }
+
+    /// Mark one descriptor-local slot as event-bearing on both masks.
+    /// Idempotent. See wakeBits and appBits.
+    private void markEvent(int fdLocal) pure @nogc nothrow
+    {
+        if (fdLocal < 0 || fdLocal >= NDESCRIPTORS)
+            return;
+        immutable size_t w = cast(size_t) fdLocal >> 6;
+        immutable ulong mask = 1UL << (cast(uint) fdLocal & 63u);
+        if ((wakeBits[w] & mask) == 0)
+        {
+            wakeBits[w] |= mask;
+            wakeCount += 1;
+        }
+        if ((appBits[w] & mask) == 0)
+        {
+            appBits[w] |= mask;
+            appCount += 1;
+        }
+    }
+
+    /// Next set bit in one mask at or after the cursor, or -1.
+    private static int nextBit(const scope ulong[] bits, int from, int limit) pure @nogc nothrow
+    {
+        while (from < limit)
+        {
+            immutable size_t w = cast(size_t) from >> 6;
+            immutable uint lane = cast(uint) from & 63u;
+            ulong word = bits[w] & (~0UL << lane);
+            while (word != 0)
+            {
+                immutable int idx = cast(int)(w << 6) + cast(int) ctz64(word);
+                if (idx < limit)
+                    return idx;
+                return -1;
+            }
+            from = cast(int)((w + 1) << 6);
+        }
+        return -1;
     }
 
     private static uint ctz64(ulong x) pure @nogc nothrow
@@ -1507,7 +1660,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
     private int findFreeTcpIdx()
     {
-        return tcpFree.alloc();
+        immutable int i = tcpFree.alloc();
+        if (i >= 0)
+        {
+            fdGen[FD_TCP_BASE + i] += 1;
+            markEvent(FD_TCP_BASE + i); // the index is a fresh session
+        }
+        return i;
     }
 
     private bool acquireRings(ref TcpSlot s)
@@ -1556,6 +1715,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         TcpSlot* s = &tslots[tidx];
         if (!s.used)
             return;
+        markEvent(FD_TCP_BASE + tidx); // the fd stops resolving
         if (s.hasPeer)
             tcpConnMap.remove(connKey(s.localIp, s.localPort, s.peerIp, s.peerPort));
         if (s.state == TcpState.LISTEN)
@@ -1892,6 +2052,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private void dropTimedOut(int idx)
     {
         TcpSlot* s = &tslots[idx];
+        markEvent(FD_TCP_BASE + idx); // the latched error reads as ready
         if (s.appClosed)
         {
             releaseSlot(idx);
@@ -2413,6 +2574,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         syncTimerBit(childIdx);
         s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
         s.blCount += 1;
+        markEvent(FD_TCP_BASE + slotIndexOf(*s)); // backlog grew
+        markEvent(FD_TCP_BASE + childIdx); // the child may already be readable
         return flen;
     }
 
@@ -2471,6 +2634,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         syncTimerBit(childIdx);
         s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
         s.blCount += 1;
+        markEvent(FD_TCP_BASE + slotIndexOf(*s)); // backlog grew
+        markEvent(FD_TCP_BASE + childIdx); // the child may already be readable
         return flen;
     }
 
@@ -2481,6 +2646,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ulong nowMs, ubyte[] txFrameBuf)
     {
         TcpSlot* s = &tslots[idx];
+        markEvent(FD_TCP_BASE + idx); // any accepted segment may move ready state
         FlatSegmentIn fseg = makeFlatSegIn(ipHdr, th, ro, data);
 
         // RST: RFC 5961 section 3.2 placement rules via flatEvalRst (ticket 325b4ac12b).
