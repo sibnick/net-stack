@@ -645,11 +645,16 @@ unittest
     // Data after the crossing SYN is in-window: the reassembly buffer
     // was rebased onto the peer ISN by the crossing SYN itself, so the
     // segment is acknowledged whole (packetdrill ticket 1b2416a05d).
+    // RFC 1122 delayed ACK now holds the first segment's ACK
+    // (ticket 85f7fd8cdb): ingest stays silent and the deadline emits it.
     ubyte[3] payload = ['a', 'b', 'c'];
     flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099,
             e.tbl.localPortOf(cli), 31001, iss + 1, TCP_ACK | TCP_PSH, 16384, payload[], frame[]);
     assert(flen > 0);
-    assert(e.tbl.ingest(frame[0 .. flen], 1015, txBuf[]) > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1015, txBuf[]) == 0);
+    ShimTimers dt;
+    assert(e.tbl.timersOf(cli, dt) && dt.pendingAck && dt.delackDeadline == 1215);
+    assert(e.tbl.tickTimers(1215, txBuf[], txLen) == 1 && txLen == 54);
     tcpOf(txBuf[], seq, ack, flags);
     assert(flags == TCP_ACK);
     assert(ack == 31004);
@@ -1210,12 +1215,16 @@ unittest
     int acc = wireEstablish(e, listenSrv(e), 10, iss, 30000);
     ubyte[1514] f, r;
 
-    // New timestamp: accepted, the recent window opens on it.
+    // New timestamp: accepted, the recent window opens on it. The
+    // first segment's ACK is deferred (ticket 85f7fd8cdb), so no frame
+    // emits. Acceptance shows in the delayed-ACK state.
     auto o1 = tsOpt(1000);
     size_t n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp,
             30000, 80, 1001, iss + 1, TCP_PSH | TCP_ACK, 4096, o1[],
             cast(const(ubyte)[]) "one", f[]);
-    assert(e.tbl.ingest(f[0 .. n], 20, r[]) > 0);
+    assert(e.tbl.ingest(f[0 .. n], 20, r[]) == 0);
+    ShimTimers pa;
+    assert(e.tbl.timersOf(acc, pa) && pa.pendingAck && pa.delackDeadline == 220);
 
     // Older timestamp: the whole segment drops.
     auto o2 = tsOpt(500);
@@ -1230,7 +1239,8 @@ unittest
     assert(e.tbl.ingest(f[0 .. n], 40, r[]) > 0);
 
     // Wrap case on a fresh connection: 0xFFFF_FFF0 first, then
-    // 0x0000_0020. The newer modular value must accept.
+    // 0x0000_0020. The newer modular value must accept. The first
+    // segment's ACK defers. Acceptance shows in the delayed-ACK state.
     static ShimEnv w;
     assert(w.setup());
     uint wiss;
@@ -1238,7 +1248,9 @@ unittest
     auto o4 = tsOpt(0xFFFF_FFF0);
     n = makeTcpFrameOpts(w.localMac, w.localMac, w.peerIp, w.localIp, 30000,
             80, 1001, wiss + 1, TCP_PSH | TCP_ACK, 4096, o4[], cast(const(ubyte)[]) "hi", f[]);
-    assert(w.tbl.ingest(f[0 .. n], 20, r[]) > 0);
+    assert(w.tbl.ingest(f[0 .. n], 20, r[]) == 0);
+    ShimTimers wp;
+    assert(w.tbl.timersOf(wacc, wp) && wp.pendingAck);
     auto o5 = tsOpt(0x0000_0020);
     n = makeTcpFrameOpts(w.localMac, w.localMac, w.peerIp, w.localIp, 30000,
             80, 1003, wiss + 1, TCP_PSH | TCP_ACK, 4096, o5[], cast(const(ubyte)[]) "lo", f[]);
@@ -1263,7 +1275,9 @@ unittest
         SocketTableT!RuntimeLimits tbl;
         static immutable ubyte[4] localIp = [10, 0, 2, 15];
         static immutable ubyte[4] peerIp = [10, 0, 2, 2];
-        static immutable ubyte[6] localMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        static immutable ubyte[6] localMac = [
+            0x52, 0x54, 0x00, 0x12, 0x34, 0x56
+        ];
 
         bool setup()
         {
@@ -1312,8 +1326,8 @@ unittest
     {
         clients[i] = e.tbl.socket(SocketType.stream);
         assert(clients[i] >= 0);
-        assert(e.tbl.connect(clients[i], e.localIp, 8080, 100 + i * 10, txBuf[], txLen) == SocketError
-                .wouldBlock);
+        assert(e.tbl.connect(clients[i], e.localIp, 8080, 100 + i * 10, txBuf[],
+                txLen) == SocketError.wouldBlock);
         assert(txLen > 0);
         feedAny(txBuf[0 .. txLen], 100 + i * 10, 4);
 
@@ -1337,8 +1351,8 @@ unittest
         foreach (k; 0 .. sendChunk.length)
             sendChunk[k] = cast(ubyte)((blk * 37 + k) & 0xFF);
         size_t wrote;
-        assert(e.tbl.send(clients[0], sendChunk[], 1000 + blk * 10, txBuf[], wrote, txLen) == SocketError
-                .ok);
+        assert(e.tbl.send(clients[0], sendChunk[], 1000 + blk * 10, txBuf[],
+                wrote, txLen) == SocketError.ok);
         assert(wrote == 1024 && txLen > 0);
         feedAny(txBuf[0 .. txLen], 1001 + blk * 10, 3);
         size_t got;
@@ -1376,7 +1390,9 @@ unittest
         SocketTableT!BigRxLimits tbl;
         static immutable ubyte[4] localIp = [10, 0, 2, 15];
         static immutable ubyte[4] peerIp = [10, 0, 2, 2];
-        static immutable ubyte[6] localMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        static immutable ubyte[6] localMac = [
+            0x52, 0x54, 0x00, 0x12, 0x34, 0x56
+        ];
 
         bool setup()
         {
@@ -1411,8 +1427,8 @@ unittest
     int srv = s.tbl.socket(SocketType.stream);
     assert(s.tbl.bind(srv, s.localIp, 8080) == SocketError.ok);
     assert(s.tbl.listen(srv, 1) == SocketError.ok);
-    size_t fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp, 31000,
-            8080, 5000, 0, TCP_SYN, 4096, null, f[]);
+    size_t fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp,
+            31000, 8080, 5000, 0, TCP_SYN, 4096, null, f[]);
     size_t rn = s.tbl.ingest(f[0 .. fn], 30, txBuf[]);
     assert(rn > 0);
     assert(tcpWindowOf(txBuf[0 .. rn]) == 65535);
@@ -1420,16 +1436,19 @@ unittest
     uint iss, ack;
     ubyte flags;
     tcpOf(txBuf[0 .. rn], iss, ack, flags);
-    fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp, 31000,
-            8080, 5001, iss + 1, TCP_ACK, 4096, null, f[]);
+    fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp, 31000, 8080,
+            5001, iss + 1, TCP_ACK, 4096, null, f[]);
     assert(s.tbl.ingest(f[0 .. fn], 40, txBuf[]) == 0);
     ubyte[100] payload;
     payload[] = 0x41;
-    fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp, 31000,
-            8080, 5001, iss + 1, TCP_PSH | TCP_ACK, 4096, payload[], f[]);
-    rn = s.tbl.ingest(f[0 .. fn], 50, txBuf[]);
-    assert(rn > 0);
-    assert(tcpWindowOf(txBuf[0 .. rn]) == 65535);
+    fn = makeTcpFrame(s.localMac, s.localMac, s.peerIp, s.localIp, 31000, 8080,
+            5001, iss + 1, TCP_PSH | TCP_ACK, 4096, payload[], f[]);
+    // The first segment's ACK defers (ticket 85f7fd8cdb): the deadline
+    // frame carries the clamped window instead of an immediate ACK.
+    assert(s.tbl.ingest(f[0 .. fn], 50, txBuf[]) == 0);
+    size_t dl;
+    assert(s.tbl.tickTimers(250, txBuf[], dl) == 1 && dl > 0);
+    assert(tcpWindowOf(txBuf[0 .. dl]) == 65535);
 }
 
 @("SocketLimits: osSockHandle storage and PosixGlueOps binding")
@@ -1444,7 +1463,9 @@ unittest
         SocketTableT!RuntimeLimits tbl;
         static immutable ubyte[4] localIp = [10, 0, 2, 15];
         static immutable ubyte[4] peerIp = [10, 0, 2, 2];
-        static immutable ubyte[6] localMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        static immutable ubyte[6] localMac = [
+            0x52, 0x54, 0x00, 0x12, 0x34, 0x56
+        ];
 
         bool setup()
         {
@@ -1509,7 +1530,9 @@ unittest
         SocketTableT!SmallTwLimits tbl;
         static immutable ubyte[4] localIp = [10, 0, 2, 15];
         static immutable ubyte[4] peerIp = [10, 0, 2, 2];
-        static immutable ubyte[6] localMac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        static immutable ubyte[6] localMac = [
+            0x52, 0x54, 0x00, 0x12, 0x34, 0x56
+        ];
 
         bool setup()
         {
@@ -1540,8 +1563,8 @@ unittest
         uint iss, ack;
         ubyte fl;
         tcpOf(f[0 .. txLen], iss, ack, fl);
-        size_t fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp, tw.localIp,
-                8099, lport, 50000, iss + 1, TCP_SYN | TCP_ACK, 4096, null, f[]);
+        size_t fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp,
+                tw.localIp, 8099, lport, 50000, iss + 1, TCP_SYN | TCP_ACK, 4096, null, f[]);
         assert(tw.tbl.ingest(f[0 .. fn], t0 + 1, r[]) > 0);
         assert(tw.tbl.close(cli, t0 + 2, f[], txLen) == SocketError.ok);
         assert(tw.tbl.activeRingsCount() == 1);
@@ -1573,8 +1596,8 @@ unittest
     assert((fl & TCP_RST) != 0);
 
     // Port 50002 stays in TIME_WAIT and re-ACKs with window 0.
-    fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp, tw.localIp,
-            8099, 50002, 50001, 2002, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    fn = makeTcpFrame(tw.localMac, tw.localMac, tw.peerIp, tw.localIp, 8099,
+            50002, 50001, 2002, TCP_FIN | TCP_ACK, 4096, null, f[]);
     rn = tw.tbl.ingest(f[0 .. fn], 410, r[]);
     assert(rn > 0);
     tcpOf(r[0 .. rn], seq, ack, fl);
@@ -1633,12 +1656,13 @@ unittest
     int acc = wireEstablish(e, srv, 10, iss, 30000);
     ubyte[1514] f, r;
 
-    // Open PAWS window with tsval 1000, then close into TIME_WAIT.
+    // Open PAWS window with tsval 1000, then close into TIME_WAIT. The
+    // first segment's ACK defers (ticket 85f7fd8cdb): no frame emits.
     auto o1 = tsOpt(1000);
     size_t fn = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp,
             30000, 80, 1001, iss + 1, TCP_PSH | TCP_ACK, 4096, o1[],
             cast(const(ubyte)[]) "ok", f[]);
-    assert(e.tbl.ingest(f[0 .. fn], 20, r[]) > 0);
+    assert(e.tbl.ingest(f[0 .. fn], 20, r[]) == 0);
     size_t txLen;
     assert(e.tbl.close(acc, 30, f[], txLen) == SocketError.ok);
     fn = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000, 80,
@@ -1666,4 +1690,101 @@ unittest
     assert(qfl == (TCP_SYN | TCP_ACK) && qack == 2001);
     assert(e.tbl.timeWaitCount() == 0);
     assert(e.tbl.backlogWaiting(srv) == 1);
+}
+
+// ---------------------------------------------------------------------------
+// Delayed ACK (ticket 85f7fd8cdb)
+// ---------------------------------------------------------------------------
+
+@("TCP: a deferred data ACK rides the send frame, else the deadline emits it")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    ubyte[8] buf;
+    size_t txLen, wrote, n;
+
+    // One in-order data segment: the ACK defers, no frame is emitted.
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1, TCP_PSH | TCP_ACK,
+            16384, cast(const(ubyte)[]) "GET ", frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 2000, txBuf[]) == 0);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && t.pendingAck && t.delackArmed && t.delackDeadline == 2200);
+    assert(e.tbl.ready(cli) == (READY_READABLE | READY_WRITABLE));
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 4);
+
+    // The prompt application send carries the held ACK: one frame total.
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "200 OK", 2001, txBuf[], wrote,
+            txLen) == SocketError.ok);
+    assert(wrote == 6 && txLen > 0);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_PSH | TCP_ACK) && ack == 40005);
+    assert(e.tbl.timersOf(cli, t) && !t.pendingAck && !t.delackArmed);
+
+    // Discharged: the old deadline no longer fires.
+    assert(e.tbl.tickTimers(2200, txBuf[], txLen) == 0);
+
+    // A second request defers again: the send reset the segment count.
+    flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099,
+            e.tbl.localPortOf(cli), 40005, iss + 1, TCP_PSH | TCP_ACK, 16384,
+            cast(const(ubyte)[]) "POST", frame[]);
+    assert(e.tbl.ingest(frame[0 .. flen], 2300, txBuf[]) == 0);
+    assert(e.tbl.timersOf(cli, t) && t.pendingAck && t.delackDeadline == 2500);
+
+    // Application silence past the deadline: the timer emits the bare ACK.
+    assert(e.tbl.tickTimers(2499, txBuf[], txLen) == 0);
+    assert(e.tbl.tickTimers(2500, txBuf[], txLen) == 1);
+    assert(txLen == 54);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == TCP_ACK && ack == 40009);
+    assert(e.tbl.timersOf(cli, t) && !t.pendingAck && !t.delackArmed);
+}
+
+@("TCP: a second pending segment and a FIN,ACK answer with an immediate ACK")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    uint seq, ack;
+    ubyte flags;
+
+    // First in-order octet defers its ACK (RFC 1122 two-segment rule).
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1, TCP_PSH | TCP_ACK,
+            16384, cast(const(ubyte)[]) "A", frame[]);
+    assert(e.tbl.ingest(frame[0 .. flen], 3000, txBuf[]) == 0);
+
+    // Second in-order segment: the count reaches the cap, ACK immediately.
+    flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099,
+            e.tbl.localPortOf(cli), 40002, iss + 1, TCP_PSH | TCP_ACK, 16384,
+            cast(const(ubyte)[]) "B", frame[]);
+    assert(e.tbl.ingest(frame[0 .. flen], 3005, txBuf[]) == 54);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == TCP_ACK && ack == 40003);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && !t.pendingAck && !t.delackArmed);
+
+    // A FIN,ACK answers immediately: delayed ACK never covers a FIN.
+    flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099,
+            e.tbl.localPortOf(cli), 40003, iss + 1, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. flen], 3010, txBuf[]) == 54);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == TCP_ACK && ack == 40004);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
 }

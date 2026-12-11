@@ -4,10 +4,8 @@ module netkraft.ddos_flood;
 
 import core.stdc.stdlib : free, malloc;
 import netkraft.meta.config : TestLimits;
-import netkraft.net.classify : ClassifyVerdict, DEFAULT_POLICY_FLOWS,
-    PolicyState, QUIC_DCID_LEN, QUIC_RETRY_SCID_LEN, QUIC_RETRY_TOKEN_LEN,
-    SYN_COOKIE_FRAME_LEN, UDP_TOKEN_LEN, UDP_TOKEN_VERSION,
-    writeUdpToken;
+import netkraft.net.classify : ClassifyVerdict, DEFAULT_POLICY_FLOWS, PolicyState, QUIC_DCID_LEN, QUIC_RETRY_SCID_LEN,
+    QUIC_RETRY_TOKEN_LEN, SYN_COOKIE_FRAME_LEN, UDP_TOKEN_LEN, UDP_TOKEN_VERSION, writeUdpToken;
 import netkraft.net.wire.endian : readU32BE, writeU16BE, writeU32BE;
 import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN,
     parseEthHeader, parseIpv4Header, parseTcpHeader;
@@ -17,16 +15,14 @@ import netkraft.net.tcp.endpoint : TcpEndpointT;
 import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.net.wire.checksum : internetChecksum, transportChecksum;
 
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader,
-    IPPROTO_TCP, IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_HLEN_MIN,
-    TcpHeader, UDP_HLEN, UdpHeader, writeEthHeader, writeIpv4Header,
-    writeTcpHeader, writeUdpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader, IPPROTO_TCP, IPPROTO_UDP,
+    IPV4_HLEN_MIN, Ipv4Header, TCP_HLEN_MIN, TcpHeader, UDP_HLEN, UdpHeader,
+    writeEthHeader, writeIpv4Header, writeTcpHeader, writeUdpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.plat.unikraft.alloc : UkAllocator;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.netdev : NetdevShim, TX_IMMEDIATE_MAX_BYTES, UK_NETDEV_STATUS_MORE,
-    UK_NETDEV_STATUS_SUCCESS, UkHwAddr, UkNetbuf, UkNetdevConf, UkNetdevInfo,
-    UkNetdevOps;
+    UK_NETDEV_STATUS_SUCCESS, UkHwAddr, UkNetbuf, UkNetdevConf, UkNetdevInfo, UkNetdevOps;
 import netkraft.plat.unikraft.ring : DEFAULT_RING_CAPACITY, PacketRing, RxTier;
 import netkraft.posix.socket : SocketError, SocketTableT, SocketType;
 
@@ -363,8 +359,8 @@ unittest
     setupFloodHarness(1_700_000_100U, tsSec);
 
     static immutable ubyte[16] key1 = [
-        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+        0x1c, 0x1d, 0x1e, 0x1f,
     ];
     sharedPolicy.udpTokenEnabled = true;
     sharedPolicy.installKey(1, key1, 0);
@@ -402,8 +398,8 @@ unittest
             forged[1] = ClassifyVerdict.high;
             forged[3] = 1;
             forged[16] = cast(ubyte) i;
-            immutable size_t n = buildUdpFrame(floodSrcIp, cast(ushort)(30000 + i),
-                    dstIp, 7, forged[], frame[]);
+            immutable size_t n = buildUdpFrame(floodSrcIp,
+                    cast(ushort)(30000 + i), dstIp, 7, forged[], frame[]);
             assert(sharedNic.rxWire.push(frame[0 .. n]));
             badCount++;
         }
@@ -413,8 +409,8 @@ unittest
             ubyte[8] untokened;
             untokened[0] = 0x00;
             untokened[1] = cast(ubyte) i;
-            immutable size_t n = buildUdpFrame(floodSrcIp, cast(ushort)(40000 + i),
-                    dstIp, 7, untokened[], frame[]);
+            immutable size_t n = buildUdpFrame(floodSrcIp,
+                    cast(ushort)(40000 + i), dstIp, 7, untokened[], frame[]);
             assert(sharedNic.rxWire.push(frame[0 .. n]));
             lowCount++;
         }
@@ -509,7 +505,9 @@ unittest
     ubyte[2048] tmp;
     size_t tmpLen;
     ulong tmpTs;
-    while (sharedShim.recvPacket(tmp[], tmpLen, tmpTs)) {}
+    while (sharedShim.recvPacket(tmp[], tmpLen, tmpTs))
+    {
+    }
 
     // Level 3: drops both low and normal (TCP ACK), keeps control (ARP) and paid high.
     sharedShim.resetStats();
@@ -517,7 +515,8 @@ unittest
     assert(sharedNic.rxWire.push(frame[0 .. buildTcpFrame(peerIp, 41003, dstIp, 80, 0x10, frame[])]));
     size_t nArp = buildArpFrame(frame[]);
     assert(sharedNic.rxWire.push(frame[0 .. nArp]));
-    assert(sharedNic.rxWire.push(frame[0 .. buildUdpFrame(peerIp, 41004, dstIp, 7, paidPayload[], frame[])]));
+    assert(sharedNic.rxWire.push(frame[0 .. buildUdpFrame(peerIp, 41004, dstIp,
+                7, paidPayload[], frame[])]));
 
     assert(sharedShim.pollRx(32, 32) == 2);
     assert(sharedShim.stats().rxClassifiedDrop == 1);
@@ -610,8 +609,8 @@ unittest
     setupFloodHarness(1_700_000_500U, tsSec);
 
     static immutable ubyte[16] key1 = [
-        0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
-        0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+        0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c,
+        0x3d, 0x3e, 0x3f, 0x40,
     ];
     sharedPolicy.udpTokenEnabled = true;
     sharedPolicy.setLoadLevel(2); // Drops low untokened flood; keeps paid high.
@@ -712,8 +711,9 @@ unittest
         ulong outTs;
         assert(sharedNic.txWire.popCopy(outPkt[], outLen, outTs));
         assert(outLen == ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 24);
-        assert(outPkt[ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 16 .. ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 20]
-                == [0x45, 0x43, 0x48, cast(ubyte) k]);
+        assert(outPkt[ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 16 .. ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 20] == [
+            0x45, 0x43, 0x48, cast(ubyte) k
+        ]);
     }
 }
 
@@ -764,7 +764,8 @@ private size_t buildTcpSeqFrame(const ref ubyte[4] srcIp, ushort sport,
     return total;
 }
 
-@("SYN-flood protects established paid TCP flow, admits SYN-cookie handshake, and honors table.banFlow")
+@(
+        "SYN-flood protects established paid TCP flow, admits SYN-cookie handshake, and honors table.banFlow")
 unittest
 {
     uint tsSec;
@@ -772,8 +773,8 @@ unittest
     immutable ulong nowMs = cast(ulong) tsSec * 1000UL;
 
     static immutable ubyte[16] tcpKey = [
-        0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
-        0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50,
+        0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c,
+        0x4d, 0x4e, 0x4f, 0x50,
     ];
     sharedPolicy.installKey(1, tcpKey, 0);
 
@@ -806,7 +807,8 @@ unittest
     // 1. Establish one paid TCP connection before attack and promote it to high.
     ubyte[256] frame;
     ubyte[2048] txBuf;
-    size_t synLen = buildTcpSeqFrame(paidIp, 51000, cfg.localIp, 443, 1000, 0, TCP_SYN, null, frame[]);
+    size_t synLen = buildTcpSeqFrame(paidIp, 51000, cfg.localIp, 443, 1000, 0,
+            TCP_SYN, null, frame[]);
     size_t synAckLen = sharedTable.ingest(frame[0 .. synLen], nowMs, txBuf[]);
     assert(synAckLen > 0);
 
@@ -835,14 +837,16 @@ unittest
 
     foreach (i; 0 .. 150)
     {
-        immutable ubyte[4] spoofIp = [10, 1, cast(ubyte)(i >> 8), cast(ubyte)(1 + (i & 0x7F))];
+        immutable ubyte[4] spoofIp = [
+            10, 1, cast(ubyte)(i >> 8), cast(ubyte)(1 + (i & 0x7F))
+        ];
         immutable size_t f = buildTcpSeqFrame(spoofIp, cast(ushort)(30000 + i),
                 cfg.localIp, 443, 5000 + i, 0, TCP_SYN, null, frame[]);
         assert(sharedNic.rxWire.push(frame[0 .. f]));
     }
     static immutable ubyte[4] paidData = ['P', 'A', 'I', 'D'];
-    size_t paidDataLen = buildTcpSeqFrame(paidIp, 51000, cfg.localIp, 443, 1001,
-            synAckHdr.seqNum() + 1U, TCP_ACK | TCP_PSH, paidData[], frame[]);
+    size_t paidDataLen = buildTcpSeqFrame(paidIp, 51000, cfg.localIp, 443,
+            1001, synAckHdr.seqNum() + 1U, TCP_ACK | TCP_PSH, paidData[], frame[]);
     assert(sharedNic.rxWire.push(frame[0 .. paidDataLen]));
 
     size_t browserSynLen = buildTcpSeqFrame(browserIp, 52000, cfg.localIp, 443,
@@ -866,7 +870,10 @@ unittest
     RxTier tier;
     assert(sharedShim.recvPacketTiered(rxBuf[], rxLen, tsNs, tier));
     assert(tier == RxTier.high);
-    assert(sharedTable.ingest(rxBuf[0 .. rxLen], nowMs, txBuf[]) > 0);
+    // The paid push is the child's first in-order data segment: RFC 1122
+    // delayed ACK holds its ACK for a later frame (ticket 85f7fd8cdb).
+    assert(sharedTable.ingest(rxBuf[0 .. rxLen], nowMs, txBuf[]) == 0);
+    assert(sharedTable.pendingAckOf(paidFd));
     ubyte[32] recvData;
     size_t recvN;
     assert(sharedTable.recv(paidFd, recvData[], recvN) == SocketError.ok);
@@ -917,7 +924,8 @@ unittest
     assert(sharedShim.stats().rxRingCopies == prevCopies);
 }
 
-@("QUIC flood keeps 0% paid drops across Wi-Fi to 5G roaming, drops forged CIDs zero-copy, and emits stateless Retry")
+@(
+        "QUIC flood keeps 0% paid drops across Wi-Fi to 5G roaming, drops forged CIDs zero-copy, and emits stateless Retry")
 unittest
 {
     uint tsSec;
@@ -925,8 +933,8 @@ unittest
     immutable ulong nowMs = cast(ulong) tsSec * 1000UL;
 
     static immutable ubyte[16] qKey = [
-        0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
-        0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70,
+        0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c,
+        0x6d, 0x6e, 0x6f, 0x70,
     ];
     sharedPolicy.installKey(5, qKey, 0);
     sharedPolicy.quicEnabled = true;
@@ -968,7 +976,9 @@ unittest
     paidShort[1 + QUIC_DCID_LEN .. $] = 0x77;
 
     static immutable ubyte[8] initOrigDcid = [1, 2, 3, 4, 5, 6, 7, 8];
-    static immutable ubyte[8] initCliScid = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+    static immutable ubyte[8] initCliScid = [
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28
+    ];
     ubyte[32] initPayload;
     size_t ipPos = 0;
     initPayload[ipPos++] = 0xC3;

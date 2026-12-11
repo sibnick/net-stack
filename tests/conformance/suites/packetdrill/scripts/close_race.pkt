@@ -8,13 +8,15 @@
 // sequence number (FIN-WAIT-1 emits no second FIN). The close then
 // remembers the quad without a timer, so the crossing peer FIN and
 // the final acknowledgements produce no further segments at all.
+// RFC 1122 delayed ACK (ticket 85f7fd8cdb): the octets stay unread and
+// no frame follows, so the ACK waits for its 200 ms deadline.
 
 +0 `/bin/bash -c 'echo -n "connect 192.0.2.55 7" > /dev/udp/10.88.0.2/9'`
 +0 > S 0:0(0) win 2048 <mss 1460>
 +.05 < S. 0:0(0) ack 1 win 14600
 +.002 > . 1:1(0) ack 1 win 2048
 +.05 < . 1:4(3) ack 1 win 14600
-+.002 > . 1:1(0) ack 4 win 2045
++.2 > . 1:1(0) ack 4 win 2045
 +.05 `/bin/bash -c 'echo -n close > /dev/udp/10.88.0.2/9'`
 +.001 > F. 1:1(0) ack 4 win 2045
 +.05 < F. 4:4(0) ack 1 win 14600

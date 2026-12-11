@@ -8,14 +8,18 @@
 // peer octets, which reopens NetKraft's advertised window. Bare ACK
 // segments are not retransmitted, so the probes are the only outbound
 // traffic. The peer window update stops the persist timer and
-// releases the reply.
+// releases the reply. RFC 1122 delayed ACK (ticket 85f7fd8cdb): the
+// echo app reads the octet and its reply cannot pass the closed peer
+// window, so no frame carries the held ACK. The 200 ms deadline
+// (20 ms on the speed 10 clock) emits it, and the app read already
+// shows in that window.
 
 +0 < S 0:0(0) win 14600 <mss 1440>
 +0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
 +0 < . 1:1(0) ack 1 win 0
 +.05 < P. 1:2(1) ack 1 win 0
-+.001 > . 1:1(0) ack 2 win 2047
-+.6 > . 1:1(0) ack 2 win 2048
++.02 > . 1:1(0) ack 2 win 2048
++.58 > . 1:1(0) ack 2 win 2048
 +1.2 > . 1:1(0) ack 2 win 2048
 +.1 < . 2:2(0) ack 1 win 5000
 +.001 > P. 1:2(1) ack 2 win 2048

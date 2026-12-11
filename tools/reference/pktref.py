@@ -241,6 +241,11 @@ KEEP_IDLE = 75000
 KEEP_INTVL = 75000
 KEEP_MAX = 8
 TW_2MSL = 60000
+# Delayed ACK policy pinned in src/netkraft/meta/config.d
+# DeterminizationPolicy (ticket 85f7fd8cdb): delackTimeoutMs and
+# delackEveryNSegs.
+DELACK_MS = 200
+DELACK_EVERY_N = 2
 # ---------------------------------------------------------------------------
 # RFC 1071 checksum (one's complement, right-padded odd tail)
 # ---------------------------------------------------------------------------
@@ -441,6 +446,9 @@ class Ref:
             "persistIntvl": 0,
             "keep": None,
             "keepProbes": 0,
+            "delack": None,
+            "pendingAck": False,
+            "delackSegs": 0,
         }
         fd = fam + idx
         self.c("socket", kind)
@@ -528,10 +536,13 @@ class Ref:
         s["txSent"] += n
         if s["rexmt"] is None:
             s["rexmt"] = {"shift": 0, "deadline": ms + self._rto(0), "mode": "data"}
+        self._clear_delack(s)  # the data frame carries the pending ACK
         return seg
 
     def _rexmit_seg(self, s):
-        """Mirror rexmitSlot: repeat the oldest outstanding octets."""
+        """Mirror rexmitSlot: repeat the oldest outstanding octets.
+        Any frame it builds carries the current rcv_nxt."""
+        self._clear_delack(s)
         if not s["synAcked"]:
             if s["state"] == "synRcvd":
                 return self.tcp_seg(
@@ -571,8 +582,16 @@ class Ref:
             )
         return None
 
+    def _clear_delack(self, s):
+        """Mirror sendSlotSegment: an emitted frame carries the current
+        rcv_nxt, so it discharges any delayed ACK (ticket 85f7fd8cdb)."""
+        s["pendingAck"] = False
+        s["delackSegs"] = 0
+        s["delack"] = None
+
     def _ack_seg(self, s):
         """Mirror the bare ACK the persist and keep-alive arms send."""
+        self._clear_delack(s)
         return self.tcp_seg(
             s["lport"],
             s["peer"][1],
@@ -591,6 +610,9 @@ class Ref:
         s["persistIntvl"] = 0
         s["keep"] = None
         s["keepProbes"] = 0
+        s["delack"] = None
+        s["pendingAck"] = False
+        s["delackSegs"] = 0
         s["state"] = "closed"
         s["soft"] = "timeout"
         s["rx"] = bytearray()
@@ -601,8 +623,9 @@ class Ref:
         """Advance the timer clock to ms: mirror SocketTable.tickTimers.
         Each armed timer fires at most once per tick, in descriptor
         order. txLen (the frame the out check reads) follows D exactly:
-        it starts empty and only the retransmit, persist, and keep-alive
-        probe arms assign it; drop and defer arms leave it alone."""
+        it starts empty and only the retransmit, persist, keep-alive
+        probe, and delayed-ack deadline arms assign it; drop and defer
+        arms leave it alone."""
         for i, tw in enumerate(self.time_waits):
             if tw is not None and ms >= tw["expireMs"]:
                 self.time_waits[i] = None
@@ -653,6 +676,17 @@ class Ref:
                     continue
                 last_tx = self.wrap(self._ack_seg(s))
                 s["keep"]["deadline"] = ms + KEEP_INTVL
+            if s["state"] == "closed":
+                continue
+            if s["delack"] is not None and s["delack"]["deadline"] <= ms:
+                # Delayed-ACK deadline arm (ticket 85f7fd8cdb): the
+                # application stayed silent. Emit the held ACK.
+                fired += 1
+                if s["pendingAck"] and s["state"] == "established":
+                    last_tx = self.wrap(self._ack_seg(s))
+                s["pendingAck"] = False
+                s["delackSegs"] = 0
+                s["delack"] = None
         self.c("tick", ms, fired)
         if last_tx is not None:
             self.lines.append(f"out {hexs(last_tx)}")
@@ -820,6 +854,7 @@ class Ref:
             s["keep"] = None
             s["persist"] = None
             s["persistIntvl"] = 0
+            self._clear_delack(s)  # the FIN frame carries the pending ACK
         elif s["hasPeer"] and s["state"] in ("synSent", "synRcvd"):
             # close during an open handshake: RFC 793 page 22 allows RST.
             seg = self.tcp_seg(
@@ -845,9 +880,7 @@ class Ref:
         for i, tw in enumerate(self.time_waits):
             if tw is not None and ms >= tw["expireMs"]:
                 self.time_waits[i] = None
-        chosen = next(
-            (i for i, tw in enumerate(self.time_waits) if tw is None), None
-        )
+        chosen = next((i for i, tw in enumerate(self.time_waits) if tw is None), None)
         if chosen is None:
             chosen = min(
                 range(len(self.time_waits)),
@@ -926,7 +959,11 @@ class Ref:
             else:
                 if (flags & SYN) and not (flags & ACK):
                     for i, s in enumerate(self.tcp):
-                        if s is not None and s["state"] == "listen" and s["lport"] == dp:
+                        if (
+                            s is not None
+                            and s["state"] == "listen"
+                            and s["lport"] == dp
+                        ):
                             lidx = i
                             break
                     if lidx is not None and seq_gt(seq, tw["rcvNxt"]):
@@ -935,7 +972,12 @@ class Ref:
                 if tw_idx is not None:
                     if flags & RST:
                         return None
-                    if (flags & FIN) or seq != tw["rcvNxt"] or len(data) > 0 or (flags & SYN):
+                    if (
+                        (flags & FIN)
+                        or seq != tw["rcvNxt"]
+                        or len(data) > 0
+                        or (flags & SYN)
+                    ):
                         tw["expireMs"] = ms + TW_2MSL
                         return self.tcp_seg(
                             dp,
@@ -977,6 +1019,9 @@ class Ref:
                 s["persistIntvl"] = 0
                 s["keep"] = None
                 s["keepProbes"] = 0
+                s["delack"] = None
+                s["pendingAck"] = False
+                s["delackSegs"] = 0
             return None
 
         if lidx is not None:
@@ -1014,6 +1059,9 @@ class Ref:
                 "persistIntvl": 0,
                 "keep": None,
                 "keepProbes": 0,
+                "delack": None,
+                "pendingAck": False,
+                "delackSegs": 0,
             }
             child["sndUna"] = child["iss"]
             child["sndNxt"] = (child["iss"] + 1) & 0xFFFFFFFF
@@ -1099,8 +1147,23 @@ class Ref:
         if data and s["state"] in ("established", "synRcvd", "finWait1", "finWait2"):
             room = 2048 - len(s["rx"])  # pinned RX ring cap
             take = data[:room]
+            in_order = seq == s["rcvNxt"]
             s["rx"] += take
             s["rcvNxt"] = (s["rcvNxt"] + len(take)) & 0xFFFFFFFF
+            # RFC 1122 delayed ACK (ticket 85f7fd8cdb): in-order data on
+            # an established quad that does not answer to an immediate
+            # ACK holds its acknowledgement. It rides the ack field of
+            # the next host-emitted frame, else the deadline emits it.
+            if (
+                s["state"] == "established"
+                and not (flags & (SYN | FIN))
+                and in_order
+                and s["delackSegs"] + 1 < DELACK_EVERY_N
+            ):
+                s["pendingAck"] = True
+                s["delackSegs"] = min(s["delackSegs"] + 1, 255)
+                s["delack"] = {"deadline": ms + DELACK_MS}
+                return None
             return self.tcp_seg(
                 s["lport"],
                 s["peer"][1],
@@ -1731,8 +1794,7 @@ def scenario_tcp_timewait():
     r.ingest_tcp(31000, 31337, 8080, 700010, 2002, ACK, 16384)
     lines.append("")
     lines.append(
-        "# RFC 1337: RST in TIME_WAIT is ignored; a follow-up FIN still"
-        " gets re-ACKed."
+        "# RFC 1337: RST in TIME_WAIT is ignored; a follow-up FIN still gets re-ACKed."
     )
     r.ingest_tcp(32000, 31337, 8080, 700002, 2002, RST | ACK, 16384)
     r.ingest_tcp(32001, 31337, 8080, 700001, 2002, FIN | ACK, 16384)
@@ -1788,8 +1850,11 @@ def main(argv):
             if got != want:
                 print(f"OUT OF DATE: {path}")
                 for line in difflib.unified_diff(
-                    got.splitlines(), want.splitlines(),
-                    fromfile=str(path), tofile="expected", lineterm=""
+                    got.splitlines(),
+                    want.splitlines(),
+                    fromfile=str(path),
+                    tofile="expected",
+                    lineterm="",
                 ):
                     print(line)
                 bad += 1

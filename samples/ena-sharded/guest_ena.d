@@ -8,8 +8,7 @@ import netkraft.net.ipv4.arp : buildArpRequest;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
-import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevQueue,
-    NetdevShim, UkNetdevOps;
+import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevQueue, NetdevShim, UkNetdevOps;
 import netkraft.posix.shard : ShardSetT;
 import netkraft.posix.socket : bridgeClose, bridgeCreateOnShard,
     posixShardCount, posixShardForFd, READY_READABLE, SocketError, SocketType;
@@ -70,13 +69,13 @@ private UkAllocator wrapAlloc(void* raw) @trusted
 align(64) private struct ShardWorkerState
 {
     ubyte[2048] rxBuf;
-    ubyte[2048] txBuf;
     ubyte[512] tmpBuf;
     ubyte[512] respBuf;
     int listenFd = -1;
     int[MAX_CHILDREN] children;
     ushort[MAX_CHILDREN] rxLen;
     uint[MAX_CHILDREN] connReqs;
+    bool[MAX_CHILDREN] closePending; // request served; FIN waits for TX room
     ubyte[REQ_BUF_CAP][MAX_CHILDREN] reqBuf;
     size_t childCount;
 
@@ -197,6 +196,19 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
     auto q = &queues[sid];
     auto w = &workers[sid];
 
+    // TX backpressure retry (ticket 85f7fd8cdb): drain the queue first,
+    // then stage the frame held by the last pass. While it stays held,
+    // RX, timers, and the HTTP worker stay parked to keep TX order.
+    if (sh.txHoldLen > 0)
+    {
+        q.flushAllTx();
+        if (!sh.retryHeldTx(*q))
+        {
+            sh.deliverReadiness();
+            return 0;
+        }
+    }
+
     immutable ulong synced = sh.syncArpUpdates();
     if (synced > 0)
     {
@@ -212,23 +224,23 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         return -3;
     }
 
+    bool txPaused = false;
     if (sid == 0 && !w.arpProbeSent)
     {
         w.arpProbeSent = true;
         size_t arpLen;
         immutable ubyte[6] srcMac = device.macAddress();
-        if (buildArpRequest(LOCAL_IP, srcMac, GATEWAY_IP, w.txBuf[], arpLen) && arpLen > 0)
+        if (buildArpRequest(LOCAL_IP, srcMac, GATEWAY_IP, sh.txBuf[], arpLen) && arpLen > 0)
         {
             w.localTxFrames += 1;
-            if (!q.stageTxBatched(w.txBuf[0 .. arpLen]))
-                return -4;
+            txPaused = !sh.stageTxOrHold(*q, arpLen);
         }
     }
 
     ulong nowMs = clock.monotonicMs();
     size_t len;
     ulong tsNs;
-    while (q.recvPacket(w.rxBuf[], len, tsNs))
+    while (!txPaused && q.recvPacket(w.rxBuf[], len, tsNs))
     {
         immutable ulong pktMs = tsNs / 1_000_000UL;
         if (pktMs > nowMs)
@@ -237,23 +249,21 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         if (len >= 14 && w.rxBuf[12] == 0x08 && w.rxBuf[13] == 0x06)
             w.localArpRx += 1;
 
-        immutable size_t txLen = sh.ingest(w.rxBuf[0 .. len], nowMs, w.txBuf[]);
+        immutable size_t txLen = sh.ingest(w.rxBuf[0 .. len], nowMs, sh.txBuf[]);
         if (txLen > 0)
         {
             w.localTxFrames += 1;
-            if (!q.stageTxBatched(w.txBuf[0 .. txLen]))
-                return -4;
+            txPaused = !sh.stageTxOrHold(*q, txLen);
         }
     }
 
-    if (sh.tickShardTimers(*q, nowMs) != 0)
-        return -4;
+    if (!txPaused && sh.tickShardTimers(*q, nowMs) != 0)
+        return -1; // queue mismatch: a setup error, not backpressure
 
-    if (!serviceHttpShard(sid, cpuId, *sh, *q, *w, nowMs))
-        return -4;
+    if (!txPaused)
+        serviceHttpShard(sid, cpuId, *sh, *q, *w, nowMs);
 
-    if (sh.flushQueueTx(*q) != 0)
-        return -4;
+    sh.flushQueueTx(*q);
 
     sh.deliverReadiness();
 
@@ -300,17 +310,18 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                 w.children[idx] = child;
                 w.rxLen[idx] = 0;
                 w.connReqs[idx] = 0;
+                w.closePending[idx] = false;
                 w.localTcpAccepted += 1;
             }
             else
             {
                 size_t closeTx;
-                sh.table.close(child, nowMs, w.txBuf[], closeTx);
+                sh.table.close(child, nowMs, sh.txBuf[], closeTx);
                 if (closeTx > 0)
                 {
                     w.localTxFrames += 1;
-                    if (!q.stageTxBatched(w.txBuf[0 .. closeTx]))
-                        return false;
+                    if (!sh.stageTxOrHold(q, closeTx))
+                        return false; // held: stop staging this pass
                 }
             }
         }
@@ -320,9 +331,9 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
     while (idx < w.childCount)
     {
         immutable int fd = w.children[idx];
-        bool done = false;
+        bool done = w.closePending[idx]; // a held FIN from the last pass
 
-        while ((sh.table.ready(fd) & READY_READABLE) != 0)
+        while (!done && (sh.table.ready(fd) & READY_READABLE) != 0)
         {
             size_t n;
             immutable auto err = sh.table.recv(fd, w.tmpBuf[], n);
@@ -344,17 +355,16 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                     w.connReqs[idx] += 1;
                     w.localHttpServed += 1;
 
-                    immutable size_t respLen = buildHttpResponse(
-                            w.respBuf[], sid, cpuId, sid, w.connReqs[idx],
-                            w.localHttpServed, closeConn);
+                    immutable size_t respLen = buildHttpResponse(w.respBuf[], sid,
+                            cpuId, sid, w.connReqs[idx], w.localHttpServed, closeConn);
                     size_t wrote, txLen;
-                    immutable auto sendErr = sh.table.send(fd, w.respBuf[0 .. respLen],
-                            nowMs, w.txBuf[], wrote, txLen);
+                    immutable auto sendErr = sh.table.send(fd,
+                            w.respBuf[0 .. respLen], nowMs, sh.txBuf[], wrote, txLen);
+                    bool holdStop = false;
                     if (txLen > 0)
                     {
                         w.localTxFrames += 1;
-                        if (!q.stageTxBatched(w.txBuf[0 .. txLen]))
-                            return false;
+                        holdStop = !sh.stageTxOrHold(q, txLen);
                     }
                     if (sendErr != SocketError.ok || wrote < respLen)
                     {
@@ -375,6 +385,8 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                             w.reqBuf[idx][k] = w.reqBuf[idx][hdrEnd + k];
                     }
                     w.rxLen[idx] = cast(ushort) rem;
+                    if (holdStop)
+                        return false; // request consumed; the frame retries
                 }
                 continue;
             }
@@ -387,13 +399,21 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
 
         if (done)
         {
+            if (sh.txHoldLen > 0)
+            {
+                w.closePending[idx] = true; // request served; retry the FIN
+                return false;
+            }
             size_t closeTx;
-            sh.table.close(fd, nowMs, w.txBuf[], closeTx);
+            sh.table.close(fd, nowMs, sh.txBuf[], closeTx);
             if (closeTx > 0)
             {
                 w.localTxFrames += 1;
-                if (!q.stageTxBatched(w.txBuf[0 .. closeTx]))
+                if (!sh.stageTxOrHold(q, closeTx))
+                {
+                    w.closePending[idx] = true; // FIN held; keep the slot
                     return false;
+                }
             }
             removeChild(w, idx);
             continue;
@@ -410,6 +430,7 @@ private void removeChild(ref ShardWorkerState w, size_t idx) @safe @nogc nothrow
         w.children[j] = w.children[j + 1];
         w.rxLen[j] = w.rxLen[j + 1];
         w.connReqs[j] = w.connReqs[j + 1];
+        w.closePending[j] = w.closePending[j + 1];
         w.reqBuf[j][] = w.reqBuf[j + 1][];
     }
     w.childCount -= 1;
@@ -421,8 +442,7 @@ private size_t findHeaderEnd(const(ubyte)[] data) pure @safe @nogc nothrow
         return 0;
     foreach (i; 0 .. data.length - 3)
     {
-        if (data[i] == '\r' && data[i + 1] == '\n'
-                && data[i + 2] == '\r' && data[i + 3] == '\n')
+        if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n')
             return i + 4;
     }
     return 0;
