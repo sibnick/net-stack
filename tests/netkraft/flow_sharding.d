@@ -1867,12 +1867,18 @@ private struct BackpressureQueue
         return false;
     }
 
-    bool stageTxBatched(const(ubyte)[] pkt)
+    bool stageTxBatched(const(ubyte)[] pkt, const bool csumSeed = false)
     {
         if (failStage)
             return false;
         staged += 1;
         return true;
+    }
+
+    bool recvPacketChecked(ubyte[] buf, out size_t len, out ulong tsNs, out bool hwCsumValid)
+    {
+        hwCsumValid = false;
+        return recvPacket(buf, len, tsNs);
     }
 
     size_t flushAllTx()

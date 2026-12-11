@@ -1,192 +1,191 @@
 /* Header-backed adapters for the Unikraft uknetdev and uk_netbuf APIs. */
 #include <errno.h>
 #include <uk/alloc.h>
-#include <uk/netdev.h>
 #include <uk/netbuf.h>
+#include <uk/netdev.h>
 
 struct netkraft_rx_context {
-	struct uk_alloc *allocator;
-	uint16_t headroom;
-	uint16_t alignment;
-	uint16_t length;
+  struct uk_alloc *allocator;
+  uint16_t headroom;
+  uint16_t alignment;
+  uint16_t length;
 };
 
 static uint16_t netkraft_alloc_rxpkts(void *arg, struct uk_netbuf *pkts[],
-				      uint16_t count)
-{
-	struct netkraft_rx_context *ctx = arg;
-	uint16_t i;
+                                      uint16_t count) {
+  struct netkraft_rx_context *ctx = arg;
+  uint16_t i;
 
-	for (i = 0; i < count; i++) {
-		pkts[i] = uk_netbuf_alloc_buf(ctx->allocator,
-					       ctx->length + ctx->headroom,
-					       ctx->alignment, ctx->headroom,
-					       0, NULL);
-		if (!pkts[i])
-			break;
-		pkts[i]->len = ctx->length;
-	}
-	return i;
+  for (i = 0; i < count; i++) {
+    pkts[i] = uk_netbuf_alloc_buf(ctx->allocator, ctx->length + ctx->headroom,
+                                  ctx->alignment, ctx->headroom, 0, NULL);
+    if (!pkts[i])
+      break;
+    pkts[i]->len = ctx->length;
+  }
+  return i;
 }
 
-void *netkraft_uk_netdev_get(unsigned int id)
-{
-	return uk_netdev_get(id);
-}
+void *netkraft_uk_netdev_get(unsigned int id) { return uk_netdev_get(id); }
 
-int netkraft_uk_netdev_probe(void *dev)
-{
-	if (uk_netdev_state_get(dev) == UK_NETDEV_UNCONFIGURED)
-		return 0;
-	if (uk_netdev_state_get(dev) != UK_NETDEV_UNPROBED)
-		return -EINVAL;
-	return uk_netdev_probe(dev);
+int netkraft_uk_netdev_probe(void *dev) {
+  if (uk_netdev_state_get(dev) == UK_NETDEV_UNCONFIGURED)
+    return 0;
+  if (uk_netdev_state_get(dev) != UK_NETDEV_UNPROBED)
+    return -EINVAL;
+  return uk_netdev_probe(dev);
 }
 
 void netkraft_uk_netdev_info_get(void *dev, uint16_t *max_rx_queues,
-				 uint16_t *max_tx_queues, uint16_t *max_mtu,
-				 uint16_t *nb_encap_tx, uint16_t *nb_encap_rx,
-				 uint16_t *ioalign, uint32_t *features)
-{
-	struct uk_netdev_info info = { 0 };
+                                 uint16_t *max_tx_queues, uint16_t *max_mtu,
+                                 uint16_t *nb_encap_tx, uint16_t *nb_encap_rx,
+                                 uint16_t *ioalign, uint32_t *features) {
+  struct uk_netdev_info info = {0};
 
-	uk_netdev_info_get(dev, &info);
-	*max_rx_queues = info.max_rx_queues;
-	*max_tx_queues = info.max_tx_queues;
-	*max_mtu = info.max_mtu;
-	*nb_encap_tx = info.nb_encap_tx;
-	*nb_encap_rx = info.nb_encap_rx;
-	*ioalign = info.ioalign;
-	*features = info.features;
+  uk_netdev_info_get(dev, &info);
+  *max_rx_queues = info.max_rx_queues;
+  *max_tx_queues = info.max_tx_queues;
+  *max_mtu = info.max_mtu;
+  *nb_encap_tx = info.nb_encap_tx;
+  *nb_encap_rx = info.nb_encap_rx;
+  *ioalign = info.ioalign;
+  *features = info.features;
 }
 
 int netkraft_uk_netdev_configure(void *dev, uint16_t rx_queues,
-				 uint16_t tx_queues, uint8_t lro)
-{
-	const struct uk_netdev_conf conf = {
-		.nb_rx_queues = rx_queues,
-		.nb_tx_queues = tx_queues,
-		.lro = lro,
-	};
+                                 uint16_t tx_queues, uint8_t lro) {
+  const struct uk_netdev_conf conf = {
+      .nb_rx_queues = rx_queues,
+      .nb_tx_queues = tx_queues,
+      .lro = lro,
+  };
 
-	return uk_netdev_configure(dev, &conf);
+  return uk_netdev_configure(dev, &conf);
 }
 
-int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid,
-				     uint16_t nb_desc, void *allocator)
-{
-	struct uk_netdev_info info = { 0 };
-	struct netkraft_rx_context *ctx;
-	struct uk_netdev_rxqueue_conf conf = { 0 };
-	int rc;
+int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid, uint16_t nb_desc,
+                                     void *allocator) {
+  struct uk_netdev_info info = {0};
+  struct netkraft_rx_context *ctx;
+  struct uk_netdev_rxqueue_conf conf = {0};
+  int rc;
 
-	if (!allocator)
-		return -EINVAL;
-	uk_netdev_info_get(dev, &info);
-	ctx = uk_malloc(allocator, sizeof(*ctx));
-	if (!ctx)
-		return -ENOMEM;
-	/* The pool bound to this queue supplies the refill netbufs.
-	 * The driver's own queue structures (vrings, queue state) stay
-	 * on the default heap: a fixed-object pool cannot carry their
-	 * large one-off allocations, and queue setup is a startup-path
-	 * allocation that legitimately leaves the pool. [Ticket 30f5e4b2de]
-	 */
-	ctx->allocator = allocator;
-	conf.a = uk_alloc_get_default();
-	ctx->headroom = info.nb_encap_rx;
-	ctx->alignment = info.ioalign ? info.ioalign : sizeof(void *);
-	if (uk_netdev_mtu_get(dev) > UINT16_MAX - 18) {
-		uk_free(allocator, ctx);
-		return -EINVAL;
-	}
-	ctx->length = uk_netdev_mtu_get(dev) + 18;
-	conf.alloc_rxpkts = netkraft_alloc_rxpkts;
-	conf.alloc_rxpkts_argp = ctx;
-	rc = uk_netdev_rxq_configure(dev, qid, nb_desc, &conf);
-	if (rc < 0)
-		uk_free(allocator, ctx);
-	/* The queue keeps ctx for its lifetime. */
-	return rc;
+  if (!allocator)
+    return -EINVAL;
+  uk_netdev_info_get(dev, &info);
+  ctx = uk_malloc(allocator, sizeof(*ctx));
+  if (!ctx)
+    return -ENOMEM;
+  /* The pool bound to this queue supplies the refill netbufs.
+   * The driver's own queue structures (vrings, queue state) stay
+   * on the default heap: a fixed-object pool cannot carry their
+   * large one-off allocations, and queue setup is a startup-path
+   * allocation that legitimately leaves the pool. [Ticket 30f5e4b2de]
+   */
+  ctx->allocator = allocator;
+  conf.a = uk_alloc_get_default();
+  ctx->headroom = info.nb_encap_rx;
+  ctx->alignment = info.ioalign ? info.ioalign : sizeof(void *);
+  if (uk_netdev_mtu_get(dev) > UINT16_MAX - 18) {
+    uk_free(allocator, ctx);
+    return -EINVAL;
+  }
+  ctx->length = uk_netdev_mtu_get(dev) + 18;
+  conf.alloc_rxpkts = netkraft_alloc_rxpkts;
+  conf.alloc_rxpkts_argp = ctx;
+  rc = uk_netdev_rxq_configure(dev, qid, nb_desc, &conf);
+  if (rc < 0)
+    uk_free(allocator, ctx);
+  /* The queue keeps ctx for its lifetime. */
+  return rc;
 }
 
-int netkraft_uk_netdev_txq_configure(void *dev, uint16_t qid,
-				     uint16_t nb_desc, void *allocator)
-{
-	struct uk_netdev_txqueue_conf conf = {
-		/* Driver-internal queue memory stays on the default
-		 * heap: see the rxq_configure comment.
-		 * [Ticket 30f5e4b2de]
-		 */
-		.a = uk_alloc_get_default(),
-	};
+int netkraft_uk_netdev_txq_configure(void *dev, uint16_t qid, uint16_t nb_desc,
+                                     void *allocator) {
+  struct uk_netdev_txqueue_conf conf = {
+      /* Driver-internal queue memory stays on the default
+       * heap: see the rxq_configure comment.
+       * [Ticket 30f5e4b2de]
+       */
+      .a = uk_alloc_get_default(),
+  };
 
-	(void)allocator;
+  (void)allocator;
 
-	return uk_netdev_txq_configure(dev, qid, nb_desc, &conf);
+  return uk_netdev_txq_configure(dev, qid, nb_desc, &conf);
 }
 
-int netkraft_uk_netdev_start(void *dev)
-{
-	return uk_netdev_start(dev);
+int netkraft_uk_netdev_start(void *dev) { return uk_netdev_start(dev); }
+
+int netkraft_uk_netdev_hwaddr_get(void *dev, uint8_t *address) {
+  const struct uk_hwaddr *hwaddr = uk_netdev_hwaddr_get(dev);
+  unsigned int i;
+
+  if (!hwaddr)
+    return 0;
+
+  for (i = 0; i < UK_NETDEV_HWADDR_LEN; i++)
+    address[i] = hwaddr->addr_bytes[i];
+  return 1;
 }
 
-int netkraft_uk_netdev_hwaddr_get(void *dev, uint8_t *address)
-{
-	const struct uk_hwaddr *hwaddr = uk_netdev_hwaddr_get(dev);
-	unsigned int i;
-
-	if (!hwaddr)
-		return 0;
-
-	for (i = 0; i < UK_NETDEV_HWADDR_LEN; i++)
-		address[i] = hwaddr->addr_bytes[i];
-	return 1;
+uint16_t netkraft_uk_netdev_mtu_get(void *dev) {
+  return uk_netdev_mtu_get(dev);
 }
 
-uint16_t netkraft_uk_netdev_mtu_get(void *dev)
-{
-	return uk_netdev_mtu_get(dev);
+int netkraft_uk_netdev_rx_one(void *dev, uint16_t qid, void **pkt) {
+  struct uk_netbuf *netbuf = NULL;
+  int rc = uk_netdev_rx_one(dev, qid, &netbuf);
+
+  *pkt = netbuf;
+  return rc;
 }
 
-int netkraft_uk_netdev_rx_one(void *dev, uint16_t qid, void **pkt)
-{
-	struct uk_netbuf *netbuf = NULL;
-	int rc = uk_netdev_rx_one(dev, qid, &netbuf);
-
-	*pkt = netbuf;
-	return rc;
+int netkraft_uk_netdev_tx_one(void *dev, uint16_t qid, void *pkt) {
+  return uk_netdev_tx_one(dev, qid, pkt);
 }
 
-int netkraft_uk_netdev_tx_one(void *dev, uint16_t qid, void *pkt)
-{
-	return uk_netdev_tx_one(dev, qid, pkt);
+void *netkraft_uk_netbuf_alloc(void *allocator, size_t len, uint16_t headroom,
+                               uint16_t alignment) {
+  size_t bufalign = alignment ? alignment : sizeof(void *);
+
+  return uk_netbuf_alloc_buf(allocator, len + headroom, bufalign, headroom, 0,
+                             NULL);
 }
 
-void *netkraft_uk_netbuf_alloc(void *allocator, size_t len,
-			       uint16_t headroom, uint16_t alignment)
-{
-	size_t bufalign = alignment ? alignment : sizeof(void *);
-
-	return uk_netbuf_alloc_buf(allocator, len + headroom, bufalign, headroom, 0, NULL);
+void *netkraft_uk_netbuf_data(void *pkt) {
+  return ((struct uk_netbuf *)pkt)->data;
 }
 
-void *netkraft_uk_netbuf_data(void *pkt)
-{
-	return ((struct uk_netbuf *)pkt)->data;
+uint16_t netkraft_uk_netbuf_len(void *pkt) {
+  return ((struct uk_netbuf *)pkt)->len;
 }
 
-uint16_t netkraft_uk_netbuf_len(void *pkt)
-{
-	return ((struct uk_netbuf *)pkt)->len;
+void netkraft_uk_netbuf_set_len(void *pkt, uint16_t len) {
+  ((struct uk_netbuf *)pkt)->len = len;
 }
 
-void netkraft_uk_netbuf_set_len(void *pkt, uint16_t len)
-{
-	((struct uk_netbuf *)pkt)->len = len;
+/* Driver offload bits (DATA_VALID, PARTIAL_CSUM) of one RX buffer.
+ * The stack only consumes those two; mask keeps GSO bits out.
+ * [Ticket f68a61f8b4]
+ */
+uint8_t netkraft_uk_netbuf_flags(void *pkt) {
+  return ((struct uk_netbuf *)pkt)->flags &
+         (UK_NETBUF_F_DATA_VALID | UK_NETBUF_F_PARTIAL_CSUM);
 }
 
-void netkraft_uk_netbuf_free(void *pkt)
-{
-	uk_netbuf_free_single(pkt);
+/* Seed TX partial-checksum metadata: mark the buffer partial and
+ * point the device at the transport header start and its checksum
+ * field. The stack already wrote the seed value into that field.
+ * [Ticket f68a61f8b4]
+ */
+void netkraft_uk_netbuf_set_partial_csum(void *pkt, uint16_t csum_start,
+                                         uint16_t csum_offset) {
+  struct uk_netbuf *nb = pkt;
+
+  nb->flags |= UK_NETBUF_F_PARTIAL_CSUM;
+  nb->csum_start = csum_start;
+  nb->csum_offset = csum_offset;
 }
+
+void netkraft_uk_netbuf_free(void *pkt) { uk_netbuf_free_single(pkt); }

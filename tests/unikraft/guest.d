@@ -43,8 +43,8 @@ private enum ushort ECHO_PORT = 7;
 private enum ushort DDOS_CTRL_PORT = 7007;
 private enum ushort DDOS_GATE_KEY_ID = 1;
 private static immutable ubyte[16] DDOS_GATE_KEY = [
-    0x6e, 0x65, 0x74, 0x6b, 0x72, 0x61, 0x66, 0x74,
-    0x64, 0x64, 0x6f, 0x73, 0x6b, 0x65, 0x79, 0x31,
+    0x6e, 0x65, 0x74, 0x6b, 0x72, 0x61, 0x66, 0x74, 0x64, 0x64, 0x6f, 0x73,
+    0x6b, 0x65, 0x79, 0x31,
 ];
 private static immutable ubyte[4] GUEST_LOCAL_IP = [10, 0, 2, 15];
 
@@ -68,12 +68,10 @@ version (UKALLOCPOOL)
     {
         int netkraft_pin_poller_cpu0();
         void netkraft_lockstat_tick(ulong nowMs);
-        void* netkraft_netbuf_pool_create(uint objCount, size_t objLen,
-                size_t objAlign);
+        void* netkraft_netbuf_pool_create(uint objCount, size_t objLen, size_t objAlign);
         void* netkraft_uk_malloc(void* a, size_t size);
         void* netkraft_uk_calloc(void* a, size_t nmemb, size_t size);
-        void* netkraft_uk_memalign(void* a, size_t alignment,
-                size_t size);
+        void* netkraft_uk_memalign(void* a, size_t alignment, size_t size);
         void netkraft_uk_free(void* a, void* ptr);
     }
 
@@ -82,14 +80,12 @@ version (UKALLOCPOOL)
         return netkraft_uk_malloc(ctx, size);
     }
 
-    private void* poolCalloc(void* ctx, size_t nmemb, size_t size) @system
-    @nogc nothrow
+    private void* poolCalloc(void* ctx, size_t nmemb, size_t size) @system @nogc nothrow
     {
         return netkraft_uk_calloc(ctx, nmemb, size);
     }
 
-    private void* poolMemalign(void* ctx, size_t alignment, size_t size) @system
-    @nogc nothrow
+    private void* poolMemalign(void* ctx, size_t alignment, size_t size) @system @nogc nothrow
     {
         return netkraft_uk_memalign(ctx, alignment, size);
     }
@@ -114,10 +110,8 @@ version (UKALLOCPOOL)
         // the CPU that runs the queues.
         if (netkraft_pin_poller_cpu0() != 0)
             return false;
-        void* rxRaw = netkraft_netbuf_pool_create(POOL_OBJECTS,
-                POOL_OBJLEN, POOL_OBJALIGN);
-        void* txRaw = netkraft_netbuf_pool_create(POOL_OBJECTS,
-                POOL_OBJLEN, POOL_OBJALIGN);
+        void* rxRaw = netkraft_netbuf_pool_create(POOL_OBJECTS, POOL_OBJLEN, POOL_OBJALIGN);
+        void* txRaw = netkraft_netbuf_pool_create(POOL_OBJECTS, POOL_OBJLEN, POOL_OBJALIGN);
         if (rxRaw is null || txRaw is null)
             return false;
         UkAllocOps rxOps;
@@ -155,6 +149,10 @@ extern (C) int netkraft_guest_init() @trusted
     cfg.netmask = [255, 255, 255, 0];
     cfg.localMac = device.macAddress();
     cfg.mtu = device.mtu();
+    // Negotiate TX checksum offload once at bring-up from the cached
+    // device features (ticket f68a61f8b4). A device without the bit
+    // keeps the software checksum path.
+    cfg.txChecksumOffload = device.supportsChecksumOffload();
     if (cfg.localMac != [0x52, 0x54, 0x00, 0x12, 0x34, 0x56] || !stack.init(cfg))
         return -3;
     if (!table.link(&stack, &udp, &tcp))
@@ -219,15 +217,16 @@ extern (C) int netkraft_guest_poll() @trusted
 
     size_t len;
     ulong tsNs;
+    bool hwCsumValid;
     ulong nowMs = clock.monotonicMs();
     version (UKALLOCPOOL)
         netkraft_lockstat_tick(nowMs);
-    while (device.recvPacket(rxBuffer[], len, tsNs))
+    while (device.recvPacketChecked(rxBuffer[], len, tsNs, hwCsumValid))
     {
         immutable ulong pktMs = tsNs / 1_000_000;
         if (pktMs > nowMs)
             nowMs = pktMs;
-        size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[]);
+        size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[], hwCsumValid);
         if (!stageOut(txLen))
             return -4;
     }
@@ -253,14 +252,15 @@ private bool stageOut(size_t txLen) @trusted
 {
     if (txLen == 0)
         return true;
-    return device.stageTxBatched(txBuffer[0 .. txLen]);
+    return device.stageTxBatched(txBuffer[0 .. txLen], table.takeTxChecksumSeed());
 }
 
 /// Frame sink the posix_netsock bridge calls to emit one Ethernet
 /// frame onto the netdev. Returns 1 when the frame left the shim.
 private int glueFlush(const ubyte* data, size_t len) @trusted
 {
-    return device.stageTxBatched(data[0 .. len]) && device.flushAllTx() >= 1 ? 1 : 0;
+    return device.stageTxBatched(data[0 .. len], table.takeTxChecksumSeed())
+        && device.flushAllTx() >= 1 ? 1 : 0;
 }
 
 /// Echo one datagram per poll to the sender. The UDP RX ring is four
@@ -295,8 +295,8 @@ private void serviceDdosCtrl(ulong nowMs) @trusted
     size_t n;
     ubyte[4] srcIp;
     ushort srcPort;
-    if (table.recvFrom(ddosCtrlFd, echoBuffer[], n, srcIp, srcPort) != SocketError.ok
-            || n < UDP_TOKEN_LEN + 2)
+    if (table.recvFrom(ddosCtrlFd, echoBuffer[], n, srcIp,
+            srcPort) != SocketError.ok || n < UDP_TOKEN_LEN + 2)
         return;
 
     if (echoBuffer[0] != UDP_TOKEN_VERSION)

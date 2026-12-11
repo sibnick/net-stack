@@ -27,16 +27,15 @@
 module netkraft.net.udp.endpoint;
 
 import netkraft.meta.config : SocketLimits, TestLimits, isValidSocketLimits;
-import netkraft.net.classify : ClassifyVerdict, PolicyState, QUIC_DCID_LEN,
-    QUIC_RETRY_TOKEN_LEN, buildStatelessQuicRetryFrame, parseQuicInitialPrefix,
-    verifyQuicRetryToken, writeQuicDcidTag;
+import netkraft.net.classify : ClassifyVerdict, PolicyState, QUIC_DCID_LEN, QUIC_RETRY_TOKEN_LEN,
+    buildStatelessQuicRetryFrame, parseQuicInitialPrefix, verifyQuicRetryToken, writeQuicDcidTag;
 import netkraft.net.flow_table : FlowTuple;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.ipv4.route : isBroadcastIp, isMulticastIp, isZeroIp;
-import netkraft.net.wire.checksum : transportChecksum, udpChecksum;
+import netkraft.net.wire.checksum : partialChecksumSeed, transportChecksum, udpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
-import netkraft.net.wire.headers : ETH_HLEN, IPPROTO_UDP, IPV4_HLEN_MIN, UDP_HLEN, Ipv4Header,
-    UdpHeader, parseUdpHeader, writeUdpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, IPPROTO_UDP, IPV4_HLEN_MIN,
+    UDP_HLEN, Ipv4Header, UdpHeader, parseUdpHeader, writeUdpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
@@ -140,8 +139,7 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
     }
 
     /// Encodes a 16-byte authenticated QUIC DCID tag from active policy key.
-    bool issueQuicDcid(ClassifyVerdict tier, uint nonce, ulong nowMs,
-            out ubyte[QUIC_DCID_LEN] dcid) const
+    bool issueQuicDcid(ClassifyVerdict tier, uint nonce, ulong nowMs, out ubyte[QUIC_DCID_LEN] dcid) const
     {
         if (policy_ is null)
             return false;
@@ -153,9 +151,8 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
     }
 
     /// Promotes one UDP peer tuple to tier in the attached PolicyState.
-    bool promoteFlow(const ref Ipv4Stack stack, int socketIndex,
-            const ref ubyte[4] peerIp, ushort peerPort,
-            ClassifyVerdict tier = ClassifyVerdict.high, ulong expiresMs = 0)
+    bool promoteFlow(const ref Ipv4Stack stack, int socketIndex, const ref ubyte[4] peerIp,
+            ushort peerPort, ClassifyVerdict tier = ClassifyVerdict.high, ulong expiresMs = 0)
     {
         immutable ushort lport = localPortAt(socketIndex);
         if (policy_ is null || lport == 0)
@@ -287,8 +284,19 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         if (!outSlice.writeBytes(payload))
             return false;
 
-        ushort csum = udpChecksum(stack.config.localIp, dstIp, buf[0 .. udpLen]);
-        writeU16BE(buf[6 .. 8], csum);
+        if (stack.config.txChecksumOffload)
+        {
+            // Ticket f68a61f8b4: the negotiated device completes this
+            // checksum. Write the pseudo-header seed without the length
+            // term; the submit path sets the netbuf partial-checksum
+            // metadata so the device finishes the datagram checksum.
+            writeU16BE(buf[6 .. 8], partialChecksumSeed(stack.config.localIp, dstIp, IPPROTO_UDP));
+        }
+        else
+        {
+            ushort csum = udpChecksum(stack.config.localIp, dstIp, buf[0 .. udpLen]);
+            writeU16BE(buf[6 .. 8], csum);
+        }
 
         return stack.sendPacket(dstIp, IPPROTO_UDP, buf[0 .. udpLen], nowMs,
                 txFrameBuf, txLen, arpPending);
@@ -332,7 +340,7 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         }
         const(ubyte)[] ipPacket = rxFrame[ETH_HLEN .. ETH_HLEN + totalLen];
         return receiveDatagramImpl(stack, ipHdr, ipPacket, dres.payload,
-                rxFrame[0 .. ETH_HLEN + totalLen], nowMs, txFrameBuf);
+                rxFrame[0 .. ETH_HLEN + totalLen], nowMs, txFrameBuf, dres.hwCsumValid);
     }
 
     /// Verifies, demultiplexes, and queues one UDP datagram taken from
@@ -346,7 +354,7 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
 
     private UdpRxResult receiveDatagramImpl(ref Ipv4Stack stack, const ref Ipv4Header ipHdr,
             const(ubyte)[] ipPacket, const(ubyte)[] datagram, const(ubyte)[] rxFrame,
-            ulong nowMs, ubyte[] txFrameBuf)
+            ulong nowMs, ubyte[] txFrameBuf, const bool hwCsumValid = false)
     {
         UdpRxResult res;
         res.socketIndex = -1;
@@ -375,7 +383,9 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         // RFC 768: a zero checksum means the sender skipped the
         // checksum. On IPv4 that is legal, so accept it unverified.
         // A nonzero checksum must verify or the datagram is dropped.
-        if (udp.checksum() != 0 && transportChecksum(ipHdr.srcAddr,
+        // A hardware-validated frame already passed the device L4
+        // check, so the software verify is skipped (ticket f68a61f8b4).
+        if (udp.checksum() != 0 && !hwCsumValid && transportChecksum(ipHdr.srcAddr,
                 ipHdr.dstAddr, IPPROTO_UDP, datagram[0 .. udpLen]) != 0)
         {
             res.action = UdpRxAction.badChecksum;
@@ -403,8 +413,8 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
                 res.action = UdpRxAction.quicRetry;
                 if (rxFrame.length >= ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 7)
                 {
-                    immutable size_t rLen = buildStatelessQuicRetryFrame(
-                            *policy_, rxFrame, nowMs, txFrameBuf);
+                    immutable size_t rLen = buildStatelessQuicRetryFrame(*policy_,
+                            rxFrame, nowMs, txFrameBuf);
                     if (rLen > 0)
                     {
                         res.quicRetryTx = true;
@@ -502,8 +512,8 @@ private size_t makeUdpFrame(const ref ubyte[6] dstMac, const ref ubyte[6] srcMac
         ushort dstPort, const(ubyte)[] payload, bool withChecksum, ubyte[] frame)
 {
     import netkraft.net.wire.checksum : internetChecksum;
-    import netkraft.net.wire.headers : ETH_P_IP, IPV4_HLEN_MIN, EthHeader, Ipv4Header,
-        writeEthHeader, writeIpv4Header;
+    import netkraft.net.wire.headers : ETH_P_IP, IPV4_HLEN_MIN, EthHeader,
+        Ipv4Header, writeEthHeader, writeIpv4Header;
 
     size_t udpLen = UDP_HLEN + payload.length;
     size_t totalLen = IPV4_HLEN_MIN + udpLen;
@@ -966,8 +976,8 @@ unittest
 
     PolicyState pol;
     static immutable ubyte[16] qKey = [
-        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
-        0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c,
+        0x2d, 0x2e, 0x2f, 0x30,
     ];
     pol.installKey(3, qKey, 0);
     pol.quicEnabled = true;
@@ -1010,8 +1020,8 @@ unittest
 
     ubyte[1514] rxBuf;
     ubyte[1514] txBuf;
-    immutable size_t fLen = makeUdpFrame(env.localMac, env.peerMac,
-            env.peerIp, env.localIp, 54001, 443, init1[0 .. p], true, rxBuf[]);
+    immutable size_t fLen = makeUdpFrame(env.localMac, env.peerMac, env.peerIp,
+            env.localIp, 54001, 443, init1[0 .. p], true, rxBuf[]);
     auto dres = env.stack.receiveFrame(rxBuf[0 .. fLen], 20_000UL, txBuf[]);
     auto res = env.udp.receive(env.stack, rxBuf[0 .. fLen], dres, 20_000UL, txBuf[]);
     assert(res.action == UdpRxAction.quicRetry);

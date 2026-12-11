@@ -186,6 +186,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
     bool initialized;
     ShardStats stats;
     size_t txHoldLen; // frame held in txBuf on TX saturation (ticket 85f7fd8cdb)
+    bool txHoldSeed; // held frame carries a TX checksum seed (ticket f68a61f8b4)
     PosixWakeFn wakeFn;
     void* wakeCtx;
     private ArpPropagationBus* arpBus_;
@@ -206,6 +207,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
             return false;
         prevReady[] = 0;
         stats = ShardStats.init;
+        txHoldSeed = false;
         if (!stack.init(cfg))
             return false;
         if (!table.configureShardWithConfig(id, totalShards, steerConfig))
@@ -297,7 +299,9 @@ struct SocketShardT(SocketLimits L = TestLimits)
     }
 
     /// Ingests one Ethernet frame, enforcing steering rules unless in hardwareRss mode.
-    size_t ingest(const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf)
+    /// hwCsumValid reports a device hardware-validated frame (ticket f68a61f8b4).
+    size_t ingest(const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf,
+            const bool hwCsumValid = false)
     {
         if (!initialized)
             return 0;
@@ -312,7 +316,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
             }
         }
         stats.rxFrames += 1;
-        immutable size_t txLen = table.ingest(rxFrame, nowMs, txFrameBuf);
+        immutable size_t txLen = table.ingest(rxFrame, nowMs, txFrameBuf, hwCsumValid);
         if (txLen > 0)
             stats.txFrames += 1;
         if (arpBus_ !is null && shardCount > 1)
@@ -385,12 +389,13 @@ struct SocketShardT(SocketLimits L = TestLimits)
 
         size_t len;
         ulong tsNs;
-        while (queue.recvPacket(rxBuf[], len, tsNs))
+        bool hwCsumValid;
+        while (queue.recvPacketChecked(rxBuf[], len, tsNs, hwCsumValid))
         {
             immutable ulong pktMs = tsNs / 1_000_000UL;
             if (pktMs > nowMs)
                 nowMs = pktMs;
-            immutable size_t txLen = ingest(rxBuf[0 .. len], nowMs, txBuf[]);
+            immutable size_t txLen = ingest(rxBuf[0 .. len], nowMs, txBuf[], hwCsumValid);
             if (txLen > 0 && !stageTxOrHold(queue, txLen))
                 break; // transient saturation: retry the held frame next pass
         }
@@ -400,14 +405,17 @@ struct SocketShardT(SocketLimits L = TestLimits)
     /// Stages the frame currently in txBuf. On transient queue
     /// saturation it stays in txBuf, recorded in txHoldLen, for a retry
     /// on the next pump pass. Returns true when the queue took it
-    /// (ticket 85f7fd8cdb).
+    /// (ticket 85f7fd8cdb). The table's checksum-seed mark rides with
+    /// the frame (ticket f68a61f8b4).
     bool stageTxOrHold(Q)(ref Q queue, size_t txLen) @trusted
     {
         if (txLen == 0)
             return true;
-        if (queue.stageTxBatched(txBuf[0 .. txLen]))
+        immutable bool seed = table.takeTxChecksumSeed();
+        if (queue.stageTxBatched(txBuf[0 .. txLen], seed))
             return true;
         txHoldLen = txLen; // txBuf already holds the frame
+        txHoldSeed = seed;
         return false;
     }
 
@@ -417,9 +425,10 @@ struct SocketShardT(SocketLimits L = TestLimits)
     {
         if (txHoldLen == 0)
             return true;
-        if (!queue.stageTxBatched(txBuf[0 .. txHoldLen]))
+        if (!queue.stageTxBatched(txBuf[0 .. txHoldLen], txHoldSeed))
             return false;
         txHoldLen = 0;
+        txHoldSeed = false;
         return true;
     }
 
@@ -586,25 +595,25 @@ struct ShardSetT(SocketLimits L = TestLimits, ushort MaxShards = 4)
     /// Classifies rxFrame and steers it into the owning shard.
     /// Broadcasts ARP learning across all shards while emitting at most one reply.
     size_t ingestSteered(const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf,
-            out ushort targetShard)
+            out ushort targetShard, const bool hwCsumValid = false)
     {
         targetShard = 0;
         if (activeCount == 0)
             return 0;
         if (activeCount == 1)
-            return shards[0].ingest(rxFrame, nowMs, txFrameBuf);
+            return shards[0].ingest(rxFrame, nowMs, txFrameBuf, hwCsumValid);
 
         immutable FlowSteerResult sr = classifyFlowFrameWithConfig(rxFrame, activeCount, steerCfg);
         if (sr.isArp())
         {
-            immutable size_t txLen = shards[0].ingest(rxFrame, nowMs, txFrameBuf);
+            immutable size_t txLen = shards[0].ingest(rxFrame, nowMs, txFrameBuf, hwCsumValid);
             foreach (ushort id; 1 .. activeCount)
                 shards[id].syncArpUpdates();
             targetShard = 0;
             return txLen;
         }
         targetShard = sr.shard < activeCount ? sr.shard : 0;
-        return shards[targetShard].ingest(rxFrame, nowMs, txFrameBuf);
+        return shards[targetShard].ingest(rxFrame, nowMs, txFrameBuf, hwCsumValid);
     }
 
     /// Registers all active shards with the POSIX bridge using optional wake callbacks.

@@ -143,6 +143,9 @@ extern (C) int netkraft_ena_init(ushort numShards) @trusted
     cfg.gateway = GATEWAY_IP;
     cfg.localMac = device.macAddress();
     cfg.mtu = device.mtu();
+    // Negotiate TX checksum offload once at bring-up from the cached
+    // device features (ticket f68a61f8b4).
+    cfg.txChecksumOffload = device.supportsChecksumOffload();
 
     FlowSteerConfig steerCfg = FlowSteerConfig.hardwareTrust();
     if (!shardSet.init(SHARD_COUNT, cfg, steerCfg))
@@ -240,7 +243,8 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
     ulong nowMs = clock.monotonicMs();
     size_t len;
     ulong tsNs;
-    while (!txPaused && q.recvPacket(w.rxBuf[], len, tsNs))
+    bool hwCsumValid;
+    while (!txPaused && q.recvPacketChecked(w.rxBuf[], len, tsNs, hwCsumValid))
     {
         immutable ulong pktMs = tsNs / 1_000_000UL;
         if (pktMs > nowMs)
@@ -249,7 +253,7 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         if (len >= 14 && w.rxBuf[12] == 0x08 && w.rxBuf[13] == 0x06)
             w.localArpRx += 1;
 
-        immutable size_t txLen = sh.ingest(w.rxBuf[0 .. len], nowMs, sh.txBuf[]);
+        immutable size_t txLen = sh.ingest(w.rxBuf[0 .. len], nowMs, sh.txBuf[], hwCsumValid);
         if (txLen > 0)
         {
             w.localTxFrames += 1;
