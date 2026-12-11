@@ -160,7 +160,17 @@ def finish_wire_capture(proc, fh, dev):
                 lines = f.read().splitlines()
             out["wire_pkts"] = sum(1 for ln in lines
                     if re.search(r"(^|\s)IP[6]? ", ln))
-            bad = [ln for ln in lines if BAD_CSUM_RE.search(ln)]
+            bad = []
+            for ln in lines:
+                if not BAD_CSUM_RE.search(ln):
+                    continue
+                # Only frames the target sent can prove our TX path.
+                # Client TX frames reach tcpdump before the NIC fills
+                # the checksum, so their "(incorrect ->" report is a
+                # capture artifact of TX offload, not a wire defect.
+                m = re.search(r"(\d+\.\d+\.\d+\.\d+)[.:]\d* >", ln)
+                if m and m.group(1) == TARGET:
+                    bad.append(ln)
             out["wire_bad_csum"] = len(bad)
             out["wire_bad_sample"] = [ln[:220] for ln in bad[:25]]
         except Exception:
@@ -186,10 +196,11 @@ def run_phase_c(n_conns=24):
             conn.request("GET", f"/big/{i}", headers={"Connection": "close"})
             resp = conn.getresponse()
             body = resp.read()
-            if resp.status == 200 and len(body) >= 1500:
+            if resp.status == 200 and len(body) >= 1500 and b"big=1" in body:
                 ok += 1
             else:
-                errors.append(f"phase_c[{i}] status={resp.status} len={len(body)}")
+                errors.append(f"phase_c[{i}] status={resp.status} len={len(body)} "
+                        f"marker={b'big=1' in body}")
         except Exception as exc:
             errors.append(f"phase_c[{i}] exc={exc}")
         finally:

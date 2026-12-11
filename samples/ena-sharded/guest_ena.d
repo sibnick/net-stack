@@ -737,6 +737,10 @@ private size_t buildHttpResponse(ubyte[] dst, ushort sid, uint cpuId, ushort qid
     blen = appendUlong(bodyBuf[], blen, connReq);
     blen = appendStr(bodyBuf[], blen, " total=");
     blen = appendUlong(bodyBuf[], blen, totalServed);
+    if (padLen > 0)
+        blen = appendStr(bodyBuf[], blen, " big=1"); // self-report: the
+    // EC2 gate reads this marker to confirm the server took the /big
+    // branch. [Ticket f68a61f8b4]
     blen = appendStr(bodyBuf[], blen, "\n");
     if (padLen > 2040 - blen)
         padLen = 2040 - blen; // one ring write, still multi-segment on the wire
