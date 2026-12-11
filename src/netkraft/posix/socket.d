@@ -2876,6 +2876,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 if (flushSegment(idx, nowMs, txFrameBuf, flen))
                     return flen;
             }
+            // Ticket 7aaa4d588c (from ticket f68a61f8b4 run 3): an ACK
+            // with queued bytes must flush the next ring segment. The
+            // persist branch covers a window that just opened; this
+            // covers space that already existed. One frame per input
+            // frame: the flush carries the same rcv_nxt the model ACK
+            // would, so a suppressed model ACK stays equivalent.
+            if (s.state == TcpState.ESTABLISHED && s.txCount > s.txSent
+                    && s.sndWnd > 0 && !fres.closeSocket)
+            {
+                size_t flenAck;
+                if (flushSegment(idx, nowMs, txFrameBuf, flenAck) && flenAck > 0)
+                    return flenAck;
+            }
             if (fres.closeSocket)
             {
                 releaseSlot(idx);
