@@ -235,13 +235,29 @@ private void ringPush(ubyte[] ring, ref size_t head, ref size_t count, const(uby
 {
     if (ring.length == 0)
         return;
-    foreach (c; b)
-    {
-        if (count >= ring.length)
-            return;
-        ring[(head + count) % ring.length] = c;
-        count += 1;
-    }
+    // Capacity is a power of two: config validation rejects other
+    // profiles. Copy the two contiguous runs instead of looping per
+    // byte with modulo. [Ticket 7aaa4d588c]
+    immutable size_t mask = ring.length - 1;
+    immutable size_t free = ring.length - count;
+    immutable size_t n = b.length < free ? b.length : free;
+    if (n == 0)
+        return;
+    immutable size_t tail = (head + count) & mask;
+    immutable size_t first = n < ring.length - tail ? n : ring.length - tail;
+    ring[tail .. tail + first] = b[0 .. first];
+    ring[0 .. n - first] = b[first .. n];
+    count += n;
+}
+
+/// Copy n bytes of a power-of-two ring starting at pos (pos must be
+/// inside the ring). At most one wrap, so two slice copies replace
+/// the per-byte modulo loop. [Ticket 7aaa4d588c]
+private void ringPeek(const(ubyte)[] ring, size_t pos, size_t n, ubyte[] dst) pure @nogc nothrow
+{
+    immutable size_t first = n < ring.length - pos ? n : ring.length - pos;
+    dst[0 .. first] = ring[pos .. pos + first];
+    dst[first .. n] = ring[0 .. n - first];
 }
 
 /// Outcome of handing one segment to Ipv4Stack.sendPacket.
@@ -265,6 +281,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     enum int FD_UDP_BASE = 0;
     enum int FD_TCP_BASE = MAX_UDP_SOCKETS;
     enum uint LISTEN_BACKLOG_MAX = L.listenBacklog;
+    enum size_t LISTEN_BACKLOG_MASK = LISTEN_BACKLOG_MAX - 1; // power of two
     enum uint TX_RING_BYTES = L.txRingBytes;
     enum uint RX_RING_BYTES = L.rxRingBytes;
     enum uint MAX_TIME_WAIT = L.maxTimeWait;
@@ -287,6 +304,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte[4] peerIp;
         ushort peerPort;
         bool hasPeer;
+        // Cached next-hop MAC for TX segments: the resolved address
+        // with the ARP epoch and entry expiry that proved it, and the
+        // destination the proof belongs to. Cleared with the slot.
+        // [Ticket 7aaa4d588c]
+        ubyte[4] txMacIp;
+        ubyte[6] txMac;
+        uint txMacEpoch;
+        ulong txMacUntilMs;
+        bool txMacKnown;
         uint iss;
         SeqLocal sndUna;
         SeqLocal sndNxt;
@@ -404,6 +430,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private PolicyState* policy_;
     private int fdBase_ = 0;
     private ushort shardId_ = 0;
+    /// Observation counters for the ESTABLISHED in-order fast path
+    /// (ticket 7aaa4d588c): inputs of the class, inputs the fast path
+    /// took, and taken inputs that carried data. The sample PROF line
+    /// reports them.
+    ulong profFastTry;
+    ulong profFastHit;
+    ulong profFastDataHit;
     private ushort shardCount_ = 1;
     private ulong steerSeed_ = DEFAULT_FLOW_STEER_SEED;
     private FlowSteerConfig steerCfg_;
@@ -845,7 +878,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.blCount == 0)
             return SocketError.wouldBlock;
         immutable int child = s.backlog[s.blHead];
-        s.blHead = (s.blHead + 1) % LISTEN_BACKLOG_MAX;
+        s.blHead = (s.blHead + 1) & LISTEN_BACKLOG_MASK;
         s.blCount -= 1;
         markEvent(FD_TCP_BASE + idx); // backlog depth moved
         TcpSlot* c = &tslots[child];
@@ -922,9 +955,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (space == 0)
             return SocketError.wouldBlock; // ring full, nothing consumed
         immutable size_t n = data.length < space ? data.length : space;
-        foreach (k, c; data[0 .. n])
-            s.txRing[(s.txHead + s.txCount + k) % s.txRing.length] = c;
-        s.txCount += n;
+        ringPush(s.txRing, s.txHead, s.txCount, data[0 .. n]);
         written = n;
         size_t flen;
         flushSegment(tidx, nowMs, txFrameBuf, flen);
@@ -977,9 +1008,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.rxCount > 0)
         {
             immutable size_t m = s.rxCount < buf.length ? s.rxCount : buf.length;
-            foreach (k; 0 .. m)
-                buf[k] = s.rxRing[(s.rxHead + k) % s.rxRing.length];
-            s.rxHead = (s.rxHead + m) % s.rxRing.length;
+            // Two contiguous runs: the ring is a power of two.
+            // [Ticket 7aaa4d588c]
+            ringPeek(s.rxRing, s.rxHead, m, buf[0 .. m]);
+            s.rxHead = (s.rxHead + m) & (s.rxRing.length - 1);
             s.rxCount -= m;
             n = m;
             return SocketError.ok;
@@ -1024,7 +1056,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.state == TcpState.LISTEN)
         {
             foreach (k; 0 .. s.blCount)
-                releaseSlot(s.backlog[(s.blHead + k) % LISTEN_BACKLOG_MAX]);
+                releaseSlot(s.backlog[(s.blHead + k) & LISTEN_BACKLOG_MASK]);
             releaseSlot(tidx);
             return SocketError.ok;
         }
@@ -1914,7 +1946,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             srcIp = stack_.config.localIp;
         immutable ushort wnd = advertisedWindow(s);
         SegSend res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
-                seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen);
+                seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf,
+                frameLen, &tslots[slotIndexOf(s)]); // the cache lives in the table slot
         // Every emitted frame carries the current rcv_nxt in its ack
         // field: a sent frame discharges any delayed ACK (ticket
         // 85f7fd8cdb).
@@ -1938,7 +1971,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// Ipv4Stack.sendPacket.
     private SegSend buildTcpSegment(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
             ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
-            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t frameLen, TcpSlot* macCache = null)
     {
         frameLen = 0;
         if (data.length > POSIX_TCP_MSS)
@@ -1985,10 +2019,43 @@ struct SocketTableT(SocketLimits L = TestLimits)
         else
             writeU16BE(seg[16 .. 18], tcpChecksum(srcIp, dstIp, seg[0 .. len]));
 
-        bool arpPending;
-        if (!stack_.sendPacket(dstIp, IPPROTO_TCP, seg[0 .. len], nowMs,
-                txFrameBuf, frameLen, arpPending))
-            return arpPending ? SegSend.arpPending : SegSend.failed;
+        // Ticket 7aaa4d588c: with a slot hint, submit through the cached
+        // next-hop MAC while the ARP epoch and entry expiry still
+        // prove it. Without a hint or proof, the full resolution
+        // path runs, exactly as before.
+        bool sent = false;
+        if (macCache !is null)
+        {
+            immutable uint gen = stack_.arp.generation();
+            if (macCache.txMacKnown && macCache.txMacEpoch == gen
+                    && macCache.txMacIp == dstIp && nowMs < macCache.txMacUntilMs)
+                sent = stack_.sendFrameToMac(macCache.txMac, dstIp,
+                        IPPROTO_TCP, seg[0 .. len], nowMs, txFrameBuf, frameLen);
+            if (!sent)
+            {
+                ubyte[6] mac;
+                ulong untilMs;
+                if (stack_.nextHopMac(dstIp, nowMs, mac, untilMs))
+                {
+                    if (!stack_.sendFrameToMac(mac, dstIp, IPPROTO_TCP,
+                            seg[0 .. len], nowMs, txFrameBuf, frameLen))
+                        return SegSend.failed;
+                    macCache.txMac = mac;
+                    macCache.txMacIp = dstIp;
+                    macCache.txMacEpoch = gen;
+                    macCache.txMacUntilMs = untilMs;
+                    macCache.txMacKnown = true;
+                    sent = true;
+                }
+            }
+        }
+        if (!sent)
+        {
+            bool arpPending;
+            if (!stack_.sendPacket(dstIp, IPPROTO_TCP, seg[0 .. len], nowMs,
+                    txFrameBuf, frameLen, arpPending))
+                return arpPending ? SegSend.arpPending : SegSend.failed;
+        }
         if (useSeed)
             txSeedPending = true;
         return SegSend.sent;
@@ -2021,39 +2088,79 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // Model-driven output: tcp_output_really computes this flush's
         // header and payload; the transport below carries whichever
         // segment results (ticket 531cc82d4b).
-        ModelSegment ms;
-        immutable bool useModel = modelSegment(*s, nowMs, false, ms)
-            && ms.dataLen > 0 && ms.dataLen <= n;
+        // Ticket 7aaa4d588c: the model's answer for a plain queued
+        // release is predictable: seq = snd_nxt, ack = rcv_nxt, PSH
+        // only when the release drains the un-acked queue's tail, and
+        // the length is the same clamp computed above. Under these
+        // guards the run skips the model build. A FIN in the queue,
+        // an unacknowledged SYN, a closed window, or any other state
+        // runs the model, which owns those cases.
+        if (n == 0)
+            return false; // nothing to flush: the model only ever
+        // emits here when it has payload (FIN frames come from the
+        // persist, keep, and retransmit outcomes).
         ubyte[POSIX_TCP_MSS] chunk;
+        const(ubyte)[] segData;
         size_t sendLen;
         ubyte sendFlags;
         uint sendSeq, sendAck;
-        if (useModel)
+        immutable bool trivial = s.state == TcpState.ESTABLISHED && n > 0
+            && !s.finSent && s.synAcked && s.sndWnd > 0;
+        if (trivial)
         {
-            chunk[0 .. ms.dataLen] = ms.data[0 .. ms.dataLen];
-            sendLen = ms.dataLen;
-            sendFlags = ms.flags;
-            sendSeq = ms.seq;
-            sendAck = ms.ack;
-        }
-        else if (n == 0)
-            return false; // nothing to flush
-        else
-        {
+            immutable bool pshNow = s.sndNxt.raw - s.sndUna.raw + n == s.txCount;
             sendLen = n;
-            sendFlags = cast(ubyte)(TCP_PSH | TCP_ACK);
+            sendFlags = pshNow ? cast(ubyte)(TCP_PSH | TCP_ACK) : TCP_ACK;
             sendSeq = s.sndNxt.raw;
             sendAck = s.rcvNxt.raw;
-            size_t pos = (s.txHead + s.txSent) % s.txRing.length;
-            foreach (k; 0 .. n)
+            immutable size_t pos = (s.txHead + s.txSent) & (s.txRing.length - 1);
+            if (n <= s.txRing.length - pos)
+                segData = s.txRing[pos .. pos + n];
+            else
             {
-                chunk[k] = s.txRing[pos];
-                pos = (pos + 1) % s.txRing.length;
+                ringPeek(s.txRing, pos, n, chunk[0 .. n]);
+                segData = chunk[0 .. n];
+            }
+        }
+        else
+        {
+            ModelSegment ms;
+            immutable bool useModel = modelSegment(*s, nowMs, false, ms)
+                && ms.dataLen > 0 && ms.dataLen <= n;
+            if (useModel)
+            {
+                // Ticket 7aaa4d588c: hand the model payload to the segment
+                // builder directly; the chunk staging copy bought nothing.
+                segData = ms.data[0 .. ms.dataLen];
+                sendLen = ms.dataLen;
+                sendFlags = ms.flags;
+                sendSeq = ms.seq;
+                sendAck = ms.ack;
+            }
+            else if (n == 0)
+                return false; // nothing to flush
+            else
+            {
+                sendLen = n;
+                sendFlags = cast(ubyte)(TCP_PSH | TCP_ACK);
+                sendSeq = s.sndNxt.raw;
+                sendAck = s.rcvNxt.raw;
+                // Ticket 7aaa4d588c: read the run straight off the ring
+                // when it does not wrap; only a wrapped run needs the
+                // staging copy.
+                immutable size_t pos = (s.txHead + s.txSent) & (s.txRing.length - 1);
+                if (n <= s.txRing.length - pos)
+                    segData = s.txRing[pos .. pos + n];
+                else
+                {
+                    ringPeek(s.txRing, pos, n, chunk[0 .. n]);
+                    segData = chunk[0 .. n];
+                }
             }
         }
         size_t flen;
-        if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false,
-                chunk[0 .. sendLen], nowMs, txFrameBuf, flen) != SegSend.sent)
+        if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false, segData,
+                nowMs, txFrameBuf, flen) != SegSend.sent)
             return false;
         s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
         s.txSent += sendLen;
@@ -2133,12 +2240,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             immutable size_t n = s.txSent < POSIX_TCP_MSS ? s.txSent : POSIX_TCP_MSS;
             ubyte[POSIX_TCP_MSS] chunk;
-            size_t pos = s.txHead % s.txRing.length;
-            foreach (k; 0 .. n)
-            {
-                chunk[k] = s.txRing[pos];
-                pos = (pos + 1) % s.txRing.length;
-            }
+            ringPeek(s.txRing, s.txHead & (s.txRing.length - 1), n, chunk[0 .. n]);
             sendSlotSegment(s, TCP_PSH | TCP_ACK, s.sndUna.raw, s.rcvNxt.raw,
                     false, chunk[0 .. n], nowMs, txFrameBuf, frameLen);
             return;
@@ -2310,7 +2412,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (ackedData > s.txSent)
             ackedData = cast(uint) s.txSent;
         if (s.txRing.length > 0)
-            s.txHead = (s.txHead + ackedData) % s.txRing.length;
+            s.txHead = (s.txHead + ackedData) & (s.txRing.length - 1);
         s.txCount -= ackedData;
         s.txSent -= ackedData;
         s.sndUna = ack;
@@ -2607,7 +2709,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
         noteDeadline(c.tt_rexmt.deadline);
         syncTimerBit(childIdx);
-        s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
+        s.backlog[(s.blHead + s.blCount) & LISTEN_BACKLOG_MASK] = childIdx;
         s.blCount += 1;
         markEvent(FD_TCP_BASE + slotIndexOf(*s)); // backlog grew
         markEvent(FD_TCP_BASE + childIdx); // the child may already be readable
@@ -2667,7 +2769,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         c.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
         noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
         syncTimerBit(childIdx);
-        s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
+        s.backlog[(s.blHead + s.blCount) & LISTEN_BACKLOG_MASK] = childIdx;
         s.blCount += 1;
         markEvent(FD_TCP_BASE + slotIndexOf(*s)); // backlog grew
         markEvent(FD_TCP_BASE + childIdx); // the child may already be readable
@@ -2792,6 +2894,129 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
 
         // Active slot: dispatch deliver_in_2 (SYN_SENT) or deliver_in_3 (connected).
+        // Ticket 7aaa4d588c: ESTABLISHED in-order fast path ahead of the
+        // FlatSocketState construction. The class: established slot, ACK
+        // flag set, no SYN/FIN/RST, seq meets rcv_nxt, no timestamp,
+        // PAWS window closed, ack no newer than snd_nxt. Data is taken
+        // only when the reassembly queue is empty and the RX ring holds
+        // it whole. For this class the model outcome is known: state
+        // stays ESTABLISHED, the ack applies as below, delivered data
+        // advances rcv_nxt, and the acknowledgement is held or sent by
+        // the same delayed-ACK rule. Guards reject every other input to
+        // the model path below; the conformance corpus and the packetdrill
+        // replays cross-check the equivalence on real sequences.
+        if (s.state == TcpState.ESTABLISHED && th.isAck() && !th.isSyn()
+                && !th.isFin() && !th.isRst())
+        {
+            // profFastTry/Hit/DataHit count the class, the taken path,
+            // and the data class; the sample PROF line reports them.
+            profFastTry += 1;
+            bool pawsFastOk = true;
+            uint fastRecent = s.tsRecent;
+            bool fastRecentOpen = s.tsRecentOpen;
+            ulong fastRecentAt = s.tsRecentOpenedAt;
+            if (ro.hasTs)
+                pawsFastOk = pawsAccept(fastRecent, fastRecentOpen,
+                        fastRecentAt, true, ro.tsval, nowMs, TCPTV_PAWS_MS);
+            if (th.seqNum() != s.rcvNxt.raw || !pawsFastOk)
+            {
+                // Guard miss: the model path below decides.
+            }
+            else
+            {
+                // The model's PAWS gate runs before its keep-alive
+                // refresh: an accepted timestamp advances ts_recent
+                // through the same refs the model updates; a stale
+                // one drops the segment before anything else moves.
+                if (ro.hasTs)
+                {
+                    s.tsRecent = fastRecent;
+                    s.tsRecentOpen = true;
+                    s.tsRecentOpenedAt = fastRecentAt;
+                }
+                immutable uint fastAck = th.ackNum();
+                immutable SeqLocal ackSeq = SeqLocal(fastAck);
+                immutable bool ackOk = (ackSeq.gt(s.sndUna) || ackSeq == s.sndUna)
+                    && !ackSeq.gt(s.sndNxt);
+                immutable size_t freeFast = s.rxRing.length > s.rxCount
+                    ? s.rxRing.length - s.rxCount : 0;
+                ReassemblyBuf* rbFast = data.length > 0 ? tcp_.reassemblyFor(cast(uint) idx) : null;
+                const bool reasmOk = data.length == 0 || (rbFast !is null
+                        && !rbFast.hasOutOfOrder() && data.length <= freeFast);
+                if (ackOk && reasmOk)
+                {
+                    profFastHit += 1;
+                    // Keepalive re-arm, as applyBlock does for every model
+                    // deliver_in_3 match.
+                    s.keepProbes = 0;
+                    s.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
+                    noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
+                    syncTimerBit(idx);
+                    // Ack and window mirror of the isAck block below.
+                    advanceAck(*s, fastAck, nowMs);
+                    syncTimerBit(idx);
+                    if (fastAck == s.sndNxt.raw)
+                        s.sndWnd = th.window();
+                    if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
+                    {
+                        armPersist(*s, nowMs);
+                        syncTimerBit(idx);
+                    }
+                    else if (s.tt_persist.armed && s.sndWnd > 0)
+                    {
+                        s.tt_persist.clear();
+                        s.persistIntvlMs = 0;
+                        syncTimerBit(idx);
+                    }
+                    // In-order data straight into the RX ring, the first
+                    // branch of ReassemblyBuf.insert with an empty queue.
+                    if (data.length > 0)
+                    {
+                        ringPush(s.rxRing, s.rxHead, s.rxCount, data);
+                        s.rcvNxt = s.rcvNxt.add(cast(uint) data.length);
+                        rbFast.rcvNxt = s.rcvNxt;
+                    }
+                    // Output: one frame per input frame. Delivered data
+                    // owes an acknowledgement, held under the delayed-ACK
+                    // rule like the full path. A queued response segment
+                    // may take the slot instead when the ack is held: it
+                    // carries the same rcv_nxt a later ACK would.
+                    if (data.length > 0)
+                    {
+                        profFastDataHit += 1;
+                        immutable bool defer = !shouldAckImmediately(false,
+                                false, cast(uint)(s.delackSegs + 1), defaultPolicy);
+                        if (defer)
+                        {
+                            s.pendingAck = true;
+                            if (s.delackSegs < ubyte.max)
+                                s.delackSegs += 1;
+                            s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
+                            noteDeadline(nowMs + defaultPolicy.delackTimeoutMs);
+                            syncTimerBit(idx);
+                            if (s.txCount > s.txSent && s.sndWnd > 0)
+                            {
+                                size_t flenFast;
+                                if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
+                                    return flenFast;
+                            }
+                            return 0;
+                        }
+                        size_t flenData;
+                        sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                                false, null, nowMs, txFrameBuf, flenData);
+                        return flenData;
+                    }
+                    if (s.txCount > s.txSent && s.sndWnd > 0)
+                    {
+                        size_t flenFast;
+                        if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
+                            return flenFast;
+                    }
+                    return 0;
+                }
+            }
+        }
         FlatSocketState fs = makeFlatSlotState(*s, nowMs);
         FlatSegmentOut fsegOut;
         immutable FlatTransitionResult fres = modelDeliverSegment(fs, fseg, fsegOut);
@@ -2868,6 +3093,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 size_t flen;
                 if (flushSegment(idx, nowMs, txFrameBuf, flen))
                     return flen;
+            }
+            // Ticket 7aaa4d588c (from ticket f68a61f8b4 run 3): an ACK
+            // with queued bytes must flush the next ring segment. The
+            // persist branch covers a window that just opened; this
+            // covers space that already existed. One frame per input
+            // frame: the flush carries the same rcv_nxt the model ACK
+            // would, so a suppressed model ACK stays equivalent.
+            if (s.state == TcpState.ESTABLISHED && s.txCount > s.txSent
+                    && s.sndWnd > 0 && !fres.closeSocket)
+            {
+                size_t flenAck;
+                if (flushSegment(idx, nowMs, txFrameBuf, flenAck) && flenAck > 0)
+                    return flenAck;
             }
             if (fres.closeSocket)
             {

@@ -856,3 +856,100 @@ unittest
     assert(sawData);
     assert(dataBytes == body.length);
 }
+
+@("ACK flush: a pure ACK drains the next queued segment without help")
+unittest
+{
+    // Ticket 7aaa4d588c (from ticket f68a61f8b4 run 3): before the
+    // stack flushed on ACK, a queued tail segment waited for an empty
+    // send, a persist timer, or a retransmit. On a LAN none of them
+    // fires, so the response stalled. The ACK path must flush.
+    CsumMockDev dev;
+    dev.mac.addrBytes = HOST_MAC;
+    dev.features = UK_NETDEV_F_PARTIAL_CSUM;
+    auto shim = NetdevShim.create(mockOps(dev), UkAllocator.createDefault(),
+            PlatformClock.createDefault());
+    assert(shim.init(64, 64, 1, 1));
+    assert(shim.start());
+    NetdevQueue queue;
+    assert(shim.bindQueue(0, queue));
+
+    static immutable ubyte[4] anyIp = [0, 0, 0, 0];
+    CsumHarness h;
+    initHarness(h, queue.supportsChecksumOffload());
+    int listenFd = h.table.socket(SocketType.stream);
+    assert(listenFd >= 0);
+    assert(h.table.bind(listenFd, anyIp, 80) == SocketError.ok);
+    assert(h.table.listen(listenFd, 4) == SocketError.ok);
+
+    ubyte[256] frame;
+    ubyte[2048] txBuf;
+    immutable size_t tcpStart = ETH_HLEN + IPV4_HLEN_MIN;
+
+    immutable size_t synLen = buildTcpFrame(51000, 80, 1, 0, 0x02, false, frame[]);
+    assert(synLen > 0);
+    size_t outLen = h.table.ingest(frame[0 .. synLen], 10, txBuf[]);
+    assert(outLen > 0 && h.table.takeTxChecksumSeed());
+    assert(queue.stageTxBatched(txBuf[0 .. outLen], true));
+    assert(queue.flushTx(16) == 1);
+    immutable uint saSeq = (cast(uint) dev.txLog[0].bytes[tcpStart + 4] << 24) | (
+            cast(uint) dev.txLog[0].bytes[tcpStart + 5] << 16) | (
+            cast(uint) dev.txLog[0].bytes[tcpStart + 6] << 8) | dev.txLog[0].bytes[tcpStart + 7];
+
+    static immutable ubyte[21] request = cast(immutable(ubyte[21])) "GET /big/0 HTTP/1.1\r\n";
+    immutable size_t reqLen = buildTcpDataFrame(51000, 80, 2, saSeq + 1, 0x18, request[], frame[]);
+    assert(reqLen > 0);
+    outLen = h.table.ingest(frame[0 .. reqLen], 20, txBuf[]);
+    if (outLen > 0)
+    {
+        immutable bool ackSeed = h.table.takeTxChecksumSeed();
+        assert(queue.stageTxBatched(txBuf[0 .. outLen], ackSeed));
+        assert(queue.flushTx(16) >= 1);
+    }
+    int child;
+    ubyte[4] peerIp;
+    ushort peerPort;
+    assert(h.table.accept(listenFd, child, peerIp, peerPort) == SocketError.ok);
+
+    ubyte[1832] body;
+    body[] = 'x';
+    size_t wrote, txLen;
+    assert(h.table.send(child, body[], 30, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == body.length && txLen > 0);
+    assert(h.table.takeTxChecksumSeed());
+    assert(queue.stageTxBatched(txBuf[0 .. txLen], true));
+    assert(queue.flushTx(16) >= 1);
+    immutable size_t afterSend = dev.txLogged;
+
+    // The client acknowledges the first segment only. Its own seq is
+    // 23 after the 21-byte request. No send call happens here.
+    immutable size_t ackLen = buildTcpFrame(51000, 80, 23, saSeq + 1 + 1460, 0x10,
+            false, frame[]);
+    assert(ackLen > 0);
+    outLen = h.table.ingest(frame[0 .. ackLen], 40, txBuf[]);
+    assert(outLen > 0);
+    assert(h.table.takeTxChecksumSeed());
+    assert(queue.stageTxBatched(txBuf[0 .. outLen], true));
+    assert(queue.flushTx(16) >= 1);
+    assert(dev.txLogged > afterSend);
+
+    // The flushed frame carries the remaining 372 bytes with the
+    // seed and geometry for its own length.
+    auto log = &dev.txLog[dev.txLogged - 1];
+    immutable size_t ipLen = cast(size_t)(log.bytes[ETH_HLEN] & 0x0F) * 4;
+    immutable size_t l4Start = ETH_HLEN + ipLen;
+    immutable size_t totalLen = cast(size_t)(
+            (cast(uint) log.bytes[ETH_HLEN + 2] << 8) | log.bytes[ETH_HLEN + 3]);
+    immutable size_t doff = cast(size_t)(log.bytes[l4Start + 12] >> 4) * 4;
+    assert(totalLen - ipLen - doff == 1832 - 1460);
+    immutable size_t l4Len = totalLen - ipLen;
+    immutable ushort field = cast(ushort)(
+            (cast(uint) log.bytes[l4Start + 16] << 8) | log.bytes[l4Start + 17]);
+    assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_TCP, cast(ushort) l4Len));
+    assert(verifyChecksum(log.bytes[ETH_HLEN .. l4Start]));
+
+    // The ring is drained: an empty send writes nothing.
+    size_t w2, t2;
+    assert(h.table.send(child, null, 50, txBuf[], w2, t2) == SocketError.ok);
+    assert(t2 == 0);
+}

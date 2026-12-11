@@ -26,7 +26,10 @@ extern void netkraft_ena_get_stats(uint16_t sid, uint64_t *rx, uint64_t *tx,
 				   uint64_t *ioerr);
 extern void netkraft_ena_get_prof(uint16_t sid, uint64_t *rx, uint64_t *tmr,
 				  uint64_t *http, uint64_t *rdy, uint64_t *hscan,
-				  uint64_t *total);
+				  uint64_t *total, uint64_t *ing, uint64_t *hsend,
+				  uint64_t *ing_calls, uint64_t *hsend_calls,
+				  uint64_t *fast_try, uint64_t *fast_hit,
+				  uint64_t *fast_data_hit);
 
 static struct uk_alloc *core_alloc[2];
 static volatile int shard1_ready;
@@ -202,12 +205,15 @@ int main(void)
 			 * The plain build reports zero cycles; the ProfRdtsc
 			 * build reports calibrated TSC cycles.
 			 * other = total - rx - tmr - http - rdy - hscan. */
-			uint64_t prx0, pt0, ph0,prd0, phs0, ptot0;
-			uint64_t prx1, pt1, ph1,prd1, phs1, ptot1;
+			uint64_t prx0, pt0, ph0,prd0, phs0, ptot0, ping0, phsnd0, pic0, phc0;
+			uint64_t prx1, pt1, ph1,prd1, phs1, ptot1, ping1, phsnd1, pic1, phc1;
+			uint64_t ftry0, fhit0, fdat0, ftry1, fhit1, fdat1;
 			netkraft_ena_get_prof(0, &prx0, &pt0, &ph0, &prd0,
-					      &phs0, &ptot0);
+					      &phs0, &ptot0, &ping0, &phsnd0,
+					      &pic0, &phc0, &ftry0, &fhit0, &fdat0);
 			netkraft_ena_get_prof(1, &prx1, &pt1, &ph1, &prd1,
-					      &phs1, &ptot1);
+					      &phs1, &ptot1, &ping1, &phsnd1,
+					      &pic1, &phc1, &ftry1, &fhit1, &fdat1);
 			uint64_t po0 = ptot0;
 			uint64_t po1 = ptot1;
 			po0 = (po0 > prx0) ? po0 - prx0 : 0;
@@ -222,16 +228,26 @@ int main(void)
 			po1 = (po1 > phs1) ? po1 - phs1 : 0;
 			printf("NETKRAFT PROF "
 			       "s0(rx=%lu tmr=%lu http=%lu rdy=%lu hscan=%lu "
-			       "other=%lu total=%lu) "
+			       "other=%lu total=%lu ing=%lu hsend=%lu "
+			       "ingN=%lu hsendN=%lu fastTry=%lu fastHit=%lu fastData=%lu) "
 			       "s1(rx=%lu tmr=%lu http=%lu rdy=%lu hscan=%lu "
-			       "other=%lu total=%lu)\n",
+			       "other=%lu total=%lu ing=%lu hsend=%lu "
+			       "ingN=%lu hsendN=%lu fastTry=%lu fastHit=%lu fastData=%lu)\n",
 			       (unsigned long)prx0, (unsigned long)pt0,
 			       (unsigned long)ph0, (unsigned long)prd0,
 			       (unsigned long)phs0, (unsigned long)po0,
-			       (unsigned long)ptot0, (unsigned long)prx1,
+			       (unsigned long)ptot0, (unsigned long)ping0,
+			       (unsigned long)phsnd0, (unsigned long)pic0,
+			       (unsigned long)phc0, (unsigned long)ftry0,
+			       (unsigned long)fhit0, (unsigned long)fdat0,
+			       (unsigned long)prx1,
 			       (unsigned long)pt1, (unsigned long)ph1,
 			       (unsigned long)prd1, (unsigned long)phs1,
-			       (unsigned long)po1, (unsigned long)ptot1);
+			       (unsigned long)po1, (unsigned long)ptot1,
+			       (unsigned long)ping1, (unsigned long)phsnd1,
+			       (unsigned long)pic1, (unsigned long)phc1,
+			       (unsigned long)ftry1, (unsigned long)fhit1,
+			       (unsigned long)fdat1);
 			fflush(stdout);
 		}
 	}

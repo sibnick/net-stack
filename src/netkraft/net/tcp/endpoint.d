@@ -269,36 +269,34 @@ struct TcpEndpointT(SocketLimits L = TestLimits)
     /// full.
     ReassemblyBuf* reassemblyFor(uint sid) return
     {
-        foreach (ref s; slots)
-            if (s.used && s.sid == sid)
-                return &s.reasm;
-        foreach (ref s; slots)
-            if (!s.used)
-            {
-                s.used = true;
-                s.sid = sid;
-                s.reasm.reset(SeqForeign(0));
-                return &s.reasm;
-            }
-        return null;
+        EndpointSocket* e = ensureSlot(sid);
+        return e is null ? null : &e.reasm;
     }
 
-    /// RFC 1323/2018/congestion state for local socket `sid`, created
-    /// on first use, or null when the slots are full.
+    /// Endpoint entry for `sid`, initialized on first use, or null
+    /// when `sid` is out of range. The `sid` is the caller's own table
+    /// index, so the entry is reached by direct indexing: no slot
+    /// scan on the RX hot path (ticket 7aaa4d588c).
+    private EndpointSocket* ensureSlot(uint sid) return
+    {
+        if (sid >= MAX_ENDPOINT_SOCKETS)
+            return null;
+        EndpointSocket* e = &slots[sid];
+        if (!e.used)
+        {
+            e.used = true;
+            e.sid = sid;
+            e.reasm.reset(SeqForeign(0));
+        }
+        return e;
+    }
+
+    /// RFC 1323/2018/congestion state for socket `sid`, created
+    /// on first use, or null when `sid` is out of range.
     EndpointRfc* rfcFor(uint sid) return
     {
-        foreach (ref s; slots)
-            if (s.used && s.sid == sid)
-                return &s.rfc;
-        foreach (ref s; slots)
-            if (!s.used)
-            {
-                s.used = true;
-                s.sid = sid;
-                s.reasm.reset(SeqForeign(0));
-                return &s.rfc;
-            }
-        return null;
+        EndpointSocket* e = ensureSlot(sid);
+        return e is null ? null : &e.rfc;
     }
 
     /// PAWS check (RFC 7323 4.2.4.2) for one timestamp received on
@@ -630,7 +628,7 @@ unittest
     assert(ep.ccPaceSegment(4, 1500) == 5 && ep.ccPacingReady(4));
 }
 
-@("reassembly slots are stable per socket id")
+@("reassembly slots are direct-indexed and stable per socket id")
 unittest
 {
     TcpEndpoint ep;
@@ -638,10 +636,11 @@ unittest
     assert(a !is null && a.rcvNxt == SeqForeign(0));
     assert(ep.reassemblyFor(3) is a);
     assert(ep.reassemblyFor(5) !is a);
-    TcpEndpoint full;
+    // Direct indexing: every in-range id owns its entry; out of
+    // range yields null. [Ticket 7aaa4d588c]
     foreach (i; 0 .. TcpEndpoint.MAX_ENDPOINT_SOCKETS)
-        assert(full.reassemblyFor(i + 100) !is null);
-    assert(full.reassemblyFor(999) is null); // slots full
+        assert(ep.reassemblyFor(i) !is null);
+    assert(ep.reassemblyFor(TcpEndpoint.MAX_ENDPOINT_SOCKETS) is null);
 }
 
 /// Builds an IPv4+TCP packet like buildWire plus a caller-supplied
@@ -735,10 +734,10 @@ unittest
     r.sndScale = 4;
     assert(ep.rfcFor(7) is r && r.sndScale == 4);
     assert(ep.reassemblyFor(7) !is null); // same slot, not a new one
-    TcpEndpoint full;
+    // Direct indexing shares one entry per id. [Ticket 7aaa4d588c]
     foreach (i; 0 .. TcpEndpoint.MAX_ENDPOINT_SOCKETS)
-        assert(full.rfcFor(i + 100) !is null);
-    assert(full.rfcFor(999) is null); // slots full
+        assert(ep.rfcFor(i) !is null && ep.reassemblyFor(i) !is null);
+    assert(ep.rfcFor(TcpEndpoint.MAX_ENDPOINT_SOCKETS) is null);
 }
 
 @("pawsAcceptFor records the ts_recent window per socket")

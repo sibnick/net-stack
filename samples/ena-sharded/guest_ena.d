@@ -121,6 +121,18 @@ version (ProfRdtsc)
     __gshared ulong[SHARD_COUNT] profHttp;
     __gshared ulong[SHARD_COUNT] profRdy; // deliverReadiness (583967efd0)
     __gshared ulong[SHARD_COUNT] profHscan; // app event-gate skips (583967efd0)
+    // Per-call buckets for ticket 7aaa4d588c's exit gate: ing wraps
+    // each table.ingest call, hsend each response send and stage.
+    // The call counters let the report divide per frame and per req.
+    __gshared ulong[SHARD_COUNT] profIng;
+    __gshared ulong[SHARD_COUNT] profHsend;
+    __gshared ulong[SHARD_COUNT] profIngCalls;
+    __gshared ulong[SHARD_COUNT] profHsendCalls;
+    // Fast-path share of the in-order event class (7aaa4d588c): the
+    // guard count and hit count for the ESTABLISHED in-order branch.
+    __gshared ulong[SHARD_COUNT] profFastTry;
+    __gshared ulong[SHARD_COUNT] profFastHit;
+    __gshared ulong[SHARD_COUNT] profFastDataHit;
     __gshared ulong[SHARD_COUNT] profTotal;
     __gshared ulong profPairOverhead;
 
@@ -308,7 +320,13 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         if (len >= 14 && w.rxBuf[12] == 0x08 && w.rxBuf[13] == 0x06)
             w.localArpRx += 1;
 
+        version (ProfRdtsc) immutable ulong profIg0 = netkraft_prof_rdtsc();
         immutable size_t txLen = sh.ingest(w.rxBuf[0 .. len], nowMs, sh.txBuf[], hwCsumValid);
+        version (ProfRdtsc)
+        {
+            profAdd(profIng[sid], profIg0, netkraft_prof_rdtsc(), 1);
+            profIngCalls[sid] += 1;
+        }
         if (txLen > 0)
         {
             w.localTxFrames += 1;
@@ -374,7 +392,9 @@ extern (C) void netkraft_ena_get_stats(ushort sid, ulong* rx, ulong* tx,
 /// build reports zeros. See the profile block above (tickets
 /// 5b38339046 and 583967efd0).
 extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
-        ulong* http, ulong* rdy, ulong* hscan, ulong* total) @trusted
+        ulong* http, ulong* rdy, ulong* hscan, ulong* total, ulong* ing,
+        ulong* hsend, ulong* ingCalls, ulong* hsendCalls, ulong* fastTry,
+        ulong* fastHit, ulong* fastDataHit) @trusted
 {
     version (ProfRdtsc)
     {
@@ -386,6 +406,13 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
             *rdy = 0;
             *hscan = 0;
             *total = 0;
+            *ing = 0;
+            *hsend = 0;
+            *ingCalls = 0;
+            *hsendCalls = 0;
+            *fastTry = 0;
+            *fastHit = 0;
+            *fastDataHit = 0;
             return;
         }
         *rx = profRx[sid];
@@ -394,6 +421,14 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
         *rdy = profRdy[sid];
         *hscan = profHscan[sid];
         *total = profTotal[sid];
+        *ing = profIng[sid];
+        *hsend = profHsend[sid];
+        *ingCalls = profIngCalls[sid];
+        *hsendCalls = profHsendCalls[sid];
+        auto ft = &shardSet.shard(sid).table;
+        *fastTry = ft.profFastTry;
+        *fastHit = ft.profFastHit;
+        *fastDataHit = ft.profFastDataHit;
         return;
     }
     else
@@ -404,6 +439,13 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
         *rdy = 0;
         *hscan = 0;
         *total = 0;
+        *ing = 0;
+        *hsend = 0;
+        *ingCalls = 0;
+        *hsendCalls = 0;
+        *fastTry = 0;
+        *fastHit = 0;
+        *fastDataHit = 0;
     }
 }
 
@@ -533,6 +575,7 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                     immutable size_t respLen = buildHttpResponse(w.respBuf[], sid, cpuId, sid,
                             w.connReqs[idx], w.localHttpServed, closeConn, bigReq ? 1792 : 0);
                     size_t wrote, txLen;
+                    version (ProfRdtsc) immutable ulong profHsnd0 = netkraft_prof_rdtsc();
                     immutable auto sendErr = sh.table.send(fd,
                             w.respBuf[0 .. respLen], nowMs, sh.txBuf[], wrote, txLen);
                     bool holdStop = false;
@@ -540,6 +583,12 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                     {
                         w.localTxFrames += 1;
                         holdStop = !sh.stageTxOrHold(q, txLen);
+                    }
+                    version (ProfRdtsc)
+                    {
+                        // hsend as the ticket defines it: send plus stage.
+                        profAdd(profHsend[sid], profHsnd0, netkraft_prof_rdtsc(), 1);
+                        profHsendCalls[sid] += 1;
                     }
                     if (sendErr != SocketError.ok || wrote < respLen)
                     {

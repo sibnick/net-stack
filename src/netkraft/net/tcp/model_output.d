@@ -19,8 +19,8 @@ import netkraft.meta.compiler : RuleEvent;
 import netkraft.meta.config : TargetArch;
 public import netkraft.meta.flat : FlatRstAction, FlatSegmentIn, FlatSegmentOut,
     FlatSocketState, FlatTransitionResult, flatInitSocketState;
-import netkraft.meta.flat : flatDeliverDrop, flatDeliverPassiveOpen, flatDeliverSegment,
-    flatDispatchEvent, flatEvalRst, flatOutputSegment;
+import netkraft.meta.flat : flatDeliverDrop, flatDeliverPassiveOpen,
+    flatDeliverSegment, flatDispatchEvent, flatEvalRst, flatOutputSegment;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
 import netkraft.net.tcp.tcb : OptNat, RexmtTimer;
 import netkraft.net.wire.endian : readU32BE;
@@ -101,7 +101,8 @@ bool modelTick2Msl(ulong expireMs, ulong nowMs, out bool expired)
 
     FlatSegmentIn emptySeg;
     FlatSegmentOut fseg;
-    immutable FlatTransitionResult res = flatDispatchEvent(fs, RuleEvent.timer_tt_2msl, emptySeg, fseg);
+    immutable FlatTransitionResult res = flatDispatchEvent(fs,
+            RuleEvent.timer_tt_2msl, emptySeg, fseg);
     expired = res.matched && res.closeSocket;
     return res.matched;
 }
@@ -149,8 +150,8 @@ bool modelTickPersist(ref const ModelSockState q, ulong deadlineMs, bool bareAck
 
     FlatSegmentIn emptySeg;
     FlatSegmentOut fseg;
-    immutable FlatTransitionResult res = flatDispatchEvent(fs, RuleEvent.timer_tt_persist,
-            emptySeg, fseg);
+    immutable FlatTransitionResult res = flatDispatchEvent(fs,
+            RuleEvent.timer_tt_persist, emptySeg, fseg);
     fillOutcome(res, fseg, outcome);
     return res.matched;
 }
@@ -167,8 +168,8 @@ bool modelTickKeep(ref const ModelSockState q, ulong deadlineMs, out ModelTimerO
 
     FlatSegmentIn emptySeg;
     FlatSegmentOut fseg;
-    immutable FlatTransitionResult res = flatDispatchEvent(fs, RuleEvent.timer_tt_keep,
-            emptySeg, fseg);
+    immutable FlatTransitionResult res = flatDispatchEvent(fs,
+            RuleEvent.timer_tt_keep, emptySeg, fseg);
     fillOutcome(res, fseg, outcome);
     return res.matched;
 }
@@ -232,8 +233,8 @@ private void copyFlatSeg(ref const FlatSegmentOut src, out ModelSegment dst) pur
     dst.dataLen = n;
 }
 
-private void fillOutcome(ref const FlatTransitionResult res, ref const FlatSegmentOut fseg,
-        out ModelTimerOutcome outcome) pure @nogc nothrow
+private void fillOutcome(ref const FlatTransitionResult res,
+        ref const FlatSegmentOut fseg, out ModelTimerOutcome outcome) pure @nogc nothrow
 {
     outcome.matched = res.matched;
     outcome.closeSocket = res.closeSocket;
@@ -265,8 +266,8 @@ FlatTransitionResult modelDeliverIn1(ref const(FlatSocketState) listenSock,
 }
 
 /// Evaluates `deliver_in_2` / `deliver_in_3` on connected, SYN_SENT, or TIME_WAIT flat state.
-FlatTransitionResult modelDeliverSegment(ref FlatSocketState fs, ref const(FlatSegmentIn) fseg,
-        out FlatSegmentOut segOut)
+FlatTransitionResult modelDeliverSegment(ref FlatSocketState fs,
+        ref const(FlatSegmentIn) fseg, out FlatSegmentOut segOut)
 {
     return flatDeliverSegment(fs, fseg, segOut);
 }
