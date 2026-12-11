@@ -5,13 +5,14 @@
 // 3, 4. On the runner clock at speed 10 that is 600, 900, 1200 ms
 // of wall time. The retransmits repeat the same octets and sequence
 // numbers. The late full ACK stops the timer, and the script ends:
-// any further segment after that ACK fails the run.
+// any further segment after that ACK fails the run. RFC 1122 delayed
+// ACK (ticket 85f7fd8cdb): the request is the first segment pending an
+// answer, so its ACK rides the echo reply.
 
 +0 < S 0:0(0) win 14600 <mss 1440>
 +0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
 +0 < . 1:1(0) ack 1 win 14600
 +.05 < . 1:4(3) ack 1 win 14600
-+.001 > . 1:1(0) ack 4 win 2045
 +.001 > P. 1:4(3) ack 4 win 2048
 +.6 > P. 1:4(3) ack 4 win 2048
 +.9 > P. 1:4(3) ack 4 win 2048

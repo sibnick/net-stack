@@ -4,11 +4,13 @@
 // timestamp-option frames). NetKraft must accept the SYN and answer
 // with only its own option list (MSS): no echo of the peer options.
 // The handshake then completes and echo traffic flows, proving the
-// ignored options left the state machine intact.
+// ignored options left the state machine intact. RFC 1122 delayed ACK
+// (ticket 85f7fd8cdb): the request is the first segment pending an
+// answer, so its ACK waits and rides the echo reply. No pure ACK
+// frame leaves the stack.
 
 +0 < S 0:0(0) win 14600 <mss 1440,sackOK,nop,nop,wscale 7,nop>
 +0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
 +0 < . 1:1(0) ack 1 win 14600
 +.05 < . 1:4(3) ack 1 win 14600
-+.001 > . 1:1(0) ack 4 win 2045
 +.001 > P. 1:4(3) ack 4 win 2048

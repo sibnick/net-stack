@@ -9,13 +9,14 @@
 // closes its window: the persist timer arms and probes. Reopening
 // the window stops the timer and releases the rest of the reply. Had
 // NetKraft applied the peer scale, none of this throttling would
-// happen.
+// happen. RFC 1122 delayed ACK (ticket 85f7fd8cdb): the request is
+// the first segment pending an answer, so its ACK rides the one-octet
+// reply. No pure ACK frame leaves the stack.
 
 +0 < S 0:0(0) win 65535 <mss 1440,nop,wscale 14>
 +0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
 +0 < . 1:1(0) ack 1 win 1
 +.05 < P. 1:4(3) ack 1 win 1
-+.001 > . 1:1(0) ack 4 win 2045
 +.001 > . 1:2(1) ack 4 win 2048
 +.05 < . 4:4(0) ack 2 win 0
 +.6 > . 2:2(0) ack 4 win 2048

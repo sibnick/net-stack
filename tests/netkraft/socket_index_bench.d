@@ -12,9 +12,9 @@ import netkraft.net.tcp.tcb : TCPTV_2MSL_TICKS;
 import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP,
-    IPV4_HLEN_MIN, Ipv4Header, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH,
-    TCP_RST, TCP_SYN, TcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, IPV4_HLEN_MIN,
+    Ipv4Header, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN,
+    TcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice;
 import netkraft.posix.socket;
 
@@ -108,14 +108,12 @@ private size_t buildBenchTcpFrame(const ref ubyte[6] mac, const ref ubyte[4] src
 private void decodeBenchTcp(const(ubyte)[] frame, out uint seq, out uint ack, out ubyte flags)
 {
     immutable size_t tcpOff = ETH_HLEN + IPV4_HLEN_MIN;
-    seq = (cast(uint) frame[tcpOff + 4] << 24)
-        | (cast(uint) frame[tcpOff + 5] << 16)
-        | (cast(uint) frame[tcpOff + 6] << 8)
+    seq = (cast(uint) frame[tcpOff + 4] << 24) | (
+            cast(uint) frame[tcpOff + 5] << 16) | (cast(uint) frame[tcpOff + 6] << 8)
         | frame[tcpOff + 7];
-    ack = (cast(uint) frame[tcpOff + 8] << 24)
-        | (cast(uint) frame[tcpOff + 9] << 16)
-        | (cast(uint) frame[tcpOff + 10] << 8)
-        | frame[tcpOff + 11];
+    ack = (cast(uint) frame[tcpOff + 8] << 24) | (
+            cast(uint) frame[tcpOff + 9] << 16) | (
+            cast(uint) frame[tcpOff + 10] << 8) | frame[tcpOff + 11];
     flags = frame[tcpOff + 13];
 }
 
@@ -149,7 +147,8 @@ unittest
     assert(maxProbes < 32);
 }
 
-@("SocketTableT!Bench1024Limits: 1024 sockets, O(1) lookup, freelist reuse, 2048 TIME_WAIT, timer bitset")
+@(
+        "SocketTableT!Bench1024Limits: 1024 sockets, O(1) lookup, freelist reuse, 2048 TIME_WAIT, timer bitset")
 unittest
 {
     static Bench1024Env e;
@@ -168,8 +167,8 @@ unittest
     foreach (i; 0 .. 1023)
     {
         immutable ushort sport = cast(ushort)(20_000 + i);
-        size_t fn = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, sport, 8080,
-                1000, 0, TCP_SYN, 4096, null, f[]);
+        size_t fn = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, sport,
+                8080, 1000, 0, TCP_SYN, 4096, null, f[]);
         size_t rn = e.tbl.ingest(f[0 .. fn], 10 + i, r[]);
         assert(rn > 0);
         uint qseq, qack;
@@ -193,7 +192,10 @@ unittest
     assert(e.tbl.activeRingsCount() == 1023);
     assert(e.tbl.socket(SocketType.stream) == -1); // all 1024 TCP slots in use
 
-    // 2. Drive 10,000 O(1) 4-tuple lookups across first, middle, and last slots.
+    // 2. Drive 10,000 O(1) 4-tuple lookups across first, middle, and last
+    // slots. RFC 1122 delayed ACK alternates per child (ticket 85f7fd8cdb):
+    // the first segment defers, the second is acknowledged whole, and the
+    // count resets for the next pair.
     static immutable ubyte[1] PING = [0x41];
     size_t[3] sampleIdx = [0, 511, 1022];
     uint[3] peerSeq = [1001, 1001, 1001];
@@ -202,10 +204,14 @@ unittest
         foreach (sPos, cIdx; sampleIdx)
         {
             immutable ushort sport = cast(ushort)(20_000 + cIdx);
-            size_t fn = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, sport, 8080,
-                    peerSeq[sPos], childIss[cIdx] + 1, TCP_PSH | TCP_ACK, 4096, PING[], f[]);
+            size_t fn = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp,
+                    sport, 8080, peerSeq[sPos], childIss[cIdx] + 1,
+                    TCP_PSH | TCP_ACK, 4096, PING[], f[]);
             size_t rn = e.tbl.ingest(f[0 .. fn], 5000 + round, r[]);
-            assert(rn > 0);
+            if (round % 2 == 0)
+                assert(rn == 0 && e.tbl.pendingAckOf(children[cIdx]));
+            else
+                assert(rn > 0 && !e.tbl.pendingAckOf(children[cIdx]));
             peerSeq[sPos] += 1;
             ubyte[8] rxB;
             size_t got;
@@ -217,8 +223,8 @@ unittest
     size_t txLen;
     assert(e.tbl.close(children[0], 10_000, f[], txLen) == SocketError.ok);
     // Complete passive close on slot 0 to free descriptor immediately into TIME_WAIT.
-    size_t fn0 = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, 20_000, 8080,
-            peerSeq[0], childIss[0] + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    size_t fn0 = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, 20_000,
+            8080, peerSeq[0], childIss[0] + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
     assert(e.tbl.ingest(f[0 .. fn0], 10_001, r[]) > 0);
     assert(e.tbl.timeWaitCount() == 1);
 
@@ -232,8 +238,8 @@ unittest
         immutable ushort sport = cast(ushort)(20_000 + i);
         assert(e.tbl.close(children[i], 10_100 + i, f[], txLen) == SocketError.ok);
         immutable uint pseq = (i == 511) ? peerSeq[1] : (i == 1022 ? peerSeq[2] : 1001u);
-        size_t fn = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, sport, 8080,
-                pseq, childIss[i] + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
+        size_t fn = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, sport,
+                8080, pseq, childIss[i] + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
         assert(e.tbl.ingest(f[0 .. fn], 10_101 + i, r[]) > 0);
     }
     assert(e.tbl.timeWaitCount() == 1023);
@@ -243,8 +249,8 @@ unittest
     foreach (k; 0 .. 1026)
     {
         immutable ushort sport = cast(ushort)(30_000 + k);
-        size_t fn = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, sport, 8080,
-                1000, 0, TCP_SYN, 4096, null, f[]);
+        size_t fn = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, sport,
+                8080, 1000, 0, TCP_SYN, 4096, null, f[]);
         size_t rn = e.tbl.ingest(f[0 .. fn], 20_000 + k, r[]);
         assert(rn > 0);
         uint qseq, qack;
@@ -265,8 +271,8 @@ unittest
     assert(e.tbl.timeWaitCount() == 2048);
 
     // Oldest entry (sport 20000) was evicted, so FIN gets RST; newest (31025) stays in TIME_WAIT and re-ACKs.
-    size_t fnOld = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, 20_000, 8080,
-            peerSeq[0], childIss[0] + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    size_t fnOld = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, 20_000,
+            8080, peerSeq[0], childIss[0] + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
     size_t rnOld = e.tbl.ingest(f[0 .. fnOld], 25_000, r[]);
     assert(rnOld > 0);
     uint oseq, oack;
@@ -274,8 +280,8 @@ unittest
     decodeBenchTcp(r[0 .. rnOld], oseq, oack, ofl);
     assert((ofl & TCP_RST) != 0);
 
-    size_t fnNew = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, 31_025, 8080,
-            1001, 0, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    size_t fnNew = buildBenchTcpFrame(e.localMac, e.peerIp, e.localIp, 31_025,
+            8080, 1001, 0, TCP_FIN | TCP_ACK, 4096, null, f[]);
     size_t rnNew = e.tbl.ingest(f[0 .. fnNew], 25_001, r[]);
     assert(rnNew > 0);
     decodeBenchTcp(r[0 .. rnNew], oseq, oack, ofl);

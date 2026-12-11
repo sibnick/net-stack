@@ -4,8 +4,9 @@
 // reaches NetKraft first. NetKraft must answer the out-of-order
 // octets with an ACK at the unchanged rcv_nxt and deliver nothing to
 // the echo service. When the delayed segment lands, the gap fills:
-// one ACK past both segments, then exactly one in-order echo reply
-// with all three bytes.
+// exactly one in-order echo reply with all three bytes. RFC 1122
+// delayed ACK (ticket 85f7fd8cdb): the out-of-order segment still
+// answers at once, and the gap-fill ACK rides that reply.
 
 +0 < S 0:0(0) win 14600 <mss 1440>
 +0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
@@ -13,5 +14,4 @@
 +.05 < . 1:3(2) ack 1 win 14600
 +.02 < . 3:4(1) ack 1 win 14600
 +.001 > . 1:1(0) ack 1 win 2048
-+.18 > . 1:1(0) ack 4 win 2045
-+.01 > P. 1:4(3) ack 4 win 2048
++.185 > P. 1:4(3) ack 4 win 2048

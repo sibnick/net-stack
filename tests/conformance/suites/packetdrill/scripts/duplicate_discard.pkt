@@ -4,12 +4,14 @@
 // first copy is acknowledged and echoed; the duplicate below
 // rcv_nxt is discarded, answered by a duplicate ACK at most, and the
 // echo reply carries the bytes exactly once. Any second echo of the
-// octets arrives after the script ends and fails the run.
+// octets arrives after the script ends and fails the run. RFC 1122
+// delayed ACK (ticket 85f7fd8cdb): the first copy is the segment
+// pending an answer, so its ACK waits. The duplicate copy is old data
+// and answers at once, and that frame carries the held ACK.
 
 +0 < S 0:0(0) win 14600 <mss 1440>
 +0 > S. 0:0(0) ack 1 win 2048 <mss 1460>
 +0 < . 1:1(0) ack 1 win 14600
 +.05 < P. 1:4(3) ack 1 win 14600
-+.001 > . 1:1(0) ack 4 win 2045
 +.001 > . 1:1(0) ack 4 win 2045
 +.01 > P. 1:4(3) ack 4 win 2048

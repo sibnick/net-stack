@@ -9,8 +9,7 @@ import core.atomic : MemoryOrder, atomicLoad, atomicStore;
 import netkraft.meta.config : SocketLimits, TestLimits;
 import netkraft.net.classify : PolicyState;
 import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig,
-    FlowSteerMode, FlowSteerResult, MAX_FLOW_SHARDS,
-    classifyFlowFrameWithConfig;
+    FlowSteerMode, FlowSteerResult, MAX_FLOW_SHARDS, classifyFlowFrameWithConfig;
 import netkraft.net.ipv4.arp : ArpCache;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpointT;
@@ -129,8 +128,7 @@ struct ArpPropagationBusT(ushort MaxShards = MAX_FLOW_SHARDS)
     }
 
     /// Publishes an IP-to-MAC mapping from sourceShard to all peer shards.
-    void publishFrom(ushort sourceShard, const ref ubyte[4] ip,
-            const ref ubyte[6] mac, ulong nowMs) @trusted
+    void publishFrom(ushort sourceShard, const ref ubyte[4] ip, const ref ubyte[6] mac, ulong nowMs) @trusted
     {
         if (sourceShard >= shardCount || shardCount <= 1)
             return;
@@ -187,6 +185,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
     bool strictSteering = true;
     bool initialized;
     ShardStats stats;
+    size_t txHoldLen; // frame held in txBuf on TX saturation (ticket 85f7fd8cdb)
     PosixWakeFn wakeFn;
     void* wakeCtx;
     private ArpPropagationBus* arpBus_;
@@ -304,7 +303,8 @@ struct SocketShardT(SocketLimits L = TestLimits)
             return 0;
         if (shardCount > 1 && steerCfg.mode != FlowSteerMode.hardwareRss)
         {
-            immutable FlowSteerResult sr = classifyFlowFrameWithConfig(rxFrame, shardCount, steerCfg);
+            immutable FlowSteerResult sr = classifyFlowFrameWithConfig(rxFrame,
+                    shardCount, steerCfg);
             if (strictSteering && sr.isFlow() && sr.shard != shardId)
             {
                 stats.rxMissteered += 1;
@@ -329,8 +329,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
         ArpHeader ah;
         if (!parseArpHeader(ps, ah))
             return;
-        if (ah.htype() != ARP_HTYPE_ETHER || ah.ptype() != ETH_P_IP
-                || ah.hlen != 6 || ah.plen != 4)
+        if (ah.htype() != ARP_HTYPE_ETHER || ah.ptype() != ETH_P_IP || ah.hlen != 6 || ah.plen != 4)
             return;
         if (stack.arp.hasEntry(ah.spa))
             arpBus_.publishFrom(shardId, ah.spa, ah.sha, nowMs);
@@ -377,6 +376,8 @@ struct SocketShardT(SocketLimits L = TestLimits)
     {
         if (!initialized || queue.queueId() != queueId)
             return -1;
+        if (txHoldLen > 0)
+            return 0; // TX backpressure outstanding: keep RX parked
         syncArpUpdates();
         queue.pollRx(maxBurst);
         if (queue.hasIoError())
@@ -390,10 +391,36 @@ struct SocketShardT(SocketLimits L = TestLimits)
             if (pktMs > nowMs)
                 nowMs = pktMs;
             immutable size_t txLen = ingest(rxBuf[0 .. len], nowMs, txBuf[]);
-            if (txLen > 0 && !queue.stageTxBatched(txBuf[0 .. txLen]))
-                return -4;
+            if (txLen > 0 && !stageTxOrHold(queue, txLen))
+                break; // transient saturation: retry the held frame next pass
         }
         return 0;
+    }
+
+    /// Stages the frame currently in txBuf. On transient queue
+    /// saturation it stays in txBuf, recorded in txHoldLen, for a retry
+    /// on the next pump pass. Returns true when the queue took it
+    /// (ticket 85f7fd8cdb).
+    bool stageTxOrHold(Q)(ref Q queue, size_t txLen) @trusted
+    {
+        if (txLen == 0)
+            return true;
+        if (queue.stageTxBatched(txBuf[0 .. txLen]))
+            return true;
+        txHoldLen = txLen; // txBuf already holds the frame
+        return false;
+    }
+
+    /// Retries the held TX frame after a queue drain. True when nothing
+    /// is held anymore.
+    bool retryHeldTx(Q)(ref Q queue) @trusted
+    {
+        if (txHoldLen == 0)
+            return true;
+        if (!queue.stageTxBatched(txBuf[0 .. txHoldLen]))
+            return false;
+        txHoldLen = 0;
+        return true;
     }
 
     /// Fires due socket timers for this shard and stages produced frames on queue.
@@ -401,6 +428,8 @@ struct SocketShardT(SocketLimits L = TestLimits)
     {
         if (!initialized || queue.queueId() != queueId)
             return -1;
+        if (txHoldLen > 0)
+            return 0; // keep the held frame first in TX order
         size_t txLen;
         while (table.tickTimers(nowMs, txBuf[], txLen) > 0)
         {
@@ -408,26 +437,35 @@ struct SocketShardT(SocketLimits L = TestLimits)
             if (txLen > 0)
             {
                 stats.txFrames += 1;
-                if (!queue.stageTxBatched(txBuf[0 .. txLen]))
-                    return -4;
+                if (!stageTxOrHold(queue, txLen))
+                    return 0; // transient saturation: the held frame retries
             }
         }
         return 0;
     }
 
     /// Flushes staged TX frames on the queue pinned to this shard.
+    /// Frames the device cannot take stay staged for the next pass.
     int flushQueueTx(Q)(ref Q queue) @trusted
     {
         if (!initialized || queue.queueId() != queueId)
             return -1;
-        if (queue.txPending() > 0 && queue.flushAllTx() == 0)
-            return -4;
+        queue.flushAllTx();
         return 0;
     }
 
     /// Runs one full RX, timer, TX, and readiness cycle on the pinned queue.
     int pumpQueue(Q)(ref Q queue, ulong nowMs, size_t maxBurst = 32) @trusted
     {
+        if (txHoldLen > 0)
+        {
+            queue.flushAllTx(); // drain the ring: the held frame needs room
+            if (!retryHeldTx(queue))
+            {
+                deliverReadiness();
+                return 0; // still saturated: stay parked this pass
+            }
+        }
         int rc = drainQueueRx(queue, nowMs, maxBurst);
         if (rc != 0)
             return rc;
@@ -459,16 +497,14 @@ struct ShardSetT(SocketLimits L = TestLimits, ushort MaxShards = 4)
     FlowSteerConfig steerCfg;
 
     /// Initializes shardCount shards in place over the shared IPv4 config.
-    bool init(ushort shardCount, const ref Ipv4Config cfg,
-            ulong seed = DEFAULT_FLOW_STEER_SEED)
+    bool init(ushort shardCount, const ref Ipv4Config cfg, ulong seed = DEFAULT_FLOW_STEER_SEED)
     {
         FlowSteerConfig sc = FlowSteerConfig.defaultSoftware(seed);
         return init(shardCount, cfg, sc);
     }
 
     /// Initializes shardCount shards in place with an explicit FlowSteerConfig.
-    bool init(ushort shardCount, const ref Ipv4Config cfg,
-            const ref FlowSteerConfig steerConfig) @trusted
+    bool init(ushort shardCount, const ref Ipv4Config cfg, const ref FlowSteerConfig steerConfig) @trusted
     {
         if (shardCount == 0 || shardCount > MaxShards)
             return false;
@@ -586,8 +622,8 @@ struct ShardSetT(SocketLimits L = TestLimits, ushort MaxShards = 4)
     }
 
     /// Registers all active shards with per-shard flush sinks and wake callbacks.
-    bool registerAllWithBridge(const(GlueFlush)[] flushes, PosixWakeFn wake = null,
-            void* wakeCtx = null) @trusted
+    bool registerAllWithBridge(const(GlueFlush)[] flushes,
+            PosixWakeFn wake = null, void* wakeCtx = null) @trusted
     {
         resetPosixBridge();
         foreach (ushort id; 0 .. activeCount)
@@ -625,9 +661,8 @@ unittest
 @("ShardSetT partitions descriptor ranges and rejects mis-steered flows")
 unittest
 {
-    import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP,
-        IPV4_HLEN_MIN, Ipv4Header, TCP_HLEN_MIN, TCP_SYN, TcpHeader,
-        writeEthHeader, writeIpv4Header, writeTcpHeader;
+    import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, IPV4_HLEN_MIN, Ipv4Header,
+        TCP_HLEN_MIN, TCP_SYN, TcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
     import netkraft.net.wire.slice : MutPacketSlice;
 
     import core.stdc.stdlib : free, malloc;
@@ -646,7 +681,8 @@ unittest
         memcpy(p, &proto, (ShardSet!4).sizeof);
         return p;
     }();
-    scope (exit) () @trusted { free(set); }();
+    scope (exit)
+        () @trusted { free(set); }();
     assert((*set).init(4, cfg));
     assert(set.count() == 4);
 

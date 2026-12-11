@@ -43,32 +43,30 @@
 module netkraft.posix.socket;
 
 import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits,
-    RuntimeLimits, isValidSocketLimits;
-import netkraft.net.classify : ClassifyVerdict, PolicyState,
-    generateSynCookie, verifySynCookie;
-import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig,
-    FlowSteerMode, MAX_FLOW_SHARDS, pickSteeredEphemeralPortWithConfig,
-    shardForDirectionalFlow, shardForTuple;
+    RuntimeLimits, isValidSocketLimits, defaultPolicy, shouldAckImmediately;
+import netkraft.net.classify : ClassifyVerdict, PolicyState, generateSynCookie, verifySynCookie;
+import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig, FlowSteerMode,
+    MAX_FLOW_SHARDS, pickSteeredEphemeralPortWithConfig, shardForDirectionalFlow, shardForTuple;
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, SlotFreeList, nextPow2AtLeast;
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint, TcpEndpointT;
-import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn, FlatSegmentOut,
-    FlatSocketState, FlatTransitionResult, ModelSegment, ModelSockState, ModelTimerOutcome,
-    flatInitSocketState, modelDeliverDrop, modelDeliverIn1, modelDeliverSegment, modelEvalRst,
+import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn,
+    FlatSegmentOut, FlatSocketState, FlatTransitionResult, ModelSegment,
+    ModelSockState, ModelTimerOutcome, flatInitSocketState,
+    modelDeliverDrop, modelDeliverIn1, modelDeliverSegment, modelEvalRst,
     modelOutputSegment, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
 import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.congestion : CcState;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal, recvAcceptable;
-import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS,
-    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, UnitTimer, startRexmtTimer;
+import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_MIN_TICKS,
+    TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
 import netkraft.net.wire.checksum : tcpChecksum, transportChecksum;
 import netkraft.net.wire.endian : readU32BE, writeU16BE;
-import netkraft.net.wire.headers : IPPROTO_TCP, IPPROTO_UDP, Ipv4Header, TCP_ACK,
-    TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader,
-    parseTcpHeader, writeTcpHeader;
+import netkraft.net.wire.headers : IPPROTO_TCP, IPPROTO_UDP, Ipv4Header, TCP_ACK, TCP_FIN,
+    TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.proto.types : RexmtMode;
 public import netkraft.proto.types : TcpState;
@@ -186,6 +184,9 @@ struct ShimTimers
     bool keepArmed;
     ulong keepDeadline;
     ubyte keepProbes;
+    bool delackArmed;
+    ulong delackDeadline;
+    bool pendingAck;
 }
 
 /// The pinned RTT estimator for the shim sequencer: no measured
@@ -230,8 +231,7 @@ private struct TimeWaitEntry
 static assert(TimeWaitEntry.sizeof == 48);
 
 /// Append bytes to one ring slice, capped at the ring length.
-private void ringPush(ubyte[] ring, ref size_t head,
-        ref size_t count, const(ubyte)[] b) pure @nogc nothrow
+private void ringPush(ubyte[] ring, ref size_t head, ref size_t count, const(ubyte)[] b) pure @nogc nothrow
 {
     if (ring.length == 0)
         return;
@@ -315,6 +315,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         RexmtTimer tt_rexmt; // RTO timer (tcpcb field 1, tcb.d)
         UnitTimer tt_persist; // zero-window persist timer (tcb.d record)
         UnitTimer tt_keep; // keep-alive timer (tcpcb field 2, tcb.d)
+        UnitTimer tt_delack; // delayed-ACK deadline (ticket 85f7fd8cdb)
+        bool pendingAck; // an in-order data ACK is deferred onto a later frame
+        ubyte delackSegs; // in-order segments waiting for their ACK
         ulong persistIntvlMs; // current persist probe interval
         ubyte keepProbes; // keep-alive probes sent since the last peer answer
         CcState cc; // pacing schedule (ticket e8a828d3b3)
@@ -337,7 +340,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private enum size_t TCP_HASH_CAP = nextPow2AtLeast(cast(size_t) MAX_TCP_SOCKETS * 2);
     private enum size_t TW_HASH_CAP = nextPow2AtLeast(cast(size_t) MAX_TIME_WAIT * 2);
     private enum size_t PORT_HASH_CAP = nextPow2AtLeast(
-            (cast(size_t) MAX_TCP_SOCKETS + MAX_TIME_WAIT) * 2);
+                (cast(size_t) MAX_TCP_SOCKETS + MAX_TIME_WAIT) * 2);
     private enum size_t TIMER_WORDS = (cast(size_t) MAX_TCP_SOCKETS + 63) / 64;
 
     private Ipv4Stack* stack_;
@@ -434,8 +437,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Assigns a shard id, shard count, descriptor range, and steering policy.
-    bool configureShardWithConfig(ushort id, ushort totalShards,
-            const ref FlowSteerConfig cfg)
+    bool configureShardWithConfig(ushort id, ushort totalShards, const ref FlowSteerConfig cfg)
     {
         if (totalShards == 0 || totalShards > MAX_FLOW_SHARDS || id >= totalShards
                 || hasOpenDescriptors())
@@ -933,8 +935,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.softError != SocketError.ok)
             return s.softError;
         if (s.state == TcpState.ESTABLISHED || s.state == TcpState.SYN_RECEIVED
-                || s.state == TcpState.SYN_SENT
-                || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2)
+                || s.state == TcpState.SYN_SENT || s.state == TcpState.FIN_WAIT_1
+                || s.state == TcpState.FIN_WAIT_2)
             return SocketError.wouldBlock;
         return SocketError.closed;
     }
@@ -981,8 +983,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     s.sndNxt = s.sndNxt.add(1);
                     txLen = flen;
                 }
-                s.state = s.state == TcpState.ESTABLISHED
-                    ? TcpState.FIN_WAIT_1 : TcpState.LAST_ACK;
+                s.state = s.state == TcpState.ESTABLISHED ? TcpState.FIN_WAIT_1 : TcpState.LAST_ACK;
                 s.appClosed = true;
                 s.osSockHandle = null;
                 s.tt_keep.clear();
@@ -1138,6 +1139,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return true;
     }
 
+    /// True when the slot at `fd` holds a delayed ACK that no emitted
+    /// frame has carried yet (ticket 85f7fd8cdb). False for a bad fd.
+    bool pendingAckOf(int fd) const
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return false;
+        return tslots[tidx].pendingAck;
+    }
+
     /// Timer state of an open TCP descriptor, for tests and glue
     /// diagnostics. Returns false for a non-TCP or closed descriptor.
     bool timersOf(int fd, out ShimTimers t) const
@@ -1155,6 +1166,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         t.keepArmed = s.tt_keep.armed;
         t.keepDeadline = s.tt_keep.deadline;
         t.keepProbes = s.keepProbes;
+        t.delackArmed = s.tt_delack.armed;
+        t.delackDeadline = s.tt_delack.deadline;
+        t.pendingAck = s.pendingAck;
         return true;
     }
 
@@ -1230,6 +1244,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.tt_rexmt.clear();
                 s.tt_persist.clear();
                 s.tt_keep.clear();
+                s.tt_delack.clear();
+                s.pendingAck = false;
+                s.delackSegs = 0;
                 clearTimerBit(cast(int) i);
                 expired += 1;
             }
@@ -1367,7 +1384,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return;
         const TcpSlot* s = &tslots[idx];
         immutable bool want = s.used && s.state != TcpState.CLOSED
-            && (s.tt_rexmt.armed || s.tt_persist.armed || s.tt_keep.armed);
+            && (s.tt_rexmt.armed || s.tt_persist.armed || s.tt_keep.armed || s.tt_delack.armed);
         immutable size_t w = cast(size_t) idx >> 6;
         immutable ulong mask = 1UL << (cast(uint) idx & 63u);
         immutable bool had = (activeTimerBits[w] & mask) != 0;
@@ -1536,8 +1553,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         foreach (_; 0 .. RANGE)
         {
             ushort port = nextEphemeral;
-            nextEphemeral = port == POSIX_TCP_EPHEMERAL_LAST ? POSIX_TCP_EPHEMERAL_FIRST
-                : cast(ushort)(port + 1);
+            nextEphemeral = port == POSIX_TCP_EPHEMERAL_LAST ? POSIX_TCP_EPHEMERAL_FIRST : cast(
+                    ushort)(port + 1);
             if (tcpPortTaken(port))
                 continue;
             if (shardForDirectionalFlow(peerIp, peerPort, srcIp, port,
@@ -1565,13 +1582,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ushort firstChosen = 0;
         foreach (attempt; 0 .. udp_.MAX_SOCKETS + 1)
         {
-            ushort chosen = pickSteeredEphemeralPortWithConfig(srcIp, peerIp, peerPort,
-                    IPPROTO_UDP, shardId_, shardCount_, nextUdpEphemeral,
-                    UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST, steerCfg_);
+            ushort chosen = pickSteeredEphemeralPortWithConfig(srcIp, peerIp,
+                    peerPort, IPPROTO_UDP, shardId_, shardCount_,
+                    nextUdpEphemeral, UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST, steerCfg_);
             if (chosen == 0)
                 return -1;
-            nextUdpEphemeral = chosen == UDP_EPHEMERAL_LAST ? UDP_EPHEMERAL_FIRST
-                : cast(ushort)(chosen + 1);
+            nextUdpEphemeral = chosen == UDP_EPHEMERAL_LAST ? UDP_EPHEMERAL_FIRST : cast(
+                    ushort)(chosen + 1);
             if (attempt == 0)
                 firstChosen = chosen;
             else if (chosen == firstChosen)
@@ -1606,7 +1623,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ModelSockState q;
         q.localIp = srcIp;
         q.peerIp = s.peerIp;
-        q.netmask = stack_ !is null ? stack_.config.netmask : cast(ubyte[4])[255, 255, 255, 0];
+        q.netmask = stack_ !is null ? stack_.config.netmask : cast(ubyte[4])[
+            255, 255, 255, 0
+        ];
         q.localPort = s.localPort;
         q.peerPort = s.peerPort;
         q.iss = s.iss;
@@ -1647,8 +1666,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// larger than 65535 never truncate on the wire.
     private static ushort advertisedWindow(const ref TcpSlot s) pure @nogc nothrow
     {
-        immutable size_t freeBytes = s.rxRing.length > s.rxCount
-            ? s.rxRing.length - s.rxCount : 0;
+        immutable size_t freeBytes = s.rxRing.length > s.rxCount ? s.rxRing.length - s.rxCount : 0;
         return cast(ushort)(freeBytes > 65535 ? 65535 : freeBytes);
     }
 
@@ -1663,8 +1681,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (isWildcardIp(srcIp))
             srcIp = stack_.config.localIp;
         immutable ushort wnd = advertisedWindow(s);
-        return buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort, seq,
-                ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen);
+        SegSend res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
+                seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen);
+        // Every emitted frame carries the current rcv_nxt in its ack
+        // field: a sent frame discharges any delayed ACK (ticket
+        // 85f7fd8cdb).
+        if (res == SegSend.sent && s.pendingAck)
+        {
+            s.pendingAck = false;
+            s.delackSegs = 0;
+            s.tt_delack.clear();
+            syncTimerBit(slotIndexOf(s));
+        }
+        return res;
+    }
+
+    private int slotIndexOf(ref TcpSlot s) @trusted
+    {
+        return cast(int)(&s - tslots.ptr);
     }
 
     /// Build one TCP segment (base header, optional MSS option), write
@@ -1815,6 +1849,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.tt_rexmt.clear();
         s.tt_persist.clear();
         s.tt_keep.clear();
+        s.tt_delack.clear();
+        s.pendingAck = false;
+        s.delackSegs = 0;
         s.keepProbes = 0;
         s.persistIntvlMs = 0;
         s.state = TcpState.CLOSED;
@@ -1893,13 +1930,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
             else if (evalTt.shift >= TCP_MAXRXTSHIFT)
                 evalTt.shift = cast(ubyte)(TCP_MAXRXTSHIFT - 1);
 
-            if (modelTickRexmt(q, s.state, evalTt, outcome)
-                    && outcome.matched && outcome.hasSegment
-                    && (!s.synAcked || outcome.seg.dataLen > 0 || s.txSent == 0))
+            if (modelTickRexmt(q, s.state, evalTt, outcome) && outcome.matched
+                    && outcome.hasSegment && (!s.synAcked || outcome.seg.dataLen > 0 || s.txSent
+                        == 0))
             {
-                sendSlotSegment(*s, outcome.seg.flags, outcome.seg.seq, outcome.seg.ack,
-                        outcome.hasMss, outcome.seg.data[0 .. outcome.seg.dataLen], nowMs,
-                        txFrameBuf, flen);
+                sendSlotSegment(*s, outcome.seg.flags, outcome.seg.seq,
+                        outcome.seg.ack, outcome.hasMss,
+                        outcome.seg.data[0 .. outcome.seg.dataLen], nowMs, txFrameBuf, flen);
             }
             else
             {
@@ -1931,8 +1968,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (modelTickPersist(pq, s.tt_persist.deadline, true, pOutcome)
                     && pOutcome.matched && pOutcome.hasSegment
                     && pOutcome.seg.flags != 0 && pOutcome.seg.dataLen == 0)
-                sendSlotSegment(*s, pOutcome.seg.flags, pOutcome.seg.seq, pOutcome.seg.ack,
-                        false, null, nowMs, txFrameBuf, plen);
+                sendSlotSegment(*s, pOutcome.seg.flags, pOutcome.seg.seq,
+                        pOutcome.seg.ack, false, null, nowMs, txFrameBuf, plen);
             else
                 sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
                         false, null, nowMs, txFrameBuf, plen);
@@ -1980,6 +2017,21 @@ struct SocketTableT(SocketLimits L = TestLimits)
                         false, null, nowMs, txFrameBuf, klen);
             txLen = klen;
             s.tt_keep.arm(nowMs + POSIX_KEEP_INTVL_MS);
+            syncTimerBit(idx);
+            return 1;
+        }
+
+        // Delayed ACK deadline (ticket 85f7fd8cdb): the application
+        // stayed silent past the deadline. Emit the held ACK now.
+        if (s.tt_delack.armed && s.tt_delack.expires(nowMs))
+        {
+            if (s.pendingAck && s.state == TcpState.ESTABLISHED)
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                        false, null, nowMs, txFrameBuf, flen);
+            s.pendingAck = false;
+            s.delackSegs = 0;
+            s.tt_delack.clear();
+            txLen = flen;
             syncTimerBit(idx);
             return 1;
         }
@@ -2097,8 +2149,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.hasPeer)
         {
             sweepTimeWait(nowMs);
-            ubyte[4] lip = (stack_ !is null && isWildcardIp(s.localIp))
-                ? stack_.config.localIp : s.localIp;
+            ubyte[4] lip = (stack_ !is null && isWildcardIp(s.localIp)) ? stack_.config.localIp
+                : s.localIp;
             FlowTuple twKey = connKey(lip, s.localPort, s.peerIp, s.peerPort);
             int existing;
             if (twMap.lookup(twKey, existing))
@@ -2158,8 +2210,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return -1;
     }
 
-    private FlatSegmentIn makeFlatSegIn(const ref Ipv4Header ipHdr, const ref TcpHeader th,
-            const ref RcvOptions ro, const(ubyte)[] data) const pure @nogc nothrow
+    private FlatSegmentIn makeFlatSegIn(const ref Ipv4Header ipHdr,
+            const ref TcpHeader th, const ref RcvOptions ro, const(ubyte)[] data) const pure @nogc nothrow
     {
         FlatSegmentIn f;
         f.hasSrcIp = true;
@@ -2254,8 +2306,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Opens a passive child descriptor from a verified `deliver_in_1` output state.
-    private size_t spawnPassiveChild(int listenIdx, ref const(FlatSocketState) childFs,
-            ulong nowMs, ubyte[] txFrameBuf)
+    private size_t spawnPassiveChild(int listenIdx,
+            ref const(FlatSocketState) childFs, ulong nowMs, ubyte[] txFrameBuf)
     {
         TcpSlot* s = &tslots[listenIdx];
         if (s.blCount >= s.backlogLimit)
@@ -2296,8 +2348,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (rb !is null)
             rb.reset(c.rcvNxt);
         size_t flen;
-        sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw, true,
-                null, nowMs, txFrameBuf, flen);
+        sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw, true, null,
+                nowMs, txFrameBuf, flen);
         armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
         syncTimerBit(childIdx);
         s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
@@ -2346,14 +2398,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         size_t flen = 0;
         if (data.length > 0 && rb !is null)
         {
-            immutable size_t free = c.rxRing.length > c.rxCount
-                ? c.rxRing.length - c.rxCount : 0;
+            immutable size_t free = c.rxRing.length > c.rxCount ? c.rxRing.length - c.rxCount : 0;
             RxRingSink sink;
             sink.slot = &tslots[childIdx];
             rb.insert(SeqForeign(th.seqNum()), data, cast(uint) free, &sink.put);
             c.rcvNxt = rb.rcvNxt;
-            sendSlotSegment(*c, TCP_ACK, c.sndNxt.raw, c.rcvNxt.raw,
-                    false, null, nowMs, txFrameBuf, flen);
+            sendSlotSegment(*c, TCP_ACK, c.sndNxt.raw, c.rcvNxt.raw, false,
+                    null, nowMs, txFrameBuf, flen);
         }
 
         c.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
@@ -2399,6 +2450,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.tt_rexmt.clear();
                 s.tt_persist.clear();
                 s.tt_keep.clear();
+                s.tt_delack.clear();
+                s.pendingAck = false;
+                s.delackSegs = 0;
                 s.keepProbes = 0;
                 s.persistIntvlMs = 0;
                 clearTimerBit(idx);
@@ -2419,8 +2473,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             if (policy_ !is null && policy_.synCookieEnabled && policy_.loadLevel >= 2)
             {
-                auto synTuple = connKey(ipHdr.dstAddr, th.dstPort(),
-                        ipHdr.srcAddr, th.srcPort());
+                auto synTuple = connKey(ipHdr.dstAddr, th.dstPort(), ipHdr.srcAddr, th.srcPort());
                 if (th.isAck() && !th.isSyn() && !th.isFin())
                 {
                     ushort cookieMss;
@@ -2437,12 +2490,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 {
                     immutable ushort synMss = ro.hasMss ? ro.mss : cast(ushort) POSIX_TCP_MSS;
                     uint cookieIsn;
-                    if (generateSynCookie(*policy_, synTuple, th.seqNum(), synMss, nowMs, cookieIsn))
+                    if (generateSynCookie(*policy_, synTuple, th.seqNum(),
+                            synMss, nowMs, cookieIsn))
                     {
                         size_t flen;
                         buildTcpSegment(ipHdr.dstAddr, ipHdr.srcAddr, th.dstPort(),
-                                th.srcPort(), cookieIsn, th.seqNum() + 1U,
-                                TCP_SYN | TCP_ACK, 65_535, true, null, nowMs, txFrameBuf, flen);
+                                th.srcPort(), cookieIsn, th.seqNum() + 1U, TCP_SYN | TCP_ACK,
+                                65_535, true, null, nowMs, txFrameBuf, flen);
                         policy_.stats.synCookieSent += 1;
                         return flen;
                     }
@@ -2558,6 +2612,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
 
         // In-window / reassembled data delivery through per-slot ReassemblyBuf.
+        immutable uint rcvBeforeRaw = s.rcvNxt.raw; // pre-segment rcv_nxt
         if (data.length > 0 && (s.state == TcpState.ESTABLISHED
                 || s.state == TcpState.SYN_RECEIVED
                 || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2))
@@ -2565,8 +2620,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
             if (rb !is null)
             {
-                immutable size_t free = s.rxRing.length > s.rxCount
-                    ? s.rxRing.length - s.rxCount : 0;
+                immutable size_t free = s.rxRing.length > s.rxCount ? s.rxRing.length - s.rxCount
+                    : 0;
                 RxRingSink sink;
                 sink.slot = &tslots[idx];
                 rb.insert(SeqForeign(th.seqNum()), data, cast(uint) free, &sink.put);
@@ -2587,8 +2642,29 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.state = fres.nextState == TcpState.TIME_WAIT ? TcpState.FIN_WAIT_2 : fres.nextState;
         size_t flen = 0;
         if (fres.hasSegmentOut)
-            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
-                    false, null, nowMs, txFrameBuf, flen);
+        {
+            // RFC 1122 delayed ACK (ticket 85f7fd8cdb): on in-order
+            // ESTABLISHED data that does not answer to an immediate ACK,
+            // hold the acknowledgement. It rides the ack field of the
+            // next emitted frame, usually the prompt application send.
+            immutable bool hasSynOrFin = th.isSyn() || th.isFin();
+            immutable bool isOutOfOrder = data.length > 0 && th.seqNum() != rcvBeforeRaw;
+            immutable bool defer = data.length > 0 && s.state == TcpState.ESTABLISHED
+                && !shouldAckImmediately(hasSynOrFin, isOutOfOrder,
+                        s.delackSegs + 1, defaultPolicy);
+            if (defer)
+            {
+                s.pendingAck = true;
+                if (s.delackSegs < ubyte.max)
+                    s.delackSegs += 1;
+                s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
+                syncTimerBit(idx);
+                flen = 0;
+            }
+            else
+                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                        false, null, nowMs, txFrameBuf, flen);
+        }
         if (fres.nextState == TcpState.TIME_WAIT)
             enterTimeWait(idx, nowMs);
         return flen;
@@ -2686,13 +2762,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     {
                         FlatSocketState dummyOut;
                         FlatSegmentOut unusedSeg;
-                        immutable FlatTransitionResult reuseRes = modelDeliverIn1(twFs, fseg,
-                                dummyOut, unusedSeg);
+                        immutable FlatTransitionResult reuseRes = modelDeliverIn1(twFs,
+                                fseg, dummyOut, unusedSeg);
                         if (reuseRes.matched && reuseRes.timeWaitReuse)
                         {
                             twRemove(twIdx);
-                            return tcpSlotEvent(lidx, true, dres.ipHdr, th, ro, data,
-                                    nowMs, txFrameBuf);
+                            return tcpSlotEvent(lidx, true, dres.ipHdr, th, ro,
+                                    data, nowMs, txFrameBuf);
                         }
                     }
                 }
@@ -2713,8 +2789,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 {
                     size_t flen;
                     buildTcpSegment(twLip, tw.peerIp, tw.localPort, tw.peerPort,
-                            twOut.seq, twOut.ack, twOut.flags, twOut.win, false, null, nowMs,
-                            txFrameBuf, flen);
+                            twOut.seq, twOut.ack, twOut.flags, twOut.win,
+                            false, null, nowMs, txFrameBuf, flen);
                     tw.expireMs = nowMs + TCPTV_2MSL_TICKS;
                     twUnlink(twIdx);
                     twLinkTail(twIdx);
@@ -2749,18 +2825,16 @@ struct PosixGlueOps
     int function(void* ctx, SocketType kind) @trusted socketFn;
     SocketError function(void* ctx, int fd, const ref ubyte[4] ip, ushort port) @trusted bindFn;
     SocketError function(void* ctx, int fd, int backlog) @trusted listenFn;
-    SocketError function(void* ctx, int fd, out int newFd, out ubyte[4] peerIp,
-            out ushort peerPort) @trusted acceptFn;
+    SocketError function(void* ctx, int fd, out int newFd, out ubyte[4] peerIp, out ushort peerPort) @trusted acceptFn;
     SocketError function(void* ctx, int fd, const ref ubyte[4] ip, ushort port,
             ulong nowMs, ubyte[] txFrameBuf, out size_t txLen) @trusted connectFn;
     SocketError function(void* ctx, int fd, const ref ubyte[4] ip, ushort port,
-            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
-            out size_t written, out size_t txLen) @trusted sendToFn;
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t written,
+            out size_t txLen) @trusted sendToFn;
     SocketError function(void* ctx, int fd, ubyte[] buf, out size_t n,
             out ubyte[4] srcIp, out ushort srcPort) @trusted recvFromFn;
     bool function(void* ctx, int fd) @trusted atEofFn;
-    SocketError function(void* ctx, int fd, ulong nowMs, ubyte[] txFrameBuf,
-            out size_t txLen) @trusted closeFn;
+    SocketError function(void* ctx, int fd, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen) @trusted closeFn;
     bool function(void* ctx, int fd, out ubyte[4] localIp, out ushort localPort) @trusted localOfFn;
     bool function(void* ctx, int fd, out ubyte[4] peerIp, out ushort peerPort) @trusted peerOfFn;
     bool function(void* ctx, int fd) @trusted isOpenFn;
@@ -2774,62 +2848,45 @@ struct PosixGlueOps
 immutable(PosixGlueOps)* posixGlueOpsFor(SocketLimits L)() @trusted @nogc nothrow
 {
     alias Tbl = SocketTableT!L;
-    static immutable PosixGlueOps ops = PosixGlueOps(
-        function int(void* ctx, SocketType kind) @trusted {
-            return (cast(Tbl*) ctx).socket(kind);
-        },
-        function SocketError(void* ctx, int fd, const ref ubyte[4] ip, ushort port) @trusted {
-            return (cast(Tbl*) ctx).bind(fd, ip, port);
-        },
-        function SocketError(void* ctx, int fd, int backlog) @trusted {
-            return (cast(Tbl*) ctx).listen(fd, backlog);
-        },
-        function SocketError(void* ctx, int fd, out int newFd, out ubyte[4] peerIp,
-                out ushort peerPort) @trusted {
-            return (cast(Tbl*) ctx).accept(fd, newFd, peerIp, peerPort);
-        },
-        function SocketError(void* ctx, int fd, const ref ubyte[4] ip, ushort port,
-                ulong nowMs, ubyte[] txFrameBuf, out size_t txLen) @trusted {
-            return (cast(Tbl*) ctx).connect(fd, ip, port, nowMs, txFrameBuf, txLen);
-        },
-        function SocketError(void* ctx, int fd, const ref ubyte[4] ip, ushort port,
-                const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
-                out size_t written, out size_t txLen) @trusted {
-            return (cast(Tbl*) ctx).sendTo(fd, ip, port, data, nowMs, txFrameBuf, written, txLen);
-        },
-        function SocketError(void* ctx, int fd, ubyte[] buf, out size_t n,
-                out ubyte[4] srcIp, out ushort srcPort) @trusted {
-            return (cast(Tbl*) ctx).recvFrom(fd, buf, n, srcIp, srcPort);
-        },
-        function bool(void* ctx, int fd) @trusted {
-            return (cast(Tbl*) ctx).atEof(fd);
-        },
-        function SocketError(void* ctx, int fd, ulong nowMs, ubyte[] txFrameBuf,
-                out size_t txLen) @trusted {
-            return (cast(Tbl*) ctx).close(fd, nowMs, txFrameBuf, txLen);
-        },
-        function bool(void* ctx, int fd, out ubyte[4] localIp, out ushort localPort) @trusted {
-            return (cast(Tbl*) ctx).localOf(fd, localIp, localPort);
-        },
-        function bool(void* ctx, int fd, out ubyte[4] peerIp, out ushort peerPort) @trusted {
-            return (cast(Tbl*) ctx).peerOf(fd, peerIp, peerPort);
-        },
-        function bool(void* ctx, int fd) @trusted {
-            return (cast(Tbl*) ctx).isOpen(fd);
-        },
-        function SocketError(void* ctx, int fd) @trusted {
-            return (cast(Tbl*) ctx).softError(fd);
-        },
-        function ubyte(void* ctx, int fd) @trusted {
-            return (cast(Tbl*) ctx).ready(fd);
-        },
-        function bool(void* ctx, int fd, void* handle) @trusted {
-            return (cast(Tbl*) ctx).setOsSockHandle(fd, handle);
-        },
-        function void*(void* ctx, int fd) @trusted {
-            return (cast(Tbl*) ctx).osSockHandleOf(fd);
-        },
-    );
+    static immutable PosixGlueOps ops = PosixGlueOps(function int(void* ctx,
+            SocketType kind) @trusted { return (cast(Tbl*) ctx).socket(kind); },
+            function SocketError(void* ctx, int fd, const ref ubyte[4] ip, ushort port) @trusted {
+        return (cast(Tbl*) ctx).bind(fd, ip, port);
+    }, function SocketError(void* ctx, int fd, int backlog) @trusted {
+        return (cast(Tbl*) ctx).listen(fd, backlog);
+    }, function SocketError(void* ctx, int fd, out int newFd, out ubyte[4] peerIp,
+            out ushort peerPort) @trusted {
+        return (cast(Tbl*) ctx).accept(fd, newFd, peerIp, peerPort);
+    }, function SocketError(void* ctx, int fd, const ref ubyte[4] ip, ushort port,
+            ulong nowMs, ubyte[] txFrameBuf, out size_t txLen) @trusted {
+        return (cast(Tbl*) ctx).connect(fd, ip, port, nowMs, txFrameBuf, txLen);
+    }, function SocketError(void* ctx, int fd, const ref ubyte[4] ip, ushort port,
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t written,
+            out size_t txLen) @trusted {
+        return (cast(Tbl*) ctx).sendTo(fd, ip, port, data, nowMs, txFrameBuf, written, txLen);
+    }, function SocketError(void* ctx, int fd, ubyte[] buf, out size_t n,
+            out ubyte[4] srcIp, out ushort srcPort) @trusted {
+        return (cast(Tbl*) ctx).recvFrom(fd, buf, n, srcIp, srcPort);
+    }, function bool(void* ctx, int fd) @trusted {
+        return (cast(Tbl*) ctx).atEof(fd);
+    }, function SocketError(void* ctx, int fd, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t txLen) @trusted {
+        return (cast(Tbl*) ctx).close(fd, nowMs, txFrameBuf, txLen);
+    }, function bool(void* ctx, int fd, out ubyte[4] localIp, out ushort localPort) @trusted {
+        return (cast(Tbl*) ctx).localOf(fd, localIp, localPort);
+    }, function bool(void* ctx, int fd, out ubyte[4] peerIp, out ushort peerPort) @trusted {
+        return (cast(Tbl*) ctx).peerOf(fd, peerIp, peerPort);
+    }, function bool(void* ctx, int fd) @trusted {
+        return (cast(Tbl*) ctx).isOpen(fd);
+    }, function SocketError(void* ctx, int fd) @trusted {
+        return (cast(Tbl*) ctx).softError(fd);
+    }, function ubyte(void* ctx, int fd) @trusted {
+        return (cast(Tbl*) ctx).ready(fd);
+    }, function bool(void* ctx, int fd, void* handle) @trusted {
+        return (cast(Tbl*) ctx).setOsSockHandle(fd, handle);
+    }, function void* (void* ctx, int fd) @trusted {
+        return (cast(Tbl*) ctx).osSockHandleOf(fd);
+    },);
     return &ops;
 }
 
@@ -3037,8 +3094,7 @@ enum ushort POSIX_MAX_SHARDS = MAX_FLOW_SHARDS;
 alias GlueFlush = int function(const(ubyte)* data, size_t len) @trusted @nogc nothrow;
 
 /// Callback that delivers readiness wake events for one shard descriptor.
-alias PosixWakeFn = void function(int shardId, int fd, int evset, int evclr,
-        void* wakeCtx) @trusted @nogc nothrow;
+alias PosixWakeFn = void function(int shardId, int fd, int evset, int evclr, void* wakeCtx) @trusted @nogc nothrow;
 
 /// Per-shard binding record owned by the POSIX bridge.
 /// Cache-line aligned so concurrent shard threads share no cache lines.
@@ -3109,8 +3165,8 @@ private void recomputeBridgeLayout() @trusted @nogc nothrow
     foreach (i; 0 .. count)
     {
         const PosixShardBinding* b = &shardBindings[i];
-        if (!b.active || b.fdBase != cast(int) i * firstEnd
-                || b.fdEnd != cast(int)(i + 1) * firstEnd)
+        if (!b.active || b.fdBase != cast(int) i * firstEnd || b.fdEnd != cast(int)(i + 1)
+                * firstEnd)
         {
             registeredFdStride = 0;
             return;
@@ -3141,11 +3197,9 @@ void resetPosixBridge() @trusted @nogc nothrow
 
 /// Registers type-erased operations for shardId over descriptor range [fdBase, fdEnd).
 bool registerPosixShardOps(ushort shardId, void* ctx, const(PosixGlueOps)* ops,
-        int fdBase, int fdEnd, GlueFlush flush = null,
-        PosixWakeFn wake = null, void* wakeCtx = null) @trusted @nogc nothrow
+        int fdBase, int fdEnd, GlueFlush flush = null, PosixWakeFn wake = null, void* wakeCtx = null) @trusted @nogc nothrow
 {
-    if (shardId >= POSIX_MAX_SHARDS || ctx is null || ops is null
-            || fdBase < 0 || fdEnd <= fdBase)
+    if (shardId >= POSIX_MAX_SHARDS || ctx is null || ops is null || fdBase < 0 || fdEnd <= fdBase)
         return false;
     foreach (i; 0 .. POSIX_MAX_SHARDS)
     {
@@ -3396,8 +3450,7 @@ int bridgeConnect(int fd, const(ubyte)* ip, int port, ulong curMs) @trusted @nog
 }
 
 /// Sends bytes on fd through its owning shard and per-shard TX scratch buffer.
-long bridgeSendTo(int fd, const(ubyte)* ip, int port,
-        const(ubyte)* data, size_t len, ulong curMs) @trusted @nogc nothrow
+long bridgeSendTo(int fd, const(ubyte)* ip, int port, const(ubyte)* data, size_t len, ulong curMs) @trusted @nogc nothrow
 {
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null)
@@ -3414,8 +3467,7 @@ long bridgeSendTo(int fd, const(ubyte)* ip, int port,
 }
 
 /// Receives bytes from fd through its owning shard.
-long bridgeRecvFrom(int fd, ubyte* buf, size_t len,
-        ubyte* srcIp, int* srcPort) @trusted @nogc nothrow
+long bridgeRecvFrom(int fd, ubyte* buf, size_t len, ubyte* srcIp, int* srcPort) @trusted @nogc nothrow
 {
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null)
@@ -3557,10 +3609,10 @@ bool bridgeQueryReadiness(int fd, out ubyte readiness, out bool open, out bool e
 version (Unikraft)
 {
     extern (C) @nogc nothrow ulong ukplat_monotonic_clock();
-    extern (C) @nogc nothrow void netkraft_posix_wake_shard(int shardId, int fd, int evset, int evclr);
+    extern (C) @nogc nothrow void netkraft_posix_wake_shard(int shardId, int fd, int evset,
+            int evclr);
 
-    private void ukDefaultWake(int shardId, int fd, int evset, int evclr,
-            void* ctx) @trusted @nogc nothrow
+    private void ukDefaultWake(int shardId, int fd, int evset, int evclr, void* ctx) @trusted @nogc nothrow
     {
         netkraft_posix_wake_shard(shardId, fd, evset, evclr);
     }
