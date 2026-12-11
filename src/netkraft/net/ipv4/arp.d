@@ -1,9 +1,8 @@
 /// ARP cache and resolution for IPv4 over Ethernet.
 module netkraft.net.ipv4.arp;
 
-import netkraft.net.wire.headers : ARP_HLEN, ARP_HTYPE_ETHER, ARP_OP_REPLY, ARP_OP_REQUEST,
-    ArpHeader, ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader, parseArpHeader,
-    writeArpHeader, writeEthHeader;
+import netkraft.net.wire.headers : ARP_HLEN, ARP_HTYPE_ETHER, ARP_OP_REPLY, ARP_OP_REQUEST, ArpHeader, ETH_HLEN,
+    ETH_P_ARP, ETH_P_IP, EthHeader, parseArpHeader, writeArpHeader, writeEthHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
@@ -60,6 +59,38 @@ struct ArpCache
     ulong retryIntervalMs = ARP_DEFAULT_RETRY_MS;
     uint maxRetries = ARP_DEFAULT_MAX_RETRIES;
 
+    /// Bumped whenever an entry's MAC or reachability changes. TX
+    /// code caches a resolved MAC with the epoch it saw; a mismatch
+    /// voids the cache. Unchanged re-learns (same MAC, same state)
+    /// do not bump, so steady inbound traffic keeps caches alive.
+    /// [Ticket 7aaa4d588c]
+    uint epoch;
+
+    /// Current change counter. See epoch.
+    uint generation() const
+    {
+        return epoch;
+    }
+
+    /// MAC and expiry time of a reachable, unexpired entry for ip,
+    /// or false. Unlike lookup this never mutates state, so it never
+    /// touches the epoch. [Ticket 7aaa4d588c]
+    bool freshUntil(const ref ubyte[4] ip, ulong nowMs, out ubyte[6] mac, out ulong untilMs)
+    {
+        foreach (ref entry; entries)
+        {
+            if (entry.state != ArpState.reachable || entry.ipAddr != ip)
+                continue;
+            immutable ulong age = nowMs >= entry.updatedMs ? nowMs - entry.updatedMs : 0;
+            if (age >= entryTtlMs)
+                continue; // stale by time: lookup() marks it
+            mac = entry.macAddr;
+            untilMs = entry.updatedMs + entryTtlMs;
+            return true;
+        }
+        return false;
+    }
+
     /// Looks up a reachable MAC address for the given IPv4 address.
     /// Marks expired entries as stale and returns false.
     bool lookup(const ref ubyte[4] ip, ulong nowMs, out ubyte[6] mac)
@@ -75,6 +106,7 @@ struct ArpCache
                 if (nowMs >= entry.updatedMs && (nowMs - entry.updatedMs) >= entryTtlMs)
                 {
                     entry.state = ArpState.stale;
+                    epoch += 1; // reachability changed
                     return false;
                 }
                 mac = entry.macAddr;
@@ -92,11 +124,17 @@ struct ArpCache
             return;
 
         size_t idx = findOrAllocSlot(ip);
+        // Only a visible change bumps the epoch: the RX path re-learns
+        // the same MAC on every packet. [Ticket 7aaa4d588c]
+        immutable bool changed = entries[idx].state != ArpState.reachable
+            || entries[idx].macAddr != mac;
         entries[idx].ipAddr = ip;
         entries[idx].macAddr = mac;
         entries[idx].updatedMs = nowMs;
         entries[idx].retries = 0;
         entries[idx].state = ArpState.reachable;
+        if (changed)
+            epoch += 1;
     }
 
     /// Records that an ARP request was sent for an unresolved IPv4 address.
@@ -117,6 +155,7 @@ struct ArpCache
                 {
                     entry.state = ArpState.incomplete;
                     entry.retries = 1;
+                    epoch += 1; // reachability changed
                 }
                 entry.updatedMs = nowMs;
                 return;
@@ -129,6 +168,7 @@ struct ArpCache
         entries[idx].updatedMs = nowMs;
         entries[idx].retries = 1;
         entries[idx].state = ArpState.incomplete;
+        epoch += 1; // new incomplete entry
     }
 
     /// Returns true if the caller should send an ARP request for this IPv4 address.
@@ -169,9 +209,8 @@ struct ArpCache
             }
             else if (entry.state == ArpState.incomplete)
             {
-                if (entry.retries >= maxRetries
-                    && nowMs >= entry.updatedMs
-                    && (nowMs - entry.updatedMs) >= retryIntervalMs)
+                if (entry.retries >= maxRetries && nowMs >= entry.updatedMs
+                        && (nowMs - entry.updatedMs) >= retryIntervalMs)
                 {
                     entry.state = ArpState.empty;
                 }
@@ -217,14 +256,9 @@ struct ArpCache
 }
 
 /// Processes an incoming ARP payload and writes an ARP reply frame if needed.
-ArpPacketResult processArpPacket(
-    ref ArpCache cache,
-    const(ubyte)[] arpPayload,
-    const ref ubyte[4] localIp,
-    const ref ubyte[6] localMac,
-    ulong nowMs,
-    ubyte[] txBuf,
-    out size_t txLen) pure
+ArpPacketResult processArpPacket(ref ArpCache cache, const(ubyte)[] arpPayload,
+        const ref ubyte[4] localIp, const ref ubyte[6] localMac, ulong nowMs,
+        ubyte[] txBuf, out size_t txLen) pure
 {
     txLen = 0;
     auto slice = PacketSlice(arpPayload);
@@ -248,15 +282,8 @@ ArpPacketResult processArpPacket(
     ushort oper = hdr.oper();
     if (oper == ARP_OP_REQUEST && targetIsLocal)
     {
-        if (!buildArpFrame(
-                ARP_OP_REPLY,
-                localIp,
-                localMac,
-                hdr.spa,
-                hdr.sha,
-                hdr.sha,
-                txBuf,
-                txLen))
+        if (!buildArpFrame(ARP_OP_REPLY, localIp, localMac, hdr.spa, hdr.sha,
+                hdr.sha, txBuf, txLen))
         {
             return ArpPacketResult.invalid;
         }
@@ -270,34 +297,17 @@ ArpPacketResult processArpPacket(
 }
 
 /// Builds an Ethernet broadcast ARP request frame into txBuf.
-bool buildArpRequest(
-    const ref ubyte[4] srcIp,
-    const ref ubyte[6] srcMac,
-    const ref ubyte[4] targetIp,
-    ubyte[] txBuf,
-    out size_t txLen) pure
+bool buildArpRequest(const ref ubyte[4] srcIp, const ref ubyte[6] srcMac,
+        const ref ubyte[4] targetIp, ubyte[] txBuf, out size_t txLen) pure
 {
     static immutable ubyte[6] zeroMac = [0, 0, 0, 0, 0, 0];
-    return buildArpFrame(
-        ARP_OP_REQUEST,
-        srcIp,
-        srcMac,
-        targetIp,
-        zeroMac,
-        ETH_BROADCAST_MAC,
-        txBuf,
-        txLen);
+    return buildArpFrame(ARP_OP_REQUEST, srcIp, srcMac, targetIp, zeroMac,
+            ETH_BROADCAST_MAC, txBuf, txLen);
 }
 
-private bool buildArpFrame(
-    ushort oper,
-    const ref ubyte[4] shaIp,
-    const ref ubyte[6] shaMac,
-    const ref ubyte[4] thaIp,
-    const ref ubyte[6] thaMac,
-    const ref ubyte[6] ethDstMac,
-    ubyte[] txBuf,
-    out size_t txLen) pure
+private bool buildArpFrame(ushort oper, const ref ubyte[4] shaIp,
+        const ref ubyte[6] shaMac, const ref ubyte[4] thaIp, const ref ubyte[6] thaMac,
+        const ref ubyte[6] ethDstMac, ubyte[] txBuf, out size_t txLen) pure
 {
     txLen = 0;
     if (txBuf.length < ETH_HLEN + ARP_HLEN)
@@ -360,14 +370,8 @@ unittest
     ubyte[64] reqBuf;
     size_t reqLen;
     assert(buildArpRequest(peerIp, peerMac, localIp, reqBuf[], reqLen));
-    auto res = processArpPacket(
-        cache,
-        reqBuf[ETH_HLEN .. reqLen],
-        localIp,
-        localMac,
-        1200,
-        txBuf[],
-        txLen);
+    auto res = processArpPacket(cache, reqBuf[ETH_HLEN .. reqLen], localIp,
+            localMac, 1200, txBuf[], txLen);
     assert(res == ArpPacketResult.replyGenerated);
     assert(txLen == ETH_HLEN + ARP_HLEN);
     assert(cache.lookup(peerIp, 1300, resolved));
@@ -376,4 +380,31 @@ unittest
     // Verify TTL expiration marks entry stale.
     assert(!cache.lookup(peerIp, 1200 + ARP_DEFAULT_TTL_MS, resolved));
     assert(cache.shouldSendRequest(peerIp, 1200 + ARP_DEFAULT_TTL_MS));
+}
+
+@("epoch moves only on visible cache changes; freshUntil proves a hit")
+unittest
+{
+    ArpCache c;
+    static immutable ubyte[4] ip = [10, 0, 0, 2];
+    static immutable ubyte[6] macA = [1, 2, 3, 4, 5, 6];
+    static immutable ubyte[6] macB = [1, 2, 3, 4, 5, 7];
+    ubyte[6] got;
+    ulong untilMs;
+
+    c.update(ip, macA, 100);
+    immutable uint g1 = c.generation();
+    assert(g1 != 0); // new entry
+    c.update(ip, macA, 200); // same mapping: the epoch stays
+    assert(c.generation() == g1);
+    c.update(ip, macB, 300); // mac change: the epoch moves
+    immutable uint g2 = c.generation();
+    assert(g2 != g1);
+    assert(c.freshUntil(ip, 400, got, untilMs) && got == macB);
+    assert(untilMs == 300 + ARP_DEFAULT_TTL_MS);
+    assert(c.generation() == g2); // freshUntil never moves the epoch
+    assert(!c.freshUntil(ip, 300 + ARP_DEFAULT_TTL_MS, got, untilMs)); // expired
+    ubyte[6] ignored;
+    assert(!c.lookup(ip, 300 + ARP_DEFAULT_TTL_MS, ignored)); // stale mark
+    assert(c.generation() != g2); // marking stale moves the epoch
 }

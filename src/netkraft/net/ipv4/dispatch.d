@@ -157,6 +157,40 @@ struct Ipv4Stack
         return buildIpv4Frame(dstMac, dstIp, protocol, payload, true, txFrameBuf, txLen);
     }
 
+    /// Resolves the L2 next hop for dstIp and the time its ARP entry
+    /// expires. Broadcast is pinned and never expires. False means no
+    /// route or no fresh entry; this never mutates the ARP cache, so
+    /// it never moves the epoch. Pair with sendFrameToMac to submit
+    /// without a per-segment ARP scan. [Ticket 7aaa4d588c]
+    bool nextHopMac(const ref ubyte[4] dstIp, ulong nowMs, out ubyte[6] mac, out ulong untilMs)
+    {
+        auto route = routes.lookup(dstIp);
+        if (!route.found)
+            return false;
+        if (isBroadcastIp(dstIp))
+        {
+            mac = ETH_BROADCAST_MAC;
+            untilMs = ulong.max;
+            return true;
+        }
+        return arp.freshUntil(route.nextHop, nowMs, mac, untilMs);
+    }
+
+    /// Encapsulates a payload toward a known dstMac. False means no
+    /// route or the payload exceeds the effective PMTU. [Ticket 7aaa4d588c]
+    bool sendFrameToMac(const ref ubyte[6] dstMac, const ref ubyte[4] dstIp,
+            ubyte protocol, const(ubyte)[] payload, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        auto route = routes.lookup(dstIp);
+        if (!route.found)
+            return false;
+        ushort effMtu = pmtu.getMtu(dstIp, route.mtu, nowMs);
+        if (IPV4_HLEN_MIN + payload.length > effMtu)
+            return false;
+        return buildIpv4Frame(dstMac, dstIp, protocol, payload, true, txFrameBuf, txLen);
+    }
+
     /// Builds an ICMP Port Unreachable frame for an undeliverable UDP or TCP packet.
     bool buildPortUnreachable(const ref Ipv4Header origHdr,
             const(ubyte)[] origIpPacket, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)

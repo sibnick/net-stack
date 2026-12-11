@@ -304,6 +304,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte[4] peerIp;
         ushort peerPort;
         bool hasPeer;
+        // Cached next-hop MAC for TX segments: the resolved address
+        // with the ARP epoch and entry expiry that proved it, and the
+        // destination the proof belongs to. Cleared with the slot.
+        // [Ticket 7aaa4d588c]
+        ubyte[4] txMacIp;
+        ubyte[6] txMac;
+        uint txMacEpoch;
+        ulong txMacUntilMs;
+        bool txMacKnown;
         uint iss;
         SeqLocal sndUna;
         SeqLocal sndNxt;
@@ -1930,7 +1939,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             srcIp = stack_.config.localIp;
         immutable ushort wnd = advertisedWindow(s);
         SegSend res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
-                seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen);
+                seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf,
+                frameLen, &tslots[slotIndexOf(s)]); // the cache lives in the table slot
         // Every emitted frame carries the current rcv_nxt in its ack
         // field: a sent frame discharges any delayed ACK (ticket
         // 85f7fd8cdb).
@@ -1954,7 +1964,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// Ipv4Stack.sendPacket.
     private SegSend buildTcpSegment(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
             ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
-            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t frameLen, TcpSlot* macCache = null)
     {
         frameLen = 0;
         if (data.length > POSIX_TCP_MSS)
@@ -2001,10 +2012,43 @@ struct SocketTableT(SocketLimits L = TestLimits)
         else
             writeU16BE(seg[16 .. 18], tcpChecksum(srcIp, dstIp, seg[0 .. len]));
 
-        bool arpPending;
-        if (!stack_.sendPacket(dstIp, IPPROTO_TCP, seg[0 .. len], nowMs,
-                txFrameBuf, frameLen, arpPending))
-            return arpPending ? SegSend.arpPending : SegSend.failed;
+        // Ticket 7aaa4d588c: with a slot hint, submit through the cached
+        // next-hop MAC while the ARP epoch and entry expiry still
+        // prove it. Without a hint or proof, the full resolution
+        // path runs, exactly as before.
+        bool sent = false;
+        if (macCache !is null)
+        {
+            immutable uint gen = stack_.arp.generation();
+            if (macCache.txMacKnown && macCache.txMacEpoch == gen
+                    && macCache.txMacIp == dstIp && nowMs < macCache.txMacUntilMs)
+                sent = stack_.sendFrameToMac(macCache.txMac, dstIp,
+                        IPPROTO_TCP, seg[0 .. len], nowMs, txFrameBuf, frameLen);
+            if (!sent)
+            {
+                ubyte[6] mac;
+                ulong untilMs;
+                if (stack_.nextHopMac(dstIp, nowMs, mac, untilMs))
+                {
+                    if (!stack_.sendFrameToMac(mac, dstIp, IPPROTO_TCP,
+                            seg[0 .. len], nowMs, txFrameBuf, frameLen))
+                        return SegSend.failed;
+                    macCache.txMac = mac;
+                    macCache.txMacIp = dstIp;
+                    macCache.txMacEpoch = gen;
+                    macCache.txMacUntilMs = untilMs;
+                    macCache.txMacKnown = true;
+                    sent = true;
+                }
+            }
+        }
+        if (!sent)
+        {
+            bool arpPending;
+            if (!stack_.sendPacket(dstIp, IPPROTO_TCP, seg[0 .. len], nowMs,
+                    txFrameBuf, frameLen, arpPending))
+                return arpPending ? SegSend.arpPending : SegSend.failed;
+        }
         if (useSeed)
             txSeedPending = true;
         return SegSend.sent;
