@@ -85,14 +85,20 @@ enum SocketLimits TestLimits = SocketLimits(8, 8, 4, 2048, 2048, 16);
 /// Larger runtime limits profile for Unikraft guests and samples.
 enum SocketLimits RuntimeLimits = SocketLimits(32, 64, 32, 16384, 16384, 256);
 
-/// Validates a SocketLimits profile at compile time.
+/// Validates a SocketLimits profile at compile time. Ring and backlog
+/// capacities must be powers of two: the hot paths index them with
+/// bitmasks instead of modulo. [Ticket 7aaa4d588c]
 bool isValidSocketLimits(SocketLimits limits)
 {
     if (limits.maxUdp == 0 || limits.maxTcp == 0)
         return false;
     if (limits.listenBacklog == 0 || limits.listenBacklog > limits.maxTcp)
         return false;
-    if (limits.txRingBytes == 0 || limits.rxRingBytes == 0)
+    if (limits.txRingBytes == 0 || (limits.txRingBytes & (limits.txRingBytes - 1)) != 0)
+        return false;
+    if (limits.rxRingBytes == 0 || (limits.rxRingBytes & (limits.rxRingBytes - 1)) != 0)
+        return false;
+    if ((limits.listenBacklog & (limits.listenBacklog - 1)) != 0)
         return false;
     if (limits.maxTimeWait == 0)
         return false;
@@ -299,6 +305,17 @@ unittest
     assert(!isValidSocketLimits(bad));
     bad = TestLimits;
     bad.rxRingBytes = 0;
+    assert(!isValidSocketLimits(bad));
+    // Ring and backlog capacities must be powers of two.
+    // [Ticket 7aaa4d588c]
+    bad = TestLimits;
+    bad.rxRingBytes = 2047;
+    assert(!isValidSocketLimits(bad));
+    bad = TestLimits;
+    bad.txRingBytes = 3000;
+    assert(!isValidSocketLimits(bad));
+    bad = TestLimits;
+    bad.listenBacklog = 6;
     assert(!isValidSocketLimits(bad));
     bad = TestLimits;
     bad.maxTimeWait = 0;

@@ -235,13 +235,29 @@ private void ringPush(ubyte[] ring, ref size_t head, ref size_t count, const(uby
 {
     if (ring.length == 0)
         return;
-    foreach (c; b)
-    {
-        if (count >= ring.length)
-            return;
-        ring[(head + count) % ring.length] = c;
-        count += 1;
-    }
+    // Capacity is a power of two: config validation rejects other
+    // profiles. Copy the two contiguous runs instead of looping per
+    // byte with modulo. [Ticket 7aaa4d588c]
+    immutable size_t mask = ring.length - 1;
+    immutable size_t free = ring.length - count;
+    immutable size_t n = b.length < free ? b.length : free;
+    if (n == 0)
+        return;
+    immutable size_t tail = (head + count) & mask;
+    immutable size_t first = n < ring.length - tail ? n : ring.length - tail;
+    ring[tail .. tail + first] = b[0 .. first];
+    ring[0 .. n - first] = b[first .. n];
+    count += n;
+}
+
+/// Copy n bytes of a power-of-two ring starting at pos (pos must be
+/// inside the ring). At most one wrap, so two slice copies replace
+/// the per-byte modulo loop. [Ticket 7aaa4d588c]
+private void ringPeek(const(ubyte)[] ring, size_t pos, size_t n, ubyte[] dst) pure @nogc nothrow
+{
+    immutable size_t first = n < ring.length - pos ? n : ring.length - pos;
+    dst[0 .. first] = ring[pos .. pos + first];
+    dst[first .. n] = ring[0 .. n - first];
 }
 
 /// Outcome of handing one segment to Ipv4Stack.sendPacket.
@@ -265,6 +281,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     enum int FD_UDP_BASE = 0;
     enum int FD_TCP_BASE = MAX_UDP_SOCKETS;
     enum uint LISTEN_BACKLOG_MAX = L.listenBacklog;
+    enum size_t LISTEN_BACKLOG_MASK = LISTEN_BACKLOG_MAX - 1; // power of two
     enum uint TX_RING_BYTES = L.txRingBytes;
     enum uint RX_RING_BYTES = L.rxRingBytes;
     enum uint MAX_TIME_WAIT = L.maxTimeWait;
@@ -845,7 +862,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.blCount == 0)
             return SocketError.wouldBlock;
         immutable int child = s.backlog[s.blHead];
-        s.blHead = (s.blHead + 1) % LISTEN_BACKLOG_MAX;
+        s.blHead = (s.blHead + 1) & LISTEN_BACKLOG_MASK;
         s.blCount -= 1;
         markEvent(FD_TCP_BASE + idx); // backlog depth moved
         TcpSlot* c = &tslots[child];
@@ -922,9 +939,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (space == 0)
             return SocketError.wouldBlock; // ring full, nothing consumed
         immutable size_t n = data.length < space ? data.length : space;
-        foreach (k, c; data[0 .. n])
-            s.txRing[(s.txHead + s.txCount + k) % s.txRing.length] = c;
-        s.txCount += n;
+        ringPush(s.txRing, s.txHead, s.txCount, data[0 .. n]);
         written = n;
         size_t flen;
         flushSegment(tidx, nowMs, txFrameBuf, flen);
@@ -977,9 +992,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.rxCount > 0)
         {
             immutable size_t m = s.rxCount < buf.length ? s.rxCount : buf.length;
-            foreach (k; 0 .. m)
-                buf[k] = s.rxRing[(s.rxHead + k) % s.rxRing.length];
-            s.rxHead = (s.rxHead + m) % s.rxRing.length;
+            // Two contiguous runs: the ring is a power of two.
+            // [Ticket 7aaa4d588c]
+            ringPeek(s.rxRing, s.rxHead, m, buf[0 .. m]);
+            s.rxHead = (s.rxHead + m) & (s.rxRing.length - 1);
             s.rxCount -= m;
             n = m;
             return SocketError.ok;
@@ -1024,7 +1040,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.state == TcpState.LISTEN)
         {
             foreach (k; 0 .. s.blCount)
-                releaseSlot(s.backlog[(s.blHead + k) % LISTEN_BACKLOG_MAX]);
+                releaseSlot(s.backlog[(s.blHead + k) & LISTEN_BACKLOG_MASK]);
             releaseSlot(tidx);
             return SocketError.ok;
         }
@@ -2044,12 +2060,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             sendFlags = cast(ubyte)(TCP_PSH | TCP_ACK);
             sendSeq = s.sndNxt.raw;
             sendAck = s.rcvNxt.raw;
-            size_t pos = (s.txHead + s.txSent) % s.txRing.length;
-            foreach (k; 0 .. n)
-            {
-                chunk[k] = s.txRing[pos];
-                pos = (pos + 1) % s.txRing.length;
-            }
+            immutable size_t pos = (s.txHead + s.txSent) & (s.txRing.length - 1);
+            ringPeek(s.txRing, pos, n, chunk[0 .. n]);
         }
         size_t flen;
         if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false,
@@ -2133,12 +2145,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             immutable size_t n = s.txSent < POSIX_TCP_MSS ? s.txSent : POSIX_TCP_MSS;
             ubyte[POSIX_TCP_MSS] chunk;
-            size_t pos = s.txHead % s.txRing.length;
-            foreach (k; 0 .. n)
-            {
-                chunk[k] = s.txRing[pos];
-                pos = (pos + 1) % s.txRing.length;
-            }
+            ringPeek(s.txRing, s.txHead & (s.txRing.length - 1), n, chunk[0 .. n]);
             sendSlotSegment(s, TCP_PSH | TCP_ACK, s.sndUna.raw, s.rcvNxt.raw,
                     false, chunk[0 .. n], nowMs, txFrameBuf, frameLen);
             return;
@@ -2310,7 +2317,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (ackedData > s.txSent)
             ackedData = cast(uint) s.txSent;
         if (s.txRing.length > 0)
-            s.txHead = (s.txHead + ackedData) % s.txRing.length;
+            s.txHead = (s.txHead + ackedData) & (s.txRing.length - 1);
         s.txCount -= ackedData;
         s.txSent -= ackedData;
         s.sndUna = ack;
@@ -2607,7 +2614,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
         noteDeadline(c.tt_rexmt.deadline);
         syncTimerBit(childIdx);
-        s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
+        s.backlog[(s.blHead + s.blCount) & LISTEN_BACKLOG_MASK] = childIdx;
         s.blCount += 1;
         markEvent(FD_TCP_BASE + slotIndexOf(*s)); // backlog grew
         markEvent(FD_TCP_BASE + childIdx); // the child may already be readable
@@ -2667,7 +2674,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         c.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
         noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
         syncTimerBit(childIdx);
-        s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
+        s.backlog[(s.blHead + s.blCount) & LISTEN_BACKLOG_MASK] = childIdx;
         s.blCount += 1;
         markEvent(FD_TCP_BASE + slotIndexOf(*s)); // backlog grew
         markEvent(FD_TCP_BASE + childIdx); // the child may already be readable
