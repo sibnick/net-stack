@@ -886,38 +886,21 @@ def report_tx_ratio(console_log, min_req=200):
 PROF_RE = re.compile(r"NETKRAFT PROF s0\((?P<s0>[^)]*)\) s1\((?P<s1>[^)]*)\)")
 
 
-def prof_rows(console_log):
-    """Cumulative rdtsc bucket cycles summed over both shards per PROF line."""
-    rows = []
-    for line in console_log.splitlines():
-        m = PROF_RE.search(line)
-        if not m:
-            continue
-
-        def num(part, key):
-            hit = re.search(rf"[^a-z_]{key}=(\d+)", " " + part)
-            return int(hit.group(1)) if hit else 0
-
-        s0, s1 = m.group("s0"), m.group("s1")
-        row = {}
-        for key in ("rx", "tmr", "http", "other", "total"):
-            row[key] = num(s0, key) + num(s1, key)
-        rows.append(row)
-    return rows
-
-
-def report_tmr_share(console_log, min_req=1000):
-    """Timer bucket share of pump cycles over the load window.
+def report_prof_shares(console_log, min_req=1000):
+    """Bucket shares of pump cycles over the load window.
 
     Walks the console log in order. Each 5 s block prints a STATS line
     then a PROF line, so a PROF line inherits the request delta of the
     STATS line just before it. An interval counts only when that delta is
-    at least min_req, so the share reflects the c=96 burst, when many
-    timers are armed, not idle polls where tickTimers was cheap in the
-    old code too. Returns (share, tmr_cycles, total_cycles). share is
-    None when no PROF interval is busy: the plain build reports 0 cycles
-    from netkraft_ena_get_prof, so total stays 0 and the caller skips
-    the gate. Only a -d-version=ProfRdtsc build has a nonzero total."""
+    at least min_req, so the shares reflect the c=96 burst, when many
+    timers are armed and many descriptors are open, not idle polls where
+    every scan was cheap in the old code too. Returns
+    (tmr_share, scan_share, busy_total). A share is None when no PROF
+    interval is busy: the plain build reports 0 cycles from
+    netkraft_ena_get_prof, so total stays 0 and the caller skips the
+    gates. Only a -d-version=ProfRdtsc build has a nonzero total.
+    scan_share pairs the ticket 583967efd0 buckets: rdy is
+    deliverReadiness, hscan is the app event-gate scan."""
 
     def num(part, key):
         hit = re.search(rf"[^a-z_]{key}=(\d+)", " " + part)
@@ -927,6 +910,7 @@ def report_tmr_share(console_log, min_req=1000):
     prev_stats = None
     prev_prof = None
     busy_tmr = 0
+    busy_scan = 0
     busy_total = 0
     for line in console_log.splitlines():
         sm = STATS_RE.search(line)
@@ -936,27 +920,30 @@ def report_tmr_share(console_log, min_req=1000):
         if not pm:
             continue
         s0, s1 = pm.group("s0"), pm.group("s1")
-        prof = {
-            k: num(s0, k) + num(s1, k) for k in ("rx", "tmr", "http", "other", "total")
-        }
+        keys = ("rx", "tmr", "http", "rdy", "hscan", "other", "total")
+        prof = {k: num(s0, k) + num(s1, k) for k in keys}
         if prev_prof and prev_stats is not None and last_stats is not None:
             d_total = prof["total"] - prev_prof["total"]
             d_tmr = prof["tmr"] - prev_prof["tmr"]
+            d_scan = prof["rdy"] + prof["hscan"]
+            d_scan -= prev_prof["rdy"] + prev_prof["hscan"]
             d_req = last_stats - prev_stats
             if d_total > 0:
                 busy = " [busy]" if d_req >= min_req else ""
                 print(
-                    f"[PROF] interval tmr={d_tmr} total={d_total} "
-                    f"share={d_tmr / d_total:.4f}{busy}"
+                    f"[PROF] interval tmr={d_tmr} scan={d_scan} total={d_total} "
+                    f"tmr_share={d_tmr / d_total:.4f} "
+                    f"scan_share={d_scan / d_total:.4f}{busy}"
                 )
             if d_req >= min_req and d_total > 0:
                 busy_tmr += d_tmr
+                busy_scan += d_scan
                 busy_total += d_total
         prev_prof = prof
         prev_stats = last_stats
     if busy_total == 0:
-        return (None, 0, 0)
-    return (busy_tmr / busy_total, busy_tmr, busy_total)
+        return (None, None, 0)
+    return (busy_tmr / busy_total, busy_scan / busy_total, busy_total)
 
 
 def main():
@@ -1062,17 +1049,27 @@ def main():
         failures.append("no busy STATS interval: the burst produced no measured load")
     elif ratio > 1.35:
         failures.append(f"TX frames per request {ratio:.3f} exceeds the 1.35 target")
-    share, busy_tmr, busy_total = report_tmr_share(console_log)
-    if share is None:
-        print("[INFO] No PROF cycles in the console: plain build, tmr gate idle")
+    tmr_share, scan_share, busy_total = report_prof_shares(console_log)
+    if tmr_share is None:
+        print("[INFO] No PROF cycles in the console: plain build, prof gates idle")
     else:
         print(
-            f"[INFO] Busy-window timer bucket {busy_tmr}/{busy_total} cycles"
-            f" = {share * 100:.2f}% of pump time"
+            f"[INFO] Busy-window timer bucket {tmr_share * 100:.2f}% of "
+            f"{busy_total} pump cycles"
         )
-        if share > 0.01:
+        print(
+            f"[INFO] Busy-window ready+app-scan bucket {scan_share * 100:.2f}% "
+            "of pump cycles"
+        )
+        if tmr_share > 0.01:
             failures.append(
-                f"Timer bucket is {share * 100:.2f}% of pump cycles, above the 1% target"
+                f"Timer bucket is {tmr_share * 100:.2f}% of pump cycles, "
+                "above the 1% target"
+            )
+        if scan_share > 0.02:
+            failures.append(
+                f"Ready+app-scan bucket is {scan_share * 100:.2f}% of pump "
+                "cycles, above the 2% target"
             )
     if failures:
         print("[FAIL] EC2 validation failed:")

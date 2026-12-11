@@ -25,7 +25,8 @@ extern void netkraft_ena_get_stats(uint16_t sid, uint64_t *rx, uint64_t *tx,
 				   uint64_t *tcp_acc, uint64_t *http_ok,
 				   uint64_t *ioerr);
 extern void netkraft_ena_get_prof(uint16_t sid, uint64_t *rx, uint64_t *tmr,
-				  uint64_t *http, uint64_t *total);
+				  uint64_t *http, uint64_t *rdy, uint64_t *hscan,
+				  uint64_t *total);
 
 static struct uk_alloc *core_alloc[2];
 static volatile int shard1_ready;
@@ -197,24 +198,39 @@ int main(void)
 			       (unsigned long)http1, (unsigned long)sync1,
 			       (unsigned long)io1);
 
-			/* rdtsc pump buckets (ticket 5b38339046). The
-			 * plain build reports zero cycles; the
-			 * ProfRdtsc build reports calibrated TSC
-			 * cycles. other = total - rx - tmr - http. */
-			uint64_t prx0, pt0, ph0, ptot0, prx1, pt1, ph1, ptot1;
-			netkraft_ena_get_prof(0, &prx0, &pt0, &ph0, &ptot0);
-			netkraft_ena_get_prof(1, &prx1, &pt1, &ph1, &ptot1);
-			uint64_t po0 = (ptot0 > prx0 + pt0 + ph0) ?
-				ptot0 - prx0 - pt0 - ph0 : 0;
-			uint64_t po1 = (ptot1 > prx1 + pt1 + ph1) ?
-				ptot1 - prx1 - pt1 - ph1 : 0;
+			/* rdtsc pump buckets (tickets 5b38339046 and 583967efd0).
+			 * The plain build reports zero cycles; the ProfRdtsc
+			 * build reports calibrated TSC cycles.
+			 * other = total - rx - tmr - http - rdy - hscan. */
+			uint64_t prx0, pt0, ph0,prd0, phs0, ptot0;
+			uint64_t prx1, pt1, ph1,prd1, phs1, ptot1;
+			netkraft_ena_get_prof(0, &prx0, &pt0, &ph0, &prd0,
+					      &phs0, &ptot0);
+			netkraft_ena_get_prof(1, &prx1, &pt1, &ph1, &prd1,
+					      &phs1, &ptot1);
+			uint64_t po0 = ptot0;
+			uint64_t po1 = ptot1;
+			po0 = (po0 > prx0) ? po0 - prx0 : 0;
+			po0 = (po0 > pt0) ? po0 - pt0 : 0;
+			po0 = (po0 > ph0) ? po0 - ph0 : 0;
+			po0 = (po0 > prd0) ? po0 - prd0 : 0;
+			po0 = (po0 > phs0) ? po0 - phs0 : 0;
+			po1 = (po1 > prx1) ? po1 - prx1 : 0;
+			po1 = (po1 > pt1) ? po1 - pt1 : 0;
+			po1 = (po1 > ph1) ? po1 - ph1 : 0;
+			po1 = (po1 > prd1) ? po1 - prd1 : 0;
+			po1 = (po1 > phs1) ? po1 - phs1 : 0;
 			printf("NETKRAFT PROF "
-			       "s0(rx=%lu tmr=%lu http=%lu other=%lu total=%lu) "
-			       "s1(rx=%lu tmr=%lu http=%lu other=%lu total=%lu)\n",
+			       "s0(rx=%lu tmr=%lu http=%lu rdy=%lu hscan=%lu "
+			       "other=%lu total=%lu) "
+			       "s1(rx=%lu tmr=%lu http=%lu rdy=%lu hscan=%lu "
+			       "other=%lu total=%lu)\n",
 			       (unsigned long)prx0, (unsigned long)pt0,
-			       (unsigned long)ph0, (unsigned long)po0,
+			       (unsigned long)ph0, (unsigned long)prd0,
+			       (unsigned long)phs0, (unsigned long)po0,
 			       (unsigned long)ptot0, (unsigned long)prx1,
 			       (unsigned long)pt1, (unsigned long)ph1,
+			       (unsigned long)prd1, (unsigned long)phs1,
 			       (unsigned long)po1, (unsigned long)ptot1);
 			fflush(stdout);
 		}

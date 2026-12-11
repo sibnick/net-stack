@@ -177,6 +177,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
     ubyte[2048] rxBuf;
     ubyte[2048] txBuf;
     ubyte[Table.NDESCRIPTORS] prevReady;
+    uint[Table.NDESCRIPTORS] prevGen; // slot generations (ticket 583967efd0)
     ushort shardId;
     ushort shardCount = 1;
     ushort queueId;
@@ -205,6 +206,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
         if (totalShards == 0 || totalShards > MAX_FLOW_SHARDS || id >= totalShards)
             return false;
         prevReady[] = 0;
+        prevGen[] = 0;
         stats = ShardStats.init;
         if (!stack.init(cfg))
             return false;
@@ -335,20 +337,38 @@ struct SocketShardT(SocketLimits L = TestLimits)
             arpBus_.publishFrom(shardId, ah.spa, ah.sha, nowMs);
     }
 
-    /// Scans only this shard's descriptor range and delivers wake transitions.
+    /// Scans only this shard's dirty descriptors and delivers wake
+    /// transitions (ticket 583967efd0). Polls with no event mark return
+    /// in O(1): ready() is state-derived, so an unmarked descriptor
+    /// cannot have transitioned since the last pass. A per-fd slot
+    /// generation resets the prevReady snapshot when an index is reused.
     size_t deliverReadiness() @trusted
     {
         if (!initialized)
             return 0;
+        if (!table.anyWakeEvents())
+            return 0;
         size_t woken = 0;
-        foreach (int i; 0 .. Table.NDESCRIPTORS)
+        size_t cursor = 0;
+        while (true)
         {
+            immutable int i = table.nextWakeEvent(cursor);
+            if (i < 0)
+                break;
             immutable int fd = fdBase() + i;
             immutable ubyte cur = table.ready(fd);
-            immutable ubyte prev = prevReady[i];
+            immutable uint gen = table.fdGenOf(i);
+            ubyte prev = prevReady[i];
+            if (gen != prevGen[i])
+            {
+                // A reused index starts from the closed state.
+                prev = 0;
+                prevGen[i] = gen;
+            }
+            table.clearWakeEvent(i);
+            prevReady[i] = cur;
             if (cur == prev)
                 continue;
-            prevReady[i] = cur;
 
             int evset;
             int evclr;
@@ -369,6 +389,20 @@ struct SocketShardT(SocketLimits L = TestLimits)
             }
         }
         return woken;
+    }
+
+    /// True when one fd in this shard carries an unconsumed app event
+    /// (ticket 583967efd0 iteration helper).
+    bool hasPendingEvent(int fd) const @trusted
+    {
+        return table.hasPendingEvent(fd);
+    }
+
+    /// Next absolute fd at or after the cursor with a pending app
+    /// event, or -1. Does not consume the event.
+    int nextEventFd(ref size_t cursor) const @trusted
+    {
+        return table.nextPendingEvent(cursor);
     }
 
     /// Drains RX frames from the queue pinned to this shard and ingests them.
