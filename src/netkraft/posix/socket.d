@@ -2088,35 +2088,31 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // Model-driven output: tcp_output_really computes this flush's
         // header and payload; the transport below carries whichever
         // segment results (ticket 531cc82d4b).
-        ModelSegment ms;
-        immutable bool useModel = modelSegment(*s, nowMs, false, ms)
-            && ms.dataLen > 0 && ms.dataLen <= n;
+        // Ticket 7aaa4d588c: the model's answer for a plain queued
+        // release is predictable: seq = snd_nxt, ack = rcv_nxt, PSH
+        // only when the release drains the un-acked queue's tail, and
+        // the length is the same clamp computed above. Under these
+        // guards the run skips the model build. A FIN in the queue,
+        // an unacknowledged SYN, a closed window, or any other state
+        // runs the model, which owns those cases.
+        if (n == 0)
+            return false; // nothing to flush: the model only ever
+        // emits here when it has payload (FIN frames come from the
+        // persist, keep, and retransmit outcomes).
         ubyte[POSIX_TCP_MSS] chunk;
         const(ubyte)[] segData;
         size_t sendLen;
         ubyte sendFlags;
         uint sendSeq, sendAck;
-        if (useModel)
+        immutable bool trivial = s.state == TcpState.ESTABLISHED && n > 0
+            && !s.finSent && s.synAcked && s.sndWnd > 0;
+        if (trivial)
         {
-            // Ticket 7aaa4d588c: hand the model payload to the segment
-            // builder directly; the chunk staging copy bought nothing.
-            segData = ms.data[0 .. ms.dataLen];
-            sendLen = ms.dataLen;
-            sendFlags = ms.flags;
-            sendSeq = ms.seq;
-            sendAck = ms.ack;
-        }
-        else if (n == 0)
-            return false; // nothing to flush
-        else
-        {
+            immutable bool pshNow = s.sndNxt.raw - s.sndUna.raw + n == s.txCount;
             sendLen = n;
-            sendFlags = cast(ubyte)(TCP_PSH | TCP_ACK);
+            sendFlags = pshNow ? cast(ubyte)(TCP_PSH | TCP_ACK) : TCP_ACK;
             sendSeq = s.sndNxt.raw;
             sendAck = s.rcvNxt.raw;
-            // Ticket 7aaa4d588c: read the run straight off the ring
-            // when it does not wrap; only a wrapped run needs the
-            // staging copy.
             immutable size_t pos = (s.txHead + s.txSent) & (s.txRing.length - 1);
             if (n <= s.txRing.length - pos)
                 segData = s.txRing[pos .. pos + n];
@@ -2124,6 +2120,42 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 ringPeek(s.txRing, pos, n, chunk[0 .. n]);
                 segData = chunk[0 .. n];
+            }
+        }
+        else
+        {
+            ModelSegment ms;
+            immutable bool useModel = modelSegment(*s, nowMs, false, ms)
+                && ms.dataLen > 0 && ms.dataLen <= n;
+            if (useModel)
+            {
+                // Ticket 7aaa4d588c: hand the model payload to the segment
+                // builder directly; the chunk staging copy bought nothing.
+                segData = ms.data[0 .. ms.dataLen];
+                sendLen = ms.dataLen;
+                sendFlags = ms.flags;
+                sendSeq = ms.seq;
+                sendAck = ms.ack;
+            }
+            else if (n == 0)
+                return false; // nothing to flush
+            else
+            {
+                sendLen = n;
+                sendFlags = cast(ubyte)(TCP_PSH | TCP_ACK);
+                sendSeq = s.sndNxt.raw;
+                sendAck = s.rcvNxt.raw;
+                // Ticket 7aaa4d588c: read the run straight off the ring
+                // when it does not wrap; only a wrapped run needs the
+                // staging copy.
+                immutable size_t pos = (s.txHead + s.txSent) & (s.txRing.length - 1);
+                if (n <= s.txRing.length - pos)
+                    segData = s.txRing[pos .. pos + n];
+                else
+                {
+                    ringPeek(s.txRing, pos, n, chunk[0 .. n]);
+                    segData = chunk[0 .. n];
+                }
             }
         }
         size_t flen;
