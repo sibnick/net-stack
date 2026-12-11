@@ -2879,12 +2879,29 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // profFastTry/Hit/DataHit count the class, the taken path,
             // and the data class; the sample PROF line reports them.
             profFastTry += 1;
-            if (th.seqNum() != s.rcvNxt.raw || ro.hasTs || s.tsRecentOpen)
+            bool pawsFastOk = true;
+            uint fastRecent = s.tsRecent;
+            bool fastRecentOpen = s.tsRecentOpen;
+            ulong fastRecentAt = s.tsRecentOpenedAt;
+            if (ro.hasTs)
+                pawsFastOk = pawsAccept(fastRecent, fastRecentOpen,
+                        fastRecentAt, true, ro.tsval, nowMs, TCPTV_PAWS_MS);
+            if (th.seqNum() != s.rcvNxt.raw || !pawsFastOk)
             {
                 // Guard miss: the model path below decides.
             }
             else
             {
+                // The model's PAWS gate runs before its keep-alive
+                // refresh: an accepted timestamp advances ts_recent
+                // through the same refs the model updates; a stale
+                // one drops the segment before anything else moves.
+                if (ro.hasTs)
+                {
+                    s.tsRecent = fastRecent;
+                    s.tsRecentOpen = true;
+                    s.tsRecentOpenedAt = fastRecentAt;
+                }
                 immutable uint fastAck = th.ackNum();
                 immutable SeqLocal ackSeq = SeqLocal(fastAck);
                 immutable bool ackOk = (ackSeq.gt(s.sndUna) || ackSeq == s.sndUna)
