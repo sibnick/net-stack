@@ -2843,6 +2843,52 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
 
         // Active slot: dispatch deliver_in_2 (SYN_SENT) or deliver_in_3 (connected).
+        // Ticket 7aaa4d588c: ESTABLISHED pure-ACK fast path ahead of the
+        // FlatSocketState construction. This input class has exactly one
+        // model outcome: no state change, no output segment, an optional
+        // window update when the ack meets snd_nxt. Guards reject every
+        // other input to the model path below. The conformance corpus
+        // and the packetdrill replays cross-check the equivalence on
+        // real sequences.
+        if (s.state == TcpState.ESTABLISHED && th.isAck() && !th.isSyn()
+                && !th.isFin() && data.length == 0 && th.seqNum() == s.rcvNxt.raw
+                && !ro.hasTs && !s.tsRecentOpen)
+        {
+            immutable uint fastAck = th.ackNum();
+            immutable SeqLocal ackSeq = SeqLocal(fastAck);
+            if (ackSeq.gt(s.sndUna) && !ackSeq.gt(s.sndNxt))
+            {
+                // Mirror of the isAck block below, minus the branches
+                // this input class cannot reach: the model emits no
+                // segment of its own, opens no socket event, and keeps
+                // its state.
+                advanceAck(*s, fastAck, nowMs);
+                syncTimerBit(idx);
+                if (fastAck == s.sndNxt.raw)
+                    s.sndWnd = th.window();
+                if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
+                {
+                    armPersist(*s, nowMs);
+                    syncTimerBit(idx);
+                }
+                else if (s.tt_persist.armed && s.sndWnd > 0)
+                {
+                    s.tt_persist.clear();
+                    s.persistIntvlMs = 0;
+                    syncTimerBit(idx);
+                    size_t flenPersist;
+                    if (flushSegment(idx, nowMs, txFrameBuf, flenPersist))
+                        return flenPersist;
+                }
+                if (s.txCount > s.txSent && s.sndWnd > 0)
+                {
+                    size_t flenFast;
+                    if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
+                        return flenFast;
+                }
+                return 0;
+            }
+        }
         FlatSocketState fs = makeFlatSlotState(*s, nowMs);
         FlatSegmentOut fsegOut;
         immutable FlatTransitionResult fres = modelDeliverSegment(fs, fseg, fsegOut);
