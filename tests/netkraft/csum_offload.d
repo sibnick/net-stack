@@ -9,8 +9,8 @@ import core.stdc.stdlib : free, malloc;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.udp.endpoint : UdpEndpoint, UdpPacket, UdpRxAction;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
-import netkraft.net.wire.checksum : internetChecksum, partialChecksumSeed,
-    tcpChecksum, transportChecksum, udpChecksum, verifyChecksum;
+import netkraft.net.wire.checksum : checksumAdd, checksumFold, internetChecksum,
+    partialChecksumSeed, tcpChecksum, transportChecksum, udpChecksum, verifyChecksum;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header,
     parseEthHeader, parseIpv4Header, parseTcpHeader, TcpHeader, UdpHeader,
     writeEthHeader, writeIpv4Header, writeTcpHeader, writeUdpHeader;
@@ -560,11 +560,17 @@ unittest
     assert(log.csumOffset == 6);
 
     // The checksum field holds the seed: folded pseudo-header sum
-    // without the length term, not the full datagram checksum.
+    // with the datagram length term, not the full datagram checksum.
     immutable size_t udpStart = ETH_HLEN + IPV4_HLEN_MIN;
     immutable ushort field = cast(ushort)((log.bytes[udpStart + 6] << 8) | log.bytes[udpStart + 7]);
-    assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_UDP));
+    assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_UDP,
+            cast(ushort)(log.len - udpStart)));
     assert(field != udpChecksum(HOST_IP, PEER_IP, log.bytes[udpStart .. log.len]));
+    // Device model: the device adds the header and payload bytes to
+    // the seed, complements once, and must match software. [Ticket f68a61f8b4]
+    assert(checksumFold(checksumAdd(field,
+            log.bytes[udpStart .. log.len])) == transportChecksum(HOST_IP,
+            PEER_IP, IPPROTO_UDP, log.bytes[udpStart .. log.len]));
     // The IPv4 header checksum stays a complete software checksum.
     assert(verifyChecksum(log.bytes[ETH_HLEN .. udpStart]));
 }
@@ -616,7 +622,8 @@ unittest
     immutable size_t tcpStart = ETH_HLEN + IPV4_HLEN_MIN;
     immutable ushort field = cast(ushort)(
             (synAck.bytes[tcpStart + 16] << 8) | synAck.bytes[tcpStart + 17]);
-    assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_TCP));
+    assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_TCP,
+            cast(ushort)(synAck.len - tcpStart)));
     // The frame checksum is not self-verifying: the device completes it.
     assert(transportChecksum(HOST_IP, PEER_IP, IPPROTO_TCP,
             synAck.bytes[tcpStart .. synAck.len]) != 0);
@@ -834,7 +841,13 @@ unittest
             assert(log.csumOffset == 16);
             immutable ushort field = cast(ushort)(
                     (cast(uint) log.bytes[l4Start + 16] << 8) | log.bytes[l4Start + 17]);
-            assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_TCP));
+            immutable size_t l4Len = totalLen - ipLen;
+            assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_TCP, cast(ushort) l4Len));
+            // Device model: seed + bytes + one complement equals the
+            // full software checksum. [Ticket f68a61f8b4]
+            assert(checksumFold(checksumAdd(field,
+                    log.bytes[l4Start .. l4Start + l4Len])) == transportChecksum(HOST_IP,
+                    PEER_IP, IPPROTO_TCP, log.bytes[l4Start .. l4Start + l4Len]));
         }
         else
             assert(transportChecksum(HOST_IP, PEER_IP, IPPROTO_TCP,

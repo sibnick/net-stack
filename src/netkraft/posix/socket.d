@@ -1973,12 +1973,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         len += data.length;
 
         // Ticket f68a61f8b4: with negotiated TX offload the frame
-        // carries the pseudo-header seed without the length term, and
-        // the device completes the checksum on submit. Without the
-        // negotiated flag the full software checksum stays.
+        // carries the pseudo-header seed with the length term, and
+        // the device completes the checksum from it on submit. EC2
+        // wire capture proved the device does not add the length
+        // word. Without the negotiated flag the full software
+        // checksum stays.
         immutable bool useSeed = stack_.config.txChecksumOffload;
         if (useSeed)
-            writeU16BE(seg[16 .. 18], partialChecksumSeed(srcIp, dstIp, IPPROTO_TCP));
+            writeU16BE(seg[16 .. 18], partialChecksumSeed(srcIp, dstIp,
+                    IPPROTO_TCP, cast(ushort) len));
         else
             writeU16BE(seg[16 .. 18], tcpChecksum(srcIp, dstIp, seg[0 .. len]));
 
