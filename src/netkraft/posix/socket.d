@@ -430,6 +430,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private PolicyState* policy_;
     private int fdBase_ = 0;
     private ushort shardId_ = 0;
+    /// Observation counters for the ESTABLISHED in-order fast path
+    /// (ticket 7aaa4d588c): inputs of the class, inputs the fast path
+    /// took, and taken inputs that carried data. The sample PROF line
+    /// reports them.
+    ulong profFastTry;
+    ulong profFastHit;
+    ulong profFastDataHit;
     private ushort shardCount_ = 1;
     private ulong steerSeed_ = DEFAULT_FLOW_STEER_SEED;
     private FlowSteerConfig steerCfg_;
@@ -2085,12 +2092,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         immutable bool useModel = modelSegment(*s, nowMs, false, ms)
             && ms.dataLen > 0 && ms.dataLen <= n;
         ubyte[POSIX_TCP_MSS] chunk;
+        const(ubyte)[] segData;
         size_t sendLen;
         ubyte sendFlags;
         uint sendSeq, sendAck;
         if (useModel)
         {
-            chunk[0 .. ms.dataLen] = ms.data[0 .. ms.dataLen];
+            // Ticket 7aaa4d588c: hand the model payload to the segment
+            // builder directly; the chunk staging copy bought nothing.
+            segData = ms.data[0 .. ms.dataLen];
             sendLen = ms.dataLen;
             sendFlags = ms.flags;
             sendSeq = ms.seq;
@@ -2104,12 +2114,21 @@ struct SocketTableT(SocketLimits L = TestLimits)
             sendFlags = cast(ubyte)(TCP_PSH | TCP_ACK);
             sendSeq = s.sndNxt.raw;
             sendAck = s.rcvNxt.raw;
+            // Ticket 7aaa4d588c: read the run straight off the ring
+            // when it does not wrap; only a wrapped run needs the
+            // staging copy.
             immutable size_t pos = (s.txHead + s.txSent) & (s.txRing.length - 1);
-            ringPeek(s.txRing, pos, n, chunk[0 .. n]);
+            if (n <= s.txRing.length - pos)
+                segData = s.txRing[pos .. pos + n];
+            else
+            {
+                ringPeek(s.txRing, pos, n, chunk[0 .. n]);
+                segData = chunk[0 .. n];
+            }
         }
         size_t flen;
-        if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false,
-                chunk[0 .. sendLen], nowMs, txFrameBuf, flen) != SegSend.sent)
+        if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false, segData,
+                nowMs, txFrameBuf, flen) != SegSend.sent)
             return false;
         s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
         s.txSent += sendLen;
@@ -2855,87 +2874,98 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // the model path below; the conformance corpus and the packetdrill
         // replays cross-check the equivalence on real sequences.
         if (s.state == TcpState.ESTABLISHED && th.isAck() && !th.isSyn()
-                && !th.isFin() && !th.isRst() && th.seqNum() == s.rcvNxt.raw
-                && !ro.hasTs && !s.tsRecentOpen)
+                && !th.isFin() && !th.isRst())
         {
-            immutable uint fastAck = th.ackNum();
-            immutable SeqLocal ackSeq = SeqLocal(fastAck);
-            immutable bool ackOk = (ackSeq.gt(s.sndUna) || ackSeq == s.sndUna)
-                && !ackSeq.gt(s.sndNxt);
-            immutable size_t freeFast = s.rxRing.length > s.rxCount ? s.rxRing.length - s.rxCount
-                : 0;
-            ReassemblyBuf* rbFast = data.length > 0 ? tcp_.reassemblyFor(cast(uint) idx) : null;
-            const bool reasmOk = data.length == 0 || (rbFast !is null
-                    && !rbFast.hasOutOfOrder() && data.length <= freeFast);
-            if (ackOk && reasmOk)
+            // profFastTry/Hit/DataHit count the class, the taken path,
+            // and the data class; the sample PROF line reports them.
+            profFastTry += 1;
+            if (th.seqNum() != s.rcvNxt.raw || ro.hasTs || s.tsRecentOpen)
             {
-                // Keepalive re-arm, as applyBlock does for every model
-                // deliver_in_3 match.
-                s.keepProbes = 0;
-                s.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
-                noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
-                syncTimerBit(idx);
-                // Ack and window mirror of the isAck block below.
-                advanceAck(*s, fastAck, nowMs);
-                syncTimerBit(idx);
-                if (fastAck == s.sndNxt.raw)
-                    s.sndWnd = th.window();
-                if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
+                // Guard miss: the model path below decides.
+            }
+            else
+            {
+                immutable uint fastAck = th.ackNum();
+                immutable SeqLocal ackSeq = SeqLocal(fastAck);
+                immutable bool ackOk = (ackSeq.gt(s.sndUna) || ackSeq == s.sndUna)
+                    && !ackSeq.gt(s.sndNxt);
+                immutable size_t freeFast = s.rxRing.length > s.rxCount
+                    ? s.rxRing.length - s.rxCount : 0;
+                ReassemblyBuf* rbFast = data.length > 0 ? tcp_.reassemblyFor(cast(uint) idx) : null;
+                const bool reasmOk = data.length == 0 || (rbFast !is null
+                        && !rbFast.hasOutOfOrder() && data.length <= freeFast);
+                if (ackOk && reasmOk)
                 {
-                    armPersist(*s, nowMs);
+                    profFastHit += 1;
+                    // Keepalive re-arm, as applyBlock does for every model
+                    // deliver_in_3 match.
+                    s.keepProbes = 0;
+                    s.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
+                    noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
                     syncTimerBit(idx);
-                }
-                else if (s.tt_persist.armed && s.sndWnd > 0)
-                {
-                    s.tt_persist.clear();
-                    s.persistIntvlMs = 0;
+                    // Ack and window mirror of the isAck block below.
+                    advanceAck(*s, fastAck, nowMs);
                     syncTimerBit(idx);
-                }
-                // In-order data straight into the RX ring, the first
-                // branch of ReassemblyBuf.insert with an empty queue.
-                if (data.length > 0)
-                {
-                    ringPush(s.rxRing, s.rxHead, s.rxCount, data);
-                    s.rcvNxt = s.rcvNxt.add(cast(uint) data.length);
-                    rbFast.rcvNxt = s.rcvNxt;
-                }
-                // Output: one frame per input frame. Delivered data
-                // owes an acknowledgement, held under the delayed-ACK
-                // rule like the full path. A queued response segment
-                // may take the slot instead when the ack is held: it
-                // carries the same rcv_nxt a later ACK would.
-                if (data.length > 0)
-                {
-                    immutable bool defer = !shouldAckImmediately(false, false,
-                            cast(uint)(s.delackSegs + 1), defaultPolicy);
-                    if (defer)
+                    if (fastAck == s.sndNxt.raw)
+                        s.sndWnd = th.window();
+                    if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
                     {
-                        s.pendingAck = true;
-                        if (s.delackSegs < ubyte.max)
-                            s.delackSegs += 1;
-                        s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
-                        noteDeadline(nowMs + defaultPolicy.delackTimeoutMs);
+                        armPersist(*s, nowMs);
                         syncTimerBit(idx);
-                        if (s.txCount > s.txSent && s.sndWnd > 0)
-                        {
-                            size_t flenFast;
-                            if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
-                                return flenFast;
-                        }
-                        return 0;
                     }
-                    size_t flenData;
-                    sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
-                            false, null, nowMs, txFrameBuf, flenData);
-                    return flenData;
+                    else if (s.tt_persist.armed && s.sndWnd > 0)
+                    {
+                        s.tt_persist.clear();
+                        s.persistIntvlMs = 0;
+                        syncTimerBit(idx);
+                    }
+                    // In-order data straight into the RX ring, the first
+                    // branch of ReassemblyBuf.insert with an empty queue.
+                    if (data.length > 0)
+                    {
+                        ringPush(s.rxRing, s.rxHead, s.rxCount, data);
+                        s.rcvNxt = s.rcvNxt.add(cast(uint) data.length);
+                        rbFast.rcvNxt = s.rcvNxt;
+                    }
+                    // Output: one frame per input frame. Delivered data
+                    // owes an acknowledgement, held under the delayed-ACK
+                    // rule like the full path. A queued response segment
+                    // may take the slot instead when the ack is held: it
+                    // carries the same rcv_nxt a later ACK would.
+                    if (data.length > 0)
+                    {
+                        profFastDataHit += 1;
+                        immutable bool defer = !shouldAckImmediately(false,
+                                false, cast(uint)(s.delackSegs + 1), defaultPolicy);
+                        if (defer)
+                        {
+                            s.pendingAck = true;
+                            if (s.delackSegs < ubyte.max)
+                                s.delackSegs += 1;
+                            s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
+                            noteDeadline(nowMs + defaultPolicy.delackTimeoutMs);
+                            syncTimerBit(idx);
+                            if (s.txCount > s.txSent && s.sndWnd > 0)
+                            {
+                                size_t flenFast;
+                                if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
+                                    return flenFast;
+                            }
+                            return 0;
+                        }
+                        size_t flenData;
+                        sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                                false, null, nowMs, txFrameBuf, flenData);
+                        return flenData;
+                    }
+                    if (s.txCount > s.txSent && s.sndWnd > 0)
+                    {
+                        size_t flenFast;
+                        if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
+                            return flenFast;
+                    }
+                    return 0;
                 }
-                if (s.txCount > s.txSent && s.sndWnd > 0)
-                {
-                    size_t flenFast;
-                    if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
-                        return flenFast;
-                }
-                return 0;
             }
         }
         FlatSocketState fs = makeFlatSlotState(*s, nowMs);
