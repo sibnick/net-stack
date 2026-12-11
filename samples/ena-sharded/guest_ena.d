@@ -103,6 +103,45 @@ private __gshared NetdevQueue[SHARD_COUNT] queues;
 private __gshared ShardSetT!(RuntimeLimits, SHARD_COUNT) shardSet;
 private __gshared ShardWorkerState[SHARD_COUNT] workers;
 
+// rdtsc pump profile (ticket 5b38339046). Compiled in only with
+// -d-version=ProfRdtsc. Each bucket counts calibrated TSC cycles:
+// rx covers hold-retry, ARP sync, pollRx and ingest; tmr covers
+// tickShardTimers; http covers serviceHttpShard; total spans the
+// whole pass. The residual (total - rx - tmr - http) is flush,
+// readiness delivery and stats stores.
+version (ProfRdtsc)
+{
+    extern (C) ulong netkraft_prof_rdtsc();
+
+    __gshared ulong[SHARD_COUNT] profRx;
+    __gshared ulong[SHARD_COUNT] profTmr;
+    __gshared ulong[SHARD_COUNT] profHttp;
+    __gshared ulong[SHARD_COUNT] profTotal;
+    __gshared ulong profPairOverhead;
+
+    private void profCalibrate() nothrow @nogc @trusted
+    {
+        ulong acc;
+        ulong a = netkraft_prof_rdtsc();
+        foreach (i; 0 .. 1024)
+        {
+            immutable ulong b = netkraft_prof_rdtsc();
+            acc += b - a;
+            a = b;
+        }
+        // One pair costs two rdtsc. The loop adds one rdtsc per
+        // step, so the mean approximates one rdtsc.
+        profPairOverhead = 2 * (acc / 1024);
+    }
+
+    private void profAdd(ref ulong bucket, ulong from, ulong to, ulong pairs) nothrow @nogc @trusted
+    {
+        immutable long d = cast(long)(to - from) - cast(long)(pairs * profPairOverhead);
+        if (d > 0)
+            bucket += cast(ulong) d;
+    }
+}
+
 /// Initializes ENA with 2 queues, 2 SocketShardT instances, and port 8080 listeners.
 extern (C) int netkraft_ena_init(ushort numShards) @trusted
 {
@@ -183,6 +222,9 @@ extern (C) int netkraft_ena_init(ushort numShards) @trusted
         workers[s].listenFd = lfd;
     }
 
+    version (ProfRdtsc)
+        profCalibrate();
+
     return 0;
 }
 
@@ -195,6 +237,7 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
     auto sh = &shardSet.shard(sid);
     auto q = &queues[sid];
     auto w = &workers[sid];
+    version (ProfRdtsc) immutable ulong profT0 = netkraft_prof_rdtsc();
 
     // TX backpressure retry (ticket 85f7fd8cdb): drain the queue first,
     // then stage the frame held by the last pass. While it stays held,
@@ -205,6 +248,8 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         if (!sh.retryHeldTx(*q))
         {
             sh.deliverReadiness();
+            version (ProfRdtsc)
+                profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
             return 0;
         }
     }
@@ -221,6 +266,8 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
     {
         w.localIoErrors += 1;
         atomicStore!(MemoryOrder.raw)(w.ioErrors, w.localIoErrors);
+        version (ProfRdtsc)
+            profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
         return -3;
     }
 
@@ -257,11 +304,25 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         }
     }
 
+    version (ProfRdtsc) immutable ulong profT1 = netkraft_prof_rdtsc();
+    version (ProfRdtsc)
+        profAdd(profRx[sid], profT0, profT1, 1);
+
     if (!txPaused && sh.tickShardTimers(*q, nowMs) != 0)
+    {
+        version (ProfRdtsc)
+            profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
         return -1; // queue mismatch: a setup error, not backpressure
+    }
+    version (ProfRdtsc) immutable ulong profT2 = netkraft_prof_rdtsc();
+    version (ProfRdtsc)
+        profAdd(profTmr[sid], profT1, profT2, 1);
 
     if (!txPaused)
         serviceHttpShard(sid, cpuId, *sh, *q, *w, nowMs);
+    version (ProfRdtsc) immutable ulong profT3 = netkraft_prof_rdtsc();
+    version (ProfRdtsc)
+        profAdd(profHttp[sid], profT2, profT3, 1);
 
     sh.flushQueueTx(*q);
 
@@ -272,6 +333,8 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
     atomicStore!(MemoryOrder.raw)(w.arpRx, w.localArpRx);
     atomicStore!(MemoryOrder.raw)(w.tcpAccepted, w.localTcpAccepted);
     atomicStore!(MemoryOrder.raw)(w.httpServed, w.localHttpServed);
+    version (ProfRdtsc)
+        profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 2);
     return 0;
 }
 
@@ -290,6 +353,37 @@ extern (C) void netkraft_ena_get_stats(ushort sid, ulong* rx, ulong* tx,
     *tcpAcc = atomicLoad!(MemoryOrder.raw)(w.tcpAccepted);
     *httpOk = atomicLoad!(MemoryOrder.raw)(w.httpServed);
     *ioerr = atomicLoad!(MemoryOrder.raw)(w.ioErrors);
+}
+
+/// Copies calibrated rdtsc bucket cycles for shard sid. The plain
+/// build reports zeros. See the profile block above (ticket
+/// 5b38339046).
+extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
+        ulong* http, ulong* total) @trusted
+{
+    version (ProfRdtsc)
+    {
+        if (sid >= SHARD_COUNT)
+        {
+            *rx = 0;
+            *tmr = 0;
+            *http = 0;
+            *total = 0;
+            return;
+        }
+        *rx = profRx[sid];
+        *tmr = profTmr[sid];
+        *http = profHttp[sid];
+        *total = profTotal[sid];
+        return;
+    }
+    else
+    {
+        *rx = 0;
+        *tmr = 0;
+        *http = 0;
+        *total = 0;
+    }
 }
 
 private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,

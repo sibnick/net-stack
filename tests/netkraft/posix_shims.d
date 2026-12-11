@@ -1809,3 +1809,76 @@ unittest
     TcpState st;
     assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
 }
+
+// ---------------------------------------------------------------------------
+// Cached timer deadline (ticket 5b38339046)
+
+@("Timer cache: idle polls skip the scan, later timers still fire")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = listenSrv(e);
+    uint issA, issB;
+    int accA = wireEstablish(e, srv, 10, issA, 30000);
+    int accB = wireEstablish(e, srv, 20, issB, 30001);
+    ubyte[1514] f, r;
+    size_t txLen;
+
+    // The two keep-alive arms set the cached lower bound to the
+    // earlier deadline. Idle polls below it return 0.
+    ShimTimers ta, tb;
+    assert(e.tbl.timersOf(accA, ta) && ta.keepDeadline == 75011);
+    assert(e.tbl.timersOf(accB, tb) && tb.keepDeadline == 75021);
+    assert(e.tbl.tickTimers(75010, r[], txLen) == 0 && txLen == 0);
+
+    // RST drops accA: its timer clears and the cache keeps the stale
+    // lower bound. Only accB stays armed.
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            30000, 80, 1001, issA + 1, TCP_RST, 4096, null, f[]);
+    e.tbl.ingest(f[0 .. n], 75011, r[]);
+    assert(e.tbl.activeTimersCount() == 1);
+
+    // The stale bound asks for one scan. It finds nothing due and
+    // rebuilds the bound to accB's deadline.
+    assert(e.tbl.tickTimers(75020, r[], txLen) == 0);
+
+    // accB still fires at its own deadline.
+    assert(e.tbl.tickTimers(75021, r[], txLen) == 1 && txLen == 54);
+    assert(e.tbl.tickTimers(75021, r[], txLen) == 0); // same-stamp drain
+
+    // The probe re-armed accB. After the drain rebuild, the later
+    // deadline skips and still fires on time.
+    assert(e.tbl.tickTimers(150020, r[], txLen) == 0);
+    assert(e.tbl.tickTimers(150021, r[], txLen) == 1);
+    assert(e.tbl.timersOf(accB, tb) && tb.keepProbes == 2);
+}
+
+@("Timer cache: TIME_WAIT sweep uses the head expireMs")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = listenSrv(e);
+    uint iss;
+    int acc = wireEstablish(e, srv, 10, iss, 30000);
+    ubyte[1514] f, r;
+    size_t txLen;
+
+    // Close into TIME_WAIT: the entry lands at 35 + 2MSL = 60035.
+    assert(e.tbl.close(acc, 30, f[], txLen) == SocketError.ok);
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            30000, 80, 1001, iss + 2, TCP_FIN | TCP_ACK, 4096, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 35, r[]) > 0);
+    assert(e.tbl.timeWaitCount() == 1);
+    assert(e.tbl.activeTimersCount() == 0);
+
+    // No armed timers: the sweep gate alone decides. Before the head
+    // deadline the entry stays; at it, the sweep runs.
+    assert(e.tbl.tickTimers(40, r[], txLen) == 0);
+    assert(e.tbl.timeWaitCount() == 1);
+    assert(e.tbl.tickTimers(60034, r[], txLen) == 0);
+    assert(e.tbl.timeWaitCount() == 1);
+    assert(e.tbl.tickTimers(60035, r[], txLen) == 0);
+    assert(e.tbl.timeWaitCount() == 0);
+}

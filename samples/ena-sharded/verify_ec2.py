@@ -34,7 +34,7 @@ TARGET_PRIVATE_IP = os.environ.get("TARGET_PRIVATE_IP", "172.31.16.153")
 CLIENT_PRIVATE_IP = os.environ.get("CLIENT_PRIVATE_IP", "172.31.16.161")
 BLOCK_SIZE = 524288  # 512 KiB EBS Direct block size.
 
-CLIENT_VALIDATE_PY = r'''#!/usr/bin/env python3
+CLIENT_VALIDATE_PY = r"""#!/usr/bin/env python3
 import concurrent.futures
 import http.client
 import json
@@ -161,7 +161,7 @@ def main():
 
 if __name__ == "__main__":
     main()
-'''
+"""
 
 
 def run_cmd(cmd, check=True, capture=True):
@@ -234,11 +234,25 @@ menuentry "NetKraft ENA Sharded Validation" {
             dst.write(chunk)
 
     core_img = build_dir / "core.img"
-    run_cmd([
-        "grub-mkimage", "-O", "i386-pc", "-o", str(core_img),
-        "-p", "(hd0,msdos1)/boot/grub",
-        "biosdisk", "part_msdos", "ext2", "multiboot", "normal", "configfile", "serial", "terminfo",
-    ])
+    run_cmd(
+        [
+            "grub-mkimage",
+            "-O",
+            "i386-pc",
+            "-o",
+            str(core_img),
+            "-p",
+            "(hd0,msdos1)/boot/grub",
+            "biosdisk",
+            "part_msdos",
+            "ext2",
+            "multiboot",
+            "normal",
+            "configfile",
+            "serial",
+            "terminfo",
+        ]
+    )
 
     with open("/usr/lib/grub/i386-pc/boot.img", "rb") as f:
         boot = bytearray(f.read())
@@ -252,7 +266,9 @@ menuentry "NetKraft ENA Sharded Validation" {
         dst.seek(512)
         dst.write(core)
 
-    print(f"[SUCCESS] Bootable disk ready: {disk_raw} ({disk_raw.stat().st_size} bytes)")
+    print(
+        f"[SUCCESS] Bootable disk ready: {disk_raw} ({disk_raw.stat().st_size} bytes)"
+    )
     return disk_raw
 
 
@@ -261,13 +277,21 @@ def upload_ebs_snapshot(disk_raw: Path, build_dir: Path) -> str:
     print("Step 2: Uploading disk image to EBS snapshot...")
     print("==================================================")
     desc = f"netkraft-ena-sharded-{int(time.time())}"
-    start_out = run_cmd([
-        "aws", "ebs", "start-snapshot",
-        "--volume-size", "1",
-        "--description", desc,
-        "--region", AWS_REGION,
-        "--output", "json",
-    ])
+    start_out = run_cmd(
+        [
+            "aws",
+            "ebs",
+            "start-snapshot",
+            "--volume-size",
+            "1",
+            "--description",
+            desc,
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     snapshot_id = json.loads(start_out)["SnapshotId"]
     print(f"[INFO] Started EBS snapshot: {snapshot_id}")
 
@@ -290,39 +314,69 @@ def upload_ebs_snapshot(disk_raw: Path, build_dir: Path) -> str:
             block_file = build_dir / f"block_{block_idx}.bin"
             block_file.write_bytes(data)
             try:
-                run_cmd([
-                    "aws", "ebs", "put-snapshot-block",
-                    "--snapshot-id", snapshot_id,
-                    "--block-index", str(block_idx),
-                    "--block-data", str(block_file),
-                    "--data-length", str(BLOCK_SIZE),
-                    "--checksum", csum_b64,
-                    "--checksum-algorithm", "SHA256",
-                    "--region", AWS_REGION,
-                    "--output", "json",
-                ])
+                run_cmd(
+                    [
+                        "aws",
+                        "ebs",
+                        "put-snapshot-block",
+                        "--snapshot-id",
+                        snapshot_id,
+                        "--block-index",
+                        str(block_idx),
+                        "--block-data",
+                        str(block_file),
+                        "--data-length",
+                        str(BLOCK_SIZE),
+                        "--checksum",
+                        csum_b64,
+                        "--checksum-algorithm",
+                        "SHA256",
+                        "--region",
+                        AWS_REGION,
+                        "--output",
+                        "json",
+                    ]
+                )
             finally:
                 if block_file.exists():
                     block_file.unlink()
             changed_blocks += 1
 
-    print(f"[INFO] Completing snapshot {snapshot_id} ({changed_blocks} non-zero blocks)...")
-    run_cmd([
-        "aws", "ebs", "complete-snapshot",
-        "--snapshot-id", snapshot_id,
-        "--changed-blocks-count", str(changed_blocks),
-        "--region", AWS_REGION,
-        "--output", "json",
-    ])
+    print(
+        f"[INFO] Completing snapshot {snapshot_id} ({changed_blocks} non-zero blocks)..."
+    )
+    run_cmd(
+        [
+            "aws",
+            "ebs",
+            "complete-snapshot",
+            "--snapshot-id",
+            snapshot_id,
+            "--changed-blocks-count",
+            str(changed_blocks),
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
 
     while True:
-        state = run_cmd([
-            "aws", "ec2", "describe-snapshots",
-            "--snapshot-ids", snapshot_id,
-            "--region", AWS_REGION,
-            "--query", "Snapshots[0].State",
-            "--output", "text",
-        ])
+        state = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "describe-snapshots",
+                "--snapshot-ids",
+                snapshot_id,
+                "--region",
+                AWS_REGION,
+                "--query",
+                "Snapshots[0].State",
+                "--output",
+                "text",
+            ]
+        )
         if state == "completed":
             print(f"[SUCCESS] Snapshot {snapshot_id} completed")
             return snapshot_id
@@ -336,37 +390,60 @@ def register_ami(snapshot_id: str) -> str:
     print("Step 3: Registering ENA-enabled AMI...")
     print("==================================================")
     ami_name = f"netkraft-ena-sharded-{int(time.time())}"
-    bdm = [{
-        "DeviceName": "/dev/sda1",
-        "Ebs": {
-            "SnapshotId": snapshot_id,
-            "VolumeSize": 1,
-            "VolumeType": "gp3",
-            "DeleteOnTermination": True,
-        },
-    }]
-    reg_out = run_cmd([
-        "aws", "ec2", "register-image",
-        "--name", ami_name,
-        "--description", "NetKraft multi-queue ENA validation image",
-        "--architecture", "x86_64",
-        "--virtualization-type", "hvm",
-        "--boot-mode", "legacy-bios",
-        "--root-device-name", "/dev/sda1",
-        "--ena-support",
-        "--block-device-mappings", json.dumps(bdm),
-        "--region", AWS_REGION,
-        "--output", "json",
-    ])
+    bdm = [
+        {
+            "DeviceName": "/dev/sda1",
+            "Ebs": {
+                "SnapshotId": snapshot_id,
+                "VolumeSize": 1,
+                "VolumeType": "gp3",
+                "DeleteOnTermination": True,
+            },
+        }
+    ]
+    reg_out = run_cmd(
+        [
+            "aws",
+            "ec2",
+            "register-image",
+            "--name",
+            ami_name,
+            "--description",
+            "NetKraft multi-queue ENA validation image",
+            "--architecture",
+            "x86_64",
+            "--virtualization-type",
+            "hvm",
+            "--boot-mode",
+            "legacy-bios",
+            "--root-device-name",
+            "/dev/sda1",
+            "--ena-support",
+            "--block-device-mappings",
+            json.dumps(bdm),
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     ami_id = json.loads(reg_out)["ImageId"]
     while True:
-        state = run_cmd([
-            "aws", "ec2", "describe-images",
-            "--image-ids", ami_id,
-            "--region", AWS_REGION,
-            "--query", "Images[0].State",
-            "--output", "text",
-        ])
+        state = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "describe-images",
+                "--image-ids",
+                ami_id,
+                "--region",
+                AWS_REGION,
+                "--query",
+                "Images[0].State",
+                "--output",
+                "text",
+            ]
+        )
         if state == "available":
             print(f"[SUCCESS] AMI {ami_id} available")
             return ami_id
@@ -377,13 +454,21 @@ def register_ami(snapshot_id: str) -> str:
 
 def wait_for_ip_free(ip: str):
     for _ in range(36):
-        out = run_cmd([
-            "aws", "ec2", "describe-network-interfaces",
-            "--filters", f"Name=addresses.private-ip-address,Values={ip}",
-            "--query", "NetworkInterfaces[].NetworkInterfaceId",
-            "--region", AWS_REGION,
-            "--output", "json",
-        ])
+        out = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "describe-network-interfaces",
+                "--filters",
+                f"Name=addresses.private-ip-address,Values={ip}",
+                "--query",
+                "NetworkInterfaces[].NetworkInterfaceId",
+                "--region",
+                AWS_REGION,
+                "--output",
+                "json",
+            ]
+        )
         enis = json.loads(out) if out else []
         if not enis:
             return
@@ -392,19 +477,32 @@ def wait_for_ip_free(ip: str):
     raise RuntimeError(f"Private IP {ip} stayed bound")
 
 
-def launch_instance(image_id: str, itype: str, priv_ip: str, name_tag: str, user_data: str = None):
+def launch_instance(
+    image_id: str, itype: str, priv_ip: str, name_tag: str, user_data: str = None
+):
     wait_for_ip_free(priv_ip)
     cmd = [
-        "aws", "ec2", "run-instances",
-        "--image-id", image_id,
-        "--instance-type", itype,
-        "--security-group-ids", SG_ID,
-        "--subnet-id", SUBNET_ID,
-        "--private-ip-address", priv_ip,
-        "--count", "1",
-        "--tag-specifications", f"ResourceType=instance,Tags=[{{Key=Name,Value={name_tag}}}]",
-        "--region", AWS_REGION,
-        "--output", "json",
+        "aws",
+        "ec2",
+        "run-instances",
+        "--image-id",
+        image_id,
+        "--instance-type",
+        itype,
+        "--security-group-ids",
+        SG_ID,
+        "--subnet-id",
+        SUBNET_ID,
+        "--private-ip-address",
+        priv_ip,
+        "--count",
+        "1",
+        "--tag-specifications",
+        f"ResourceType=instance,Tags=[{{Key=Name,Value={name_tag}}}]",
+        "--region",
+        AWS_REGION,
+        "--output",
+        "json",
     ]
     if user_data is not None:
         cmd.extend(["--user-data", user_data])
@@ -414,12 +512,19 @@ def launch_instance(image_id: str, itype: str, priv_ip: str, name_tag: str, user
     print(f"[SUCCESS] Launched {name_tag}: {iid} ({itype} at {priv_ip})")
 
     for _ in range(60):
-        desc = run_cmd([
-            "aws", "ec2", "describe-instances",
-            "--instance-ids", iid,
-            "--region", AWS_REGION,
-            "--output", "json",
-        ])
+        desc = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "describe-instances",
+                "--instance-ids",
+                iid,
+                "--region",
+                AWS_REGION,
+                "--output",
+                "json",
+            ]
+        )
         inst = json.loads(desc)["Reservations"][0]["Instances"][0]
         state = inst["State"]["Name"]
         pub_ip = inst.get("PublicIpAddress", "")
@@ -526,7 +631,7 @@ def monitor_run(
             last_console_poll = now
             ctext = get_console_log(target_id)
             if ctext and len(ctext) >= len(last_console):
-                new_part = ctext[len(last_console):]
+                new_part = ctext[len(last_console) :]
                 for line in new_part.splitlines():
                     print(f"[CONSOLE] {line}")
                 last_console = ctext
@@ -535,14 +640,18 @@ def monitor_run(
         try:
             diag = fetch_http_text(f"http://{client_pub_ip}/diag.txt", timeout=5)
             if diag != last_diag:
-                new_part = diag[len(last_diag):] if diag.startswith(last_diag) else diag
+                new_part = (
+                    diag[len(last_diag) :] if diag.startswith(last_diag) else diag
+                )
                 for line in new_part.splitlines():
                     print(f"[CLIENT] {line}")
                 last_diag = diag
                 (build_dir / "client_diag.txt").write_text(diag, encoding="utf-8")
             if "ALL_DONE" in diag:
                 print("[SUCCESS] Client finished validation")
-                res_txt = fetch_http_text(f"http://{client_pub_ip}/result.json", timeout=5)
+                res_txt = fetch_http_text(
+                    f"http://{client_pub_ip}/result.json", timeout=5
+                )
                 result = json.loads(res_txt)
                 (build_dir / "client_result.json").write_text(
                     json.dumps(result, indent=2), encoding="utf-8"
@@ -561,11 +670,16 @@ def get_console_log(instance_id: str) -> str:
     for extra in (["--latest"], []):
         res = subprocess.run(
             [
-                "aws", "ec2", "get-console-output",
-                "--instance-id", instance_id,
+                "aws",
+                "ec2",
+                "get-console-output",
+                "--instance-id",
+                instance_id,
                 *extra,
-                "--region", AWS_REGION,
-                "--output", "json",
+                "--region",
+                AWS_REGION,
+                "--output",
+                "json",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -587,15 +701,24 @@ def cleanup_resources(instance_ids, ami_id, snapshot_id):
     active_ids = [i for i in instance_ids if i]
     if active_ids:
         try:
-            run_cmd(["aws", "ec2", "terminate-instances", "--instance-ids"] + active_ids + ["--region", AWS_REGION])
+            run_cmd(
+                ["aws", "ec2", "terminate-instances", "--instance-ids"]
+                + active_ids
+                + ["--region", AWS_REGION]
+            )
             for _ in range(100):
-                out = run_cmd([
-                    "aws", "ec2", "describe-instances",
-                    "--instance-ids"] + active_ids + [
-                    "--query", "Reservations[].Instances[].State.Name",
-                    "--region", AWS_REGION,
-                    "--output", "json",
-                ])
+                out = run_cmd(
+                    ["aws", "ec2", "describe-instances", "--instance-ids"]
+                    + active_ids
+                    + [
+                        "--query",
+                        "Reservations[].Instances[].State.Name",
+                        "--region",
+                        AWS_REGION,
+                        "--output",
+                        "json",
+                    ]
+                )
                 states = json.loads(out)
                 if all(s == "terminated" for s in states):
                     print(f"[SUCCESS] Terminated instances: {active_ids}")
@@ -606,7 +729,17 @@ def cleanup_resources(instance_ids, ami_id, snapshot_id):
 
     if ami_id:
         try:
-            run_cmd(["aws", "ec2", "deregister-image", "--image-id", ami_id, "--region", AWS_REGION])
+            run_cmd(
+                [
+                    "aws",
+                    "ec2",
+                    "deregister-image",
+                    "--image-id",
+                    ami_id,
+                    "--region",
+                    AWS_REGION,
+                ]
+            )
             print(f"[SUCCESS] Deregistered AMI: {ami_id}")
         except Exception as exc:
             print(f"[WARN] AMI deregister error: {exc}")
@@ -614,12 +747,24 @@ def cleanup_resources(instance_ids, ami_id, snapshot_id):
     if snapshot_id:
         for attempt in range(10):
             try:
-                run_cmd(["aws", "ec2", "delete-snapshot", "--snapshot-id", snapshot_id, "--region", AWS_REGION])
+                run_cmd(
+                    [
+                        "aws",
+                        "ec2",
+                        "delete-snapshot",
+                        "--snapshot-id",
+                        snapshot_id,
+                        "--region",
+                        AWS_REGION,
+                    ]
+                )
                 print(f"[SUCCESS] Deleted snapshot: {snapshot_id}")
                 break
             except Exception as exc:
                 if attempt < 9:
-                    print(f"[WARN] Snapshot delete attempt {attempt + 1} failed ({exc}), retrying in 5s...")
+                    print(
+                        f"[WARN] Snapshot delete attempt {attempt + 1} failed ({exc}), retrying in 5s..."
+                    )
                     time.sleep(5)
                 else:
                     print(f"[WARN] Snapshot delete error: {exc}")
@@ -643,7 +788,15 @@ def verify_gates(console_log: str, result: dict) -> list[str]:
     if "NETKRAFT ENA FAIL" in console_log:
         failures.append("console contains error marker 'NETKRAFT ENA FAIL'")
 
-    bad_markers = ["ASSERT", "PANIC", "triple", "resetting device", "UK_CRASH", "Page fault", "General protection"]
+    bad_markers = [
+        "ASSERT",
+        "PANIC",
+        "triple",
+        "resetting device",
+        "UK_CRASH",
+        "Page fault",
+        "General protection",
+    ]
     for bad in bad_markers:
         if bad.lower() in console_log.lower():
             failures.append(f"console contains error marker {bad!r}")
@@ -664,7 +817,9 @@ def verify_gates(console_log: str, result: dict) -> list[str]:
     if result.get("phase_b_ok") != 240:
         failures.append(f"phase_b_ok={result.get('phase_b_ok')} != 240")
     if result.get("errors_count", 1) != 0:
-        failures.append(f"errors_count={result.get('errors_count')} errors={result.get('errors')}")
+        failures.append(
+            f"errors_count={result.get('errors_count')} errors={result.get('errors')}"
+        )
     if result.get("affinity_violations", 1) != 0:
         failures.append(f"affinity_violations={result.get('affinity_violations')}")
     if result.get("shards_seen") != [0, 1]:
@@ -728,8 +883,86 @@ def report_tx_ratio(console_log, min_req=200):
     return (busy_tx / busy_http, busy_tx, busy_http)
 
 
+PROF_RE = re.compile(r"NETKRAFT PROF s0\((?P<s0>[^)]*)\) s1\((?P<s1>[^)]*)\)")
+
+
+def prof_rows(console_log):
+    """Cumulative rdtsc bucket cycles summed over both shards per PROF line."""
+    rows = []
+    for line in console_log.splitlines():
+        m = PROF_RE.search(line)
+        if not m:
+            continue
+
+        def num(part, key):
+            hit = re.search(rf"[^a-z_]{key}=(\d+)", " " + part)
+            return int(hit.group(1)) if hit else 0
+
+        s0, s1 = m.group("s0"), m.group("s1")
+        row = {}
+        for key in ("rx", "tmr", "http", "other", "total"):
+            row[key] = num(s0, key) + num(s1, key)
+        rows.append(row)
+    return rows
+
+
+def report_tmr_share(console_log, min_req=1000):
+    """Timer bucket share of pump cycles over the load window.
+
+    Walks the console log in order. Each 5 s block prints a STATS line
+    then a PROF line, so a PROF line inherits the request delta of the
+    STATS line just before it. An interval counts only when that delta is
+    at least min_req, so the share reflects the c=96 burst, when many
+    timers are armed, not idle polls where tickTimers was cheap in the
+    old code too. Returns (share, tmr_cycles, total_cycles). share is
+    None when no PROF interval is busy: the plain build reports 0 cycles
+    from netkraft_ena_get_prof, so total stays 0 and the caller skips
+    the gate. Only a -d-version=ProfRdtsc build has a nonzero total."""
+
+    def num(part, key):
+        hit = re.search(rf"[^a-z_]{key}=(\d+)", " " + part)
+        return int(hit.group(1)) if hit else 0
+
+    last_stats = None
+    prev_stats = None
+    prev_prof = None
+    busy_tmr = 0
+    busy_total = 0
+    for line in console_log.splitlines():
+        sm = STATS_RE.search(line)
+        if sm:
+            last_stats = num(sm.group("s0"), "http_ok") + num(sm.group("s1"), "http_ok")
+        pm = PROF_RE.search(line)
+        if not pm:
+            continue
+        s0, s1 = pm.group("s0"), pm.group("s1")
+        prof = {
+            k: num(s0, k) + num(s1, k) for k in ("rx", "tmr", "http", "other", "total")
+        }
+        if prev_prof and prev_stats is not None and last_stats is not None:
+            d_total = prof["total"] - prev_prof["total"]
+            d_tmr = prof["tmr"] - prev_prof["tmr"]
+            d_req = last_stats - prev_stats
+            if d_total > 0:
+                busy = " [busy]" if d_req >= min_req else ""
+                print(
+                    f"[PROF] interval tmr={d_tmr} total={d_total} "
+                    f"share={d_tmr / d_total:.4f}{busy}"
+                )
+            if d_req >= min_req and d_total > 0:
+                busy_tmr += d_tmr
+                busy_total += d_total
+        prev_prof = prof
+        prev_stats = last_stats
+    if busy_total == 0:
+        return (None, 0, 0)
+    return (busy_tmr / busy_total, busy_tmr, busy_total)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Validate NetKraft multi-queue ENA on EC2.")
+    parser = argparse.ArgumentParser(
+        description="Validate NetKraft multi-queue ENA on EC2."
+    )
     parser.add_argument(
         "--build-dir",
         default=str(Path(__file__).resolve().parents[2] / "build" / "ena-sharded"),
@@ -756,7 +989,9 @@ def main():
         ami_id = register_ami(snapshot_id)
 
         print("==================================================")
-        print(f"Step 4: Launching target ({INSTANCE_TYPE}) and client ({CLIENT_INSTANCE_TYPE})...")
+        print(
+            f"Step 4: Launching target ({INSTANCE_TYPE}) and client ({CLIENT_INSTANCE_TYPE})..."
+        )
         print("==================================================")
         target_id, target_pub = launch_instance(
             ami_id, INSTANCE_TYPE, TARGET_PRIVATE_IP, "netkraft-ena-sharded-target"
@@ -770,7 +1005,9 @@ def main():
         )
         print(f"[INFO] Target public={target_pub}, Client public={client_pub}")
 
-        diag, result, console_log = monitor_run(target_id, client_pub, build_dir, timeout_s=700)
+        diag, result, console_log = monitor_run(
+            target_id, client_pub, build_dir, timeout_s=700
+        )
         print("[INFO] Waiting 6s for final NETKRAFT STATS console flush...")
         time.sleep(6)
         latest_console = get_console_log(target_id)
@@ -791,17 +1028,25 @@ def main():
             except Exception as exc:
                 print(f"[WARN] Final console capture failed: {exc}")
             if console_log:
-                (build_dir / "target_console.log").write_text(console_log, encoding="utf-8")
-                print(f"[INFO] Saved {len(console_log)} bytes to {build_dir / 'target_console.log'}")
+                (build_dir / "target_console.log").write_text(
+                    console_log, encoding="utf-8"
+                )
+                print(
+                    f"[INFO] Saved {len(console_log)} bytes to {build_dir / 'target_console.log'}"
+                )
         if diag:
             (build_dir / "client_diag.txt").write_text(diag, encoding="utf-8")
         if result:
-            (build_dir / "client_result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+            (build_dir / "client_result.json").write_text(
+                json.dumps(result, indent=2), encoding="utf-8"
+            )
         cleanup_resources([target_id, client_id], ami_id, snapshot_id)
 
     (build_dir / "target_console.log").write_text(console_log, encoding="utf-8")
     (build_dir / "client_diag.txt").write_text(diag, encoding="utf-8")
-    (build_dir / "client_result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    (build_dir / "client_result.json").write_text(
+        json.dumps(result, indent=2), encoding="utf-8"
+    )
 
     print("==================================================")
     print("Client Result Summary:")
@@ -810,11 +1055,25 @@ def main():
 
     failures = verify_gates(console_log, result)
     ratio, busy_tx, busy_http = report_tx_ratio(console_log)
-    print(f"[INFO] Busy-window TX frames={busy_tx} requests={busy_http} ratio={ratio:.3f}")
+    print(
+        f"[INFO] Busy-window TX frames={busy_tx} requests={busy_http} ratio={ratio:.3f}"
+    )
     if busy_http == 0:
         failures.append("no busy STATS interval: the burst produced no measured load")
     elif ratio > 1.35:
         failures.append(f"TX frames per request {ratio:.3f} exceeds the 1.35 target")
+    share, busy_tmr, busy_total = report_tmr_share(console_log)
+    if share is None:
+        print("[INFO] No PROF cycles in the console: plain build, tmr gate idle")
+    else:
+        print(
+            f"[INFO] Busy-window timer bucket {busy_tmr}/{busy_total} cycles"
+            f" = {share * 100:.2f}% of pump time"
+        )
+        if share > 0.01:
+            failures.append(
+                f"Timer bucket is {share * 100:.2f}% of pump cycles, above the 1% target"
+            )
     if failures:
         print("[FAIL] EC2 validation failed:")
         for f in failures:
