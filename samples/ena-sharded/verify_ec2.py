@@ -962,6 +962,19 @@ def main():
     if not kernel_path.exists():
         raise FileNotFoundError(f"Missing kernel binary: {kernel_path}")
 
+    # The guest configures itself from the LOCAL_IP constant in
+    # samples/ena-sharded/guest_ena.d. It answers nothing else, so a
+    # different target IP produces a silent health timeout, not a
+    # useful signal. Keep the two values in step.
+    guest_local_ip = "172.31.16.153"
+    if TARGET_PRIVATE_IP != guest_local_ip:
+        raise RuntimeError(
+            f"TARGET_PRIVATE_IP={TARGET_PRIVATE_IP} does not match the "
+            f"guest LOCAL_IP={guest_local_ip}. The kernel only answers "
+            "its compiled-in address. Launch on the compiled-in IP or "
+            "rebuild the kernel with a matching LOCAL_IP."
+        )
+
     snapshot_id = None
     ami_id = None
     target_id = None
