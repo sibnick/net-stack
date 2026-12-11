@@ -128,6 +128,11 @@ version (ProfRdtsc)
     __gshared ulong[SHARD_COUNT] profHsend;
     __gshared ulong[SHARD_COUNT] profIngCalls;
     __gshared ulong[SHARD_COUNT] profHsendCalls;
+    // Fast-path share of the in-order event class (7aaa4d588c): the
+    // guard count and hit count for the ESTABLISHED in-order branch.
+    __gshared ulong[SHARD_COUNT] profFastTry;
+    __gshared ulong[SHARD_COUNT] profFastHit;
+    __gshared ulong[SHARD_COUNT] profFastDataHit;
     __gshared ulong[SHARD_COUNT] profTotal;
     __gshared ulong profPairOverhead;
 
@@ -388,7 +393,8 @@ extern (C) void netkraft_ena_get_stats(ushort sid, ulong* rx, ulong* tx,
 /// 5b38339046 and 583967efd0).
 extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
         ulong* http, ulong* rdy, ulong* hscan, ulong* total, ulong* ing,
-        ulong* hsend, ulong* ingCalls, ulong* hsendCalls) @trusted
+        ulong* hsend, ulong* ingCalls, ulong* hsendCalls, ulong* fastTry,
+        ulong* fastHit, ulong* fastDataHit) @trusted
 {
     version (ProfRdtsc)
     {
@@ -404,6 +410,9 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
             *hsend = 0;
             *ingCalls = 0;
             *hsendCalls = 0;
+            *fastTry = 0;
+            *fastHit = 0;
+            *fastDataHit = 0;
             return;
         }
         *rx = profRx[sid];
@@ -416,6 +425,10 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
         *hsend = profHsend[sid];
         *ingCalls = profIngCalls[sid];
         *hsendCalls = profHsendCalls[sid];
+        auto ft = &shardSet.shard(sid).table;
+        *fastTry = ft.profFastTry;
+        *fastHit = ft.profFastHit;
+        *fastDataHit = ft.profFastDataHit;
         return;
     }
     else
@@ -430,6 +443,9 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
         *hsend = 0;
         *ingCalls = 0;
         *hsendCalls = 0;
+        *fastTry = 0;
+        *fastHit = 0;
+        *fastDataHit = 0;
     }
 }
 
