@@ -620,11 +620,16 @@ unittest
     size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
             8099, e.tbl.localPortOf(cli), 31000, 0, TCP_SYN, 16384, null, frame[]);
     assert(flen > 0);
-    assert(e.tbl.ingest(frame[0 .. flen], 1005, txBuf[]) > 0);
+    size_t rn = e.tbl.ingest(frame[0 .. flen], 1005, txBuf[]);
+    assert(rn > 0);
     uint seq, ack;
     ubyte flags;
     tcpOf(txBuf[], seq, ack, flags);
     assert(flags == (TCP_SYN | TCP_ACK));
+    // RFC 793 section 3.4: a SYN,ACK advertises the pinned MSS, also
+    // when it answers a crossing SYN (ticket e8728d0db0).
+    assert(tcpOptionsOf(txBuf[0 .. rn]) == pinnedMssOption[]);
+    assert(rn == ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN + 4);
     assert(seq == iss); // the same SYN octet, re-acknowledged
     assert(ack == 31001); // the peer SYN is consumed
     TcpState st;
@@ -1255,6 +1260,22 @@ unittest
     n = makeTcpFrameOpts(w.localMac, w.localMac, w.peerIp, w.localIp, 30000,
             80, 1003, wiss + 1, TCP_PSH | TCP_ACK, 4096, o5[], cast(const(ubyte)[]) "lo", f[]);
     assert(w.tbl.ingest(f[0 .. n], 30, r[]) > 0); // newer past the wrap
+}
+
+/// The pinned MSS option bytes every SYN and SYN,ACK carries.
+private immutable ubyte[4] pinnedMssOption = [2, 4, 0x05, 0xB4];
+
+/// The TCP option bytes of a frame, or null when the header carries
+/// none. The offset follows the wire IHL fields, so option frames
+/// parse correctly.
+private const(ubyte)[] tcpOptionsOf(const(ubyte)[] frame) pure @nogc nothrow
+{
+    immutable size_t ipHlen = cast(size_t)((frame[ETH_HLEN] & 0x0F) * 4);
+    immutable size_t tcpOff = ETH_HLEN + ipHlen;
+    immutable size_t tcpHlen = cast(size_t)((frame[tcpOff + 12] >> 4) * 4);
+    if (tcpHlen <= TCP_HLEN_MIN)
+        return null;
+    return frame[tcpOff + TCP_HLEN_MIN .. tcpOff + tcpHlen];
 }
 
 private ushort tcpWindowOf(const(ubyte)[] frame) pure @nogc nothrow

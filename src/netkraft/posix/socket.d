@@ -2564,8 +2564,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
             syncTimerBit(idx);
             size_t flen = 0;
             if (fres.hasSegmentOut)
+            {
+                // RFC 793 section 3.4: every SYN,ACK advertises the
+                // maximum segment size. The flat model sets that flag
+                // for the passive open, so a SYN,ACK that answers a
+                // crossing SYN in SYN-SENT asks for the pinned option
+                // here (ticket e8728d0db0).
+                immutable bool withOpts = fsegOut.hasMss || (fsegOut.flags & TCP_SYN) != 0;
                 sendSlotSegment(*s, fsegOut.flags, fsegOut.seq, fsegOut.ack,
-                        fsegOut.hasMss, null, nowMs, txFrameBuf, flen);
+                        withOpts, null, nowMs, txFrameBuf, flen);
+            }
             return flen;
         }
 
