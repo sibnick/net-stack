@@ -1,9 +1,8 @@
 /// Unikraft uknetdev driver shims and ring-buffered packet I/O.
 module netkraft.plat.unikraft.netdev;
 
-import netkraft.net.classify : ClassifyVerdict, PolicyState,
-    SYN_COOKIE_FRAME_LEN, buildStatelessQuicRetryFrame,
-    buildStatelessSynCookieFrame, classifyPacket;
+import netkraft.net.classify : ClassifyVerdict, PolicyState, SYN_COOKIE_FRAME_LEN,
+    buildStatelessQuicRetryFrame, buildStatelessSynCookieFrame, classifyPacket;
 import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.ring : DEFAULT_RING_CAPACITY, MAX_PACKET_LEN,
@@ -26,6 +25,17 @@ enum NetdevStatus : int
 enum uint UK_NETDEV_STATUS_SUCCESS = 1 << 0;
 enum uint UK_NETDEV_STATUS_MORE = 1 << 1;
 enum uint UK_NETDEV_STATUS_UNDERRUN = 1 << 2;
+
+/// Device feature bit mirroring Unikraft uk_netdev_info.features: the
+/// device completes partial transport checksums on submit.
+enum uint UK_NETDEV_F_PARTIAL_CSUM = 1 << 2;
+
+/// Buffer flag bits mirroring Unikraft uk_netbuf.flags. DATA_VALID
+/// marks a hardware-validated RX frame; PARTIAL_CSUM marks a TX frame
+/// whose transport checksum field carries a seed for the device to
+/// complete. [Ticket f68a61f8b4]
+enum ubyte UK_NETBUF_F_DATA_VALID = 1 << 0;
+enum ubyte UK_NETBUF_F_PARTIAL_CSUM = 1 << 1;
 
 /// Opaque pointer to a Unikraft network buffer.
 struct UkNetbuf;
@@ -75,6 +85,8 @@ struct UkNetdevOps
     void* function(UkNetbuf* pkt) netbufDataFn;
     ushort function(UkNetbuf* pkt) netbufLengthFn;
     void function(UkNetbuf* pkt, ushort len) netbufSetLengthFn;
+    ubyte function(UkNetbuf* pkt) netbufFlagsFn;
+    void function(UkNetbuf* pkt, ushort csumStart, ushort csumOffset) netbufSetPartialCsumFn;
     void function(void* dev, UkNetbuf* pkt) freeNetbufFn;
 }
 
@@ -99,6 +111,8 @@ version (Unikraft)
         void* netkraft_uk_netbuf_data(void* pkt);
         ushort netkraft_uk_netbuf_len(void* pkt);
         void netkraft_uk_netbuf_set_len(void* pkt, ushort len);
+        ubyte netkraft_uk_netbuf_flags(void* pkt);
+        void netkraft_uk_netbuf_set_partial_csum(void* pkt, ushort csumStart, ushort csumOffset);
         void netkraft_uk_netbuf_free(void* pkt);
     }
 
@@ -164,6 +178,16 @@ version (Unikraft)
             netkraft_uk_netbuf_free(cast(void*) pkt);
     }
 
+    private ubyte ukNetbufFlags(UkNetbuf* pkt) @system @nogc nothrow
+    {
+        return netkraft_uk_netbuf_flags(cast(void*) pkt);
+    }
+
+    private void ukNetbufSetPartialCsum(UkNetbuf* pkt, ushort csumStart, ushort csumOffset) @system @nogc nothrow
+    {
+        netkraft_uk_netbuf_set_partial_csum(cast(void*) pkt, csumStart, csumOffset);
+    }
+
     /// Binds a Unikraft uk_netdev device by index.
     bool bindUnikraftNetdev(uint devId, out UkNetdevOps ops) @trusted
     {
@@ -185,6 +209,8 @@ version (Unikraft)
         ops.netbufDataFn = &ukNetbufData;
         ops.netbufLengthFn = &ukNetbufLength;
         ops.netbufSetLengthFn = &ukSetNetbufLength;
+        ops.netbufFlagsFn = &ukNetbufFlags;
+        ops.netbufSetPartialCsumFn = &ukNetbufSetPartialCsum;
         ops.freeNetbufFn = &ukFreeNetbuf;
         return true;
     }
@@ -474,6 +500,16 @@ struct NetdevShim
         return cachedMtu;
     }
 
+    /// Returns true when the bound device completes partial transport
+    /// checksums on submit. init() caches the advertised features, so
+    /// this answers from the one-time bring-up negotiation. Enable the
+    /// stack seed path only when this reports true; without the bit the
+    /// software checksum path stays active. [Ticket f68a61f8b4]
+    bool supportsChecksumOffload() const
+    {
+        return (devInfo.features & UK_NETDEV_F_PARTIAL_CSUM) != 0;
+    }
+
     /// Returns true if the driver reported an RX error.
     bool hasIoError() const
     {
@@ -522,7 +558,7 @@ struct NetdevShim
             if (!bindQueuePolicy(queueId, chosenPolicy))
                 return false;
         }
-        else if (rxPolicies[queueId] !is null)
+        else if (rxPolicies[queueId]!is null)
             chosenPolicy = rxPolicies[queueId];
         else if (rxQueueCount == 1)
             chosenPolicy = policy;
@@ -566,8 +602,7 @@ struct NetdevShim
             else if (maxInspectPerPoll > 0)
                 budget = maxInspectPerPoll;
             else
-                budget = maxBurst > DEFAULT_RX_INSPECT_BUDGET
-                    ? maxBurst : DEFAULT_RX_INSPECT_BUDGET;
+                budget = maxBurst > DEFAULT_RX_INSPECT_BUDGET ? maxBurst : DEFAULT_RX_INSPECT_BUDGET;
         }
         if (budget == 0)
             return 0;
@@ -628,6 +663,8 @@ struct NetdevShim
                     UkNetbuf* pkt = burst[i];
                     void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
                     ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
+                    immutable ushort pktFlags = ops.netbufFlagsFn is null ? 0 : ops.netbufFlagsFn(
+                            pkt);
                     if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
                     {
                         const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
@@ -641,8 +678,8 @@ struct NetdevShim
                         bool keep = true;
                         if (hasPolicy)
                         {
-                            immutable size_t headLen = len > DEFAULT_CLASSIFY_HEAD_BYTES
-                                ? DEFAULT_CLASSIFY_HEAD_BYTES : len;
+                            immutable size_t headLen = len > DEFAULT_CLASSIFY_HEAD_BYTES ? DEFAULT_CLASSIFY_HEAD_BYTES
+                                : len;
                             immutable ClassifyVerdict v = classifyPacket(*policy,
                                     view[0 .. headLen], len, ts / 1_000_000UL);
                             if (v == ClassifyVerdict.drop)
@@ -658,8 +695,8 @@ struct NetdevShim
                                 tier = tierForVerdict(v);
                         }
 
-                        if (keep && pushClassifiedRx(rxRings, classifierStats, ioError,
-                                hasPolicy, tier, view, ts))
+                        if (keep && pushClassifiedRx(rxRings, classifierStats,
+                                ioError, hasPolicy, tier, view, ts, pktFlags))
                             received++;
                     }
                     else
@@ -699,16 +736,30 @@ struct NetdevShim
         return rxRings.popCopy(dst, outLen, tsNs, outTier);
     }
 
+    /// Pops one received packet into dst and reports true when the
+    /// device flagged the buffer hardware-validated (DATA_VALID). The
+    /// stack skips redundant software checksum verifies on such frames.
+    /// [Ticket f68a61f8b4]
+    bool recvPacketChecked(ubyte[] dst, out size_t outLen, out ulong tsNs, out bool hwCsumValid)
+    {
+        ushort flags;
+        RxTier ignoredTier;
+        if (!rxRings.popCopyChecked(dst, outLen, tsNs, ignoredTier, flags))
+            return false;
+        hwCsumValid = (flags & UK_NETBUF_F_DATA_VALID) != 0;
+        return true;
+    }
+
     /// Allocates and submits one packet directly to the driver TX queue.
-    private bool transmitImmediateSlice(const(ubyte)[] pktSlice) @trusted
+    private bool transmitImmediateSlice(const(ubyte)[] pktSlice, const ubyte offloadFlags = 0) @trusted
     {
         if (!started || ops.txOneFn is null || ops.allocNetbufFn is null || txQueueCount == 0)
             return false;
 
         ushort leadQid = cast(ushort)(txQueueCursor % txQueueCount);
         void* txSrc = txPoolBound[leadQid] ? txPools[leadQid].rawHandle() : alloc.rawHandle();
-        UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, txSrc,
-                pktSlice.length, devInfo.nbEncapTx, devInfo.ioAlign);
+        UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, txSrc, pktSlice.length,
+                devInfo.nbEncapTx, devInfo.ioAlign);
         if (nb is null)
             return false;
 
@@ -723,6 +774,19 @@ struct NetdevShim
         foreach (i; 0 .. pktSlice.length)
             dst[i] = pktSlice[i];
         ops.netbufSetLengthFn(nb, cast(ushort) pktSlice.length);
+
+        // Ticket f68a61f8b4: a staged frame marked csumSeed carries a
+        // partial transport checksum. Ask the device to complete it by
+        // setting the netbuf flag plus the checksum range geometry,
+        // parsed from the built headers like the driver classifies it.
+        if ((offloadFlags & UK_NETBUF_F_PARTIAL_CSUM) != 0
+                && supportsChecksumOffload() && ops.netbufSetPartialCsumFn !is null)
+        {
+            ushort csumStart;
+            ushort csumOffset;
+            if (partialCsumGeometry(pktSlice, csumStart, csumOffset))
+                ops.netbufSetPartialCsumFn(nb, csumStart, csumOffset);
+        }
 
         for (size_t qOffset; qOffset < txQueueCount; qOffset++)
         {
@@ -756,17 +820,20 @@ struct NetdevShim
         return true;
     }
 
-    /// Stages an outgoing packet slice into the TX ring.
-    bool stageTx(const(ubyte)[] pkt)
+    /// Stages an outgoing packet slice into the TX ring. csumSeed marks a
+    /// frame whose transport checksum field holds a partial seed for the
+    /// device to complete on submit. [Ticket f68a61f8b4]
+    bool stageTx(const(ubyte)[] pkt, const bool csumSeed = false)
     {
         if (!started || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
             return false;
-        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx);
+        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx,
+                csumSeed ? cast(ushort) UK_NETBUF_F_PARTIAL_CSUM : cast(ushort) 0);
     }
 
     /// Stages an outgoing packet slice, flushing a full ring first so
     /// batches larger than txRing capacity never drop frames.
-    bool stageTxBatched(const(ubyte)[] pkt) @trusted
+    bool stageTxBatched(const(ubyte)[] pkt, const bool csumSeed = false) @trusted
     {
         if (!started || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
             return false;
@@ -775,7 +842,8 @@ struct NetdevShim
             if (flushTx(txRing.capacity()) == 0)
                 return false;
         }
-        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx);
+        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx,
+                csumSeed ? cast(ushort) UK_NETBUF_F_PARTIAL_CSUM : cast(ushort) 0);
     }
 
     /// Flushes every currently staged TX packet to the driver in one batch.
@@ -801,7 +869,7 @@ struct NetdevShim
                 break;
 
             const pktSlice = txRing.constSlotAt(slotIdx).constSlice();
-            if (!transmitImmediateSlice(pktSlice))
+            if (!transmitImmediateSlice(pktSlice, cast(ubyte) txRing.constSlotAt(slotIdx).flags))
                 break;
 
             txRing.releaseRead();
@@ -812,10 +880,9 @@ struct NetdevShim
 }
 
 private void emitStatelessDropReply(ref PolicyState policy, const(ubyte)[] headView,
-        ulong nowMs, ref NetdevClassifierStats stats,
-        bool function(void*, const(ubyte)[]) @trusted @nogc nothrow txImmFn,
-        bool function(void*, const(ubyte)[]) @trusted @nogc nothrow stageFn,
-        void* ctx) @trusted @nogc nothrow
+        ulong nowMs, ref NetdevClassifierStats stats, bool function(void*,
+            const(ubyte)[]) @trusted @nogc nothrow txImmFn, bool function(void*,
+            const(ubyte)[]) @trusted @nogc nothrow stageFn, void* ctx) @trusted @nogc nothrow
 {
     ubyte[128] replyBuf;
     size_t synLen = 0;
@@ -828,7 +895,8 @@ private void emitStatelessDropReply(ref PolicyState policy, const(ubyte)[] headV
     }
     if (synLen == 0 && policy.quicEnabled)
     {
-        immutable size_t retryLen = buildStatelessQuicRetryFrame(policy, headView, nowMs, replyBuf[]);
+        immutable size_t retryLen = buildStatelessQuicRetryFrame(policy,
+                headView, nowMs, replyBuf[]);
         if (retryLen > 0)
         {
             if (retryLen <= TX_IMMEDIATE_MAX_BYTES)
@@ -842,11 +910,51 @@ private void emitStatelessDropReply(ref PolicyState policy, const(ubyte)[] headV
     }
 }
 
+/// Derives the TX partial-checksum geometry of one staged frame the
+/// way the ENA submit classifier parses it: Ethernet type, then the
+/// IPv4 header length, then the transport checksum field offset.
+/// Returns false when the frame is not an IPv4 TCP or UDP frame.
+/// csumStart is the transport header offset within the frame data;
+/// csumOffset is the distance from csumStart to the checksum field.
+/// [Ticket f68a61f8b4]
+private bool partialCsumGeometry(const(ubyte)[] frame, out ushort csumStart, out ushort csumOffset) pure @safe @nogc nothrow
+{
+    if (frame.length < 14)
+        return false;
+    size_t l3Off = 14;
+    uint ethType = (cast(uint) frame[12] << 8) | cast(uint) frame[13];
+    if (ethType == 0x8100)
+    {
+        if (frame.length < 18)
+            return false;
+        ethType = (cast(uint) frame[16] << 8) | cast(uint) frame[17];
+        l3Off = 18;
+    }
+    if (ethType != 0x0800)
+        return false;
+    if (frame.length < l3Off + 20)
+        return false;
+    ubyte proto = frame[l3Off + 9];
+    if (proto != 6 && proto != 17)
+        return false;
+    immutable size_t ihl = cast(size_t)(frame[l3Off] & 0x0F) * 4;
+    if (ihl < 20 || l3Off + ihl > frame.length)
+        return false;
+    // The checksum range must start inside a complete transport header:
+    // 20 bytes for TCP, 8 bytes for UDP. [Ticket f68a61f8b4]
+    immutable size_t thlen = proto == 6 ? 20 : 8;
+    if (l3Off + ihl + thlen > frame.length)
+        return false;
+    csumStart = cast(ushort)(l3Off + ihl);
+    csumOffset = proto == 6 ? 16 : 6;
+    return true;
+}
+
 private bool pushClassifiedRx(size_t RingCap)(ref TieredRxRings!RingCap rxRings,
         ref NetdevClassifierStats stats, ref bool ioError, bool hasPolicy,
-        RxTier tier, const(ubyte)[] view, ulong ts) @safe @nogc nothrow
+        RxTier tier, const(ubyte)[] view, ulong ts, ushort pktFlags = 0) @safe @nogc nothrow
 {
-    if (rxRings.push(tier, view, ts, 0))
+    if (rxRings.push(tier, view, ts, 0, pktFlags))
     {
         stats.rxRingCopies++;
         stats.rxAdmittedByTier[tier]++;
@@ -877,9 +985,8 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     private bool ioError;
     private bool bound;
 
-    private void bindFromShim(UkNetdevOps driverOps, UkNetdevInfo info,
-            UkAllocator txAllocator, PlatformClock clk, ushort queueId,
-            PolicyState* p, size_t inspectLimit) @trusted
+    private void bindFromShim(UkNetdevOps driverOps, UkNetdevInfo info, UkAllocator txAllocator,
+            PlatformClock clk, ushort queueId, PolicyState* p, size_t inspectLimit) @trusted
     {
         ops = driverOps;
         devInfo = info;
@@ -912,6 +1019,15 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     bool hasIoError() const
     {
         return ioError;
+    }
+
+    /// Returns true when the bound device completes partial transport
+    /// checksums on submit. bindFromShim copies the cached device
+    /// features, so this answers from the one-time bring-up
+    /// negotiation. [Ticket f68a61f8b4]
+    bool supportsChecksumOffload() const
+    {
+        return (devInfo.features & UK_NETDEV_F_PARTIAL_CSUM) != 0;
     }
 
     /// Attaches or detaches a private early-drop PolicyState owned solely by this queue.
@@ -977,8 +1093,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             else if (maxInspectPerPoll > 0)
                 budget = maxInspectPerPoll;
             else
-                budget = maxBurst > DEFAULT_RX_INSPECT_BUDGET
-                    ? maxBurst : DEFAULT_RX_INSPECT_BUDGET;
+                budget = maxBurst > DEFAULT_RX_INSPECT_BUDGET ? maxBurst : DEFAULT_RX_INSPECT_BUDGET;
         }
         if (budget == 0)
             return 0;
@@ -1033,6 +1148,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
                 UkNetbuf* pkt = burst[i];
                 void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
                 ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
+                immutable ushort pktFlags = ops.netbufFlagsFn is null ? 0 : ops.netbufFlagsFn(pkt);
                 if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
                 {
                     const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
@@ -1046,8 +1162,8 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
                     bool keep = true;
                     if (hasPolicy)
                     {
-                        immutable size_t headLen = len > DEFAULT_CLASSIFY_HEAD_BYTES
-                            ? DEFAULT_CLASSIFY_HEAD_BYTES : len;
+                        immutable size_t headLen = len > DEFAULT_CLASSIFY_HEAD_BYTES ? DEFAULT_CLASSIFY_HEAD_BYTES
+                            : len;
                         immutable ClassifyVerdict v = classifyPacket(*policy,
                                 view[0 .. headLen], len, ts / 1_000_000UL);
                         if (v == ClassifyVerdict.drop)
@@ -1055,16 +1171,15 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
                             keep = false;
                             classifierStats.rxClassifiedDrop++;
                             if (policy.loadLevel >= 2)
-                                emitStatelessDropReply(*policy, view[0 .. headLen],
-                                        ts / 1_000_000UL, classifierStats,
+                                emitStatelessDropReply(*policy, view[0 .. headLen], ts / 1_000_000UL, classifierStats,
                                         &txImmediateQueue, &stageBatchedQueue, &this);
                         }
                         else
                             tier = tierForVerdict(v);
                     }
 
-                    if (keep && pushClassifiedRx(rxRings, classifierStats, ioError,
-                            hasPolicy, tier, view, ts))
+                    if (keep && pushClassifiedRx(rxRings, classifierStats,
+                            ioError, hasPolicy, tier, view, ts, pktFlags))
                         received++;
                 }
                 else
@@ -1102,7 +1217,21 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         return rxRings.popCopy(dst, outLen, tsNs, outTier);
     }
 
-    private bool transmitImmediateSlice(const(ubyte)[] pktSlice) @trusted
+    /// Pops one received packet into dst and reports true when the
+    /// device flagged the buffer hardware-validated (DATA_VALID). The
+    /// stack skips redundant software checksum verifies on such frames.
+    /// [Ticket f68a61f8b4]
+    bool recvPacketChecked(ubyte[] dst, out size_t outLen, out ulong tsNs, out bool hwCsumValid)
+    {
+        ushort flags;
+        RxTier ignoredTier;
+        if (!rxRings.popCopyChecked(dst, outLen, tsNs, ignoredTier, flags))
+            return false;
+        hwCsumValid = (flags & UK_NETBUF_F_DATA_VALID) != 0;
+        return true;
+    }
+
+    private bool transmitImmediateSlice(const(ubyte)[] pktSlice, const ubyte offloadFlags = 0) @trusted
     {
         if (!bound || ops.txOneFn is null || ops.allocNetbufFn is null)
             return false;
@@ -1123,6 +1252,19 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         foreach (i; 0 .. pktSlice.length)
             dst[i] = pktSlice[i];
         ops.netbufSetLengthFn(nb, cast(ushort) pktSlice.length);
+
+        // Ticket f68a61f8b4: a staged frame marked csumSeed carries a
+        // partial transport checksum. Ask the device to complete it by
+        // setting the netbuf flag plus the checksum range geometry,
+        // parsed from the built headers like the driver classifies it.
+        if ((offloadFlags & UK_NETBUF_F_PARTIAL_CSUM) != 0
+                && supportsChecksumOffload() && ops.netbufSetPartialCsumFn !is null)
+        {
+            ushort csumStart;
+            ushort csumOffset;
+            if (partialCsumGeometry(pktSlice, csumStart, csumOffset))
+                ops.netbufSetPartialCsumFn(nb, csumStart, csumOffset);
+        }
 
         int rc = ops.txOneFn(ops.devHandle, qid, nb);
         if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
@@ -1150,16 +1292,19 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         return true;
     }
 
-    /// Stages an outgoing packet slice into this queue's TX ring.
-    bool stageTx(const(ubyte)[] pkt)
+    /// Stages an outgoing packet slice into this queue's TX ring. csumSeed
+    /// marks a frame whose transport checksum field holds a partial seed
+    /// for the device to complete on submit. [Ticket f68a61f8b4]
+    bool stageTx(const(ubyte)[] pkt, const bool csumSeed = false)
     {
         if (!bound || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
             return false;
-        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx);
+        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx,
+                csumSeed ? cast(ushort) UK_NETBUF_F_PARTIAL_CSUM : cast(ushort) 0);
     }
 
     /// Stages an outgoing packet slice, flushing a full ring first.
-    bool stageTxBatched(const(ubyte)[] pkt) @trusted
+    bool stageTxBatched(const(ubyte)[] pkt, const bool csumSeed = false) @trusted
     {
         if (!bound || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
             return false;
@@ -1168,7 +1313,8 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             if (flushTx(txRing.capacity()) == 0)
                 return false;
         }
-        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx);
+        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx,
+                csumSeed ? cast(ushort) UK_NETBUF_F_PARTIAL_CSUM : cast(ushort) 0);
     }
 
     /// Flushes every staged TX packet on qid in one batch.
@@ -1194,7 +1340,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
                 break;
 
             const pktSlice = txRing.constSlotAt(slotIdx).constSlice();
-            if (!transmitImmediateSlice(pktSlice))
+            if (!transmitImmediateSlice(pktSlice, cast(ubyte) txRing.constSlotAt(slotIdx).flags))
                 break;
 
             txRing.releaseRead();
@@ -1699,8 +1845,7 @@ unittest
         return 0;
     }
 
-    static UkNetbuf* qAlloc(void* dev, void* allocator, size_t len, ushort head,
-            ushort align_) @system @nogc nothrow
+    static UkNetbuf* qAlloc(void* dev, void* allocator, size_t len, ushort head, ushort align_) @system @nogc nothrow
     {
         auto b = cast(QBuf*) malloc(QBuf.sizeof);
         void* raw = malloc(len + head);
@@ -1797,6 +1942,7 @@ unittest
     }();
 
     import core.stdc.string : memcpy;
+
     auto shim = () @trusted {
         auto p = cast(NetdevShim*) malloc(NetdevShim.sizeof);
         assert(p !is null);
@@ -1804,7 +1950,8 @@ unittest
         memcpy(p, &proto, NetdevShim.sizeof);
         return p;
     }();
-    scope (exit) () @trusted { free(shim); }();
+    scope (exit)
+        () @trusted { free(shim); }();
     shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
     assert(shim.bindTxQueuePool(0, pool0));
     assert(shim.bindTxQueuePool(1, pool1));

@@ -10,6 +10,9 @@ enum size_t DEFAULT_RING_CAPACITY = 64;
 enum size_t MAX_PACKET_LEN = 2048;
 
 /// Single preallocated packet staging slot with optional headroom.
+/// The flags field mirrors the uk_netbuf offload bits: bit 0 records
+/// a hardware-validated RX frame, bit 1 a TX frame whose transport
+/// checksum field carries a partial seed. [Ticket f68a61f8b4]
 struct PacketSlot
 {
 @safe @nogc nothrow pure:
@@ -17,6 +20,7 @@ struct PacketSlot
     ushort len;
     ushort headroom;
     ulong timestampNs;
+    ushort flags;
 
     /// Returns a mutable slice over the active packet payload.
     ubyte[] slice() return
@@ -39,7 +43,7 @@ struct PacketSlot
     }
 
     /// Copies src into the slot at the given headroom offset.
-    bool setPayload(const(ubyte)[] src, ulong tsNs = 0, ushort head = 0)
+    bool setPayload(const(ubyte)[] src, ulong tsNs = 0, ushort head = 0, ushort pktFlags = 0)
     {
         size_t total = cast(size_t) head + src.length;
         if (total > MAX_PACKET_LEN || src.length > ushort.max)
@@ -47,6 +51,7 @@ struct PacketSlot
         headroom = head;
         len = cast(ushort) src.length;
         timestampNs = tsNs;
+        flags = pktFlags;
         foreach (i; 0 .. src.length)
             storage[head + i] = src[i];
         return true;
@@ -58,6 +63,7 @@ struct PacketSlot
         len = 0;
         headroom = 0;
         timestampNs = 0;
+        flags = 0;
     }
 }
 
@@ -111,12 +117,12 @@ struct PacketRing(size_t Capacity = DEFAULT_RING_CAPACITY)
     }
 
     /// Pushes a packet copy into the ring. Returns false if full or oversized.
-    bool push(const(ubyte)[] pkt, ulong tsNs = 0, ushort headroom = 0)
+    bool push(const(ubyte)[] pkt, ulong tsNs = 0, ushort headroom = 0, ushort flags = 0)
     {
         if (full())
             return false;
         size_t idx = tail & MASK;
-        if (!slots[idx].setPayload(pkt, tsNs, headroom))
+        if (!slots[idx].setPayload(pkt, tsNs, headroom, flags))
             return false;
         tail++;
         return true;
@@ -124,6 +130,14 @@ struct PacketRing(size_t Capacity = DEFAULT_RING_CAPACITY)
 
     /// Pops the oldest packet into dst. Returns false if empty or dst is too small.
     bool popCopy(ubyte[] dst, out size_t outLen, out ulong tsNs)
+    {
+        ushort ignored;
+        return popCopyChecked(dst, outLen, tsNs, ignored);
+    }
+
+    /// Pops the oldest packet into dst and reports its offload flags.
+    /// Returns false if empty or dst is too small.
+    bool popCopyChecked(ubyte[] dst, out size_t outLen, out ulong tsNs, out ushort slotFlags)
     {
         if (empty())
             return false;
@@ -135,6 +149,7 @@ struct PacketRing(size_t Capacity = DEFAULT_RING_CAPACITY)
             dst[i] = pkt[i];
         outLen = pkt.length;
         tsNs = slots[idx].timestampNs;
+        slotFlags = slots[idx].flags;
         slots[idx].clear();
         head++;
         return true;
@@ -188,7 +203,6 @@ struct PacketRing(size_t Capacity = DEFAULT_RING_CAPACITY)
         return slots[slotIdx & MASK];
     }
 }
-
 
 /// Receive priority tier matching ClassifyVerdict non-drop classes.
 enum RxTier : ubyte
@@ -285,9 +299,9 @@ struct TieredRxRings(size_t Capacity = DEFAULT_RING_CAPACITY)
     }
 
     /// Pushes a packet copy into the selected tier ring.
-    bool push(RxTier tier, const(ubyte)[] pkt, ulong tsNs = 0, ushort headroom = 0)
+    bool push(RxTier tier, const(ubyte)[] pkt, ulong tsNs = 0, ushort headroom = 0, ushort flags = 0)
     {
-        return rings[tier].push(pkt, tsNs, headroom);
+        return rings[tier].push(pkt, tsNs, headroom, flags);
     }
 
     private bool selectPopTier(out RxTier chosen) const
@@ -333,10 +347,19 @@ struct TieredRxRings(size_t Capacity = DEFAULT_RING_CAPACITY)
     /// Pops the next scheduled packet into dst and reports its tier.
     bool popCopy(ubyte[] dst, out size_t outLen, out ulong tsNs, out RxTier outTier)
     {
+        ushort ignored;
+        return popCopyChecked(dst, outLen, tsNs, outTier, ignored);
+    }
+
+    /// Pops the next scheduled packet into dst, reports its tier, and
+    /// reports the driver offload flags recorded at RX time.
+    bool popCopyChecked(ubyte[] dst, out size_t outLen, out ulong tsNs,
+            out RxTier outTier, out ushort slotFlags)
+    {
         RxTier tier;
         if (!selectPopTier(tier))
             return false;
-        if (!rings[tier].popCopy(dst, outLen, tsNs))
+        if (!rings[tier].popCopyChecked(dst, outLen, tsNs, slotFlags))
             return false;
 
         final switch (tier)
@@ -427,7 +450,6 @@ unittest
     assert(ring.empty());
 }
 
-
 @("TieredRxRings schedules control first, prioritizes high, and prevents starvation")
 unittest
 {
@@ -486,4 +508,33 @@ unittest
         assert(tiered.popCopy(outBuf[], len, ts, tier));
         assert(tier == expTier);
     }
+}
+
+@("ring slot flags carry driver offload metadata through push and pop")
+unittest
+{
+    PacketRing!4 ring;
+    static immutable ubyte[2] plain = [0x0A, 0x0B];
+    static immutable ubyte[2] valid = [0x0C, 0x0D];
+
+    assert(ring.push(plain[], 10));
+    assert(ring.push(valid[], 20, 0, 1));
+
+    ubyte[8] dst;
+    size_t n;
+    ulong ts;
+    ushort flags;
+    assert(ring.popCopyChecked(dst[], n, ts, flags));
+    assert(n == 2 && ts == 10 && flags == 0);
+    assert(ring.popCopyChecked(dst[], n, ts, flags));
+    assert(n == 2 && ts == 20 && flags == 1);
+
+    TieredRxRings!8 tiered;
+    assert(tiered.push(RxTier.normal, valid[], 30, 0, 1));
+    RxTier popTier;
+    assert(tiered.popCopyChecked(dst[], n, ts, popTier, flags));
+    assert(popTier == RxTier.normal && flags == 1);
+    assert(tiered.push(RxTier.normal, plain[], 40));
+    assert(tiered.popCopyChecked(dst[], n, ts, popTier, flags));
+    assert(flags == 0);
 }

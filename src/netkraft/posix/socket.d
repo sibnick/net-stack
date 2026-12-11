@@ -63,7 +63,7 @@ import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_MIN_TI
     TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
-import netkraft.net.wire.checksum : tcpChecksum, transportChecksum;
+import netkraft.net.wire.checksum : partialChecksumSeed, tcpChecksum, transportChecksum;
 import netkraft.net.wire.endian : readU32BE, writeU16BE;
 import netkraft.net.wire.headers : IPPROTO_TCP, IPPROTO_UDP, Ipv4Header, TCP_ACK, TCP_FIN,
     TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
@@ -397,6 +397,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private ushort nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
     private uint issCounter = 1000;
     private CongestionAlgo ccAlgo = CongestionAlgo.newReno;
+    /// True while the last emitted TCP or UDP frame carries a partial
+    /// checksum seed that the submit path must claim. Staging code
+    /// consumes it through takeTxChecksumSeed. [Ticket f68a61f8b4]
+    private bool txSeedPending;
     private PolicyState* policy_;
     private int fdBase_ = 0;
     private ushort shardId_ = 0;
@@ -560,6 +564,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
         udp_ = udp;
         tcp_ = tcp;
         return true;
+    }
+
+    /// Reports and consumes the partial-checksum mark of the last frame
+    /// this table emitted. True means the frame carries a checksum seed
+    /// in its TCP or UDP checksum field, so the staging code must ask
+    /// the submit path for device completion. Call once per emitted
+    /// frame; ingest clears the mark at entry. [Ticket f68a61f8b4]
+    bool takeTxChecksumSeed()
+    {
+        immutable bool seed = txSeedPending;
+        txSeedPending = false;
+        return seed;
     }
 
     /// Set the runtime congestion algorithm (ticket e8a828d3b3). With
@@ -885,6 +901,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     txFrameBuf, txLen, arpPending))
                 return SocketError.wouldBlock; // frame not consumed
             written = data.length;
+            if (stack_.config.txChecksumOffload)
+                txSeedPending = true; // datagram carries a checksum seed
             return SocketError.ok;
         }
         int tidx;
@@ -1457,9 +1475,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// handshake segments, data ACKs) into txFrameBuf and reports its
     /// length, 0 when nothing was written. A host loopback test feeds
     /// the returned frame and every emitted request frame back here.
-    size_t ingest(const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf)
+    /// hwCsumValid reports a frame the device hardware-validated; the
+    /// IPv4 header and TCP pseudo-header verifies then become redundant
+    /// (ticket f68a61f8b4). Without it the software verifies stay.
+    size_t ingest(const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf,
+            const bool hwCsumValid = false)
     {
-        Ipv4DispatchResult dres = stack_.receiveFrame(rxFrame, nowMs, txFrameBuf);
+        txSeedPending = false;
+        Ipv4DispatchResult dres = stack_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
         if (dres.event == Ipv4RxEvent.deliverUdp)
         {
             auto r = udp_.receive(*stack_, rxFrame, dres, nowMs, txFrameBuf);
@@ -1949,13 +1972,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
         seg[len .. len + data.length] = data[];
         len += data.length;
 
-        ushort csum = tcpChecksum(srcIp, dstIp, seg[0 .. len]);
-        writeU16BE(seg[16 .. 18], csum);
+        // Ticket f68a61f8b4: with negotiated TX offload the frame
+        // carries the pseudo-header seed without the length term, and
+        // the device completes the checksum on submit. Without the
+        // negotiated flag the full software checksum stays.
+        immutable bool useSeed = stack_.config.txChecksumOffload;
+        if (useSeed)
+            writeU16BE(seg[16 .. 18], partialChecksumSeed(srcIp, dstIp, IPPROTO_TCP));
+        else
+            writeU16BE(seg[16 .. 18], tcpChecksum(srcIp, dstIp, seg[0 .. len]));
 
         bool arpPending;
         if (!stack_.sendPacket(dstIp, IPPROTO_TCP, seg[0 .. len], nowMs,
                 txFrameBuf, frameLen, arpPending))
             return arpPending ? SegSend.arpPending : SegSend.failed;
+        if (useSeed)
+            txSeedPending = true;
         return SegSend.sent;
     }
 
@@ -2913,7 +2945,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         const(ubyte)[] segBytes = dres.payload;
         if (segBytes.length < TCP_HLEN_MIN)
             return 0;
-        if (transportChecksum(dres.ipHdr.srcAddr, dres.ipHdr.dstAddr, 6, segBytes) != 0)
+        // Ticket f68a61f8b4: the device already validated a DATA_VALID
+        // frame, so the software pseudo-header verify is redundant.
+        if (!dres.hwCsumValid && transportChecksum(dres.ipHdr.srcAddr,
+                dres.ipHdr.dstAddr, 6, segBytes) != 0)
             return 0;
         PacketSlice ps = PacketSlice(segBytes);
         TcpHeader th;

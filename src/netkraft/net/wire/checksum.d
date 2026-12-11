@@ -10,13 +10,24 @@ uint checksumAdd(uint sum, const(ubyte)[] data)
     size_t i = 0;
     while (i + 1 < data.length)
     {
-        sum += (cast(uint)data[i] << 8) | cast(uint)data[i + 1];
+        sum += (cast(uint) data[i] << 8) | cast(uint) data[i + 1];
         i += 2;
     }
     if (i < data.length)
     {
-        sum += cast(uint)data[i] << 8;
+        sum += cast(uint) data[i] << 8;
     }
+    while (sum >> 16)
+    {
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+    }
+    return sum;
+}
+
+/// Folds 32-bit carries into the low 16 bits. Returns the folded sum
+/// without the one's complement.
+uint foldCarries(uint sum)
+{
     while (sum >> 16)
     {
         sum = (sum & 0xFFFFU) + (sum >> 16);
@@ -27,11 +38,7 @@ uint checksumAdd(uint sum, const(ubyte)[] data)
 /// Folds 32-bit carries and returns the 16-bit one's-complement checksum.
 ushort checksumFold(uint sum)
 {
-    while (sum >> 16)
-    {
-        sum = (sum & 0xFFFFU) + (sum >> 16);
-    }
-    return cast(ushort)(~sum & 0xFFFFU);
+    return cast(ushort)(~foldCarries(sum) & 0xFFFFU);
 }
 
 /// Computes the RFC 1071 Internet checksum over a byte slice.
@@ -47,19 +54,16 @@ bool verifyChecksum(const(ubyte)[] data)
 }
 
 /// Computes the 32-bit partial sum for an IPv4 pseudo-header using 4-byte addresses.
-uint pseudoHeaderSum(
-    const ref ubyte[4] srcIp,
-    const ref ubyte[4] dstIp,
-    ubyte protocol,
-    ushort length)
+uint pseudoHeaderSum(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
+        ubyte protocol, ushort length)
 {
     uint sum = 0;
-    sum += (cast(uint)srcIp[0] << 8) | cast(uint)srcIp[1];
-    sum += (cast(uint)srcIp[2] << 8) | cast(uint)srcIp[3];
-    sum += (cast(uint)dstIp[0] << 8) | cast(uint)dstIp[1];
-    sum += (cast(uint)dstIp[2] << 8) | cast(uint)dstIp[3];
-    sum += cast(uint)protocol;
-    sum += cast(uint)length;
+    sum += (cast(uint) srcIp[0] << 8) | cast(uint) srcIp[1];
+    sum += (cast(uint) srcIp[2] << 8) | cast(uint) srcIp[3];
+    sum += (cast(uint) dstIp[0] << 8) | cast(uint) dstIp[1];
+    sum += (cast(uint) dstIp[2] << 8) | cast(uint) dstIp[3];
+    sum += cast(uint) protocol;
+    sum += cast(uint) length;
     return sum;
 }
 
@@ -71,38 +75,40 @@ uint pseudoHeaderSum(uint srcIpHost, uint dstIpHost, ubyte protocol, ushort leng
     sum += srcIpHost & 0xFFFFU;
     sum += (dstIpHost >> 16) & 0xFFFFU;
     sum += dstIpHost & 0xFFFFU;
-    sum += cast(uint)protocol;
-    sum += cast(uint)length;
+    sum += cast(uint) protocol;
+    sum += cast(uint) length;
     return sum;
 }
 
-/// Computes an IPv4 transport checksum over a pseudo-header and segment bytes.
-ushort transportChecksum(
-    const ref ubyte[4] srcIp,
-    const ref ubyte[4] dstIp,
-    ubyte protocol,
-    const(ubyte)[] segment)
+/// Returns the TX partial-checksum seed for an IPv4 transport frame:
+/// the folded pseudo-header sum without the length term. The ENA
+/// device rule for L4 checksum completion (meta_ctrl bit 17) adds the
+/// transport length itself and complements once, so the seed written
+/// into the TCP/UDP checksum field must exclude the length. Software
+/// verify and compute paths never use this value. [Ticket f68a61f8b4]
+ushort partialChecksumSeed(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp, ubyte protocol)
 {
-    uint sum = pseudoHeaderSum(srcIp, dstIp, protocol, cast(ushort)segment.length);
+    return cast(ushort) foldCarries(pseudoHeaderSum(srcIp, dstIp, protocol, 0));
+}
+
+/// Computes an IPv4 transport checksum over a pseudo-header and segment bytes.
+ushort transportChecksum(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
+        ubyte protocol, const(ubyte)[] segment)
+{
+    uint sum = pseudoHeaderSum(srcIp, dstIp, protocol, cast(ushort) segment.length);
     sum = checksumAdd(sum, segment);
     return checksumFold(sum);
 }
 
 /// Computes a TCP checksum over an IPv4 pseudo-header and TCP segment bytes.
-ushort tcpChecksum(
-    const ref ubyte[4] srcIp,
-    const ref ubyte[4] dstIp,
-    const(ubyte)[] segment)
+ushort tcpChecksum(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp, const(ubyte)[] segment)
 {
     return transportChecksum(srcIp, dstIp, 6, segment);
 }
 
 /// Computes a UDP checksum over an IPv4 pseudo-header and UDP datagram bytes.
 /// Maps a zero result to 0xFFFF as required by RFC 768.
-ushort udpChecksum(
-    const ref ubyte[4] srcIp,
-    const ref ubyte[4] dstIp,
-    const(ubyte)[] segment)
+ushort udpChecksum(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp, const(ubyte)[] segment)
 {
     ushort csum = transportChecksum(srcIp, dstIp, 17, segment);
     return csum == 0 ? 0xFFFF : csum;
@@ -118,9 +124,8 @@ unittest
 
     // Valid IPv4 header with checksum 0xb861.
     static immutable ubyte[20] ipv4Valid = [
-        0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00,
-        0x40, 0x11, 0xb8, 0x61, 0xc0, 0xa8, 0x00, 0x01,
-        0xc0, 0xa8, 0x00, 0xc7
+        0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0xb8, 0x61,
+        0xc0, 0xa8, 0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7
     ];
     assert(verifyChecksum(ipv4Valid[]));
 
@@ -143,7 +148,8 @@ unittest
         0x00, 0x35, // dst port 53
         0x00, 0x0A, // length 10
         0x00, 0x00, // checksum placeholder
-        0xAA, 0xBB  // payload
+        0xAA,
+        0xBB // payload
     ];
     ushort ucsum = udpChecksum(srcIp, dstIp, udpSeg[]);
     assert(ucsum != 0);
@@ -152,10 +158,7 @@ unittest
     assert(transportChecksum(srcIp, dstIp, 17, udpSeg[]) == 0);
 
     // Host-order pseudoHeaderSum matches byte-array pseudoHeaderSum.
-    assert(
-        pseudoHeaderSum(srcIp, dstIp, 6, 20) ==
-        pseudoHeaderSum(0xC0A80001U, 0xC0A800C7U, 6, 20)
-    );
+    assert(pseudoHeaderSum(srcIp, dstIp, 6, 20) == pseudoHeaderSum(0xC0A80001U, 0xC0A800C7U, 6, 20));
 
     // TCP pseudo-header checksum test (20-byte SYN header).
     ubyte[20] tcpSeg = [
@@ -166,10 +169,42 @@ unittest
         0x50, 0x02, // data offset 5, SYN
         0x40, 0x00, // window 16384
         0x00, 0x00, // checksum placeholder
-        0x00, 0x00  // urgent pointer
+        0x00,
+        0x00 // urgent pointer
     ];
     ushort tcsum = tcpChecksum(srcIp, dstIp, tcpSeg[]);
     tcpSeg[16] = cast(ubyte)(tcsum >> 8);
     tcpSeg[17] = cast(ubyte)(tcsum & 0xFF);
     assert(tcpChecksum(srcIp, dstIp, tcpSeg[]) == 0);
+}
+
+@("partial checksum seed excludes the length and completes to the transport checksum")
+unittest
+{
+    static immutable ubyte[4] srcIp = [192, 168, 0, 1];
+    static immutable ubyte[4] dstIp = [192, 168, 0, 199];
+
+    // Folded address words plus protocol 6, without the length term:
+    // 0xC0A8 + 0x0001 + 0xC0A8 + 0x00C7 + 6 folds to 0x821F.
+    assert(partialChecksumSeed(srcIp, dstIp, 6) == 0x821F);
+    // Protocol 17 replaces the protocol term only.
+    assert(partialChecksumSeed(srcIp, dstIp, 17) == 0x822A);
+
+    ubyte[20] tcpSeg = [
+        0x30, 0x39, // src port 12345
+        0x00, 0x50, // dst port 80
+        0x00, 0x00, 0x00, 0x01, // seq = 1
+        0x00, 0x00, 0x00, 0x00, // ack = 0
+        0x50, 0x02, // data offset 5, SYN
+        0x40, 0x00, // window 16384
+        0x00, 0x00, // checksum placeholder
+        0x00,
+        0x00 // urgent pointer
+    ];
+    // The device adds the segment bytes and the transport length on
+    // top of the seed, then complements once. That must equal the
+    // software transport checksum. [Ticket f68a61f8b4]
+    ushort seed = partialChecksumSeed(srcIp, dstIp, 6);
+    assert(checksumFold(checksumAdd(seed,
+            tcpSeg[]) + cast(uint) tcpSeg.length) == tcpChecksum(srcIp, dstIp, tcpSeg[]));
 }

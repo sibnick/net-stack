@@ -70,6 +70,9 @@ extern (C) int netkraft_spring_init() @trusted
     cfg.netmask = NETMASK;
     cfg.localMac = device.macAddress();
     cfg.mtu = device.mtu();
+    // Negotiate TX checksum offload once at bring-up from the cached
+    // device features (ticket f68a61f8b4).
+    cfg.txChecksumOffload = device.supportsChecksumOffload();
     if (!stack.init(cfg))
         return -3;
     if (!table.link(&stack, &udp, &tcp))
@@ -109,13 +112,14 @@ extern (C) int netkraft_spring_poll() @trusted
 
     size_t len;
     ulong tsNs;
+    bool hwCsumValid;
     ulong nowMs = clock.monotonicMs();
-    while (device.recvPacket(rxBuffer[], len, tsNs))
+    while (device.recvPacketChecked(rxBuffer[], len, tsNs, hwCsumValid))
     {
         immutable ulong pktMs = tsNs / 1_000_000;
         if (pktMs > nowMs)
             nowMs = pktMs;
-        size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[]);
+        size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[], hwCsumValid);
         if (!stageOut(txLen))
             return -6;
     }
@@ -171,19 +175,21 @@ private bool stageOut(size_t txLen) @trusted
 {
     if (txLen == 0)
         return true;
-    return device.stageTxBatched(txBuffer[0 .. txLen]);
+    return device.stageTxBatched(txBuffer[0 .. txLen], table.takeTxChecksumSeed());
 }
 
 private bool flush(size_t txLen) @trusted
 {
     if (txLen == 0)
         return true;
-    return device.stageTxBatched(txBuffer[0 .. txLen]) && device.flushAllTx() >= 1;
+    return device.stageTxBatched(txBuffer[0 .. txLen],
+            table.takeTxChecksumSeed()) && device.flushAllTx() >= 1;
 }
 
 /// Frame sink the posix_netsock bridge calls to emit one Ethernet
 /// frame onto the netdev. Returns 1 when the frame left the shim.
 private int glueFlush(const ubyte* data, size_t len) @trusted
 {
-    return device.stageTxBatched(data[0 .. len]) && device.flushAllTx() >= 1 ? 1 : 0;
+    return device.stageTxBatched(data[0 .. len], table.takeTxChecksumSeed())
+        && device.flushAllTx() >= 1 ? 1 : 0;
 }

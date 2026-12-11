@@ -4,17 +4,15 @@ module netkraft.net.ipv4.dispatch;
 import netkraft.net.ipv4.arp : ArpCache, ArpPacketResult, ETH_BROADCAST_MAC,
     buildArpRequest, processArpPacket;
 import netkraft.net.ipv4.icmp : ICMP_CODE_PORT_UNREACH, ICMP_CODE_PROTO_UNREACH,
-    IcmpAction, IcmpProcessResult, buildIcmpError, isIcmpErrorType,
-    processIcmpPacket;
+    IcmpAction, IcmpProcessResult, buildIcmpError, isIcmpErrorType, processIcmpPacket;
 import netkraft.net.ipv4.pmtu : DEFAULT_ETHER_MTU, PmtuCache;
-import netkraft.net.ipv4.route : RoutingTable, ipToU32, isBroadcastIp, isMulticastIp,
-    isZeroIp;
+import netkraft.net.ipv4.route : RoutingTable, ipToU32, isBroadcastIp, isMulticastIp, isZeroIp;
 import netkraft.net.wire.checksum : internetChecksum, verifyChecksum;
 import netkraft.net.wire.endian : writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader,
-    ICMP_DEST_UNREACH, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, IPV4_FLAG_DF,
-    IPV4_HLEN_MIN, Ipv4Header, parseEthHeader, parseIpv4Header,
-    writeEthHeader, writeIpv4Header;
+    ICMP_DEST_UNREACH, IPPROTO_ICMP, IPPROTO_TCP,
+    IPPROTO_UDP, IPV4_FLAG_DF, IPV4_HLEN_MIN, Ipv4Header, parseEthHeader,
+    parseIpv4Header, writeEthHeader, writeIpv4Header;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
@@ -28,6 +26,11 @@ struct Ipv4Config
     ubyte[6] localMac;
     ushort mtu = DEFAULT_ETHER_MTU;
     ubyte defaultTtl = 64;
+    /// TX partial-checksum offload, negotiated once at device bring-up.
+    /// True only when the bound device advertises UK_NETDEV_F_PARTIAL_CSUM.
+    /// TCP and UDP builders then write a checksum seed and let the device
+    /// complete it. False keeps the software compute path (ticket f68a61f8b4).
+    bool txChecksumOffload;
 }
 
 /// Outcome event from receiving an Ethernet frame.
@@ -52,6 +55,10 @@ struct Ipv4DispatchResult
     IcmpProcessResult icmpResult;
     const(ubyte)[] payload;
     size_t txLen;
+    /// True when the device hardware-validated this frame's checksums
+    /// (UK_NETBUF_F_DATA_VALID). Consumers may skip redundant software
+    /// verification on such frames (ticket f68a61f8b4).
+    bool hwCsumValid;
 }
 
 /// Layer 2/3 IPv4 stack combining ARP, routing, ICMP, and Path MTU Discovery.
@@ -89,10 +96,10 @@ struct Ipv4Stack
     }
 
     /// Processes a received Ethernet frame and writes any reply frame into txFrameBuf.
-    Ipv4DispatchResult receiveFrame(
-        const(ubyte)[] rxFrame,
-        ulong nowMs,
-        ubyte[] txFrameBuf)
+    /// hwCsumValid reports a device hardware-validated frame; set it when the
+    /// driver flagged the buffer UK_NETBUF_F_DATA_VALID (ticket f68a61f8b4).
+    Ipv4DispatchResult receiveFrame(const(ubyte)[] rxFrame, ulong nowMs,
+            ubyte[] txFrameBuf, const bool hwCsumValid = false)
     {
         Ipv4DispatchResult res;
         auto frameSlice = PacketSlice(rxFrame);
@@ -107,20 +114,15 @@ struct Ipv4Stack
         if (ethType != ETH_P_IP)
             return res;
 
-        return handleIpv4(ethHdr, frameSlice.data(), nowMs, txFrameBuf);
+        return handleIpv4(ethHdr, frameSlice.data(), nowMs, txFrameBuf, hwCsumValid);
     }
 
     /// Encapsulates and prepares an IPv4 packet in txFrameBuf.
     /// Returns false if no route exists, payload exceeds PMTU, or ARP resolution is pending.
     /// When arpPending is true, txFrameBuf contains an ARP request frame of length txLen.
-    bool sendPacket(
-        const ref ubyte[4] dstIp,
-        ubyte protocol,
-        const(ubyte)[] payload,
-        ulong nowMs,
-        ubyte[] txFrameBuf,
-        out size_t txLen,
-        out bool arpPending)
+    bool sendPacket(const ref ubyte[4] dstIp, ubyte protocol,
+            const(ubyte)[] payload, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t txLen, out bool arpPending)
     {
         txLen = 0;
         arpPending = false;
@@ -142,7 +144,8 @@ struct Ipv4Stack
         {
             if (arp.shouldSendRequest(route.nextHop, nowMs))
             {
-                if (buildArpRequest(config.localIp, config.localMac, route.nextHop, txFrameBuf, txLen))
+                if (buildArpRequest(config.localIp, config.localMac,
+                        route.nextHop, txFrameBuf, txLen))
                 {
                     arp.markIncomplete(route.nextHop, nowMs);
                     arpPending = true;
@@ -155,12 +158,8 @@ struct Ipv4Stack
     }
 
     /// Builds an ICMP Port Unreachable frame for an undeliverable UDP or TCP packet.
-    bool buildPortUnreachable(
-        const ref Ipv4Header origHdr,
-        const(ubyte)[] origIpPacket,
-        ulong nowMs,
-        ubyte[] txFrameBuf,
-        out size_t txLen)
+    bool buildPortUnreachable(const ref Ipv4Header origHdr,
+            const(ubyte)[] origIpPacket, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
     {
         txLen = 0;
         if (!isLocalUnicast(origHdr.dstAddr))
@@ -168,43 +167,23 @@ struct Ipv4Stack
 
         ubyte[64] icmpBuf;
         size_t icmpLen;
-        if (!buildIcmpError(
-                ICMP_DEST_UNREACH,
-                ICMP_CODE_PORT_UNREACH,
-                0,
-                origIpPacket,
-                icmpBuf[],
-                icmpLen))
+        if (!buildIcmpError(ICMP_DEST_UNREACH, ICMP_CODE_PORT_UNREACH, 0,
+                origIpPacket, icmpBuf[], icmpLen))
         {
             return false;
         }
 
         bool arpPending;
-        return sendPacket(
-            origHdr.srcAddr,
-            IPPROTO_ICMP,
-            icmpBuf[0 .. icmpLen],
-            nowMs,
-            txFrameBuf,
-            txLen,
-            arpPending);
+        return sendPacket(origHdr.srcAddr, IPPROTO_ICMP, icmpBuf[0 .. icmpLen],
+                nowMs, txFrameBuf, txLen, arpPending);
     }
 
-    private Ipv4DispatchResult handleArp(
-        const(ubyte)[] arpPayload,
-        ulong nowMs,
-        ubyte[] txFrameBuf)
+    private Ipv4DispatchResult handleArp(const(ubyte)[] arpPayload, ulong nowMs, ubyte[] txFrameBuf)
     {
         Ipv4DispatchResult res;
         size_t txLen;
-        auto arpRes = processArpPacket(
-            arp,
-            arpPayload,
-            config.localIp,
-            config.localMac,
-            nowMs,
-            txFrameBuf,
-            txLen);
+        auto arpRes = processArpPacket(arp, arpPayload, config.localIp,
+                config.localMac, nowMs, txFrameBuf, txLen);
 
         final switch (arpRes)
         {
@@ -223,13 +202,11 @@ struct Ipv4Stack
         return res;
     }
 
-    private Ipv4DispatchResult handleIpv4(
-        const ref EthHeader rxEth,
-        const(ubyte)[] ipPacket,
-        ulong nowMs,
-        ubyte[] txFrameBuf)
+    private Ipv4DispatchResult handleIpv4(const ref EthHeader rxEth, const(ubyte)[] ipPacket,
+            ulong nowMs, ubyte[] txFrameBuf, const bool hwCsumValid = false)
     {
         Ipv4DispatchResult res;
+        res.hwCsumValid = hwCsumValid;
         auto ipSlice = PacketSlice(ipPacket);
         Ipv4Header ipHdr;
         if (!parseIpv4Header(ipSlice, ipHdr) || !ipHdr.isValid())
@@ -240,7 +217,11 @@ struct Ipv4Stack
         if (totalLen > ipPacket.length || ihlBytes > totalLen)
             return res;
 
-        if (!verifyChecksum(ipPacket[0 .. ihlBytes]))
+        // Ticket f68a61f8b4: a device-flagged frame passed the hardware
+        // L3 check, so the software header verify is redundant. Without
+        // the flag the software verify stays, as on host and tap devices
+        // that report no offload.
+        if (!hwCsumValid && !verifyChecksum(ipPacket[0 .. ihlBytes]))
             return res;
 
         // Drop fragmented IPv4 packets in this Phase 3 baseline.
@@ -279,23 +260,12 @@ struct Ipv4Stack
         {
             ubyte[64] icmpErr;
             size_t icmpErrLen;
-            if (buildIcmpError(
-                    ICMP_DEST_UNREACH,
-                    ICMP_CODE_PROTO_UNREACH,
-                    0,
-                    ipPacket[0 .. totalLen],
-                    icmpErr[],
-                    icmpErrLen))
+            if (buildIcmpError(ICMP_DEST_UNREACH, ICMP_CODE_PROTO_UNREACH, 0,
+                    ipPacket[0 .. totalLen], icmpErr[], icmpErrLen))
             {
                 size_t txLen;
-                if (buildIpv4Frame(
-                        rxEth.srcMac,
-                        ipHdr.srcAddr,
-                        IPPROTO_ICMP,
-                        icmpErr[0 .. icmpErrLen],
-                        false,
-                        txFrameBuf,
-                        txLen))
+                if (buildIpv4Frame(rxEth.srcMac, ipHdr.srcAddr, IPPROTO_ICMP,
+                        icmpErr[0 .. icmpErrLen], false, txFrameBuf, txLen))
                 {
                     res.event = Ipv4RxEvent.icmpErrorTx;
                     res.txLen = txLen;
@@ -305,12 +275,8 @@ struct Ipv4Stack
         return res;
     }
 
-    private Ipv4DispatchResult handleIcmp(
-        const ref EthHeader rxEth,
-        const ref Ipv4Header ipHdr,
-        const(ubyte)[] l4Payload,
-        ulong nowMs,
-        ubyte[] txFrameBuf)
+    private Ipv4DispatchResult handleIcmp(const ref EthHeader rxEth,
+            const ref Ipv4Header ipHdr, const(ubyte)[] l4Payload, ulong nowMs, ubyte[] txFrameBuf)
     {
         Ipv4DispatchResult res;
         res.ipHdr = ipHdr;
@@ -325,14 +291,8 @@ struct Ipv4Stack
         if (icmpRes.action == IcmpAction.sendReply)
         {
             size_t txLen;
-            if (buildIpv4Frame(
-                    rxEth.srcMac,
-                    ipHdr.srcAddr,
-                    IPPROTO_ICMP,
-                    icmpReplyBuf[0 .. icmpRes.txLen],
-                    false,
-                    txFrameBuf,
-                    txLen))
+            if (buildIpv4Frame(rxEth.srcMac, ipHdr.srcAddr, IPPROTO_ICMP,
+                    icmpReplyBuf[0 .. icmpRes.txLen], false, txFrameBuf, txLen))
             {
                 res.event = Ipv4RxEvent.icmpReplyTx;
                 res.txLen = txLen;
@@ -375,14 +335,9 @@ struct Ipv4Stack
         return isMulticastIp(dstIp);
     }
 
-    private bool buildIpv4Frame(
-        const ref ubyte[6] dstMac,
-        const ref ubyte[4] dstIp,
-        ubyte protocol,
-        const(ubyte)[] payload,
-        bool setDontFragment,
-        ubyte[] txFrameBuf,
-        out size_t txLen)
+    private bool buildIpv4Frame(const ref ubyte[6] dstMac, const ref ubyte[4] dstIp,
+            ubyte protocol, const(ubyte)[] payload, bool setDontFragment,
+            ubyte[] txFrameBuf, out size_t txLen)
     {
         txLen = 0;
         size_t ipTotalLen = IPV4_HLEN_MIN + payload.length;
@@ -398,7 +353,7 @@ struct Ipv4Stack
         Ipv4Header ip;
         ip.setVersionIhl(4, 5);
         ip.dscpEcn = 0;
-        ip.totalLength(cast(ushort)ipTotalLen);
+        ip.totalLength(cast(ushort) ipTotalLen);
         ip.identification(nextIpId);
         nextIpId += 1;
         ip.setFlagsFragOffset(setDontFragment ? IPV4_FLAG_DF : 0, 0);
@@ -474,7 +429,8 @@ unittest
 
     ushort ipCsum = internetChecksum(rxEcho[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
     writeU16BE(rxEcho[ETH_HLEN + 10 .. ETH_HLEN + 12], ipCsum);
-    ushort icmpCsum = internetChecksum(rxEcho[ETH_HLEN + IPV4_HLEN_MIN .. ETH_HLEN + IPV4_HLEN_MIN + 12]);
+    ushort icmpCsum = internetChecksum(
+            rxEcho[ETH_HLEN + IPV4_HLEN_MIN .. ETH_HLEN + IPV4_HLEN_MIN + 12]);
     writeU16BE(rxEcho[ETH_HLEN + IPV4_HLEN_MIN + 2 .. ETH_HLEN + IPV4_HLEN_MIN + 4], icmpCsum);
 
     auto res = stack.receiveFrame(rxEcho[0 .. ETH_HLEN + IPV4_HLEN_MIN + 12], 200, txBuf[]);
