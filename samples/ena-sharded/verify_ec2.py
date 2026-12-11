@@ -469,6 +469,29 @@ if [ "$UK_OK" != "1" ]; then
 fi
 
 python3 /root/validate_client.py {TARGET_PRIVATE_IP} 8080 || echo "VALIDATE_RC=$?"
+echo "PHASE_AB_DONE $(date)"
+
+# TX saturation burst (ticket 85f7fd8cdb gate): 96 persistent connections
+# against the two-shard target. wrk keeps connections alive, so the request
+# rate stays high and the TX ring sees its worst case.
+set +e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq >/tmp/apt.log 2>&1
+apt-get install -y -qq wrk >>/tmp/apt.log 2>&1
+WRK_BIN=$(command -v wrk || echo "")
+if [ -z "$WRK_BIN" ]; then
+    echo "WRK_MISSING $(date)"
+    tail -5 /tmp/apt.log
+else
+    echo "BURST_IDLE_BEFORE $(date)"
+    sleep 25
+    echo "BURST_START $(date)"
+    "$WRK_BIN" -t4 -c96 -d60s --latency http://{TARGET_PRIVATE_IP}:8080/ 2>&1
+    echo "BURST_RC=$?"
+    echo "BURST_END $(date)"
+    sleep 25
+    echo "BURST_IDLE_AFTER $(date)"
+fi
 echo "ALL_DONE"
 """
 
@@ -662,6 +685,49 @@ def verify_gates(console_log: str, result: dict) -> list[str]:
     return failures
 
 
+STATS_RE = re.compile(r"NETKRAFT STATS s0\((?P<s0>[^)]*)\) s1\((?P<s1>[^)]*)\)")
+
+
+def stats_rows(console_log):
+    """Cumulative TX frames and served requests from each STATS line."""
+    rows = []
+    for line in console_log.splitlines():
+        m = STATS_RE.search(line)
+        if not m:
+            continue
+
+        def num(part, key):
+            hit = re.search(rf"[^a-z_]{key}=(\d+)", " " + part)
+            return int(hit.group(1)) if hit else 0
+
+        rows.append(
+            {
+                "tx": num(m.group("s0"), "tx") + num(m.group("s1"), "tx"),
+                "http": num(m.group("s0"), "http_ok") + num(m.group("s1"), "http_ok"),
+            }
+        )
+    return rows
+
+
+def report_tx_ratio(console_log, min_req=200):
+    """TX frames per served request over the busy intervals. Prints every
+    interval so the record shows the steady state, not one average."""
+    rows = stats_rows(console_log)
+    busy_tx = 0
+    busy_http = 0
+    for a, b in zip(rows, rows[1:]):
+        d_tx = b["tx"] - a["tx"]
+        d_http = b["http"] - a["http"]
+        if d_http > 0:
+            print(f"[STATS] interval tx={d_tx} req={d_http} ratio={d_tx / d_http:.3f}")
+        if d_http >= min_req:
+            busy_tx += d_tx
+            busy_http += d_http
+    if busy_http == 0:
+        return (float("nan"), 0, 0)
+    return (busy_tx / busy_http, busy_tx, busy_http)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Validate NetKraft multi-queue ENA on EC2.")
     parser.add_argument(
@@ -704,7 +770,7 @@ def main():
         )
         print(f"[INFO] Target public={target_pub}, Client public={client_pub}")
 
-        diag, result, console_log = monitor_run(target_id, client_pub, build_dir, timeout_s=300)
+        diag, result, console_log = monitor_run(target_id, client_pub, build_dir, timeout_s=700)
         print("[INFO] Waiting 6s for final NETKRAFT STATS console flush...")
         time.sleep(6)
         latest_console = get_console_log(target_id)
@@ -743,6 +809,12 @@ def main():
     print("==================================================")
 
     failures = verify_gates(console_log, result)
+    ratio, busy_tx, busy_http = report_tx_ratio(console_log)
+    print(f"[INFO] Busy-window TX frames={busy_tx} requests={busy_http} ratio={ratio:.3f}")
+    if busy_http == 0:
+        failures.append("no busy STATS interval: the burst produced no measured load")
+    elif ratio > 1.35:
+        failures.append(f"TX frames per request {ratio:.3f} exceeds the 1.35 target")
     if failures:
         print("[FAIL] EC2 validation failed:")
         for f in failures:
