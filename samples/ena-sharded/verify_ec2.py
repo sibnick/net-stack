@@ -118,8 +118,11 @@ def run_phase_b_worker(worker_id, reqs_per_conn=10):
 def start_wire_capture():
     # Turn off client-NIC checksum validation so tcpdump sees the
     # raw wire checksums, then sample frames during phases A, B, and
-    # C. Returns (proc, fh, dev); proc is None when tcpdump is
-    # missing. [Ticket f68a61f8b4]
+    # C. GRO and LRO are also switched off: a merged frame carries
+    # the kernel's own checksum seed, written by tcp_gro_complete,
+    # not the wire bytes (run 4 flagged two merged 1920-byte frames
+    # this way). Returns (proc, fh, dev); proc is None when tcpdump
+    # is missing. [Ticket f68a61f8b4]
     dev = "eth0"
     try:
         out = subprocess.run(["ip", "route", "get", TARGET], capture_output=True,
@@ -129,7 +132,7 @@ def start_wire_capture():
             dev = m.group(1)
     except Exception:
         pass
-    for feat in ("rx-check", "tx-check"):
+    for feat in ("rx-check", "tx-check", "gro", "lro"):
         try:
             subprocess.run(["ethtool", "-K", dev, feat, "off"], capture_output=True,
                     timeout=5)
@@ -175,7 +178,7 @@ def finish_wire_capture(proc, fh, dev):
             out["wire_bad_sample"] = [ln[:220] for ln in bad[:25]]
         except Exception:
             out["wire_check"] = "capture-file-missing"
-    for feat in ("rx-check", "tx-check"):
+    for feat in ("rx-check", "tx-check", "gro", "lro"):
         try:
             subprocess.run(["ethtool", "-K", dev, feat, "on"], capture_output=True,
                     timeout=5)
