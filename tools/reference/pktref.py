@@ -200,8 +200,13 @@ must(
 )
 must(
     SOCKET_SRC,
-    r"else if \(s\.tt_rexmt\.armed\)\s*\n\s*armShimRexmt\(s\.tt_rexmt, s\.tt_rexmt\.mode, s\.tt_rexmt\.shift, nowMs\);",
+    r"else if \(s\.tt_rexmt\.armed\)\s*\n\s*\{\s*\n\s*armShimRexmt\(s\.tt_rexmt, s\.tt_rexmt\.mode, s\.tt_rexmt\.shift, nowMs\);\s*\n\s*noteDeadline\(s\.tt_rexmt\.deadline\);",
     "partial ack restarts the RTO timer at the current shift",
+)
+must(
+    SOCKET_SRC,
+    r"if \(nowMs < nextTimerDeadlineMs\)\s*\n\s*return 0;",
+    "idle ticks skip the scan via the cached deadline",
 )
 must(DISPATCH_SRC, r"ushort nextIpId = 1;", "ip id starts at 1")
 must(DISPATCH_SRC, r"nextIpId \+= 1;", "ip id steps by 1")

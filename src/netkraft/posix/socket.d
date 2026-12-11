@@ -367,6 +367,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private size_t twActiveCount;
     private ulong[TIMER_WORDS] activeTimerBits;
     private size_t activeTimerCount;
+    /// Lower bound on the deadline of every armed socket timer
+    /// (ticket 5b38339046). tickTimers returns 0 in O(1) while the
+    /// clock stays below it. Arms lower it with one min(). Disarms
+    /// and advances leave it alone: a bound below the truth only
+    /// asks tickTimers for one conservative scan, never a wrong
+    /// skip. A fire-free full scan rebuilds it to the true minimum.
+    /// ulong.max means no timer is armed or no arm is noted.
+    private ulong nextTimerDeadlineMs = ulong.max;
     private ushort nextEphemeral = POSIX_TCP_EPHEMERAL_FIRST;
     private ushort nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
     private uint issCounter = 1000;
@@ -755,6 +763,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // The SYN is outstanding: arm the retransmit timer (connect_1
         // arms tt_rexmt with the RexmtSyn mode in the model).
         armShimRexmt(s.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
+        noteDeadline(s.tt_rexmt.deadline);
         syncTimerBit(tidx);
         return SocketError.wouldBlock; // EINPROGRESS: poll writable
     }
@@ -1279,12 +1288,28 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// when one firing was handled, 0 when none was due. Host tests pass
     /// the trace virtual clock; the Unikraft glue passes
     /// plat.unikraft.clock milliseconds.
+    ///
+    /// Idle polls cost O(1) (ticket 5b38339046): the cached lower bound
+    /// nextTimerDeadlineMs and the TIME_WAIT head expireMs gate both the
+    /// sweep and the slot scan. Only a scan can rebuild the cache, and a
+    /// firing scan returns before the rebuild, so the next call scans
+    /// once more and the drain loop stays intact.
     size_t tickTimers(ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
     {
         txLen = 0;
-        sweepTimeWait(nowMs);
-        if (activeTimerCount == 0)
+        // TIME_WAIT entries append in clock order, so the head carries
+        // the earliest expireMs.
+        immutable ulong nextTwExpireMs = twHead < 0 ? ulong.max : timeWaits[twHead].expireMs;
+        if (nowMs >= nextTwExpireMs)
+            sweepTimeWait(nowMs);
+        if (nowMs < nextTimerDeadlineMs)
             return 0;
+        if (activeTimerCount == 0)
+        {
+            nextTimerDeadlineMs = ulong.max;
+            return 0;
+        }
+        ulong nextDeadline = ulong.max;
         foreach (w; 0 .. TIMER_WORDS)
         {
             ulong word = activeTimerBits[w];
@@ -1293,10 +1318,25 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 immutable uint bit = ctz64(word);
                 immutable int idx = cast(int)((w << 6) | bit);
                 word &= word - 1;
-                if (idx < MAX_TCP_SOCKETS && tickSlot(idx, nowMs, txFrameBuf, txLen) != 0)
+                if (idx >= MAX_TCP_SOCKETS)
+                    continue;
+                if (tickSlot(idx, nowMs, txFrameBuf, txLen) != 0)
                     return 1;
+                const TcpSlot* s = &tslots[idx];
+                if (s.used && s.state != TcpState.CLOSED)
+                {
+                    if (s.tt_rexmt.armed && s.tt_rexmt.deadline < nextDeadline)
+                        nextDeadline = s.tt_rexmt.deadline;
+                    if (s.tt_persist.armed && s.tt_persist.deadline < nextDeadline)
+                        nextDeadline = s.tt_persist.deadline;
+                    if (s.tt_keep.armed && s.tt_keep.deadline < nextDeadline)
+                        nextDeadline = s.tt_keep.deadline;
+                    if (s.tt_delack.armed && s.tt_delack.deadline < nextDeadline)
+                        nextDeadline = s.tt_delack.deadline;
+                }
             }
         }
+        nextTimerDeadlineMs = nextDeadline;
         return 0;
     }
 
@@ -1376,6 +1416,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if ((x & 0x0000_0000_0000_0001UL) == 0)
             n += 1;
         return n;
+    }
+
+    /// Lower the cached deadline when one arm asks for an earlier
+    /// expiry. One compare; safe on every timer arm site. See
+    /// nextTimerDeadlineMs.
+    private void noteDeadline(ulong deadline) pure @nogc nothrow
+    {
+        if (deadline < nextTimerDeadlineMs)
+            nextTimerDeadlineMs = deadline;
     }
 
     private void syncTimerBit(int idx) pure @nogc nothrow
@@ -1822,6 +1871,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (!s.tt_rexmt.armed)
         {
             armShimRexmt(s.tt_rexmt, RexmtMode.Rexmt, 0, nowMs);
+            noteDeadline(s.tt_rexmt.deadline);
             syncTimerBit(tidx);
         }
         frameLen = flen;
@@ -1829,10 +1879,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Arm (or re-baseline) the zero-window persist timer.
-    private static void armPersist(ref TcpSlot s, ulong nowMs) pure @nogc nothrow
+    private void armPersist(ref TcpSlot s, ulong nowMs) pure @nogc nothrow
     {
         s.persistIntvlMs = POSIX_PERSIST_BASE_MS;
         s.tt_persist.arm(nowMs + s.persistIntvlMs);
+        noteDeadline(s.persistIntvlMs + nowMs);
     }
 
     /// Timer expired with retries exhausted (timer_tt_rexmtsyn_1) or
@@ -1945,6 +1996,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             txLen = flen;
             startRexmtTimer(s.tt_rexmt, ri, s.tt_rexmt.mode,
                     cast(ubyte)(s.tt_rexmt.shift + 1), nowMs);
+            noteDeadline(s.tt_rexmt.deadline);
             syncTimerBit(idx);
             return 1;
         }
@@ -1977,6 +2029,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             immutable ulong next = s.persistIntvlMs * 2;
             s.persistIntvlMs = next > POSIX_PERSIST_MAX_MS ? POSIX_PERSIST_MAX_MS : next;
             s.tt_persist.arm(nowMs + s.persistIntvlMs);
+            noteDeadline(nowMs + s.persistIntvlMs);
             syncTimerBit(idx);
             return 1;
         }
@@ -1995,6 +2048,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 // Not idle: defer the probe one interval.
                 s.tt_keep.arm(nowMs + POSIX_KEEP_INTVL_MS);
+                noteDeadline(nowMs + POSIX_KEEP_INTVL_MS);
                 syncTimerBit(idx);
                 return 1;
             }
@@ -2017,6 +2071,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                         false, null, nowMs, txFrameBuf, klen);
             txLen = klen;
             s.tt_keep.arm(nowMs + POSIX_KEEP_INTVL_MS);
+            noteDeadline(nowMs + POSIX_KEEP_INTVL_MS);
             syncTimerBit(idx);
             return 1;
         }
@@ -2044,7 +2099,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// current shift; a full ack stops it), and promote a fully
     /// acknowledged SYN-RECEIVED socket to ESTABLISHED (RFC 793
     /// Section 3.3).
-    private static void advanceAck(ref TcpSlot s, uint ackRaw, ulong nowMs)
+    private void advanceAck(ref TcpSlot s, uint ackRaw, ulong nowMs)
     {
         immutable SeqLocal ack = SeqLocal(ackRaw);
         if (!ack.gt(s.sndUna) || ack.gt(s.sndNxt))
@@ -2066,7 +2121,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.sndUna == s.sndNxt)
             s.tt_rexmt.clear();
         else if (s.tt_rexmt.armed)
+        {
             armShimRexmt(s.tt_rexmt, s.tt_rexmt.mode, s.tt_rexmt.shift, nowMs);
+            noteDeadline(s.tt_rexmt.deadline);
+        }
         if (s.synAcked && s.state == TcpState.SYN_RECEIVED)
             s.state = TcpState.ESTABLISHED;
     }
@@ -2351,6 +2409,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw, true, null,
                 nowMs, txFrameBuf, flen);
         armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
+        noteDeadline(c.tt_rexmt.deadline);
         syncTimerBit(childIdx);
         s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
         s.blCount += 1;
@@ -2408,6 +2467,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
 
         c.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
+        noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
         syncTimerBit(childIdx);
         s.backlog[(s.blHead + s.blCount) % LISTEN_BACKLOG_MAX] = childIdx;
         s.blCount += 1;
@@ -2546,6 +2606,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
         s.keepProbes = 0;
         s.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
+        noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
         syncTimerBit(idx);
 
         // SYN_SENT -> ESTABLISHED or SYN_RECEIVED (deliver_in_2).
@@ -2666,6 +2727,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 if (s.delackSegs < ubyte.max)
                     s.delackSegs += 1;
                 s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
+                noteDeadline(nowMs + defaultPolicy.delackTimeoutMs);
                 syncTimerBit(idx);
                 flen = 0;
             }
