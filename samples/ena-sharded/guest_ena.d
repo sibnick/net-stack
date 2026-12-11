@@ -76,6 +76,7 @@ align(64) private struct ShardWorkerState
     ushort[MAX_CHILDREN] rxLen;
     uint[MAX_CHILDREN] connReqs;
     bool[MAX_CHILDREN] closePending; // request served; FIN waits for TX room
+    bool[MAX_CHILDREN] pendingSegs; // the ring holds unsent response segments
     ubyte[REQ_BUF_CAP][MAX_CHILDREN] reqBuf;
     size_t childCount;
 
@@ -406,6 +407,30 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
     }
 }
 
+/// Flushes segments the socket TX ring still holds unsent after a
+/// send queued the whole response. One send call moves at most one
+/// segment onto the wire (ticket f68a61f8b4: the sample learned this
+/// on EC2, where a padded response stalled after its first segment).
+/// Empty sends flush the rest. True when the ring has nothing left
+/// to move; false when staging hit queue saturation and the socket
+/// still holds segments.
+private bool pumpQueuedSegments(S, Q)(ref S sh, ref Q q, ref ShardWorkerState w, int fd, ulong nowMs) @trusted
+{
+    while (sh.txHoldLen == 0)
+    {
+        size_t wrote, txLen;
+        immutable auto err = sh.table.send(fd, null, nowMs, sh.txBuf[], wrote, txLen);
+        if (txLen == 0)
+            return true; // ring drained
+        if (err != SocketError.ok)
+            return true; // socket gone: nothing left to pump
+        w.localTxFrames += 1;
+        if (!sh.stageTxOrHold(q, txLen))
+            return false; // held: retry the rest on the next pass
+    }
+    return false; // another frame is held: retry after it drains
+}
+
 private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
         ref ShardWorkerState w, ulong nowMs) @trusted
 {
@@ -428,6 +453,7 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                 w.rxLen[idx] = 0;
                 w.connReqs[idx] = 0;
                 w.closePending[idx] = false;
+                w.pendingSegs[idx] = false;
                 w.localTcpAccepted += 1;
             }
             else
@@ -450,6 +476,19 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
     {
         immutable int fd = w.children[idx];
         bool done = w.closePending[idx]; // a held FIN from the last pass
+
+        // Ticket f68a61f8b4: finish a queued multi-segment response
+        // before any new event on this descriptor.
+        if (!done && w.pendingSegs[idx] && sh.txHoldLen == 0)
+        {
+            if (pumpQueuedSegments(sh, q, w, fd, nowMs))
+                w.pendingSegs[idx] = false;
+            else
+            {
+                idx += 1; // still held: retry on the next pass
+                continue;
+            }
+        }
 
         if (!done)
         {
@@ -508,8 +547,23 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                         break;
                     }
 
+                    // Ticket f68a61f8b4: the send queued the whole
+                    // response but moved one segment. Flush the rest
+                    // now, or after the held frame drains.
+                    if (holdStop)
+                        w.pendingSegs[idx] = true;
+                    else
+                        w.pendingSegs[idx] = !pumpQueuedSegments(sh, q, w, fd, nowMs);
+
                     if (closeConn)
                     {
+                        if (w.pendingSegs[idx] || sh.txHoldLen > 0)
+                        {
+                            // Serve the FIN after the ring drains.
+                            w.closePending[idx] = true;
+                            w.rxLen[idx] = 0; // request consumed
+                            break;
+                        }
                         done = true;
                         break;
                     }
@@ -540,6 +594,16 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                 w.closePending[idx] = true; // request served; retry the FIN
                 return false;
             }
+            if (w.pendingSegs[idx])
+            {
+                // Ticket f68a61f8b4: the FIN goes after the data.
+                if (!pumpQueuedSegments(sh, q, w, fd, nowMs))
+                {
+                    idx += 1; // ring not drained: close on the next pass
+                    continue;
+                }
+                w.pendingSegs[idx] = false;
+            }
             size_t closeTx;
             sh.table.close(fd, nowMs, sh.txBuf[], closeTx);
             if (closeTx > 0)
@@ -568,6 +632,7 @@ private void removeChild(ref ShardWorkerState w, size_t idx) @safe @nogc nothrow
         w.rxLen[j] = w.rxLen[j + 1];
         w.connReqs[j] = w.connReqs[j + 1];
         w.closePending[j] = w.closePending[j + 1];
+        w.pendingSegs[j] = w.pendingSegs[j + 1];
         w.reqBuf[j][] = w.reqBuf[j + 1][];
     }
     w.childCount -= 1;

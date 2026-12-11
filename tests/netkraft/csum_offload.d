@@ -673,3 +673,173 @@ unittest
     assert(dev.txLogged == 2);
     assert((dev.txLog[1].flags & UK_NETBUF_F_PARTIAL_CSUM) == 0);
 }
+
+/// Builds one Ethernet/IPv4/TCP frame carrying payload bytes.
+private size_t buildTcpDataFrame(ushort sp, ushort dp, uint seq, uint ack,
+        ubyte tcpFlags, const(ubyte)[] payload, ubyte[] frame)
+{
+    immutable size_t segLen = 20 + payload.length;
+    immutable size_t frameLen = ETH_HLEN + IPV4_HLEN_MIN + segLen;
+    if (frame.length < frameLen)
+        return 0;
+
+    EthHeader eth;
+    eth.dstMac = HOST_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IP);
+
+    Ipv4Header ip;
+    ip.setVersionIhl(4, 5);
+    ip.totalLength(cast(ushort)(IPV4_HLEN_MIN + segLen));
+    ip.ttl = 64;
+    ip.protocol = IPPROTO_TCP;
+    ip.srcAddr = PEER_IP;
+    ip.dstAddr = HOST_IP;
+
+    TcpHeader th;
+    th.srcPort(sp);
+    th.dstPort(dp);
+    th.seqNum(seq);
+    th.ackNum(ack);
+    th.setDataOffset(5);
+    th.flags = tcpFlags;
+    th.window(16384);
+
+    MutPacketSlice ethCur = MutPacketSlice(frame[0 .. ETH_HLEN]);
+    MutPacketSlice ipCur = MutPacketSlice(frame[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
+    MutPacketSlice tcpCur = MutPacketSlice(frame[ETH_HLEN + IPV4_HLEN_MIN .. frameLen]);
+    if (!writeEthHeader(ethCur, eth) || !writeIpv4Header(ipCur, ip) || !writeTcpHeader(tcpCur, th))
+        return 0;
+    frame[ETH_HLEN + IPV4_HLEN_MIN + 20 .. frameLen] = payload[];
+
+    immutable size_t tcpStart = ETH_HLEN + IPV4_HLEN_MIN;
+    ushort ipCsum = internetChecksum(frame[ETH_HLEN .. tcpStart]);
+    frame[ETH_HLEN + 10] = cast(ubyte)(ipCsum >> 8);
+    frame[ETH_HLEN + 11] = cast(ubyte)(ipCsum & 0xFF);
+    ushort tcpCsum = tcpChecksum(PEER_IP, HOST_IP, frame[tcpStart .. frameLen]);
+    frame[tcpStart + 16] = cast(ubyte)(tcpCsum >> 8);
+    frame[tcpStart + 17] = cast(ubyte)(tcpCsum & 0xFF);
+    return frameLen;
+}
+
+@("TX multi-segment: empty sends drain the ring; every logged frame is checksum-clean")
+unittest
+{
+    // EC2 regression (ticket f68a61f8b4): a response larger than one
+    // MSS must reach the wire whole, and the second segment must keep
+    // the same checksum discipline as the first. The sample hit a
+    // stall here: one send queues the whole body but moves one
+    // segment, so an empty-send pump flushes the rest.
+    CsumMockDev dev;
+    dev.mac.addrBytes = HOST_MAC;
+    dev.features = UK_NETDEV_F_PARTIAL_CSUM;
+    auto shim = NetdevShim.create(mockOps(dev), UkAllocator.createDefault(),
+            PlatformClock.createDefault());
+    assert(shim.init(64, 64, 1, 1));
+    assert(shim.start());
+    NetdevQueue queue;
+    assert(shim.bindQueue(0, queue));
+
+    static immutable ubyte[4] anyIp = [0, 0, 0, 0];
+    CsumHarness h;
+    initHarness(h, queue.supportsChecksumOffload());
+    int listenFd = h.table.socket(SocketType.stream);
+    assert(listenFd >= 0);
+    assert(h.table.bind(listenFd, anyIp, 80) == SocketError.ok);
+    assert(h.table.listen(listenFd, 4) == SocketError.ok);
+
+    ubyte[256] frame;
+    ubyte[2048] txBuf;
+    immutable size_t tcpStart = ETH_HLEN + IPV4_HLEN_MIN;
+
+    // Handshake: SYN, then SYN-ACK out.
+    immutable size_t synLen = buildTcpFrame(51000, 80, 1, 0, 0x02, false, frame[]);
+    assert(synLen > 0);
+    size_t outLen = h.table.ingest(frame[0 .. synLen], 10, txBuf[]);
+    assert(outLen > 0 && h.table.takeTxChecksumSeed());
+    assert(queue.stageTxBatched(txBuf[0 .. outLen], true));
+    assert(queue.flushTx(16) == 1);
+    immutable uint saSeq = (cast(uint) dev.txLog[0].bytes[tcpStart + 4] << 24) | (
+            cast(uint) dev.txLog[0].bytes[tcpStart + 5] << 16) | (
+            cast(uint) dev.txLog[0].bytes[tcpStart + 6] << 8) | dev.txLog[0].bytes[tcpStart + 7];
+
+    // A request that finishes the handshake and carries data.
+    static immutable ubyte[21] request = cast(immutable(ubyte[21])) "GET /big/0 HTTP/1.1\r\n";
+    immutable size_t reqLen = buildTcpDataFrame(51000, 80, 2, saSeq + 1, 0x18, request[], frame[]);
+    assert(reqLen > 0);
+    outLen = h.table.ingest(frame[0 .. reqLen], 20, txBuf[]);
+    if (outLen > 0)
+    {
+        // A pure ACK rides out before the response exists.
+        immutable bool ackSeed = h.table.takeTxChecksumSeed();
+        assert(queue.stageTxBatched(txBuf[0 .. outLen], ackSeed));
+        assert(queue.flushTx(16) >= 1);
+    }
+
+    int child;
+    ubyte[4] peerIp;
+    ushort peerPort;
+    assert(h.table.accept(listenFd, child, peerIp, peerPort) == SocketError.ok);
+
+    // One send queues the whole 1832-byte body and moves the first
+    // full-MSS segment only.
+    ubyte[1832] body;
+    body[] = 'x';
+    size_t wrote, txLen;
+    assert(h.table.send(child, body[], 30, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == body.length && txLen > 0);
+    assert(h.table.takeTxChecksumSeed());
+    assert(queue.stageTxBatched(txBuf[0 .. txLen], true));
+    assert(queue.flushTx(16) >= 1);
+
+    // The pump drains the ring with empty sends.
+    size_t extraFrames = 0;
+    while (true)
+    {
+        size_t w2, t2;
+        assert(h.table.send(child, null, 40, txBuf[], w2, t2) == SocketError.ok);
+        if (t2 == 0)
+            break;
+        assert(h.table.takeTxChecksumSeed());
+        assert(queue.stageTxBatched(txBuf[0 .. t2], true));
+        assert(queue.flushTx(16) >= 1);
+        extraFrames += 1;
+    }
+    assert(extraFrames == 1); // 1832 bytes = one MSS + one tail segment
+
+    // Wire check per device model: an unmarked frame carries a full
+    // self-verifying checksum; a marked frame carries exactly the
+    // seed, flag, and geometry that the ENA rule completes. The IPv4
+    // header checksum stays software-computed in both cases.
+    size_t dataBytes;
+    bool sawData = false;
+    foreach (i; 0 .. dev.txLogged)
+    {
+        auto log = &dev.txLog[i];
+        if (log.len < ETH_HLEN + IPV4_HLEN_MIN + 20 || log.bytes[12] != 0x08 || log.bytes[13]
+                != 0x00)
+            continue;
+        assert(verifyChecksum(log.bytes[ETH_HLEN .. tcpStart]));
+        immutable size_t ipLen = cast(size_t)(log.bytes[ETH_HLEN] & 0x0F) * 4;
+        immutable size_t l4Start = ETH_HLEN + ipLen;
+        immutable size_t doff = cast(size_t)(log.bytes[l4Start + 12] >> 4) * 4;
+        immutable size_t totalLen = cast(size_t)(
+                (cast(uint) log.bytes[ETH_HLEN + 2] << 8) | log.bytes[ETH_HLEN + 3]);
+        dataBytes += totalLen - ipLen - doff;
+        if (totalLen > ipLen + doff)
+            sawData = true;
+        if ((log.flags & UK_NETBUF_F_PARTIAL_CSUM) != 0)
+        {
+            assert(log.csumStart == l4Start);
+            assert(log.csumOffset == 16);
+            immutable ushort field = cast(ushort)(
+                    (cast(uint) log.bytes[l4Start + 16] << 8) | log.bytes[l4Start + 17]);
+            assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_TCP));
+        }
+        else
+            assert(transportChecksum(HOST_IP, PEER_IP, IPPROTO_TCP,
+                    log.bytes[l4Start .. log.len]) == 0);
+    }
+    assert(sawData);
+    assert(dataBytes == body.length);
+}

@@ -115,6 +115,93 @@ def run_phase_b_worker(worker_id, reqs_per_conn=10):
                 pass
     return seen, errors
 
+<<<<<<< BEGIN MERGE CONFLICT: local copy shown first <<<<<<<<<<<< (line 112)
+def start_wire_capture():
+    # Turn off client-NIC checksum validation so tcpdump sees the
+    # raw wire checksums, then sample frames during phases A, B, and
+    # C. Returns (proc, fh, dev); proc is None when tcpdump is
+    # missing. [Ticket f68a61f8b4]
+    dev = "eth0"
+    try:
+        out = subprocess.run(["ip", "route", "get", TARGET], capture_output=True,
+                text=True, timeout=5).stdout
+        m = re.search(r"dev (\S+)", out)
+        if m:
+            dev = m.group(1)
+    except Exception:
+        pass
+    for feat in ("rx-check", "tx-check"):
+        try:
+            subprocess.run(["ethtool", "-K", dev, feat, "off"], capture_output=True,
+                    timeout=5)
+        except Exception:
+            pass
+    try:
+        fh = open("/tmp/wire.txt", "w", encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(["tcpdump", "-i", dev, "-nn", "-vv", "-c", "8000",
+                "tcp or udp"], stdout=fh, stderr=subprocess.DEVNULL)
+        return proc, fh, dev
+    except Exception:
+        return None, None, dev
+
+def finish_wire_capture(proc, fh, dev):
+    out = {"wire_check": "tcpdump-missing", "wire_pkts": 0, "wire_bad_csum": 0}
+    if proc is not None:
+        time.sleep(0.3)
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+        if fh is not None:
+            fh.close()
+        out["wire_check"] = "ran"
+        try:
+            with open("/tmp/wire.txt", "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+            out["wire_pkts"] = sum(1 for ln in lines
+                    if re.search(r"(^|\s)IP[6]? ", ln))
+            bad = [ln for ln in lines if BAD_CSUM_RE.search(ln)]
+            out["wire_bad_csum"] = len(bad)
+            out["wire_bad_sample"] = [ln[:220] for ln in bad[:25]]
+        except Exception:
+            out["wire_check"] = "capture-file-missing"
+    for feat in ("rx-check", "tx-check"):
+        try:
+            subprocess.run(["ethtool", "-K", dev, feat, "on"], capture_output=True,
+                    timeout=5)
+        except Exception:
+            pass
+    return out
+
+def run_phase_c(n_conns=24):
+    # Multi-KB path: the target pads the body past one MSS, so each
+    # response arrives as several segments. Checks status and that the
+    # full padded body is readable. [Ticket f68a61f8b4]
+    ok = 0
+    errors = []
+    for i in range(n_conns):
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(TARGET, PORT, timeout=10)
+            conn.request("GET", f"/big/{i}", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200 and len(body) >= 1500:
+                ok += 1
+            else:
+                errors.append(f"phase_c[{i}] status={resp.status} len={len(body)}")
+        except Exception as exc:
+            errors.append(f"phase_c[{i}] exc={exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return ok, errors
+
+||||||| COMMON ANCESTOR content follows ||||||||||||||||||||||||| (line 118)
 def start_wire_capture():
     # Turn off client-NIC checksum validation so tcpdump sees the
     # raw wire checksums, then sample frames during phases A, B, and
@@ -199,6 +286,179 @@ def run_phase_c(n_conns=24):
     return ok, errors
 
 def main():
+####### SUGGESTED CONFLICT RESOLUTION follows ###################
+def start_wire_capture():
+    # Turn off client-NIC checksum validation so tcpdump sees the
+    # raw wire checksums, then sample frames during phases A, B, and
+    # C. Returns (proc, fh, dev); proc is None when tcpdump is
+    # missing. [Ticket f68a61f8b4]
+    dev = "eth0"
+    try:
+        out = subprocess.run(["ip", "route", "get", TARGET], capture_output=True,
+                text=True, timeout=5).stdout
+        m = re.search(r"dev (\S+)", out)
+        if m:
+            dev = m.group(1)
+    except Exception:
+        pass
+    for feat in ("rx-check", "tx-check"):
+        try:
+            subprocess.run(["ethtool", "-K", dev, feat, "off"], capture_output=True,
+                    timeout=5)
+        except Exception:
+            pass
+    try:
+        fh = open("/tmp/wire.txt", "w", encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(["tcpdump", "-i", dev, "-nn", "-vv", "-c", "8000",
+                "tcp or udp"], stdout=fh, stderr=subprocess.DEVNULL)
+        return proc, fh, dev
+    except Exception:
+        return None, None, dev
+
+def finish_wire_capture(proc, fh, dev):
+    out = {"wire_check": "tcpdump-missing", "wire_pkts": 0, "wire_bad_csum": 0}
+    if proc is not None:
+        time.sleep(0.3)
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+        if fh is not None:
+            fh.close()
+        out["wire_check"] = "ran"
+        try:
+            with open("/tmp/wire.txt", "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            out["wire_pkts"] = sum(1 for ln in text.splitlines()
+                    if ln.startswith("IP ") or ln.startswith("IP6 "))
+            out["wire_bad_csum"] = len(BAD_CSUM_RE.findall(text))
+        except Exception:
+            out["wire_check"] = "capture-file-missing"
+    for feat in ("rx-check", "tx-check"):
+        try:
+            subprocess.run(["ethtool", "-K", dev, feat, "on"], capture_output=True,
+                    timeout=5)
+        except Exception:
+            pass
+    return out
+
+def run_phase_c(n_conns=24):
+    # Multi-KB path: the target pads the body past one MSS, so each
+    # response arrives as several segments. Checks status and that the
+    # full padded body is readable. [Ticket f68a61f8b4]
+    ok = 0
+    errors = []
+    for i in range(n_conns):
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(TARGET, PORT, timeout=10)
+            conn.request("GET", f"/big/{i}", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200 and len(body) >= 1500:
+                ok += 1
+            else:
+                errors.append(f"phase_c[{i}] status={resp.status} len={len(body)}")
+        except Exception as exc:
+            errors.append(f"phase_c[{i}] exc={exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return ok, errors
+
+def main():
+||||||| COMMON ANCESTOR content follows ||||||||||||||||||||||||| (line 112)
+def main():
+======= MERGED IN content follows =============================== (line 118)
+def start_wire_capture():
+    # Turn off client-NIC checksum validation so tcpdump sees the
+    # raw wire checksums, then sample frames during phases A, B, and
+    # C. Returns (proc, fh, dev); proc is None when tcpdump is
+    # missing. [Ticket f68a61f8b4]
+    dev = "eth0"
+    try:
+        out = subprocess.run(["ip", "route", "get", TARGET], capture_output=True,
+                text=True, timeout=5).stdout
+        m = re.search(r"dev (\S+)", out)
+        if m:
+            dev = m.group(1)
+    except Exception:
+        pass
+    for feat in ("rx-check", "tx-check"):
+        try:
+            subprocess.run(["ethtool", "-K", dev, feat, "off"], capture_output=True,
+                    timeout=5)
+        except Exception:
+            pass
+    try:
+        fh = open("/tmp/wire.txt", "w", encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(["tcpdump", "-i", dev, "-nn", "-vv", "-c", "8000",
+                "tcp or udp"], stdout=fh, stderr=subprocess.DEVNULL)
+        return proc, fh, dev
+    except Exception:
+        return None, None, dev
+
+def finish_wire_capture(proc, fh, dev):
+    out = {"wire_check": "tcpdump-missing", "wire_pkts": 0, "wire_bad_csum": 0}
+    if proc is not None:
+        time.sleep(0.3)
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+        if fh is not None:
+            fh.close()
+        out["wire_check"] = "ran"
+        try:
+            with open("/tmp/wire.txt", "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            out["wire_pkts"] = sum(1 for ln in text.splitlines()
+                    if ln.startswith("IP ") or ln.startswith("IP6 "))
+            out["wire_bad_csum"] = len(BAD_CSUM_RE.findall(text))
+        except Exception:
+            out["wire_check"] = "capture-file-missing"
+    for feat in ("rx-check", "tx-check"):
+        try:
+            subprocess.run(["ethtool", "-K", dev, feat, "on"], capture_output=True,
+                    timeout=5)
+        except Exception:
+            pass
+    return out
+
+def run_phase_c(n_conns=24):
+    # Multi-KB path: the target pads the body past one MSS, so each
+    # response arrives as several segments. Checks status and that the
+    # full padded body is readable. [Ticket f68a61f8b4]
+    ok = 0
+    errors = []
+    for i in range(n_conns):
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(TARGET, PORT, timeout=10)
+            conn.request("GET", f"/big/{i}", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200 and len(body) >= 1500:
+                ok += 1
+            else:
+                errors.append(f"phase_c[{i}] status={resp.status} len={len(body)}")
+        except Exception as exc:
+            errors.append(f"phase_c[{i}] exc={exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return ok, errors
+
+def main():
+>>>>>>> END MERGE CONFLICT >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
     t0 = time.time()
     cap_proc, cap_fh, cap_dev = start_wire_capture()
     pa_results, pa_errors = run_phase_a(120)
@@ -240,12 +500,26 @@ def main():
         "phase_b_ok": len(pb_results),
         "phase_b_expected": 240,
         "phase_b_conns": len(pb_conns),
+<<<<<<< BEGIN MERGE CONFLICT: local copy shown first <<<<<<<<<<<< (line 319)
+        "wire_bad_sample": wire.get("wire_bad_sample", []),
+        "errors_count": len(all_errors),
+####### SUGGESTED CONFLICT RESOLUTION follows ###################
         "phase_c_ok": pc_ok,
         "phase_c_expected": 24,
         "wire_check": wire["wire_check"],
         "wire_pkts": wire["wire_pkts"],
         "wire_bad_csum": wire["wire_bad_csum"],
         "errors_count": len(all_errors),
+||||||| COMMON ANCESTOR content follows ||||||||||||||||||||||||| (line 150)
+        "errors_count": len(all_errors),
+======= MERGED IN content follows =============================== (line 243)
+        "phase_c_ok": pc_ok,
+        "phase_c_expected": 24,
+        "wire_check": wire["wire_check"],
+        "wire_pkts": wire["wire_pkts"],
+        "wire_bad_csum": wire["wire_bad_csum"],
+        "errors_count": len(all_errors),
+>>>>>>> END MERGE CONFLICT >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
         "errors": all_errors[:20],
         "affinity_violations": affinity_violations,
         "shard_conn_counts": shard_conn_counts,
@@ -914,6 +1188,13 @@ def verify_gates(console_log: str, result: dict) -> list[str]:
         failures.append(f"phase_a_ok={result.get('phase_a_ok')} != 120")
     if result.get("phase_b_ok") != 240:
         failures.append(f"phase_b_ok={result.get('phase_b_ok')} != 240")
+<<<<<<< BEGIN MERGE CONFLICT: local copy shown first <<<<<<<<<<<< (line 989)
+        for ln in (result.get("wire_bad_sample") or [])[:8]:
+            failures.append(f"bad frame: {ln}")
+    if result.get("errors_count", 1) != 0:
+####### SUGGESTED CONFLICT RESOLUTION follows ###################
+        for ln in (result.get("wire_bad_sample") or [])[:8]:
+            failures.append(f"bad frame: {ln}")
     # Multi-KB segments plus checksum-clean wire capture, ticket f68a61f8b4.
     if result.get("phase_c_ok") != 24:
         failures.append(f"phase_c_ok={result.get('phase_c_ok')} != 24")
@@ -924,6 +1205,20 @@ def verify_gates(console_log: str, result: dict) -> list[str]:
     if result.get("wire_bad_csum", 1) != 0:
         failures.append(f"wire_bad_csum={result.get('wire_bad_csum')} != 0")
     if result.get("errors_count", 1) != 0:
+||||||| COMMON ANCESTOR content follows ||||||||||||||||||||||||| (line 819)
+    if result.get("errors_count", 1) != 0:
+======= MERGED IN content follows =============================== (line 917)
+    # Multi-KB segments plus checksum-clean wire capture, ticket f68a61f8b4.
+    if result.get("phase_c_ok") != 24:
+        failures.append(f"phase_c_ok={result.get('phase_c_ok')} != 24")
+    if result.get("wire_check") != "ran":
+        failures.append(f"wire_check={result.get('wire_check')!r} != 'ran'")
+    if not result.get("wire_pkts", 0) > 0:
+        failures.append(f"wire_pkts={result.get('wire_pkts')} not > 0")
+    if result.get("wire_bad_csum", 1) != 0:
+        failures.append(f"wire_bad_csum={result.get('wire_bad_csum')} != 0")
+    if result.get("errors_count", 1) != 0:
+>>>>>>> END MERGE CONFLICT >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
         failures.append(
             f"errors_count={result.get('errors_count')} errors={result.get('errors')}"
         )
