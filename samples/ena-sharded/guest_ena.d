@@ -2,7 +2,7 @@
 module netkraft.ena_sharded;
 
 version (Unikraft)  : import core.atomic : MemoryOrder, atomicLoad, atomicStore;
-import netkraft.meta.config : RuntimeLimits;
+import netkraft.meta.config : AppLimits;
 import netkraft.net.flow_steer : FlowSteerConfig;
 import netkraft.net.ipv4.arp : buildArpRequest;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
@@ -16,9 +16,12 @@ import netkraft.posix.socket : bridgeClose, bridgeCreateOnShard,
 @safe @nogc nothrow:
 
 private enum ushort HTTP_PORT = 8080;
-private enum ushort SHARD_COUNT = 2;
+version (NetKraftShards4)
+    private enum ushort SHARD_COUNT = 4;
+else
+    private enum ushort SHARD_COUNT = 2;
 private enum size_t REQ_BUF_CAP = 1024;
-private enum size_t MAX_CHILDREN = RuntimeLimits.maxTcp;
+private enum size_t MAX_CHILDREN = AppLimits.maxTcp;
 private static immutable ubyte[4] ANY_IP = [0, 0, 0, 0];
 private static immutable ubyte[4] LOCAL_IP = [172, 31, 16, 153];
 private static immutable ubyte[4] NETMASK = [255, 255, 240, 0];
@@ -101,7 +104,7 @@ align(64) private struct ShardWorkerState
 private __gshared NetdevShim device;
 private __gshared PlatformClock clock;
 private __gshared NetdevQueue[SHARD_COUNT] queues;
-private __gshared ShardSetT!(RuntimeLimits, SHARD_COUNT) shardSet;
+private __gshared ShardSetT!(AppLimits, SHARD_COUNT) shardSet;
 private __gshared ShardWorkerState[SHARD_COUNT] workers;
 
 // rdtsc pump profile (ticket 5b38339046). Compiled in only with
@@ -159,6 +162,13 @@ version (ProfRdtsc)
     }
 }
 
+/// Reports the compiled shard count so the C side stays generic.
+/// [Ticket a7cd39829e]
+extern (C) ushort netkraft_ena_shard_count() @trusted
+{
+    return SHARD_COUNT;
+}
+
 /// Initializes ENA with 2 queues, 2 SocketShardT instances, and port 8080 listeners.
 extern (C) int netkraft_ena_init(ushort numShards) @trusted
 {
@@ -211,23 +221,27 @@ extern (C) int netkraft_ena_init(ushort numShards) @trusted
 
     if (posixShardCount() != SHARD_COUNT)
         return -11;
-    if (shardSet.shard(0).fdEnd() != shardSet.shard(1).fdBase())
-        return -12;
-    if (posixShardForFd(shardSet.shard(0).fdBase()) != 0)
-        return -13;
-    if (posixShardForFd(shardSet.shard(1).fdBase()) != 1)
-        return -14;
+    // Adjacency and per-shard fd routing must hold for every shard.
+    foreach (ushort s; 1 .. SHARD_COUNT)
+        if (shardSet.shard(cast(ushort)(s - 1)).fdEnd() !=
+                shardSet.shard(s).fdBase())
+            return -12;
+    foreach (ushort s; 0 .. SHARD_COUNT)
+    {
+        if (posixShardForFd(shardSet.shard(s).fdBase()) != s)
+            return -13;
+    }
 
-    int probe0 = bridgeCreateOnShard(0, 1);
-    int probe1 = bridgeCreateOnShard(1, 1);
-    if (probe0 < shardSet.shard(0).fdBase() || probe0 >= shardSet.shard(0).fdEnd())
-        return -15;
-    if (probe1 < shardSet.shard(1).fdBase() || probe1 >= shardSet.shard(1).fdEnd())
-        return -16;
-    if (posixShardForFd(probe0) != 0 || posixShardForFd(probe1) != 1)
-        return -17;
-    if (bridgeClose(probe0, 0) != 0 || bridgeClose(probe1, 0) != 0)
-        return -18;
+    foreach (ushort s; 0 .. SHARD_COUNT)
+    {
+        int probe = bridgeCreateOnShard(s, 1);
+        if (probe < shardSet.shard(s).fdBase() || probe >= shardSet.shard(s).fdEnd())
+            return -15;
+        if (posixShardForFd(probe) != s)
+            return -17;
+        if (bridgeClose(probe, 0) != 0)
+            return -18;
+    }
 
     foreach (ushort s; 0 .. SHARD_COUNT)
     {

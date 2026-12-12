@@ -85,6 +85,24 @@ enum SocketLimits TestLimits = SocketLimits(8, 8, 4, 2048, 2048, 16);
 /// Larger runtime limits profile for Unikraft guests and samples.
 enum SocketLimits RuntimeLimits = SocketLimits(32, 64, 32, 16384, 16384, 256);
 
+/// Serve profile for HTTP workloads: listener and children together
+/// hold 2048 TCP descriptors, one listener queues a backlog of 1024,
+/// and the 2MSL table recycles 2048 connections. Rings carry 4 KiB,
+/// which fits twelve 327 B responses plus ACK slack. The static data
+/// image grows by about 40 MiB with this profile. [Ticket a7cd39829e]
+enum SocketLimits ServeLimits = SocketLimits(32, 2048, 1024, 4096, 4096, 2048);
+
+/// Profile an app instantiates. The default is RuntimeLimits. Build
+/// with -d-version=NETKRAFT_SERVE_LIMITS for the serve profile, or
+/// -d-version=NETKRAFT_TEST_LIMITS for the small test profile.
+/// [Ticket a7cd39829e]
+version (NETKRAFT_SERVE_LIMITS)
+    enum SocketLimits AppLimits = ServeLimits;
+else version (NETKRAFT_TEST_LIMITS)
+    enum SocketLimits AppLimits = TestLimits;
+else
+    enum SocketLimits AppLimits = RuntimeLimits;
+
 /// Validates a SocketLimits profile at compile time. Ring and backlog
 /// capacities must be powers of two: the hot paths index them with
 /// bitmasks instead of modulo. [Ticket 7aaa4d588c]
@@ -107,6 +125,8 @@ bool isValidSocketLimits(SocketLimits limits)
 
 static assert(isValidSocketLimits(TestLimits));
 static assert(isValidSocketLimits(RuntimeLimits));
+static assert(isValidSocketLimits(ServeLimits));
+static assert(ServeLimits.maxTcp >= 1024 && ServeLimits.listenBacklog >= 1024);
 
 /// Validates a DeterminizationPolicy at compile time.
 bool isValidPolicy(DeterminizationPolicy policy)
@@ -293,9 +313,20 @@ unittest
 {
     static assert(isValidSocketLimits(TestLimits));
     static assert(isValidSocketLimits(RuntimeLimits));
+    static assert(isValidSocketLimits(ServeLimits));
     assert(TestLimits.maxUdp == 8 && TestLimits.maxTcp == 8);
     assert(TestLimits.listenBacklog == 4 && TestLimits.maxTimeWait == 16);
     assert(RuntimeLimits.maxTcp > 8 && RuntimeLimits.txRingBytes > 2048);
+    assert(ServeLimits.maxTcp == 2048 && ServeLimits.listenBacklog == 1024);
+    assert(ServeLimits.maxTimeWait == 2048);
+    // AppLimits follows the build version flags. Default build:
+    // RuntimeLimits. [Ticket a7cd39829e]
+    version (NETKRAFT_SERVE_LIMITS)
+        assert(AppLimits.maxTcp == 2048);
+    else version (NETKRAFT_TEST_LIMITS)
+        assert(AppLimits.maxTcp == 8);
+    else
+        assert(AppLimits.maxTcp == RuntimeLimits.maxTcp);
 
     SocketLimits bad = TestLimits;
     bad.maxTcp = 0;
