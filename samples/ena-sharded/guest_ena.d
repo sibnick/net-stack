@@ -18,6 +18,8 @@ import netkraft.posix.socket : bridgeClose, bridgeCreateOnShard,
 private enum ushort HTTP_PORT = 8080;
 version (NetKraftShards4)
     private enum ushort SHARD_COUNT = 4;
+else version (NetKraftShards1)
+    private enum ushort SHARD_COUNT = 1;
 else
     private enum ushort SHARD_COUNT = 2;
 private enum size_t REQ_BUF_CAP = 1024;
@@ -223,8 +225,7 @@ extern (C) int netkraft_ena_init(ushort numShards) @trusted
         return -11;
     // Adjacency and per-shard fd routing must hold for every shard.
     foreach (ushort s; 1 .. SHARD_COUNT)
-        if (shardSet.shard(cast(ushort)(s - 1)).fdEnd() !=
-                shardSet.shard(s).fdBase())
+        if (shardSet.shard(cast(ushort)(s - 1)).fdEnd() != shardSet.shard(s).fdBase())
             return -12;
     foreach (ushort s; 0 .. SHARD_COUNT)
     {
