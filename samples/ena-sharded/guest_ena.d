@@ -9,7 +9,7 @@ import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevQueue, NetdevShim, UkNetdevOps;
-import netkraft.posix.shard : ShardSetT;
+import netkraft.posix.shard : ShardSetT, SocketShardT;
 import netkraft.posix.socket : bridgeClose, bridgeCreateOnShard,
     posixShardCount, posixShardForFd, READY_READABLE, SocketError, SocketType;
 
@@ -22,6 +22,9 @@ else version (NetKraftShards1)
     private enum ushort SHARD_COUNT = 1;
 else
     private enum ushort SHARD_COUNT = 2;
+
+/// ENA RX/TX descriptor ring depth per queue. [Ticket 8544104a75]
+private enum ushort ENA_RING_DESC = 256;
 private enum size_t REQ_BUF_CAP = 1024;
 private enum size_t MAX_CHILDREN = AppLimits.maxTcp;
 private static immutable ubyte[4] ANY_IP = [0, 0, 0, 0];
@@ -194,7 +197,10 @@ extern (C) int netkraft_ena_init(ushort numShards) @trusted
             return -4;
     }
 
-    if (!device.init(128, 128, SHARD_COUNT, SHARD_COUNT))
+    // Ticket 8544104a75: ENA descriptor rings 256 deep per queue,
+    // enough to ride out a full HTTP response burst without refill
+    // stalls. Tunable through this constant.
+    if (!device.init(ENA_RING_DESC, ENA_RING_DESC, SHARD_COUNT, SHARD_COUNT))
         return -5;
     if (!device.start())
         return -6;
@@ -263,6 +269,51 @@ extern (C) int netkraft_ena_init(ushort numShards) @trusted
     return 0;
 }
 
+/// Scratch for the direct RX sink: the per-shard owners plus the
+/// running clock the sink advances frame by frame. [Ticket 8544104a75]
+private struct RxSinkCtx
+{
+    ushort sid;
+    SocketShardT!AppLimits* sh;
+    NetdevQueue* q;
+    ShardWorkerState* w;
+    ulong nowMs;
+    bool paused;
+}
+
+/// Consumes one frame straight from the driver buffer (ticket 8544104a75):
+/// counters, the stack ingest, and TX staging, all before the netbuf
+/// returns. False reports TX backpressure: the poll stops, the rest of
+/// the burst waits in the staging ring, and later frames wait on the
+/// device.
+private bool rxSinkDirect(void* ctx, const(ubyte)[] frame, ulong tsNs, bool hwCsumValid) @trusted
+{
+    auto c = cast(RxSinkCtx*) ctx;
+    immutable ulong pktMs = tsNs / 1_000_000UL;
+    if (pktMs > c.nowMs)
+        c.nowMs = pktMs;
+    c.w.localRxFrames += 1;
+    if (frame.length >= 14 && frame[12] == 0x08 && frame[13] == 0x06)
+        c.w.localArpRx += 1;
+
+    version (ProfRdtsc) immutable ulong profIg0 = netkraft_prof_rdtsc();
+    immutable size_t txLen = c.sh.ingest(frame, c.nowMs, c.sh.txBuf[], hwCsumValid);
+    version (ProfRdtsc)
+    {
+        profAdd(profIng[c.sid], profIg0, netkraft_prof_rdtsc(), 1);
+        profIngCalls[c.sid] += 1;
+    }
+    if (txLen > 0)
+    {
+        c.w.localTxFrames += 1;
+        immutable bool staged = c.sh.stageTxOrHold(*c.q, txLen);
+        if (!staged)
+            c.paused = true;
+        return staged;
+    }
+    return true;
+}
+
 /// Runs one poll, ingest, timer, HTTP service, and flush cycle on one shard.
 extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
 {
@@ -299,16 +350,6 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         atomicStore!(MemoryOrder.raw)(w.arpSynced, w.localArpSynced);
     }
 
-    q.pollRx(32);
-    if (q.hasIoError())
-    {
-        w.localIoErrors += 1;
-        atomicStore!(MemoryOrder.raw)(w.ioErrors, w.localIoErrors);
-        version (ProfRdtsc)
-            profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
-        return -3;
-    }
-
     bool txPaused = false;
     if (sid == 0 && !w.arpProbeSent)
     {
@@ -322,6 +363,10 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         }
     }
 
+    // Ticket 8544104a75: deliver frames straight to the stack from the
+    // driver buffers, skipping both staging copies. The ring loop drains
+    // leftovers first: a TX pause staged them, and they predate anything
+    // the next direct poll delivers.
     ulong nowMs = clock.monotonicMs();
     size_t len;
     ulong tsNs;
@@ -348,6 +393,29 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
             txPaused = !sh.stageTxOrHold(*q, txLen);
         }
     }
+
+    RxSinkCtx sinkCtx;
+    sinkCtx.sid = sid;
+    sinkCtx.sh = sh;
+    sinkCtx.q = q;
+    sinkCtx.w = w;
+    sinkCtx.nowMs = nowMs;
+    if (!txPaused)
+    {
+        q.pollRxDirect(&rxSinkDirect, &sinkCtx, 32);
+        if (sinkCtx.paused)
+            txPaused = true;
+    }
+    if (q.hasIoError())
+    {
+        w.localIoErrors += 1;
+        atomicStore!(MemoryOrder.raw)(w.ioErrors, w.localIoErrors);
+        version (ProfRdtsc)
+            profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
+        return -3;
+    }
+    if (sinkCtx.nowMs > nowMs)
+        nowMs = sinkCtx.nowMs;
 
     version (ProfRdtsc) immutable ulong profT1 = netkraft_prof_rdtsc();
     version (ProfRdtsc)
