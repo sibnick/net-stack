@@ -67,6 +67,7 @@ extern (C) int netkraft_nginx_init() @trusted
     // Negotiate TX checksum offload once at bring-up from the cached
     // device features (ticket f68a61f8b4).
     cfg.txChecksumOffload = device.supportsChecksumOffload();
+    cfg.txSegmentOffload = device.supportsSegmentOffload(); // ticket 81e97e63fb
     if (!stack.init(cfg))
         return -3;
     if (!table.link(&stack, &udp, &tcp))

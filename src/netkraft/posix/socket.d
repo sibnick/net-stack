@@ -88,12 +88,29 @@ enum int POSIX_FD_TCP_BASE = POSIX_MAX_UDP_SOCKETS;
 /// Largest accepted-connection backlog one listener holds in TestLimits.
 enum uint POSIX_LISTEN_BACKLOG_MAX = TestLimits.listenBacklog;
 
+/// Offload marks of the last frame one SocketTable emitted. seed is
+/// the ticket f68a61f8b4 checksum mark. gsoTcp4 with gsoSize above
+/// zero means the frame is one GSO frame the device must cut at
+/// gsoSize boundaries. Staging code consumes both through
+/// takeTxOffload. [Ticket f68a61f8b4, 81e97e63fb]
+struct TxOffloadMark
+{
+    bool seed;
+    bool gsoTcp4;
+    ushort gsoSize;
+}
+
 /// Per-socket transmit and receive byte rings for TestLimits.
 enum uint POSIX_TX_RING_BYTES = TestLimits.txRingBytes;
 enum uint POSIX_RX_RING_BYTES = TestLimits.rxRingBytes;
 
 /// Segment payload cap (Ethernet MTU minus IPv4 and TCP base headers).
 enum uint POSIX_TCP_MSS = 1460;
+
+/// Segments carried in one GSO frame on a TSO4-negotiated device.
+/// Two full segments plus header stay inside the 4096-byte pooled
+/// netbuf object and the IPv4 staging buffers. [Ticket 81e97e63fb]
+enum uint POSIX_TCP_GSO_MAX_SEGS = 2;
 
 /// Ephemeral client ports, same private-use range as UDP (RFC 6335).
 enum ushort POSIX_TCP_EPHEMERAL_FIRST = 49152;
@@ -427,6 +444,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// checksum seed that the submit path must claim. Staging code
     /// consumes it through takeTxChecksumSeed. [Ticket f68a61f8b4]
     private bool txSeedPending;
+    /// GSO marks of the last emitted frame, claimed with the seed
+    /// mark. [Ticket 81e97e63fb]
+    private bool txGsoPending;
+    private ushort txGsoSize;
     private PolicyState* policy_;
     private int fdBase_ = 0;
     private ushort shardId_ = 0;
@@ -599,16 +620,35 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return true;
     }
 
+    /// Reports and consumes the offload marks of the last frame this
+    /// table emitted. seed true means the frame carries a checksum seed
+    /// in its TCP or UDP checksum field, so the staging code must ask
+    /// the submit path for device completion. gsoTcp4 true with
+    /// gsoSize above zero means the frame is one GSO frame the device
+    /// cuts into segments. Call once per emitted frame; ingest clears
+    /// the marks at entry. [Ticket f68a61f8b4, 81e97e63fb]
+    TxOffloadMark takeTxOffload()
+    {
+        TxOffloadMark mark;
+        mark.seed = txSeedPending;
+        mark.gsoTcp4 = txGsoPending;
+        mark.gsoSize = txGsoSize;
+        txSeedPending = false;
+        txGsoPending = false;
+        txGsoSize = 0;
+        return mark;
+    }
+
     /// Reports and consumes the partial-checksum mark of the last frame
     /// this table emitted. True means the frame carries a checksum seed
     /// in its TCP or UDP checksum field, so the staging code must ask
     /// the submit path for device completion. Call once per emitted
-    /// frame; ingest clears the mark at entry. [Ticket f68a61f8b4]
+    /// frame; ingest clears the mark at entry. The call consumes any
+    /// GSO mark of the same frame too; staging code that supports GSO
+    /// uses takeTxOffload instead. [Ticket f68a61f8b4]
     bool takeTxChecksumSeed()
     {
-        immutable bool seed = txSeedPending;
-        txSeedPending = false;
-        return seed;
+        return takeTxOffload().seed;
     }
 
     /// Set the runtime congestion algorithm (ticket e8a828d3b3). With
@@ -1514,6 +1554,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             const bool hwCsumValid = false)
     {
         txSeedPending = false;
+        txGsoPending = false;
+        txGsoSize = 0;
         Ipv4DispatchResult dres = stack_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
         if (dres.event == Ipv4RxEvent.deliverUdp)
         {
@@ -1939,15 +1981,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// configured address. The advertised window is the clamped free
     /// receive ring space.
     private SegSend sendSlotSegment(ref TcpSlot s, ubyte flags, uint seq, uint ack,
-            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t frameLen, ushort gsoSize = 0)
     {
         ubyte[4] srcIp = s.localIp;
         if (isWildcardIp(srcIp))
             srcIp = stack_.config.localIp;
         immutable ushort wnd = advertisedWindow(s);
         SegSend res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
-                seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf,
-                frameLen, &tslots[slotIndexOf(s)]); // the cache lives in the table slot
+                seq, ack, flags, wnd, withOpts, data, gsoSize, nowMs,
+                txFrameBuf, frameLen, &tslots[slotIndexOf(s)]); // the cache lives in the table slot
         // Every emitted frame carries the current rcv_nxt in its ack
         // field: a sent frame discharges any delayed ACK (ticket
         // 85f7fd8cdb).
@@ -1968,17 +2011,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
     /// Build one TCP segment (base header, optional MSS option), write
     /// the RFC 793 pseudo-header checksum, and hand it to
-    /// Ipv4Stack.sendPacket.
+    /// Ipv4Stack.sendPacket. gsoSize above zero marks a GSO frame:
+    /// data may then span several segments, the checksum field holds
+    /// the first segment's seed, and the IPv4 layer lets the frame
+    /// past the PMTU test. [Ticket 81e97e63fb]
     private SegSend buildTcpSegment(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
             ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
-            bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
-            out size_t frameLen, TcpSlot* macCache = null)
+            bool withOpts, const(ubyte)[] data, ushort gsoSize, ulong nowMs,
+            ubyte[] txFrameBuf, out size_t frameLen, TcpSlot* macCache = null)
     {
         frameLen = 0;
-        if (data.length > POSIX_TCP_MSS)
+        immutable size_t dataCap = gsoSize != 0 ? POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS
+            : POSIX_TCP_MSS;
+        if (data.length > dataCap)
             return SegSend.failed;
         immutable size_t hlen = TCP_HLEN_MIN + (withOpts ? 4 : 0);
-        ubyte[TCP_HLEN_MIN + 4 + POSIX_TCP_MSS] seg;
+        // Sized for a full GSO frame; the plain path only uses the
+        // head of it. [Ticket 81e97e63fb]
+        ubyte[TCP_HLEN_MIN + 4 + POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS] seg;
 
         TcpHeader th;
         th.srcPort(sp);
@@ -2014,8 +2064,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // checksum stays.
         immutable bool useSeed = stack_.config.txChecksumOffload;
         if (useSeed)
-            writeU16BE(seg[16 .. 18], partialChecksumSeed(srcIp, dstIp,
-                    IPPROTO_TCP, cast(ushort) len));
+        {
+            // On a GSO frame the seed covers only the first segment:
+            // the device rebuilds every cut segment's checksum from
+            // its own pseudo-header and rewrites this field. The first
+            // segment's seed stays in the field as the wire convention
+            // the gate run inspects. [Ticket 81e97e63fb]
+            immutable ushort seedLen = gsoSize != 0 ? cast(ushort)(hlen + (data.length < gsoSize
+                    ? data.length : gsoSize)) : cast(ushort) len;
+            writeU16BE(seg[16 .. 18], partialChecksumSeed(srcIp, dstIp, IPPROTO_TCP, seedLen));
+        }
         else
             writeU16BE(seg[16 .. 18], tcpChecksum(srcIp, dstIp, seg[0 .. len]));
 
@@ -2029,8 +2087,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             immutable uint gen = stack_.arp.generation();
             if (macCache.txMacKnown && macCache.txMacEpoch == gen
                     && macCache.txMacIp == dstIp && nowMs < macCache.txMacUntilMs)
-                sent = stack_.sendFrameToMac(macCache.txMac, dstIp,
-                        IPPROTO_TCP, seg[0 .. len], nowMs, txFrameBuf, frameLen);
+                sent = stack_.sendFrameToMac(macCache.txMac, dstIp, IPPROTO_TCP,
+                        seg[0 .. len], nowMs, txFrameBuf, frameLen, gsoSize != 0);
             if (!sent)
             {
                 ubyte[6] mac;
@@ -2038,7 +2096,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 if (stack_.nextHopMac(dstIp, nowMs, mac, untilMs))
                 {
                     if (!stack_.sendFrameToMac(mac, dstIp, IPPROTO_TCP,
-                            seg[0 .. len], nowMs, txFrameBuf, frameLen))
+                            seg[0 .. len], nowMs, txFrameBuf, frameLen, gsoSize != 0))
                         return SegSend.failed;
                     macCache.txMac = mac;
                     macCache.txMacIp = dstIp;
@@ -2053,17 +2111,26 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             bool arpPending;
             if (!stack_.sendPacket(dstIp, IPPROTO_TCP, seg[0 .. len], nowMs,
-                    txFrameBuf, frameLen, arpPending))
+                    txFrameBuf, frameLen, arpPending, gsoSize != 0))
                 return arpPending ? SegSend.arpPending : SegSend.failed;
         }
         if (useSeed)
             txSeedPending = true;
+        // Ticket 81e97e63fb: a GSO frame carries its segment-size mark
+        // together with the seed mark; staging code consumes both.
+        if (gsoSize != 0)
+        {
+            txGsoPending = true;
+            txGsoSize = gsoSize;
+        }
         return SegSend.sent;
     }
 
-    /// Move at most one un-sent ring segment onto the wire, capped by
-    /// the peer window and the MSS. Window or ARP exhaustion leaves
-    /// the bytes queued for the next call.
+    /// Move at most one un-sent run onto the wire, capped by the peer
+    /// window and the MSS. With TSO4 negotiated a trivial release goes
+    /// out as one GSO frame of up to POSIX_TCP_GSO_MAX_SEGS segments.
+    /// Window or ARP exhaustion leaves the bytes queued for the next
+    /// call.
     private bool flushSegment(int tidx, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
     {
         frameLen = 0;
@@ -2099,13 +2166,33 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return false; // nothing to flush: the model only ever
         // emits here when it has payload (FIN frames come from the
         // persist, keep, and retransmit outcomes).
-        ubyte[POSIX_TCP_MSS] chunk;
+        ubyte[POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS] chunk;
         const(ubyte)[] segData;
         size_t sendLen;
         ubyte sendFlags;
         uint sendSeq, sendAck;
         immutable bool trivial = s.state == TcpState.ESTABLISHED && n > 0
             && !s.finSent && s.synAcked && s.sndWnd > 0;
+        // Ticket 81e97e63fb: on a TSO4-negotiated device a trivial
+        // release merges up to POSIX_TCP_GSO_MAX_SEGS segments into one
+        // GSO frame, still capped by the peer window and the staged
+        // payload. Model-owned cases keep one segment per frame, so
+        // every conformance trace path is untouched. The device cuts
+        // the frame before the wire; sequence accounting below
+        // advances by the merged length.
+        size_t gsoSize = 0;
+        if (trivial && stack_.config.txSegmentOffload)
+        {
+            immutable size_t gsoCap = POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS;
+            size_t g = unsent < gsoCap ? unsent : gsoCap;
+            if (g > room)
+                g = room;
+            if (g > POSIX_TCP_MSS)
+            {
+                n = g;
+                gsoSize = POSIX_TCP_MSS;
+            }
+        }
         if (trivial)
         {
             immutable bool pshNow = s.sndNxt.raw - s.sndUna.raw + n == s.txCount;
@@ -2160,7 +2247,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         size_t flen;
         if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false, segData,
-                nowMs, txFrameBuf, flen) != SegSend.sent)
+                nowMs, txFrameBuf, flen, cast(ushort) gsoSize) != SegSend.sent)
             return false;
         s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
         s.txSent += sendLen;
@@ -2859,7 +2946,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                         size_t flen;
                         buildTcpSegment(ipHdr.dstAddr, ipHdr.srcAddr, th.dstPort(),
                                 th.srcPort(), cookieIsn, th.seqNum() + 1U, TCP_SYN | TCP_ACK,
-                                65_535, true, null, nowMs, txFrameBuf, flen);
+                                65_535, true, null, 0, nowMs, txFrameBuf, flen);
                         policy_.stats.synCookieSent += 1;
                         return flen;
                     }
@@ -2873,7 +2960,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 size_t flen;
                 ubyte[4] srcIp = ipHdr.dstAddr;
                 buildTcpSegment(srcIp, ipHdr.srcAddr, th.dstPort(),
-                        th.srcPort(), 0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
+                        th.srcPort(), 0, 0, TCP_RST, 0, false, null, 0, nowMs, txFrameBuf, flen);
                 return flen;
             }
             FlatSocketState fsL = makeFlatSlotState(*s, nowMs);
@@ -3302,7 +3389,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     size_t flen;
                     buildTcpSegment(twLip, tw.peerIp, tw.localPort, tw.peerPort,
                             twOut.seq, twOut.ack, twOut.flags, twOut.win,
-                            false, null, nowMs, txFrameBuf, flen);
+                            false, null, 0, nowMs, txFrameBuf, flen);
                     tw.expireMs = nowMs + TCPTV_2MSL_TICKS;
                     twUnlink(twIdx);
                     twLinkTail(twIdx);
@@ -3322,7 +3409,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         size_t flen;
         ubyte[4] srcIp = dres.ipHdr.dstAddr;
         buildTcpSegment(srcIp, dres.ipHdr.srcAddr, th.dstPort(), th.srcPort(),
-                th.isAck() ? th.ackNum() : 0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
+                th.isAck() ? th.ackNum() : 0, 0, TCP_RST, 0, false, null, 0,
+                nowMs, txFrameBuf, flen);
         return flen;
     }
 }

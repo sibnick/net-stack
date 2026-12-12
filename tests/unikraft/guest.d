@@ -153,6 +153,9 @@ extern (C) int netkraft_guest_init() @trusted
     // device features (ticket f68a61f8b4). A device without the bit
     // keeps the software checksum path.
     cfg.txChecksumOffload = device.supportsChecksumOffload();
+    // No GSO here: this guest stages through the shim byte ring, which
+    // has no segmentation offload path. [Ticket 81e97e63fb]
+    cfg.txSegmentOffload = false;
     if (cfg.localMac != [0x52, 0x54, 0x00, 0x12, 0x34, 0x56] || !stack.init(cfg))
         return -3;
     if (!table.link(&stack, &udp, &tcp))

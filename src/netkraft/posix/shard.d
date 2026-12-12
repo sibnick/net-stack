@@ -175,7 +175,8 @@ struct SocketShardT(SocketLimits L = TestLimits)
     TcpEndpointT!L tcp;
     Table table;
     ubyte[2048] rxBuf;
-    ubyte[2048] txBuf;
+    ubyte[3072] txBuf; // fits one GSO frame: 2x1460 payload plus headers
+    // (ticket 81e97e63fb; was 2048 for single-MSS frames)
     ubyte[Table.NDESCRIPTORS] prevReady;
     uint[Table.NDESCRIPTORS] prevGen; // slot generations (ticket 583967efd0)
     ushort shardId;
@@ -187,7 +188,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
     bool initialized;
     ShardStats stats;
     size_t txHoldLen; // frame held in txBuf on TX saturation (ticket 85f7fd8cdb)
-    bool txHoldSeed; // held frame carries a TX checksum seed (ticket f68a61f8b4)
+    TxOffloadMark txHoldMark; // held frame's offload marks (tickets f68a61f8b4, 81e97e63fb)
     PosixWakeFn wakeFn;
     void* wakeCtx;
     private ArpPropagationBus* arpBus_;
@@ -209,7 +210,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
         prevReady[] = 0;
         prevGen[] = 0;
         stats = ShardStats.init;
-        txHoldSeed = false;
+        txHoldMark = TxOffloadMark.init;
         if (!stack.init(cfg))
             return false;
         if (!table.configureShardWithConfig(id, totalShards, steerConfig))
@@ -439,18 +440,32 @@ struct SocketShardT(SocketLimits L = TestLimits)
     /// Stages the frame currently in txBuf. On transient queue
     /// saturation it stays in txBuf, recorded in txHoldLen, for a retry
     /// on the next pump pass. Returns true when the queue took it
-    /// (ticket 85f7fd8cdb). The table's checksum-seed mark rides with
-    /// the frame (ticket f68a61f8b4).
+    /// (ticket 85f7fd8cdb). The table's offload marks ride with the
+    /// frame (tickets f68a61f8b4, 81e97e63fb).
     bool stageTxOrHold(Q)(ref Q queue, size_t txLen) @trusted
     {
         if (txLen == 0)
             return true;
-        immutable bool seed = table.takeTxChecksumSeed();
-        if (queue.stageTxBatched(txBuf[0 .. txLen], seed))
+        immutable TxOffloadMark mark = table.takeTxOffload();
+        if (stageMarked(queue, mark, txLen))
             return true;
         txHoldLen = txLen; // txBuf already holds the frame
-        txHoldSeed = seed;
+        txHoldMark = mark;
         return false;
+    }
+
+    /// Hands the frame to the queue carrying its offload marks. A GSO
+    /// mark needs a queue type with stageTxGso (ticket 81e97e63fb);
+    /// other queue types stage the frame plain, so a device without
+    /// TSO4 never sees a GSO mark.
+    private bool stageMarked(Q)(ref Q queue, const TxOffloadMark mark, size_t len) @trusted
+    {
+        static if (__traits(hasMember, Q, "stageTxGso"))
+        {
+            if (mark.gsoTcp4)
+                return queue.stageTxGso(txBuf[0 .. len], mark.seed, mark.gsoSize);
+        }
+        return queue.stageTxBatched(txBuf[0 .. len], mark.seed);
     }
 
     /// Retries the held TX frame after a queue drain. True when nothing
@@ -459,10 +474,10 @@ struct SocketShardT(SocketLimits L = TestLimits)
     {
         if (txHoldLen == 0)
             return true;
-        if (!queue.stageTxBatched(txBuf[0 .. txHoldLen], txHoldSeed))
+        if (!stageMarked(queue, txHoldMark, txHoldLen))
             return false;
         txHoldLen = 0;
-        txHoldSeed = false;
+        txHoldMark = TxOffloadMark.init;
         return true;
     }
 
