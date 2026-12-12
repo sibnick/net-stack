@@ -966,25 +966,35 @@ def verify_gates(console_log: str, result: dict) -> list[str]:
     return failures
 
 
-STATS_RE = re.compile(r"NETKRAFT STATS s0\((?P<s0>[^)]*)\) s1\((?P<s1>[^)]*)\)")
+# Console rows carry a variable number of shard segments: one line per
+# shard since the a7cd39829e main.c rewrite, both shards on one line
+# before. Parse per segment and sum the last-seen value per shard, so
+# both layouts read correctly. [Ticket 8544104a75]
+STATS_SEG_RE = re.compile(r"NETKRAFT STATS s(\d+)\(([^)]*)\)")
+PROF_SEG_RE = re.compile(r"NETKRAFT PROF s(\d+)\(([^)]*)\)")
+
+PROF_KEYS = ("rx", "tmr", "http", "rdy", "hscan", "other", "total")
+
+
+def _num(part, key):
+    hit = re.search(rf"[^a-z_]{key}=(\d+)", " " + part)
+    return int(hit.group(1)) if hit else 0
 
 
 def stats_rows(console_log):
-    """Cumulative TX frames and served requests from each STATS line."""
+    """Cumulative TX frames and served requests summed over shards."""
+    latest = {}
     rows = []
     for line in console_log.splitlines():
-        m = STATS_RE.search(line)
-        if not m:
+        segs = STATS_SEG_RE.findall(line)
+        if not segs:
             continue
-
-        def num(part, key):
-            hit = re.search(rf"[^a-z_]{key}=(\d+)", " " + part)
-            return int(hit.group(1)) if hit else 0
-
+        for sid, body in segs:
+            latest[sid] = (_num(body, "tx"), _num(body, "http_ok"))
         rows.append(
             {
-                "tx": num(m.group("s0"), "tx") + num(m.group("s1"), "tx"),
-                "http": num(m.group("s0"), "http_ok") + num(m.group("s1"), "http_ok"),
+                "tx": sum(v[0] for v in latest.values()),
+                "http": sum(v[1] for v in latest.values()),
             }
         )
     return rows
@@ -1009,29 +1019,24 @@ def report_tx_ratio(console_log, min_req=200):
     return (busy_tx / busy_http, busy_tx, busy_http)
 
 
-PROF_RE = re.compile(r"NETKRAFT PROF s0\((?P<s0>[^)]*)\) s1\((?P<s1>[^)]*)\)")
-
-
 def report_prof_shares(console_log, min_req=1000):
     """Bucket shares of pump cycles over the load window.
 
-    Walks the console log in order. Each 5 s block prints a STATS line
-    then a PROF line, so a PROF line inherits the request delta of the
-    STATS line just before it. An interval counts only when that delta is
-    at least min_req, so the shares reflect the c=96 burst, when many
-    timers are armed and many descriptors are open, not idle polls where
-    every scan was cheap in the old code too. Returns
-    (tmr_share, scan_share, busy_total). A share is None when no PROF
-    interval is busy: the plain build reports 0 cycles from
-    netkraft_ena_get_prof, so total stays 0 and the caller skips the
-    gates. Only a -d-version=ProfRdtsc build has a nonzero total.
-    scan_share pairs the ticket 583967efd0 buckets: rdy is
-    deliverReadiness, hscan is the app event-gate scan."""
+    Walks the console log in order. Each 5 s block prints the STATS
+    lines then the PROF lines (one per shard), so a PROF row inherits
+    the request delta of the STATS rows just before it. An interval
+    counts only when that delta is at least min_req, so the shares
+    reflect the c=96 burst, when many timers are armed and many
+    descriptors are open, not idle polls where every scan was cheap in
+    the old code too. Returns (tmr_share, scan_share, busy_total). A
+    share is None when no PROF interval is busy: the plain build
+    reports 0 cycles from netkraft_ena_get_prof, so total stays 0 and
+    the caller skips the gates. Only a -d-version=ProfRdtsc build has
+    a nonzero total. scan_share pairs the ticket 583967efd0 buckets:
+    rdy is deliverReadiness, hscan is the app event-gate scan."""
 
-    def num(part, key):
-        hit = re.search(rf"[^a-z_]{key}=(\d+)", " " + part)
-        return int(hit.group(1)) if hit else 0
-
+    latest_stats = {}
+    latest_prof = {}
     last_stats = None
     prev_stats = None
     prev_prof = None
@@ -1039,15 +1044,19 @@ def report_prof_shares(console_log, min_req=1000):
     busy_scan = 0
     busy_total = 0
     for line in console_log.splitlines():
-        sm = STATS_RE.search(line)
-        if sm:
-            last_stats = num(sm.group("s0"), "http_ok") + num(sm.group("s1"), "http_ok")
-        pm = PROF_RE.search(line)
-        if not pm:
+        ssegs = STATS_SEG_RE.findall(line)
+        if ssegs:
+            for sid, body in ssegs:
+                latest_stats[sid] = _num(body, "http_ok")
+            last_stats = sum(latest_stats.values())
+        psegs = PROF_SEG_RE.findall(line)
+        if not psegs:
             continue
-        s0, s1 = pm.group("s0"), pm.group("s1")
-        keys = ("rx", "tmr", "http", "rdy", "hscan", "other", "total")
-        prof = {k: num(s0, k) + num(s1, k) for k in keys}
+        for sid, body in psegs:
+            latest_prof[sid] = {k: _num(body, k) for k in PROF_KEYS}
+        if len(latest_prof) < 2:
+            continue
+        prof = {k: sum(v[k] for v in latest_prof.values()) for k in PROF_KEYS}
         if prev_prof and prev_stats is not None and last_stats is not None:
             d_total = prof["total"] - prev_prof["total"]
             d_tmr = prof["tmr"] - prev_prof["tmr"]
