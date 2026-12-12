@@ -83,7 +83,7 @@ align(64) private struct ShardWorkerState
     int[MAX_CHILDREN] children;
     ushort[MAX_CHILDREN] rxLen;
     uint[MAX_CHILDREN] connReqs;
-    bool[MAX_CHILDREN] closePending; // request served; FIN waits for TX room
+    bool[MAX_CHILDREN] closePending; // response served; the close waits for a free txBuf
     bool[MAX_CHILDREN] pendingSegs; // the ring holds unsent response segments
     ubyte[REQ_BUF_CAP][MAX_CHILDREN] reqBuf;
     size_t childCount;
@@ -601,7 +601,7 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
     while (idx < w.childCount)
     {
         immutable int fd = w.children[idx];
-        bool done = w.closePending[idx]; // a held FIN from the last pass
+        bool done = w.closePending[idx]; // served on the last pass: close now
 
         // Ticket f68a61f8b4: finish a queued multi-segment response
         // before any new event on this descriptor.
@@ -722,17 +722,23 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
 
         if (done)
         {
+            // txBuf carries a frame waiting for a queue slot: writing
+            // the FIN here would overwrite it. Close on the next pass.
             if (sh.txHoldLen > 0)
             {
-                w.closePending[idx] = true; // request served; retry the FIN
+                w.closePending[idx] = true; // request served; retry the close
                 return false;
             }
             if (w.pendingSegs[idx])
             {
-                // Ticket f68a61f8b4: the FIN goes after the data.
+                // Ticket f68a61f8b4: the FIN goes after the data. The
+                // fd pump is the fast path; ticket 2b0ac86a6b moved
+                // the guarantee into the stack, so a close here while
+                // bytes stay queued only trades pump speed, not
+                // correctness.
                 if (!pumpQueuedSegments(sh, q, w, fd, nowMs))
                 {
-                    idx += 1; // ring not drained: close on the next pass
+                    idx += 1; // still held: close on the next pass
                     continue;
                 }
                 w.pendingSegs[idx] = false;
@@ -742,11 +748,11 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
             if (closeTx > 0)
             {
                 w.localTxFrames += 1;
-                if (!sh.stageTxOrHold(q, closeTx))
-                {
-                    w.closePending[idx] = true; // FIN held; keep the slot
-                    return false;
-                }
+                // Ticket 2b0ac86a6b: the FIN state lives in the table
+                // once close() ran. A queue-full hold keeps the frame
+                // in the shard tx hold, retried by the shard pump, so
+                // the child entry can go.
+                sh.stageTxOrHold(q, closeTx);
             }
             removeChild(w, idx);
             continue;
