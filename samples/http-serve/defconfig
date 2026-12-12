@@ -1,0 +1,17 @@
+CONFIG_ARCH_X86_64=y
+CONFIG_PLAT_KVM=y
+CONFIG_LIBNETKRAFT=y
+CONFIG_LIBPOSIX_SOCKET=y
+CONFIG_LIBPOSIX_SOCKET_POLLED=y
+CONFIG_LIBPOSIX_POLL=y
+CONFIG_APPNETKRAFT_HTTPSERVE=y
+CONFIG_LIBVIRTIO_NET=y
+CONFIG_LIBVIRTIO_PCI=y
+
+# Pool-fed queues by default [Ticket ab883d028a]: the app binds one
+# ukallocpool per RX/TX queue (pool_glue.c + guest.d).
+CONFIG_LIBUKALLOCPOOL=y
+
+# The model dispatch chain exceeds the 64 KB default stack: run on a
+# 256 KB thread stack [Ticket 531cc82d4b].
+CONFIG_STACK_SIZE_PAGE_ORDER=6
