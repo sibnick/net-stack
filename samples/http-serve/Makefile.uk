@@ -25,6 +25,12 @@ ifeq ($(NETKRAFT_SERVE_STATS),1)
 GUEST_DFLAGS += -d-version=NETKRAFT_SERVE_STATS
 endif
 
+# EC2 shape: compiled-in harness IP/gateway/port (GRUB multiboot
+# passes no kernel cmdline). NETKRAFT_SERVE_EC2=1 [Ticket d4657a8731].
+ifeq ($(NETKRAFT_SERVE_EC2),1)
+GUEST_DFLAGS += -d-version=ServeEc2
+endif
+
 # Pool binding mirrors the shipped gate app [Ticket ab883d028a].
 ifneq ($(NETKRAFT_ALLOCPOOL),0)
 APPNETKRAFT_HTTPSERVE_SRCS-y += $(APPNETKRAFT_HTTPSERVE_BASE)/pool_glue.c

@@ -39,35 +39,44 @@ static int parse_dotted(const char *s, unsigned char out[4]) {
 }
 
 int main(int argc, char *argv[]) {
-  unsigned char ip[4] = {10, 0, 2, 15};
-  unsigned char gw[4] = {10, 0, 2, 2};
-  unsigned short port = 80;
+  unsigned char ip[4] = {0}, gw[4] = {0};
+  long port = 0;
   int i, rc;
+  int ip_set = 0, gw_set = 0;
 
-  /* -append "ip=a.b.c.d gw=a.b.c.d" overrides the slirp default
-   * so the guest can run on the bridge/tap datapath.
-   * [Ticket a7cd39829e]
-   * "port=N" moves the listener off 80 for the EC2 harness shape
-   * where the load client reaches port 8080. [Ticket d4657a8731] */
+  /* Explicit boot words only: with no cmdline (GRUB multiboot on
+   * EC2), the compiled-in ServeEc2 defaults stand. QEMU -append
+   * "ip=a.b.c.d gw=a.b.c.d" overrides the slirp default so the
+   * guest can run on the bridge/tap datapath. [Ticket a7cd39829e]
+   * "port=N" moves the listener off 80 for harness shapes where the
+   * load client reaches another port. [Ticket d4657a8731] */
   for (i = 1; i < argc; i++) {
     if (!strncmp(argv[i], "ip=", 3)) {
       if (parse_dotted(argv[i] + 3, ip))
         printf("NETKRAFT WARN bad ip arg\n");
+      else
+        ip_set = 1;
     } else if (!strncmp(argv[i], "gw=", 3)) {
       if (parse_dotted(argv[i] + 3, gw))
         printf("NETKRAFT WARN bad gw arg\n");
-    } else if (!strncmp(argv[i], "port=", 5)) {
-      long v = strtol(argv[i] + 5, NULL, 10);
-      if (v <= 0 || v > 65535)
-        printf("NETKRAFT WARN bad port arg\n");
       else
-        port = (unsigned short)v;
+        gw_set = 1;
+    } else if (!strncmp(argv[i], "port=", 5)) {
+      port = strtol(argv[i] + 5, NULL, 10);
+      if (port <= 0 || port > 65535) {
+        printf("NETKRAFT WARN bad port arg\n");
+        port = 0;
+      }
     }
   }
-  netkraft_guest_set_ip(ip, gw);
-  netkraft_guest_set_port(port);
-  printf("NETKRAFT ARGS ip=%u.%u.%u.%u gw=%u.%u.%u.%u port=%u argc=%d\n", ip[0],
-         ip[1], ip[2], ip[3], gw[0], gw[1], gw[2], gw[3], port, argc);
+  if (ip_set && gw_set)
+    netkraft_guest_set_ip(ip, gw);
+  if (port)
+    netkraft_guest_set_port((unsigned short)port);
+  printf("NETKRAFT ARGS ip=%d.%d.%d.%d gw=%d.%d.%d.%d port=%ld argc=%d\n",
+         ip_set ? ip[0] : -1, ip_set ? ip[1] : -1, ip_set ? ip[2] : -1,
+         ip_set ? ip[3] : -1, gw_set ? gw[0] : -1, gw_set ? gw[1] : -1,
+         gw_set ? gw[2] : -1, gw_set ? gw[3] : -1, port, argc);
 
   rc = netkraft_guest_init();
 
@@ -76,7 +85,7 @@ int main(int argc, char *argv[]) {
     return 1;
   }
   printf("NETKRAFT READY\n");
-  printf("NETKRAFT HTTP READY :%u\n", port);
+  printf("NETKRAFT HTTP READY\n");
   for (;;) {
     rc = netkraft_guest_poll();
     if (rc) {

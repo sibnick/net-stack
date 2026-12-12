@@ -32,7 +32,6 @@ import netkraft.posix.epoll : EPOLL_OUT, POLL_NVAL, POLL_OUT;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:
-
 extern (C) int netkraft_posix_selftest();
 extern (C) int uk_posix_fcntl_setfl(int fd, int flags);
 extern (C) short uk_posix_poll_one(int fd);
@@ -54,12 +53,21 @@ private __gshared ubyte[2048] txBuffer;
 
 // Override target for -append "ip= gw=" (main.c). Defaults keep
 // the slirp shape so the hostfwd ladder is unchanged. [Ticket a7cd39829e]
-private __gshared ubyte[4] serveIp = [10, 0, 2, 15];
-private __gshared ubyte[4] serveGw = [10, 0, 2, 2];
-
-// Listen-port override for -append "port=" (main.c): the EC2 load
-// harness reaches the target on 8080. [Ticket d4657a8731]
-private __gshared ushort servePort = 80;
+// The EC2 build (-d-version=ServeEc2) compiles in the harness
+// constants because GRUB legacy multiboot passes no kernel cmdline.
+// [Ticket d4657a8731]
+version (ServeEc2)
+{
+    private __gshared ubyte[4] serveIp = [172, 31, 16, 153];
+    private __gshared ubyte[4] serveGw = [172, 31, 16, 1];
+    private __gshared ushort servePort = 8080;
+}
+else
+{
+    private __gshared ubyte[4] serveIp = [10, 0, 2, 15];
+    private __gshared ubyte[4] serveGw = [10, 0, 2, 2];
+    private __gshared ushort servePort = 80;
+}
 
 extern (C) void netkraft_guest_set_port(ushort port) @trusted
 {
