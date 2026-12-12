@@ -66,6 +66,26 @@ struct UkNetdevConf
     ubyte lro;
 }
 
+/// One frame pulled by a batch RX pop. Layout matches netkraft_rx_slot.
+/// [Ticket 8544104a75]
+struct UkRxSlot
+{
+    UkNetbuf* pkt;
+    void* data;
+    ushort len;
+    ubyte flags;
+}
+
+/// Stop status of a batch RX pop. Layout matches netkraft_rx_end.
+/// [Ticket 8544104a75]
+struct UkRxEnd
+{
+    UkNetbuf* pkt; /// buffer to free, or null
+    int rc; /// raw status of the stopping call
+    int bad; /// 1 when the loop stopped on a failed pop
+    int underrun; /// 1 when a delivered frame carried the underrun bit
+}
+
 /// Function pointer table for the safe driver boundary.
 struct UkNetdevOps
 {
@@ -81,6 +101,10 @@ struct UkNetdevOps
     ushort function(void* dev) mtuGetFn;
     int function(void* dev, ushort qid, UkNetbuf** pkt) rxOneFn;
     int function(void* dev, ushort qid, UkNetbuf* pkt) txOneFn;
+    /// Batch RX pop: one call delivers up to max frame slots and the
+    /// stop status. Null on mock ops; poll paths then use rxOneFn.
+    /// [Ticket 8544104a75]
+    int function(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) rxBurstFn;
     UkNetbuf* function(void* dev, void* allocator, size_t len, ushort headroom, ushort alignment) allocNetbufFn;
     void* function(UkNetbuf* pkt) netbufDataFn;
     ushort function(UkNetbuf* pkt) netbufLengthFn;
@@ -106,6 +130,8 @@ version (Unikraft)
         ushort netkraft_uk_netdev_mtu_get(void* dev);
         int netkraft_uk_netdev_rx_one(void* dev, ushort qid, void** pkt);
         int netkraft_uk_netdev_tx_one(void* dev, ushort qid, void* pkt);
+        int netkraft_uk_netdev_rx_burst(void* dev, ushort qid,
+                UkRxSlot* slots, int max, UkRxEnd* end);
         void* netkraft_uk_netbuf_alloc(void* allocator, size_t len,
                 ushort headroom, ushort alignment);
         void* netkraft_uk_netbuf_data(void* pkt);
@@ -166,6 +192,11 @@ version (Unikraft)
         return netkraft_uk_netdev_tx_one(dev, qid, cast(void*) pkt);
     }
 
+    private int ukRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) @system @nogc nothrow
+    {
+        return netkraft_uk_netdev_rx_burst(dev, qid, slots, max, end);
+    }
+
     private UkNetbuf* ukAllocNetbuf(void* dev, void* allocator, size_t len,
             ushort headroom, ushort alignment) @system @nogc nothrow
     {
@@ -205,6 +236,7 @@ version (Unikraft)
         ops.mtuGetFn = &ukMtuGet;
         ops.rxOneFn = &ukRxOne;
         ops.txOneFn = &ukTxOne;
+        ops.rxBurstFn = &ukRxBurst;
         ops.allocNetbufFn = &ukAllocNetbuf;
         ops.netbufDataFn = &ukNetbufData;
         ops.netbufLengthFn = &ukNetbufLength;
@@ -771,8 +803,8 @@ struct NetdevShim
             return false;
         }
         ubyte* dst = cast(ubyte*) data;
-        foreach (i; 0 .. pktSlice.length)
-            dst[i] = pktSlice[i];
+        // Ticket 8544104a75: one block copy replaces the scalar loop.
+        dst[0 .. pktSlice.length] = pktSlice[0 .. pktSlice.length];
         ops.netbufSetLengthFn(nb, cast(ushort) pktSlice.length);
 
         // Ticket f68a61f8b4: a staged frame marked csumSeed carries a
@@ -1078,6 +1110,71 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         classifierStats = NetdevClassifierStats.init;
     }
 
+    /// Pulls up to slots.length frames from the device into slots. One
+    /// batch call through ops.rxBurstFn when present; otherwise per-packet
+    /// pops with the same status rules. Delivered buffers stay owned by
+    /// the caller until it frees each slot. ioError follows the pop
+    /// rules, including the underrun status bit. [Ticket 8544104a75]
+    private size_t pullRx(UkRxSlot[] slots, ref size_t inspected) @trusted
+    {
+        if (ops.rxBurstFn !is null)
+        {
+            UkRxEnd end;
+            immutable int got = ops.rxBurstFn(ops.devHandle, qid, slots.ptr,
+                    cast(int) slots.length, &end);
+            if (end.underrun != 0)
+                ioError = true;
+            if (end.bad != 0)
+            {
+                if (end.rc < 0 || (end.rc & UK_NETDEV_STATUS_UNDERRUN) != 0
+                        || (end.rc >= 0 && (end.rc & UK_NETDEV_STATUS_SUCCESS) != 0)
+                        || end.pkt !is null)
+                    ioError = true;
+                if (end.pkt !is null && ops.freeNetbufFn !is null)
+                    ops.freeNetbufFn(ops.devHandle, end.pkt);
+            }
+            inspected += got > 0 ? cast(size_t) got : 0;
+            return got > 0 ? cast(size_t) got : 0;
+        }
+
+        size_t n = 0;
+        foreach (ref UkRxSlot slot; slots)
+        {
+            UkNetbuf* pkt = null;
+            int rc = ops.rxOneFn(ops.devHandle, qid, &pkt);
+            if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
+                ioError = true;
+            if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+            {
+                if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
+                    ioError = true;
+                if (pkt !is null && ops.freeNetbufFn !is null)
+                    ops.freeNetbufFn(ops.devHandle, pkt);
+                break;
+            }
+            void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
+            ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
+            ubyte flags = ops.netbufFlagsFn is null ? 0 : ops.netbufFlagsFn(pkt);
+            slot = UkRxSlot(pkt, data, len, flags);
+            n++;
+            inspected++;
+            if ((rc & UK_NETDEV_STATUS_MORE) == 0)
+                break;
+        }
+        return n;
+    }
+
+    /// One monotonic timestamp per burst chunk. Frames in a chunk are
+    /// popped within the same short window; the model clock only needs
+    /// per-call ordering, and lastRxTsNs keeps the sequence monotonic
+    /// across calls. [Ticket 8544104a75]
+    private ulong burstTimestamp() @trusted
+    {
+        immutable ulong ts = clock.monotonicNs();
+        lastRxTsNs = ts > lastRxTsNs ? ts : lastRxTsNs;
+        return lastRxTsNs;
+    }
+
     /// Polls packets exclusively from queue qid up to an inspection budget.
     size_t pollRx(size_t maxBurst = DEFAULT_RX_BURST, size_t inspectBudget = 0) @trusted
     {
@@ -1105,67 +1202,38 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             if (hasPolicy ? rxRings.allFull() : rxRings.tierFull(RxTier.normal))
                 break;
 
-            UkNetbuf*[DEFAULT_RX_BURST] burst;
-            size_t chunkCap = DEFAULT_RX_BURST;
+            UkRxSlot[DEFAULT_RX_BURST] slots;
+            size_t want = DEFAULT_RX_BURST;
             immutable size_t rem = budget - inspected;
-            if (rem < chunkCap)
-                chunkCap = rem;
+            if (rem < want)
+                want = rem;
             if (!hasPolicy)
             {
                 immutable size_t avail = rxRings.available(RxTier.normal);
-                if (avail < chunkCap)
-                    chunkCap = avail;
+                if (avail < want)
+                    want = avail;
             }
+            if (want == 0)
+                break;
 
-            size_t burstLen = 0;
-            bool hitEnd = false;
-            while (burstLen < chunkCap)
-            {
-                UkNetbuf* pkt = null;
-                int rc = ops.rxOneFn(ops.devHandle, qid, &pkt);
-                if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
-                    ioError = true;
-                if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
-                {
-                    if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
-                        ioError = true;
-                    if (pkt !is null && ops.freeNetbufFn !is null)
-                        ops.freeNetbufFn(ops.devHandle, pkt);
-                    hitEnd = true;
-                    break;
-                }
-                burst[burstLen++] = pkt;
-                inspected++;
-                if ((rc & UK_NETDEV_STATUS_MORE) == 0)
-                {
-                    hitEnd = true;
-                    break;
-                }
-            }
+            immutable size_t got = pullRx(slots[0 .. want], inspected);
+            immutable ulong ts = burstTimestamp();
 
-            foreach (i; 0 .. burstLen)
+            foreach (ref UkRxSlot slot; slots[0 .. got])
             {
-                UkNetbuf* pkt = burst[i];
-                void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
-                ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
-                immutable ushort pktFlags = ops.netbufFlagsFn is null ? 0 : ops.netbufFlagsFn(pkt);
-                if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
+                if (slot.data !is null && slot.len > 0 && slot.len <= MAX_PACKET_LEN)
                 {
-                    const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
-                    ulong ts = clock.monotonicNs();
-                    if (ts < lastRxTsNs)
-                        ts = lastRxTsNs;
-                    lastRxTsNs = ts;
+                    const(ubyte)[] view = (cast(const(ubyte)*) slot.data)[0 .. slot.len];
                     classifierStats.rxInspected++;
 
                     RxTier tier = RxTier.normal;
                     bool keep = true;
                     if (hasPolicy)
                     {
-                        immutable size_t headLen = len > DEFAULT_CLASSIFY_HEAD_BYTES ? DEFAULT_CLASSIFY_HEAD_BYTES
-                            : len;
+                        immutable size_t headLen = slot.len > DEFAULT_CLASSIFY_HEAD_BYTES
+                            ? DEFAULT_CLASSIFY_HEAD_BYTES : slot.len;
                         immutable ClassifyVerdict v = classifyPacket(*policy,
-                                view[0 .. headLen], len, ts / 1_000_000UL);
+                                view[0 .. headLen], slot.len, ts / 1_000_000UL);
                         if (v == ClassifyVerdict.drop)
                         {
                             keep = false;
@@ -1179,18 +1247,95 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
                     }
 
                     if (keep && pushClassifiedRx(rxRings, classifierStats,
-                            ioError, hasPolicy, tier, view, ts, pktFlags))
+                            ioError, hasPolicy, tier, view, ts, slot.flags))
                         received++;
                 }
                 else
                     ioError = true;
 
                 if (ops.freeNetbufFn !is null)
-                    ops.freeNetbufFn(ops.devHandle, pkt);
+                    ops.freeNetbufFn(ops.devHandle, slot.pkt);
             }
 
-            if (hitEnd || burstLen == 0)
+            if (got < want)
                 break;
+        }
+        return received;
+    }
+
+    /// Sink for direct RX delivery: consumes one frame while the
+    /// driver buffer is still live, before it returns to the device.
+    /// Returning false pauses the poll: the frames already pulled in
+    /// this burst still go to the ring for a later pass, and the rest
+    /// wait in the device ring.
+    alias RxSinkFn = bool function(void* ctx, const(ubyte)[] frame, ulong tsNs, bool hwCsumValid) @trusted;
+
+    /// Polls and hands frames straight to sink, skipping the staging
+    /// ring copy and the second copy out of it: the sink reads the
+    /// driver buffer in place. Valid only for queues with no DDoS
+    /// policy attached; with one attached this degrades to the
+    /// staged pollRx path, so classification can never be bypassed.
+    /// The frame view dies when sink returns. [Ticket 8544104a75]
+    size_t pollRxDirect(RxSinkFn sink, void* ctx, size_t maxBurst = DEFAULT_RX_BURST) @trusted
+    {
+        if (!bound || sink is null || (ops.rxOneFn is null && ops.rxBurstFn is null))
+            return 0;
+        if (policy !is null)
+            return pollRx(maxBurst);
+
+        size_t want = maxBurst > DEFAULT_RX_BURST ? DEFAULT_RX_BURST : maxBurst;
+        if (want == 0)
+            return 0;
+
+        UkRxSlot[DEFAULT_RX_BURST] slots;
+        size_t inspected = 0;
+        immutable size_t got = pullRx(slots[0 .. want], inspected);
+        immutable ulong ts = burstTimestamp();
+
+        size_t received = 0;
+        size_t i = 0;
+        while (i < got)
+        {
+            auto sp = &slots[i];
+            if (sp.data is null || sp.len == 0 || sp.len > MAX_PACKET_LEN)
+            {
+                ioError = true;
+                if (ops.freeNetbufFn !is null)
+                    ops.freeNetbufFn(ops.devHandle, sp.pkt);
+                i++;
+                continue;
+            }
+            classifierStats.rxInspected++;
+            const(ubyte)[] view = (cast(const(ubyte)*) sp.data)[0 .. sp.len];
+            immutable bool keep = sink(ctx, view, ts, (sp.flags & UK_NETBUF_F_DATA_VALID) != 0);
+            if (ops.freeNetbufFn !is null)
+                ops.freeNetbufFn(ops.devHandle, sp.pkt);
+            // The frame is consumed either way: a pause stop happens
+            // after this delivery, when the sink's own output stalled.
+            classifierStats.rxAdmittedByTier[RxTier.normal]++;
+            received++;
+            i++; // consumed: it never goes to the staging ring
+            if (!keep)
+                break; // paused: the rest of the burst stages below
+        }
+
+        // Paused or short: stage the frames this burst already holds
+        // so they keep their order and reach the caller on the next
+        // ring drain, exactly as the staged path queued them before.
+        foreach (ref UkRxSlot rest; slots[i .. got])
+        {
+            if (rest.data is null || rest.len == 0 || rest.len > MAX_PACKET_LEN)
+            {
+                ioError = true;
+                if (ops.freeNetbufFn !is null)
+                    ops.freeNetbufFn(ops.devHandle, rest.pkt);
+                continue;
+            }
+            const(ubyte)[] view = (cast(const(ubyte)*) rest.data)[0 .. rest.len];
+            pushClassifiedRx(rxRings, classifierStats, ioError, false,
+                    RxTier.normal, view, ts, rest.flags);
+            if (ops.freeNetbufFn !is null)
+                ops.freeNetbufFn(ops.devHandle, rest.pkt);
         }
         return received;
     }
@@ -1249,8 +1394,8 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             return false;
         }
         ubyte* dst = cast(ubyte*) data;
-        foreach (i; 0 .. pktSlice.length)
-            dst[i] = pktSlice[i];
+        // Ticket 8544104a75: one block copy replaces the scalar loop.
+        dst[0 .. pktSlice.length] = pktSlice[0 .. pktSlice.length];
         ops.netbufSetLengthFn(nb, cast(ushort) pktSlice.length);
 
         // Ticket f68a61f8b4: a staged frame marked csumSeed carries a
@@ -1996,5 +2141,230 @@ unittest
     assert(() @trusted { return dev.lastTxPool[0] == cast(void*) 0x1000; }());
     assert(() @trusted { return dev.lastTxPool[1] == cast(void*) 0x2000; }());
     assert(dev.txWire[0].count() == 1 && dev.txWire[1].count() == 1);
+    shim.stop();
+}
+
+// Ticket 8544104a75: batch RX pop and direct delivery. The burst mock
+// mirrors netkraft_uk_netdev_rx_burst, so the queue runs the batch
+// path for pollRx and pollRxDirect.
+unittest
+{
+    import core.stdc.stdlib : free, malloc;
+    import core.stdc.string : memcpy;
+
+    struct BBuf
+    {
+        void* data;
+        void* allocPtr;
+        ushort len;
+    }
+
+    struct BDev
+    {
+        PacketRing!16 rxWire;
+        size_t burstCalls;
+        bool started;
+    }
+
+    static void* bData(UkNetbuf* p) @system @nogc nothrow
+    {
+        return (cast(BBuf*) p).data;
+    }
+
+    static ushort bLen(UkNetbuf* p) @system @nogc nothrow
+    {
+        return (cast(BBuf*) p).len;
+    }
+
+    static void bSetLen(UkNetbuf* p, ushort l) @system @nogc nothrow
+    {
+        (cast(BBuf*) p).len = l;
+    }
+
+    static void bFree(void* dev, UkNetbuf* p) @system @nogc nothrow
+    {
+        if (p !is null)
+        {
+            free((cast(BBuf*) p).allocPtr);
+            free(cast(BBuf*) p);
+        }
+    }
+
+    static UkNetbuf* bAlloc(void* dev, void* allocator, size_t len, ushort head, ushort al) @system @nogc nothrow
+    {
+        auto b = cast(BBuf*) malloc(BBuf.sizeof);
+        void* raw = malloc(len + head);
+        b.data = (cast(ubyte*) raw) + head;
+        b.allocPtr = raw;
+        b.len = 0;
+        return cast(UkNetbuf*) b;
+    }
+
+    static int bRx(void* dev, ushort qid, UkNetbuf** pkt) @system @nogc nothrow
+    {
+        auto d = cast(BDev*) dev;
+        if (!d.started || qid != 0)
+            return 0;
+        size_t idx;
+        if (d.rxWire.empty() || !d.rxWire.acquireRead(idx))
+            return 0;
+        const view = d.rxWire.constSlotAt(idx).constSlice();
+        UkNetbuf* nb = bAlloc(dev, null, view.length, 0, 0);
+        (cast(ubyte*) bData(nb))[0 .. view.length] = view[];
+        bSetLen(nb, cast(ushort) view.length);
+        d.rxWire.releaseRead();
+        *pkt = nb;
+        return d.rxWire.empty() ? UK_NETDEV_STATUS_SUCCESS
+            : (UK_NETDEV_STATUS_SUCCESS | UK_NETDEV_STATUS_MORE);
+    }
+
+    static int bTx(void* dev, ushort qid, UkNetbuf* p) @system @nogc nothrow
+    {
+        bFree(dev, p);
+        return UK_NETDEV_STATUS_SUCCESS;
+    }
+
+    static int bInfo(void* dev, UkNetdevInfo* info) @system @nogc nothrow
+    {
+        info.maxRxQueues = 1;
+        info.maxTxQueues = 1;
+        info.maxMtu = 1500;
+        return 0;
+    }
+
+    static int bConf(void* dev, const(UkNetdevConf)* conf) @system @nogc nothrow
+    {
+        return 0;
+    }
+
+    static int bStart(void* dev) @system @nogc nothrow
+    {
+        (cast(BDev*) dev).started = true;
+        return 0;
+    }
+
+    static int bBurst(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) @system @nogc nothrow
+    {
+        auto d = cast(BDev*) dev;
+        d.burstCalls += 1;
+        end.pkt = null;
+        end.rc = 0;
+        end.bad = 0;
+        end.underrun = 0;
+        int n = 0;
+        while (n < max)
+        {
+            UkNetbuf* pkt = null;
+            int rc = bRx(dev, qid, &pkt);
+            if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+            {
+                end.pkt = pkt;
+                end.rc = rc;
+                end.bad = 1;
+                return n;
+            }
+            slots[n].pkt = pkt;
+            slots[n].data = bData(pkt);
+            slots[n].len = bLen(pkt);
+            slots[n].flags = 0;
+            n++;
+            if ((rc & UK_NETDEV_STATUS_MORE) == 0)
+                return n;
+        }
+        return n;
+    }
+
+    struct SinkRec
+    {
+        ubyte[64] bytes;
+        size_t n;
+        size_t pauseAt; // 0: never pause
+    }
+
+    static bool bSink(void* ctx, const(ubyte)[] frame, ulong tsNs, bool hwCsumValid) @trusted
+    {
+        auto r = cast(SinkRec*) ctx;
+        foreach (i; 0 .. frame.length)
+            r.bytes[r.n * frame.length + i] = frame[i];
+        r.n += 1;
+        return r.pauseAt == 0 || r.n != r.pauseAt;
+    }
+
+    BDev dev;
+    UkNetdevOps ops;
+    () @trusted {
+        ops.devHandle = &dev;
+        ops.infoGetFn = &bInfo;
+        ops.configureFn = &bConf;
+        ops.startFn = &bStart;
+        ops.rxOneFn = &bRx;
+        ops.rxBurstFn = &bBurst;
+        ops.txOneFn = &bTx;
+        ops.allocNetbufFn = &bAlloc;
+        ops.netbufDataFn = &bData;
+        ops.netbufLengthFn = &bLen;
+        ops.netbufSetLengthFn = &bSetLen;
+        ops.freeNetbufFn = &bFree;
+    }();
+
+    auto shim = () @trusted {
+        auto p = cast(NetdevShim*) malloc(NetdevShim.sizeof);
+        assert(p !is null);
+        static immutable NetdevShim proto;
+        memcpy(p, &proto, NetdevShim.sizeof);
+        return p;
+    }();
+    scope (exit)
+        () @trusted { free(shim); }();
+    shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert((*shim).init(16, 16, 1, 1));
+    assert(shim.start());
+    NetdevQueueT!16 q;
+    assert(shim.bindQueue(0, q));
+
+    static immutable ubyte[6] f0 = [1, 2, 3, 4, 5, 6];
+    static immutable ubyte[6] f1 = [7, 8, 9, 10, 11, 12];
+    static immutable ubyte[6] f2 = [13, 14, 15, 16, 17, 18];
+
+    // Direct delivery keeps arrival order and drains the burst.
+    assert(dev.rxWire.push(f0[], 0, 0));
+    assert(dev.rxWire.push(f1[], 0, 0));
+    assert(dev.rxWire.push(f2[], 0, 0));
+    SinkRec rec;
+    assert(() @trusted { return q.pollRxDirect(&bSink, &rec, 8); }() == 3);
+    assert(rec.n == 3);
+    assert(rec.bytes[0 .. 6] == f0[]);
+    assert(rec.bytes[6 .. 12] == f1[]);
+    assert(rec.bytes[12 .. 18] == f2[]);
+    assert(dev.rxWire.count() == 0);
+    assert(q.stats().rxInspected == 3);
+    assert(q.stats().rxAdmittedByTier[RxTier.normal] == 3);
+
+    // Pause: the sink stops after its second frame; the third frame of
+    // the burst stages, and the next ring drain picks it up in order.
+    assert(dev.rxWire.push(f0[], 0, 0));
+    assert(dev.rxWire.push(f1[], 0, 0));
+    assert(dev.rxWire.push(f2[], 0, 0));
+    SinkRec paused;
+    paused.pauseAt = 2;
+    assert(() @trusted { return q.pollRxDirect(&bSink, &paused, 8); }() == 2);
+    ubyte[16] buf;
+    size_t len;
+    ulong ts;
+    bool hw;
+    assert(q.recvPacketChecked(buf[], len, ts, hw) && len == 6 && buf[0 .. len] == f2[]);
+    assert(!q.recvPacketChecked(buf[], len, ts, hw));
+
+    // The batch pollRx path stages into the ring like the old path.
+    assert(dev.rxWire.push(f0[], 0, 0));
+    assert(dev.rxWire.push(f1[], 0, 0));
+    assert(q.pollRx(8) == 2);
+    assert(q.recvPacketChecked(buf[], len, ts, hw) && buf[0 .. len] == f0[]);
+    assert(q.recvPacketChecked(buf[], len, ts, hw) && buf[0 .. len] == f1[]);
+
+    // An empty wire stops both paths silently, without ioError.
+    assert(() @trusted { return q.pollRxDirect(&bSink, &rec, 8); }() == 0 && !q.hasIoError());
+    assert(q.pollRx(8) == 0 && !q.hasIoError());
+    assert(dev.burstCalls > 0);
     shim.stop();
 }

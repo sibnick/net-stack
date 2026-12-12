@@ -145,6 +145,72 @@ int netkraft_uk_netdev_tx_one(void *dev, uint16_t qid, void *pkt) {
   return uk_netdev_tx_one(dev, qid, pkt);
 }
 
+/* One frame pulled by the burst poll: the buffer, its data pointer,
+ * length, and the offload flags the stack reads. [Ticket 8544104a75]
+ */
+struct netkraft_rx_slot {
+  void *pkt;
+  void *data;
+  uint16_t len;
+  uint8_t flags;
+};
+
+/* Why the burst loop stopped and what the caller must act on. pkt is
+ * a buffer to free or NULL; rc is the raw status of the stopping
+ * call; bad is 1 when the loop stopped on a failed pop; underrun is
+ * 1 when any delivered frame carried the underrun status bit.
+ */
+struct netkraft_rx_end {
+  void *pkt;
+  int rc;
+  int bad;
+  int underrun;
+};
+
+/*
+ * Pops up to max frames in one call. The per-frame driver calls
+ * (rx_one, data, len, flags) run in C and stay inlined there, so the
+ * stack pays one ABI crossing per burst instead of four per frame.
+ * Slots hold live buffers: the caller frees each one after use.
+ * The stop and status rules match the per-packet path exactly:
+ * a clean stop is the missing MORE bit or an empty queue; a frame
+ * with the underrun bit is delivered and flagged; a failed pop ends
+ * the burst and hands its buffer back for free.
+ * [Ticket 8544104a75]
+ */
+int netkraft_uk_netdev_rx_burst(void *dev, uint16_t qid,
+                                struct netkraft_rx_slot *slots, int max,
+                                struct netkraft_rx_end *end) {
+  int n = 0;
+
+  end->pkt = NULL;
+  end->rc = 0;
+  end->bad = 0;
+  end->underrun = 0;
+  while (n < max) {
+    struct uk_netbuf *nb = NULL;
+    int rc = uk_netdev_rx_one(dev, qid, &nb);
+
+    if (rc < 0 || !(rc & UK_NETDEV_STATUS_SUCCESS) || !nb) {
+      end->pkt = nb;
+      end->rc = rc;
+      end->bad = 1;
+      return n;
+    }
+    if (rc & UK_NETDEV_STATUS_UNDERRUN)
+      end->underrun = 1;
+    slots[n].pkt = nb;
+    slots[n].data = nb->data;
+    slots[n].len = nb->len;
+    slots[n].flags = nb->flags &
+                     (UK_NETBUF_F_DATA_VALID | UK_NETBUF_F_PARTIAL_CSUM);
+    n++;
+    if (!(rc & UK_NETDEV_STATUS_MORE))
+      return n;
+  }
+  return n;
+}
+
 void *netkraft_uk_netbuf_alloc(void *allocator, size_t len, uint16_t headroom,
                                uint16_t alignment) {
   size_t bufalign = alignment ? alignment : sizeof(void *);
