@@ -121,6 +121,12 @@ enum ushort POSIX_TCP_EPHEMERAL_LAST = 65535;
 /// with the retransmit ceiling.
 enum ulong POSIX_PERSIST_BASE_MS = 6_000;
 
+/// Pump interval for a deferred close (ticket 2b0ac86a6b). While a
+/// slot carries finPending, the persist timer re-arms at this fixed
+/// interval, so queued ring bytes keep moving even when the peer
+/// sends no further ACKs.
+enum ulong POSIX_FIN_PUMP_MS = 100;
+
 /// Persist probe backoff cap: TCPTV_REXMTMAX = 64 s (TCP1_params.lem,
 /// pinned in netkraft.net.tcp.tcb).
 enum ulong POSIX_PERSIST_MAX_MS = 64_000;
@@ -314,6 +320,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
     @safe @nogc nothrow:
         bool used;
         bool appClosed; // close(2) ran; slot remains only to finish FIN exchange
+        /// True between a close() that found unsent ring bytes and the
+        /// flush that moves the last of them. The flush that drains the
+        /// ring carries the FIN instead of a plain segment. [Ticket 2b0ac86a6b]
+        bool finPending;
         TcpState state;
         bool didBind; // an explicit bind already named the local quad
         ubyte[4] localIp; // all-zero is the wildcard (ANY) address
@@ -1070,7 +1080,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// close(2). UDP frees the endpoint slot. A TCP listener frees
     /// queued children and their rings too. A connected TCP socket sends
     /// FIN and enters FIN_WAIT_1 or LAST_ACK (or sends RST during the
-    /// handshake and frees the slot). The descriptor handle clears now,
+    /// handshake and frees the slot). A close that finds unsent ring
+    /// bytes defers: the FIN rides the flush that drains the ring
+    /// (ticket 2b0ac86a6b). The descriptor handle clears now,
     /// and the slot and its rings release when TIME_WAIT or LAST_ACK ends.
     SocketError close(int fd, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
     {
@@ -1104,6 +1116,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             if (s.state == TcpState.ESTABLISHED || s.state == TcpState.CLOSE_WAIT)
             {
+                // Ticket 2b0ac86a6b: the ring holds bytes that have not
+                // reached the wire. A FIN at snd_nxt would jump ahead of
+                // that data, and no flush path carries the bytes after
+                // the state moves. Defer instead: keep the state, keep
+                // the slot, arm the short pump timer, and let the flush
+                // that drains the ring carry the FIN.
+                if (!s.finSent && s.txCount > s.txSent)
+                {
+                    s.appClosed = true;
+                    s.finPending = true;
+                    s.osSockHandle = null;
+                    s.tt_keep.clear();
+                    s.persistIntvlMs = POSIX_FIN_PUMP_MS;
+                    s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
+                    noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
+                    syncTimerBit(tidx);
+                    return SocketError.ok;
+                }
                 if (!s.finSent)
                 {
                     s.finSent = true;
@@ -2135,7 +2165,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         frameLen = 0;
         TcpSlot* s = &tslots[tidx];
-        if (s.state != TcpState.ESTABLISHED || s.txCount == s.txSent)
+        if (s.txCount == s.txSent)
+            return false;
+        // Ticket 2b0ac86a6b: a slot with a deferred close flushes the
+        // rest of its ring from ESTABLISHED or CLOSE_WAIT; the flush
+        // that moves the last bytes carries the FIN.
+        immutable bool draining = s.finPending
+            && (s.state == TcpState.ESTABLISHED || s.state == TcpState.CLOSE_WAIT);
+        if (s.state != TcpState.ESTABLISHED && !draining)
             return false;
         immutable uint inflight = s.sndNxt.raw - s.sndUna.raw - (s.synAcked ? 0 : 1);
         immutable uint room = s.sndWnd >= inflight ? s.sndWnd - inflight : 0;
@@ -2171,8 +2208,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         size_t sendLen;
         ubyte sendFlags;
         uint sendSeq, sendAck;
-        immutable bool trivial = s.state == TcpState.ESTABLISHED && n > 0
-            && !s.finSent && s.synAcked && s.sndWnd > 0;
+        immutable bool trivial = (s.state == TcpState.ESTABLISHED || draining)
+            && n > 0 && !s.finSent && s.synAcked && s.sndWnd > 0;
         // Ticket 81e97e63fb: on a TSO4-negotiated device a trivial
         // release merges up to POSIX_TCP_GSO_MAX_SEGS segments into one
         // GSO frame, still capped by the peer window and the staged
@@ -2187,7 +2224,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
             size_t g = unsent < gsoCap ? unsent : gsoCap;
             if (g > room)
                 g = room;
-            if (g > POSIX_TCP_MSS)
+            // Ticket 2b0ac86a6b: a deferred close must not put the
+            // FIN on a GSO frame; the device copies the header to
+            // every cut segment, so the flag would repeat. Merging
+            // stays allowed while unmerged bytes stay behind.
+            if (g > POSIX_TCP_MSS && (!s.finPending || g < unsent))
             {
                 n = g;
                 gsoSize = POSIX_TCP_MSS;
@@ -2245,12 +2286,32 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 }
             }
         }
+        // Ticket 2b0ac86a6b: this release moves the last queued bytes
+        // of a closing slot: carry the FIN on it, consuming one
+        // sequence number exactly like the immediate close path.
+        immutable bool carryFin = s.finPending && sendLen == unsent;
+        if (carryFin)
+            sendFlags = cast(ubyte)(sendFlags | TCP_FIN);
         size_t flen;
         if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false, segData,
                 nowMs, txFrameBuf, flen, cast(ushort) gsoSize) != SegSend.sent)
             return false;
         s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
         s.txSent += sendLen;
+        if (carryFin)
+        {
+            // The FIN is on the wire: the slot now runs the normal
+            // close exchange. FIN retransmit rides the existing RTO
+            // clock armed just below.
+            s.finSent = true;
+            s.finPending = false;
+            s.sndNxt = s.sndNxt.add(1);
+            s.state = s.state == TcpState.ESTABLISHED ? TcpState.FIN_WAIT_1 : TcpState.LAST_ACK;
+            s.tt_keep.clear();
+            s.tt_persist.clear();
+            s.persistIntvlMs = 0;
+            syncTimerBit(tidx);
+        }
         // Book this release in the pacing schedule: the next data
         // flush cannot precede the returned tick (ticket e8a828d3b3).
         // The call is inert for the unpaced window controllers.
@@ -2295,6 +2356,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.delackSegs = 0;
         s.keepProbes = 0;
         s.persistIntvlMs = 0;
+        s.finPending = false; // ticket 2b0ac86a6b: the pump dies with the slot
         s.state = TcpState.CLOSED;
         s.softError = SocketError.timeout;
         s.rxCount = 0;
@@ -2392,10 +2454,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             if (s.sndWnd > 0)
             {
-                s.tt_persist.clear();
-                s.persistIntvlMs = 0;
                 flushSegment(idx, nowMs, txFrameBuf, flen);
                 txLen = flen;
+                // Ticket 2b0ac86a6b: a deferred close keeps the timer
+                // as a pump while the ring still holds bytes; the
+                // pump interval stays fixed. A plain persisting slot
+                // clears it like before.
+                if (s.finPending && s.txCount > s.txSent)
+                {
+                    s.persistIntvlMs = POSIX_FIN_PUMP_MS;
+                    s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
+                    noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
+                }
+                else
+                {
+                    s.tt_persist.clear();
+                    s.persistIntvlMs = 0;
+                }
                 syncTimerBit(idx);
                 return 1;
             }
@@ -2411,8 +2486,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
                         false, null, nowMs, txFrameBuf, plen);
             txLen = plen;
-            immutable ulong next = s.persistIntvlMs * 2;
-            s.persistIntvlMs = next > POSIX_PERSIST_MAX_MS ? POSIX_PERSIST_MAX_MS : next;
+            // Ticket 2b0ac86a6b: a deferred close probes at the fixed pump
+            // interval; BSD doubling applies to plain persist timers.
+            immutable ulong next = s.finPending ? POSIX_FIN_PUMP_MS
+                : (s.persistIntvlMs * 2 > POSIX_PERSIST_MAX_MS
+                        ? POSIX_PERSIST_MAX_MS : s.persistIntvlMs * 2);
+            s.persistIntvlMs = next;
             s.tt_persist.arm(nowMs + s.persistIntvlMs);
             noteDeadline(nowMs + s.persistIntvlMs);
             syncTimerBit(idx);
@@ -3051,8 +3130,20 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     }
                     else if (s.tt_persist.armed && s.sndWnd > 0)
                     {
-                        s.tt_persist.clear();
-                        s.persistIntvlMs = 0;
+                        // Ticket 2b0ac86a6b: a deferred close keeps the
+                        // timer as its drain pump; plain persist timers
+                        // stop on the reopen.
+                        if (s.finPending && s.txCount > s.txSent)
+                        {
+                            s.persistIntvlMs = POSIX_FIN_PUMP_MS;
+                            s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
+                            noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
+                        }
+                        else
+                        {
+                            s.tt_persist.clear();
+                            s.persistIntvlMs = 0;
+                        }
                         syncTimerBit(idx);
                     }
                     // In-order data straight into the RX ring, the first
@@ -3174,8 +3265,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             else if (s.tt_persist.armed && s.sndWnd > 0)
             {
-                s.tt_persist.clear();
-                s.persistIntvlMs = 0;
+                // Ticket 2b0ac86a6b: the deferred-close pump survives
+                // the window reopen; plain persist timers stop.
+                if (s.finPending && s.txCount > s.txSent)
+                {
+                    s.persistIntvlMs = POSIX_FIN_PUMP_MS;
+                    s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
+                    noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
+                }
+                else
+                {
+                    s.tt_persist.clear();
+                    s.persistIntvlMs = 0;
+                }
                 syncTimerBit(idx);
                 size_t flen;
                 if (flushSegment(idx, nowMs, txFrameBuf, flen))
