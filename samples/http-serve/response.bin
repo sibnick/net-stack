@@ -1,0 +1,19 @@
+HTTP/1.1 200 OK
+Server: netkraft
+Date: Fri, 05 Dec 2026 12:00:00 GMT
+Content-Type: text/html
+Content-Length: 327
+Connection: keep-alive
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Unikraft ENA nginx sample</title>
+</head>
+<body>
+  <h1>Unikraft nginx on AWS EC2</h1>
+  <p>This page comes from a nginx server inside a Unikraft unikernel.</p>
+  <p>The network path uses the native AWS ENA driver and the lwIP stack.</p>
+</body>
+</html>
