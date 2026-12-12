@@ -11,6 +11,7 @@
 #include <string.h>
 #include <uk/alloc.h>
 #include <uk/allocbbuddy.h>
+#include <uk/allocpool.h>
 #include <uk/config.h>
 #include <uk/cpumask.h>
 #include <uk/pcpuvar.h>
@@ -86,9 +87,32 @@ static int init_percore_allocators(uint16_t nshards) {
   return 0;
 }
 
+/* One ukallocpool per queue pair, owner-pinned to the queue's CPU:
+ * steady-state alloc/free run lock-free on the owner; releases from
+ * other CPUs take the pool's cross-CPU ingress path. The packet path
+ * then takes no ukallocbbuddy b->lock at all. [Ticket a7cd39829e] */
+static struct uk_alloc *core_pool[NK_MAX_SHARDS];
+
+static int init_queue_pools(uint16_t nshards) {
+  for (uint16_t s = 0; s < nshards; s++) {
+    struct uk_allocpool *p;
+
+    p = uk_allocpool_alloc_aligned(core_alloc[s], 512, 4096, 4096,
+                   UK_ALLOCPOOL_ARENA_ALIGN_2MB);
+    if (!p)
+      p = uk_allocpool_alloc_aligned(uk_alloc_get_default(), 512,
+                     4096, 4096, UK_ALLOCPOOL_ARENA_ALIGN_2MB);
+    if (!p)
+      return -1;
+    uk_allocpool_set_owner(p, s);
+    core_pool[s] = uk_allocpool2ukalloc(p);
+  }
+  return 0;
+}
+
 void *netkraft_ena_core_alloc(uint32_t cpu) {
   if (cpu < NK_MAX_SHARDS)
-    return core_alloc[cpu];
+    return core_pool[cpu];
   return NULL;
 }
 
@@ -151,6 +175,11 @@ int main(void) {
   rc = uk_sched_thread_setaffinity(uk_thread_current(), &m0);
   if (rc != 0) {
     printf("NETKRAFT ENA FAIL pin0 %d\n", rc);
+    return 1;
+  }
+
+  if (init_queue_pools(nshards) != 0) {
+    printf("NETKRAFT ENA FAIL queue pools\n");
     return 1;
   }
 
