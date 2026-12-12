@@ -254,4 +254,19 @@ void netkraft_uk_netbuf_set_partial_csum(void *pkt, uint16_t csum_start,
   nb->csum_offset = csum_offset;
 }
 
+/* Mark a TX buffer for TCP/IPv4 segmentation offload: the device
+ * copies header_len bytes into each cut segment and keeps each
+ * segment's payload at most gso_size bytes. The stack builds one full
+ * header and the whole payload; the device rebuilds the per-segment
+ * sequence number, lengths, and checksums. [Ticket 81e97e63fb]
+ */
+void netkraft_uk_netbuf_set_gso(void *pkt, uint16_t header_len,
+                                uint16_t gso_size) {
+  struct uk_netbuf *nb = pkt;
+
+  nb->flags |= UK_NETBUF_F_GSO_TCPV4;
+  nb->header_len = header_len;
+  nb->gso_size = gso_size;
+}
+
 void netkraft_uk_netbuf_free(void *pkt) { uk_netbuf_free_single(pkt); }

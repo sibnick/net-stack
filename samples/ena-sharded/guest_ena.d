@@ -220,6 +220,7 @@ extern (C) int netkraft_ena_init(ushort numShards) @trusted
     // Negotiate TX checksum offload once at bring-up from the cached
     // device features (ticket f68a61f8b4).
     cfg.txChecksumOffload = device.supportsChecksumOffload();
+    cfg.txSegmentOffload = device.supportsSegmentOffload(); // ticket 81e97e63fb
 
     FlowSteerConfig steerCfg = FlowSteerConfig.hardwareTrust();
     if (!shardSet.init(SHARD_COUNT, cfg, steerCfg))

@@ -17,10 +17,10 @@ import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, I
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.plat.unikraft.alloc : UkAllocator;
 import netkraft.plat.unikraft.clock : PlatformClock;
-import netkraft.plat.unikraft.netdev : NetdevShim, NetdevQueue,
-    UK_NETBUF_F_DATA_VALID, UK_NETBUF_F_PARTIAL_CSUM, UK_NETDEV_F_PARTIAL_CSUM,
-    UK_NETDEV_STATUS_MORE, UK_NETDEV_STATUS_SUCCESS, UkHwAddr, UkNetbuf,
-    UkNetdevConf, UkNetdevInfo, UkNetdevOps;
+import netkraft.plat.unikraft.netdev : NetdevShim, NetdevQueue, UK_NETBUF_F_DATA_VALID,
+    UK_NETBUF_F_GSO_TCPV4, UK_NETBUF_F_PARTIAL_CSUM, UK_NETDEV_F_TSO4,
+    UK_NETDEV_F_PARTIAL_CSUM, UK_NETDEV_STATUS_MORE,
+    UK_NETDEV_STATUS_SUCCESS, UkHwAddr, UkNetbuf, UkNetdevConf, UkNetdevInfo, UkNetdevOps;
 import netkraft.posix.socket : SocketError, SocketTable, SocketType;
 
 @safe @nogc nothrow:
@@ -37,6 +37,8 @@ private struct MockBuf
     ubyte flags;
     ushort csumStart;
     ushort csumOffset;
+    ushort headerLen; // GSO header span (ticket 81e97e63fb)
+    ushort gsoSize; // GSO segment payload size
 }
 
 private struct MockRxItem
@@ -48,11 +50,13 @@ private struct MockRxItem
 
 private struct MockTxItem
 {
-    ubyte[2048] bytes;
+    ubyte[3072] bytes; // sized for one GSO frame (ticket 81e97e63fb)
     ushort len;
     ubyte flags;
     ushort csumStart;
     ushort csumOffset;
+    ushort headerLen;
+    ushort gsoSize;
 }
 
 /// Loopback device that feeds scripted RX frames with netbuf flags and
@@ -146,6 +150,8 @@ static UkNetbuf* mAllocNetbuf(void* dev, void* allocator, size_t len,
     nb.flags = 0;
     nb.csumStart = 0;
     nb.csumOffset = 0;
+    nb.headerLen = 0;
+    nb.gsoSize = 0;
     return cast(UkNetbuf*) nb;
 }
 
@@ -175,6 +181,14 @@ static void mSetPartialCsum(UkNetbuf* pkt, ushort csumStart, ushort csumOffset) 
     nb.flags |= UK_NETBUF_F_PARTIAL_CSUM;
     nb.csumStart = csumStart;
     nb.csumOffset = csumOffset;
+}
+
+static void mSetGso(UkNetbuf* pkt, ushort headerLen, ushort gsoSize) @system @nogc nothrow
+{
+    auto nb = cast(MockBuf*) pkt;
+    nb.flags |= UK_NETBUF_F_GSO_TCPV4;
+    nb.headerLen = headerLen;
+    nb.gsoSize = gsoSize;
 }
 
 static void mFreeNetbuf(void* dev, UkNetbuf* pkt) @system @nogc nothrow
@@ -220,6 +234,8 @@ static int mTxOne(void* dev, ushort qid, UkNetbuf* pkt) @system @nogc nothrow
     log.flags = nb.flags;
     log.csumStart = nb.csumStart;
     log.csumOffset = nb.csumOffset;
+    log.headerLen = nb.headerLen;
+    log.gsoSize = nb.gsoSize;
     log.bytes[0 .. nb.len] = (cast(ubyte*) nb.data)[0 .. nb.len];
     m.txLogged++;
     mFreeNetbuf(dev, pkt);
@@ -245,6 +261,7 @@ private UkNetdevOps mockOps(ref CsumMockDev dev) @trusted
     ops.netbufSetLengthFn = &mSetNetbufLength;
     ops.netbufFlagsFn = &mNetbufFlags;
     ops.netbufSetPartialCsumFn = &mSetPartialCsum;
+    ops.netbufSetGsoFn = &mSetGso;
     ops.freeNetbufFn = &mFreeNetbuf;
     return ops;
 }
@@ -265,7 +282,7 @@ private static immutable ubyte[6] PEER_MAC = [
 /// Builds one Ethernet/IPv4/TCP frame. badChecksums corrupts the IPv4
 /// header checksum and the TCP checksum by one bit each.
 private size_t buildTcpFrame(ushort sp, ushort dp, uint seq, uint ack,
-        ubyte tcpFlags, bool badChecksums, ubyte[] frame)
+        ubyte tcpFlags, bool badChecksums, ubyte[] frame, ushort wnd = 16384)
 {
     immutable size_t frameLen = ETH_HLEN + IPV4_HLEN_MIN + 20;
     if (frame.length < frameLen)
@@ -291,7 +308,7 @@ private size_t buildTcpFrame(ushort sp, ushort dp, uint seq, uint ack,
     th.ackNum(ack);
     th.setDataOffset(5);
     th.flags = tcpFlags;
-    th.window(16384);
+    th.window(wnd);
 
     MutPacketSlice ethCur = MutPacketSlice(frame[0 .. ETH_HLEN]);
     MutPacketSlice ipCur = MutPacketSlice(frame[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
@@ -374,7 +391,7 @@ private struct CsumHarness
     SocketTable table;
 }
 
-private void initHarness(ref CsumHarness h, bool txOffload)
+private void initHarness(ref CsumHarness h, bool txOffload, bool segOffload = false)
 {
     // Resolve the peer once so TX builders emit frames directly.
     h.stack.arp.update(PEER_IP, PEER_MAC, 1);
@@ -383,6 +400,7 @@ private void initHarness(ref CsumHarness h, bool txOffload)
     cfg.netmask = [255, 255, 255, 0];
     cfg.localMac = HOST_MAC;
     cfg.txChecksumOffload = txOffload;
+    cfg.txSegmentOffload = segOffload; // ticket 81e97e63fb
     assert(h.stack.init(cfg));
     assert(h.table.link(&h.stack, &h.udp, &h.tcp));
 }
@@ -683,7 +701,7 @@ unittest
 
 /// Builds one Ethernet/IPv4/TCP frame carrying payload bytes.
 private size_t buildTcpDataFrame(ushort sp, ushort dp, uint seq, uint ack,
-        ubyte tcpFlags, const(ubyte)[] payload, ubyte[] frame)
+        ubyte tcpFlags, const(ubyte)[] payload, ubyte[] frame, ushort wnd = 16384)
 {
     immutable size_t segLen = 20 + payload.length;
     immutable size_t frameLen = ETH_HLEN + IPV4_HLEN_MIN + segLen;
@@ -710,7 +728,7 @@ private size_t buildTcpDataFrame(ushort sp, ushort dp, uint seq, uint ack,
     th.ackNum(ack);
     th.setDataOffset(5);
     th.flags = tcpFlags;
-    th.window(16384);
+    th.window(wnd);
 
     MutPacketSlice ethCur = MutPacketSlice(frame[0 .. ETH_HLEN]);
     MutPacketSlice ipCur = MutPacketSlice(frame[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
@@ -923,8 +941,7 @@ unittest
 
     // The client acknowledges the first segment only. Its own seq is
     // 23 after the 21-byte request. No send call happens here.
-    immutable size_t ackLen = buildTcpFrame(51000, 80, 23, saSeq + 1 + 1460, 0x10,
-            false, frame[]);
+    immutable size_t ackLen = buildTcpFrame(51000, 80, 23, saSeq + 1 + 1460, 0x10, false, frame[]);
     assert(ackLen > 0);
     outLen = h.table.ingest(frame[0 .. ackLen], 40, txBuf[]);
     assert(outLen > 0);
@@ -952,4 +969,238 @@ unittest
     size_t w2, t2;
     assert(h.table.send(child, null, 50, txBuf[], w2, t2) == SocketError.ok);
     assert(t2 == 0);
+}
+
+// ---------------------------------------------------------------------------
+// TSO4 negotiation and GSO emission (ticket 81e97e63fb)
+// ---------------------------------------------------------------------------
+
+/// Runs SYN, SYN-ACK, and a request that completes the handshake, then
+/// accepts the child. peerWnd sizes the peer advertisement for window
+/// tests. Returns the sequence number the child assigns to response
+/// bytes (the SYN-ACK sequence plus one).
+private uint gsoHandshake(ref CsumHarness h, ref NetdevQueue queue, ref CsumMockDev dev,
+        ubyte[] frame, ubyte[] txBuf, out int child, ushort peerWnd = 16384)
+{
+    static immutable ubyte[4] anyIp = [0, 0, 0, 0];
+    immutable size_t tcpStart = ETH_HLEN + IPV4_HLEN_MIN;
+
+    int listenFd = h.table.socket(SocketType.stream);
+    assert(listenFd >= 0);
+    assert(h.table.bind(listenFd, anyIp, 80) == SocketError.ok);
+    assert(h.table.listen(listenFd, 4) == SocketError.ok);
+
+    immutable size_t synLen = buildTcpFrame(51000, 80, 1, 0, 0x02, false, frame[]);
+    assert(synLen > 0);
+    size_t outLen = h.table.ingest(frame[0 .. synLen], 10, txBuf[]);
+    assert(outLen > 0 && h.table.takeTxOffload().seed);
+    assert(queue.stageTxBatched(txBuf[0 .. outLen], true));
+    assert(queue.flushTx(16) == 1);
+    immutable uint saSeq = (cast(uint) dev.txLog[0].bytes[tcpStart + 4] << 24) | (
+            cast(uint) dev.txLog[0].bytes[tcpStart + 5] << 16) | (
+            cast(uint) dev.txLog[0].bytes[tcpStart + 6] << 8) | dev.txLog[0].bytes[tcpStart + 7];
+
+    static immutable ubyte[21] request = cast(immutable(ubyte[21])) "GET /big/0 HTTP/1.1\r\n";
+    immutable size_t reqLen = buildTcpDataFrame(51000, 80, 2, saSeq + 1, 0x18,
+            request[], frame[], peerWnd);
+    assert(reqLen > 0);
+    outLen = h.table.ingest(frame[0 .. reqLen], 20, txBuf[]);
+    if (outLen > 0)
+    {
+        immutable bool ackSeed = h.table.takeTxOffload().seed;
+        assert(queue.stageTxBatched(txBuf[0 .. outLen], ackSeed));
+        assert(queue.flushTx(16) >= 1);
+    }
+    ubyte[4] peerIp;
+    ushort peerPort;
+    assert(h.table.accept(listenFd, child, peerIp, peerPort) == SocketError.ok);
+    return saSeq + 1;
+}
+
+@("TSO negotiation: supportsSegmentOffload mirrors TSO4, and queues refuse GSO without it")
+unittest
+{
+    // A device without TSO4: shim and queue mirror the absence, and a
+    // GSO stage request is refused outright.
+    CsumMockDev dev;
+    dev.mac.addrBytes = HOST_MAC;
+    dev.features = UK_NETDEV_F_PARTIAL_CSUM;
+    auto shim = NetdevShim.create(mockOps(dev), UkAllocator.createDefault(),
+            PlatformClock.createDefault());
+    assert(shim.init(64, 64, 1, 1));
+    assert(!shim.supportsSegmentOffload());
+    NetdevQueue queue;
+    assert(shim.bindQueue(0, queue));
+    assert(!queue.supportsSegmentOffload());
+    static immutable ubyte[14] plain = [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x11, 0x22, 0x33,
+        0x08, 0x06
+    ];
+    assert(!queue.stageTxGso(plain[], true, 1460));
+
+    // A device with TSO4: both mirrors report it.
+    CsumMockDev tsoDev;
+    tsoDev.mac.addrBytes = HOST_MAC;
+    tsoDev.features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_TSO4;
+    auto tsoShim = NetdevShim.create(mockOps(tsoDev),
+            UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert(tsoShim.init(64, 64, 1, 1));
+    assert(tsoShim.supportsSegmentOffload());
+    NetdevQueue tsoQueue;
+    assert(tsoShim.bindQueue(0, tsoQueue));
+    assert(tsoQueue.supportsSegmentOffload());
+}
+
+@("TSO emission: a multi-MSS body leaves as one GSO frame with header and segment geometry")
+unittest
+{
+    CsumMockDev dev;
+    dev.mac.addrBytes = HOST_MAC;
+    dev.features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_TSO4;
+    auto shim = NetdevShim.create(mockOps(dev), UkAllocator.createDefault(),
+            PlatformClock.createDefault());
+    assert(shim.init(64, 64, 1, 1));
+    assert(shim.start());
+    NetdevQueue queue;
+    assert(shim.bindQueue(0, queue));
+
+    CsumHarness h;
+    initHarness(h, true, true);
+    ubyte[256] frame;
+    ubyte[3072] txBuf;
+    int child;
+    immutable uint base = gsoHandshake(h, queue, dev, frame[], txBuf[], child);
+    immutable size_t logged = dev.txLogged;
+
+    // One send of a 1832-byte body: above one MSS, inside the GSO cap,
+    // so one frame carries the whole body.
+    ubyte[1832] body;
+    body[] = 'x';
+    size_t wrote, txLen;
+    assert(h.table.send(child, body[], 30, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == body.length && txLen == body.length + 54);
+    immutable mark = h.table.takeTxOffload();
+    assert(mark.seed && mark.gsoTcp4 && mark.gsoSize == 1460);
+    assert(queue.stageTxGso(txBuf[0 .. txLen], mark.seed, mark.gsoSize));
+    assert(queue.flushTx(16) == 1);
+    assert(dev.txLogged == logged + 1);
+
+    auto gso = &dev.txLog[logged];
+    assert((gso.flags & UK_NETBUF_F_GSO_TCPV4) != 0);
+    assert((gso.flags & UK_NETBUF_F_PARTIAL_CSUM) != 0);
+    assert(gso.gsoSize == 1460);
+    assert(gso.headerLen == ETH_HLEN + IPV4_HLEN_MIN + 20);
+    assert(gso.csumStart == ETH_HLEN + IPV4_HLEN_MIN && gso.csumOffset == 16);
+
+    // The frame is a legal first segment: full IPv4 length, matching
+    // header checksum, PSH with the sequence at the connection base.
+    immutable size_t tcpStart = ETH_HLEN + IPV4_HLEN_MIN;
+    immutable size_t totalLen = cast(size_t)(
+            (cast(uint) gso.bytes[ETH_HLEN + 2] << 8) | gso.bytes[ETH_HLEN + 3]);
+    assert(totalLen == IPV4_HLEN_MIN + 20 + body.length);
+    assert(gso.len == ETH_HLEN + totalLen);
+    assert(verifyChecksum(gso.bytes[ETH_HLEN .. tcpStart]));
+    immutable uint seq = (cast(uint) gso.bytes[tcpStart + 4] << 24) | (
+            cast(uint) gso.bytes[tcpStart + 5] << 16) | (
+            cast(uint) gso.bytes[tcpStart + 6] << 8) | gso.bytes[tcpStart + 7];
+    assert(seq == base);
+    assert((gso.bytes[tcpStart + 13] & 0x1F) == 0x18); // PSH + ACK
+    assert(gso.bytes[tcpStart + 20 .. gso.len] == body[]);
+
+    // The wire field holds the first segment's seed: the device
+    // rebuilds every cut segment's checksum itself.
+    immutable ushort field = cast(ushort)(
+            (cast(uint) gso.bytes[tcpStart + 16] << 8) | gso.bytes[tcpStart + 17]);
+    assert(field == partialChecksumSeed(HOST_IP, PEER_IP, IPPROTO_TCP, cast(ushort)(20 + 1460)));
+
+    // Nothing is left queued: the merge replaced the second frame.
+    size_t w2, t2;
+    assert(h.table.send(child, null, 50, txBuf[], w2, t2) == SocketError.ok);
+    assert(t2 == 0);
+}
+
+@("TSO window cap: a peer window of one MSS keeps the plain single-segment frame")
+unittest
+{
+    CsumMockDev dev;
+    dev.mac.addrBytes = HOST_MAC;
+    dev.features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_TSO4;
+    auto shim = NetdevShim.create(mockOps(dev), UkAllocator.createDefault(),
+            PlatformClock.createDefault());
+    assert(shim.init(64, 64, 1, 1));
+    assert(shim.start());
+    NetdevQueue queue;
+    assert(shim.bindQueue(0, queue));
+
+    CsumHarness h;
+    initHarness(h, true, true);
+    ubyte[256] frame;
+    ubyte[3072] txBuf;
+    int child;
+    cast(void) gsoHandshake(h, queue, dev, frame[], txBuf[], child, 1460);
+    immutable size_t logged = dev.txLogged;
+
+    ubyte[1832] body;
+    body[] = 'y';
+    size_t wrote, txLen;
+    assert(h.table.send(child, body[], 30, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(txLen == 1460 + 54); // the window caps the run at one segment
+    immutable mark = h.table.takeTxOffload();
+    assert(mark.seed && !mark.gsoTcp4 && mark.gsoSize == 0);
+    assert(queue.stageTxBatched(txBuf[0 .. txLen], mark.seed));
+    assert(queue.flushTx(16) == 1);
+    auto frame0 = &dev.txLog[logged];
+    assert((frame0.flags & UK_NETBUF_F_GSO_TCPV4) == 0);
+    assert(frame0.gsoSize == 0 && frame0.headerLen == 0);
+}
+
+@("TSO fallback: without TSO4 the per-MSS frames stay exactly as before")
+unittest
+{
+    // Same body, same send calls as the emission test, on a device
+    // that negotiates checksums only: two plain frames, no GSO marks
+    // anywhere.
+    CsumMockDev dev;
+    dev.mac.addrBytes = HOST_MAC;
+    dev.features = UK_NETDEV_F_PARTIAL_CSUM;
+    auto shim = NetdevShim.create(mockOps(dev), UkAllocator.createDefault(),
+            PlatformClock.createDefault());
+    assert(shim.init(64, 64, 1, 1));
+    assert(shim.start());
+    NetdevQueue queue;
+    assert(shim.bindQueue(0, queue));
+
+    CsumHarness h;
+    initHarness(h, true, false);
+    ubyte[256] frame;
+    ubyte[3072] txBuf;
+    int child;
+    cast(void) gsoHandshake(h, queue, dev, frame[], txBuf[], child);
+    immutable size_t logged = dev.txLogged;
+
+    ubyte[1832] body;
+    body[] = 'x';
+    size_t wrote, txLen;
+    assert(h.table.send(child, body[], 30, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(txLen == 1460 + 54);
+    assert(!h.table.takeTxOffload().gsoTcp4);
+    assert(queue.stageTxBatched(txBuf[0 .. txLen], true));
+    assert(queue.flushTx(16) == 1);
+
+    // The empty-send pump flushes the tail as before.
+    size_t w2, t2;
+    assert(h.table.send(child, null, 40, txBuf[], w2, t2) == SocketError.ok);
+    assert(t2 == 372 + 54);
+    assert(!h.table.takeTxOffload().gsoTcp4);
+    assert(queue.stageTxBatched(txBuf[0 .. t2], true));
+    assert(queue.flushTx(16) == 1);
+
+    assert(dev.txLogged == logged + 2);
+    foreach (i; logged .. dev.txLogged)
+    {
+        assert((dev.txLog[i].flags & UK_NETBUF_F_GSO_TCPV4) == 0);
+        assert(dev.txLog[i].gsoSize == 0 && dev.txLog[i].headerLen == 0);
+    }
+    assert(dev.txLog[logged].len == 1460 + 54);
+    assert(dev.txLog[logged + 1].len == 372 + 54);
 }

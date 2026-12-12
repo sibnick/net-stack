@@ -31,6 +31,12 @@ struct Ipv4Config
     /// TCP and UDP builders then write a checksum seed and let the device
     /// complete it. False keeps the software compute path (ticket f68a61f8b4).
     bool txChecksumOffload;
+    /// TX TCP segmentation offload, negotiated once at device bring-up.
+    /// True only when the bound device advertises UK_NETDEV_F_TSO4. A
+    /// TCP builder may then emit one GSO frame above the interface MTU
+    /// and let the device cut it. False keeps software segmentation
+    /// (ticket 81e97e63fb).
+    bool txSegmentOffload;
 }
 
 /// Outcome event from receiving an Ethernet frame.
@@ -120,9 +126,13 @@ struct Ipv4Stack
     /// Encapsulates and prepares an IPv4 packet in txFrameBuf.
     /// Returns false if no route exists, payload exceeds PMTU, or ARP resolution is pending.
     /// When arpPending is true, txFrameBuf contains an ARP request frame of length txLen.
+    /// gso true lets a GSO TCP frame pass the PMTU size test when
+    /// txSegmentOffload was negotiated: the device cuts the frame before
+    /// it reaches the wire. The check stays in force for every other
+    /// frame. [Ticket 81e97e63fb]
     bool sendPacket(const ref ubyte[4] dstIp, ubyte protocol,
             const(ubyte)[] payload, ulong nowMs, ubyte[] txFrameBuf,
-            out size_t txLen, out bool arpPending)
+            out size_t txLen, out bool arpPending, const bool gso = false)
     {
         txLen = 0;
         arpPending = false;
@@ -132,7 +142,7 @@ struct Ipv4Stack
             return false;
 
         ushort effMtu = pmtu.getMtu(dstIp, route.mtu, nowMs);
-        if (IPV4_HLEN_MIN + payload.length > effMtu)
+        if ((!gso || !config.txSegmentOffload) && IPV4_HLEN_MIN + payload.length > effMtu)
             return false;
 
         ubyte[6] dstMac;
@@ -177,16 +187,19 @@ struct Ipv4Stack
     }
 
     /// Encapsulates a payload toward a known dstMac. False means no
-    /// route or the payload exceeds the effective PMTU. [Ticket 7aaa4d588c]
+    /// route or the payload exceeds the effective PMTU. gso true lets
+    /// a GSO TCP frame pass the size test when txSegmentOffload was
+    /// negotiated. [Ticket 7aaa4d588c, 81e97e63fb]
     bool sendFrameToMac(const ref ubyte[6] dstMac, const ref ubyte[4] dstIp,
-            ubyte protocol, const(ubyte)[] payload, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+            ubyte protocol, const(ubyte)[] payload, ulong nowMs,
+            ubyte[] txFrameBuf, out size_t txLen, const bool gso = false)
     {
         txLen = 0;
         auto route = routes.lookup(dstIp);
         if (!route.found)
             return false;
         ushort effMtu = pmtu.getMtu(dstIp, route.mtu, nowMs);
-        if (IPV4_HLEN_MIN + payload.length > effMtu)
+        if ((!gso || !config.txSegmentOffload) && IPV4_HLEN_MIN + payload.length > effMtu)
             return false;
         return buildIpv4Frame(dstMac, dstIp, protocol, payload, true, txFrameBuf, txLen);
     }

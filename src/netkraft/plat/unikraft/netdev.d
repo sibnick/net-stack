@@ -30,12 +30,41 @@ enum uint UK_NETDEV_STATUS_UNDERRUN = 1 << 2;
 /// device completes partial transport checksums on submit.
 enum uint UK_NETDEV_F_PARTIAL_CSUM = 1 << 2;
 
+/// Device feature bit mirroring Unikraft uk_netdev_info.features: the
+/// device splits one large TCP frame at the reported segment size.
+/// [Ticket 81e97e63fb]
+enum uint UK_NETDEV_F_TSO4 = 1 << 3;
+
 /// Buffer flag bits mirroring Unikraft uk_netbuf.flags. DATA_VALID
 /// marks a hardware-validated RX frame; PARTIAL_CSUM marks a TX frame
 /// whose transport checksum field carries a seed for the device to
-/// complete. [Ticket f68a61f8b4]
+/// complete; GSO_TCPV4 marks a TX frame the device may split into
+/// gso_size segments, copying header_len header bytes into each.
+/// [Ticket f68a61f8b4, 81e97e63fb]
 enum ubyte UK_NETBUF_F_DATA_VALID = 1 << 0;
 enum ubyte UK_NETBUF_F_PARTIAL_CSUM = 1 << 1;
+enum ubyte UK_NETBUF_F_GSO_TCPV4 = 1 << 2;
+
+/// Offload description for one staged TX frame. partialCsum keeps the
+/// checksum-seed mark of ticket f68a61f8b4. gsoTcp4 with gsoSize above
+/// zero asks a TSO4-negotiated device to split the frame: the stack
+/// builds one full header plus up to GSO_FRAME_MAX payload bytes, the
+/// device copies the header into each cut segment and rebuilds the
+/// per-segment sequence, lengths, and checksums. The queue handle
+/// refuses a GSO mark when the device never advertised TSO4.
+/// [Ticket 81e97e63fb]
+struct TxOffload
+{
+    bool partialCsum;
+    bool gsoTcp4;
+    ushort gsoSize;
+}
+
+/// Largest GSO frame the stack stages: one Ethernet plus IPv4 plus a
+/// 24-byte TCP header, plus two full 1460-byte segments and the 4-byte
+/// MSS option slack. Kept under the 4096-byte pooled netbuf object so
+/// one buffer always holds one frame. [Ticket 81e97e63fb]
+enum size_t GSO_FRAME_MAX = 14 + 20 + 24 + 2 * 1460;
 
 /// Opaque pointer to a Unikraft network buffer.
 struct UkNetbuf;
@@ -111,6 +140,10 @@ struct UkNetdevOps
     void function(UkNetbuf* pkt, ushort len) netbufSetLengthFn;
     ubyte function(UkNetbuf* pkt) netbufFlagsFn;
     void function(UkNetbuf* pkt, ushort csumStart, ushort csumOffset) netbufSetPartialCsumFn;
+    /// Marks a netbuf as a GSO TCP/IPv4 frame: sets the GSO flag plus
+    /// the header span to copy per segment and the segment payload
+    /// size. [Ticket 81e97e63fb]
+    void function(UkNetbuf* pkt, ushort headerLen, ushort gsoSize) netbufSetGsoFn;
     void function(void* dev, UkNetbuf* pkt) freeNetbufFn;
 }
 
@@ -139,6 +172,7 @@ version (Unikraft)
         void netkraft_uk_netbuf_set_len(void* pkt, ushort len);
         ubyte netkraft_uk_netbuf_flags(void* pkt);
         void netkraft_uk_netbuf_set_partial_csum(void* pkt, ushort csumStart, ushort csumOffset);
+        void netkraft_uk_netbuf_set_gso(void* pkt, ushort headerLen, ushort gsoSize);
         void netkraft_uk_netbuf_free(void* pkt);
     }
 
@@ -219,6 +253,11 @@ version (Unikraft)
         netkraft_uk_netbuf_set_partial_csum(cast(void*) pkt, csumStart, csumOffset);
     }
 
+    private void ukNetbufSetGso(UkNetbuf* pkt, ushort headerLen, ushort gsoSize) @system @nogc nothrow
+    {
+        netkraft_uk_netbuf_set_gso(cast(void*) pkt, headerLen, gsoSize);
+    }
+
     /// Binds a Unikraft uk_netdev device by index.
     bool bindUnikraftNetdev(uint devId, out UkNetdevOps ops) @trusted
     {
@@ -243,6 +282,7 @@ version (Unikraft)
         ops.netbufSetLengthFn = &ukSetNetbufLength;
         ops.netbufFlagsFn = &ukNetbufFlags;
         ops.netbufSetPartialCsumFn = &ukNetbufSetPartialCsum;
+        ops.netbufSetGsoFn = &ukNetbufSetGso;
         ops.freeNetbufFn = &ukFreeNetbuf;
         return true;
     }
@@ -540,6 +580,16 @@ struct NetdevShim
     bool supportsChecksumOffload() const
     {
         return (devInfo.features & UK_NETDEV_F_PARTIAL_CSUM) != 0;
+    }
+
+    /// Returns true when the bound device splits one large TCP frame
+    /// at the reported segment size (TSO4). init() caches the
+    /// advertised features, so this answers from the one-time
+    /// bring-up negotiation. The stack emits GSO frames only when
+    /// this reports true. [Ticket 81e97e63fb]
+    bool supportsSegmentOffload() const
+    {
+        return (devInfo.features & UK_NETDEV_F_TSO4) != 0;
     }
 
     /// Returns true if the driver reported an RX error.
@@ -982,6 +1032,23 @@ private bool partialCsumGeometry(const(ubyte)[] frame, out ushort csumStart, out
     return true;
 }
 
+/// Derives the header span a GSO device copies into each cut segment:
+/// Ethernet (VLAN included), IPv4 with options, and TCP with options.
+/// Returns 0 when the frame is not an IPv4 TCP frame, which is also
+/// the driver-side reject rule. [Ticket 81e97e63fb]
+private ushort gsoHeaderLen(const(ubyte)[] frame) pure @safe @nogc nothrow
+{
+    ushort csumStart;
+    ushort csumOffset;
+    if (!partialCsumGeometry(frame, csumStart, csumOffset) || csumOffset != 16)
+        return 0;
+    immutable size_t l4Off = csumStart;
+    immutable size_t tcphlen = cast(size_t)(frame[l4Off + 12] >> 4) * 4;
+    if (tcphlen < 20 || l4Off + tcphlen > frame.length)
+        return 0;
+    return cast(ushort)(l4Off + tcphlen);
+}
+
 private bool pushClassifiedRx(size_t RingCap)(ref TieredRxRings!RingCap rxRings,
         ref NetdevClassifierStats stats, ref bool ioError, bool hasPolicy,
         RxTier tier, const(ubyte)[] view, ulong ts, ushort pktFlags = 0) @safe @nogc nothrow
@@ -1067,6 +1134,14 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     bool supportsChecksumOffload() const
     {
         return (devInfo.features & UK_NETDEV_F_PARTIAL_CSUM) != 0;
+    }
+
+    /// Returns true when the bound device splits one large TCP frame
+    /// at the reported segment size (TSO4), from the same one-time
+    /// negotiation. [Ticket 81e97e63fb]
+    bool supportsSegmentOffload() const
+    {
+        return (devInfo.features & UK_NETDEV_F_TSO4) != 0;
     }
 
     /// Attaches or detaches a private early-drop PolicyState owned solely by this queue.
@@ -1384,10 +1459,11 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     }
 
     /// Builds one driver buffer for a frame: allocate, one block copy,
-    /// set length, and attach partial-checksum geometry when the frame
-    /// carries a seed. The staged queue and the immediate path share
-    /// this builder. [Ticket 8544104a75]
-    private UkNetbuf* buildNetbuf(const(ubyte)[] pktSlice, const ubyte offloadFlags) @trusted
+    /// set length, and attach offload metadata - partial-checksum
+    /// geometry when the frame carries a seed, GSO geometry when the
+    /// frame carries a GSO mark. The staged queue and the immediate
+    /// path share this builder. [Ticket 8544104a75, 81e97e63fb]
+    private UkNetbuf* buildNetbuf(const(ubyte)[] pktSlice, const ref TxOffload offload) @trusted
     {
         if (!bound || ops.allocNetbufFn is null)
             return null;
@@ -1413,15 +1489,27 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         // partial transport checksum. Ask the device to complete it by
         // setting the netbuf flag plus the checksum range geometry,
         // parsed from the built headers like the driver classifies it.
-        if ((offloadFlags & UK_NETBUF_F_PARTIAL_CSUM) != 0
-                && supportsChecksumOffload() && ops.netbufSetPartialCsumFn !is null)
+        if (offload.partialCsum && supportsChecksumOffload() && ops.netbufSetPartialCsumFn !is null)
         {
             ushort csumStart;
             ushort csumOffset;
             if (partialCsumGeometry(pktSlice, csumStart, csumOffset))
                 ops.netbufSetPartialCsumFn(nb, csumStart, csumOffset);
         }
+        // Ticket 81e97e63fb: a GSO frame tells the device the header
+        // span to copy per cut segment and the segment payload size.
+        // stageTx rejects a GSO mark unless TSO4 was negotiated and
+        // the geometry parses, so no capability test runs here.
+        if (offload.gsoTcp4 && ops.netbufSetGsoFn !is null)
+            ops.netbufSetGsoFn(nb, gsoHeaderLen(pktSlice), offload.gsoSize);
         return nb;
+    }
+
+    private UkNetbuf* buildNetbuf(const(ubyte)[] pktSlice, const ubyte offloadFlags) @trusted
+    {
+        TxOffload offload;
+        offload.partialCsum = (offloadFlags & UK_NETBUF_F_PARTIAL_CSUM) != 0;
+        return buildNetbuf(pktSlice, offload);
     }
 
     private bool transmitImmediateSlice(const(ubyte)[] pktSlice, const ubyte offloadFlags = 0) @trusted
@@ -1466,12 +1554,32 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     /// for the device to complete on submit. [Ticket f68a61f8b4]
     bool stageTx(const(ubyte)[] pkt, const bool csumSeed = false) @trusted
     {
-        if (!bound || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
+        TxOffload offload;
+        offload.partialCsum = csumSeed;
+        return stageTx(pkt, offload);
+    }
+
+    /// Stages an outgoing packet with an explicit offload description
+    /// (ticket 81e97e63fb). A GSO mark needs four proofs: the device
+    /// negotiated TSO4, the ops table can mark buffers, the segment
+    /// size is set, and the frame parses as IPv4/TCP within
+    /// GSO_FRAME_MAX. A refused frame stays for the caller to send
+    /// through the software segmentation path.
+    bool stageTx(const(ubyte)[] pkt, const TxOffload offload) @trusted
+    {
+        if (!bound || pkt.length == 0)
+            return false;
+        if (offload.gsoTcp4)
+        {
+            if (!supportsSegmentOffload() || ops.netbufSetGsoFn is null
+                    || offload.gsoSize == 0 || pkt.length > GSO_FRAME_MAX || gsoHeaderLen(pkt) == 0)
+                return false;
+        }
+        else if (pkt.length > MAX_PACKET_LEN)
             return false;
         if (txCount >= RingCap)
             return false;
-        UkNetbuf* nb = buildNetbuf(pkt, csumSeed
-                ? cast(ubyte) UK_NETBUF_F_PARTIAL_CSUM : cast(ubyte) 0);
+        UkNetbuf* nb = buildNetbuf(pkt, offload);
         if (nb is null)
             return false;
         txQ[(txHead + txCount) % RingCap] = nb;
@@ -1488,6 +1596,32 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
                 return false;
         }
         return stageTx(pkt, csumSeed);
+    }
+
+    /// Stages an offload-described slice, flushing a full queue
+    /// first. [Ticket 81e97e63fb]
+    bool stageTxBatched(const(ubyte)[] pkt, const TxOffload offload) @trusted
+    {
+        if (txCount >= RingCap)
+        {
+            if (flushTx(RingCap) == 0)
+                return false;
+        }
+        return stageTx(pkt, offload);
+    }
+
+    /// Stages a GSO TCP frame: the buffer carries the GSO mark and
+    /// the segment size so the device cuts it into gsoSize segments
+    /// on submit. Refused without a negotiated TSO4 device. Named
+    /// separately so queue types without segmentation offload still
+    /// compile in the shard staging template. [Ticket 81e97e63fb]
+    bool stageTxGso(const(ubyte)[] pkt, const bool csumSeed, const ushort gsoSize) @trusted
+    {
+        TxOffload offload;
+        offload.partialCsum = csumSeed;
+        offload.gsoTcp4 = true;
+        offload.gsoSize = gsoSize;
+        return stageTxBatched(pkt, offload);
     }
 
     /// Flushes every staged TX packet on qid in one batch.
