@@ -1008,7 +1008,12 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     private UkAllocator txAlloc;
     private PlatformClock clock;
     private TieredRxRings!RingCap rxRings;
-    private PacketRing!RingCap txRing;
+    // Ticket 8544104a75: TX staging holds driver buffers, not bytes.
+    // A staged frame is copied into its netbuf once; the flush only
+    // submits the pointer, so no second copy runs.
+    private UkNetbuf*[RingCap] txQ;
+    private size_t txHead;
+    private size_t txCount;
     private PolicyState* policy;
     private size_t maxInspectPerPoll;
     private NetdevClassifierStats classifierStats;
@@ -1025,7 +1030,9 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         txAlloc = txAllocator;
         clock = clk;
         rxRings.reset();
-        txRing.reset();
+        txQ[] = null;
+        txHead = 0;
+        txCount = 0;
         policy = p;
         maxInspectPerPoll = inspectLimit;
         classifierStats = NetdevClassifierStats.init;
@@ -1095,7 +1102,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     /// Returns the number of outgoing packets waiting in the TX ring.
     size_t txPending() const
     {
-        return txRing.count();
+        return txCount;
     }
 
     /// Returns classifier and ring counters for this queue.
@@ -1376,22 +1383,26 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         return true;
     }
 
-    private bool transmitImmediateSlice(const(ubyte)[] pktSlice, const ubyte offloadFlags = 0) @trusted
+    /// Builds one driver buffer for a frame: allocate, one block copy,
+    /// set length, and attach partial-checksum geometry when the frame
+    /// carries a seed. The staged queue and the immediate path share
+    /// this builder. [Ticket 8544104a75]
+    private UkNetbuf* buildNetbuf(const(ubyte)[] pktSlice, const ubyte offloadFlags) @trusted
     {
-        if (!bound || ops.txOneFn is null || ops.allocNetbufFn is null)
-            return false;
+        if (!bound || ops.allocNetbufFn is null)
+            return null;
 
         UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, txAlloc.rawHandle(),
                 pktSlice.length, devInfo.nbEncapTx, devInfo.ioAlign);
         if (nb is null)
-            return false;
+            return null;
 
         void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(nb);
         if (data is null || ops.netbufSetLengthFn is null)
         {
             if (ops.freeNetbufFn !is null)
                 ops.freeNetbufFn(ops.devHandle, nb);
-            return false;
+            return null;
         }
         ubyte* dst = cast(ubyte*) data;
         // Ticket 8544104a75: one block copy replaces the scalar loop.
@@ -1410,6 +1421,17 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             if (partialCsumGeometry(pktSlice, csumStart, csumOffset))
                 ops.netbufSetPartialCsumFn(nb, csumStart, csumOffset);
         }
+        return nb;
+    }
+
+    private bool transmitImmediateSlice(const(ubyte)[] pktSlice, const ubyte offloadFlags = 0) @trusted
+    {
+        if (!bound || ops.txOneFn is null)
+            return false;
+
+        UkNetbuf* nb = buildNetbuf(pktSlice, offloadFlags);
+        if (nb is null)
+            return false;
 
         int rc = ops.txOneFn(ops.devHandle, qid, nb);
         if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
@@ -1437,59 +1459,68 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         return true;
     }
 
-    /// Stages an outgoing packet slice into this queue's TX ring. csumSeed
+    /// Stages an outgoing packet on qid. The frame is copied into a
+    /// pooled driver buffer once here (ticket 8544104a75); the flush
+    /// submits the buffer pointer, so no second copy runs. csumSeed
     /// marks a frame whose transport checksum field holds a partial seed
     /// for the device to complete on submit. [Ticket f68a61f8b4]
-    bool stageTx(const(ubyte)[] pkt, const bool csumSeed = false)
+    bool stageTx(const(ubyte)[] pkt, const bool csumSeed = false) @trusted
     {
         if (!bound || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
             return false;
-        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx,
-                csumSeed ? cast(ushort) UK_NETBUF_F_PARTIAL_CSUM : cast(ushort) 0);
+        if (txCount >= RingCap)
+            return false;
+        UkNetbuf* nb = buildNetbuf(pkt, csumSeed
+                ? cast(ubyte) UK_NETBUF_F_PARTIAL_CSUM : cast(ubyte) 0);
+        if (nb is null)
+            return false;
+        txQ[(txHead + txCount) % RingCap] = nb;
+        txCount++;
+        return true;
     }
 
-    /// Stages an outgoing packet slice, flushing a full ring first.
+    /// Stages an outgoing packet slice, flushing a full queue first.
     bool stageTxBatched(const(ubyte)[] pkt, const bool csumSeed = false) @trusted
     {
-        if (!bound || pkt.length == 0 || pkt.length > MAX_PACKET_LEN)
-            return false;
-        if (txRing.full())
+        if (txCount >= RingCap)
         {
-            if (flushTx(txRing.capacity()) == 0)
+            if (flushTx(RingCap) == 0)
                 return false;
         }
-        return txRing.push(pkt, clock.monotonicNs(), devInfo.nbEncapTx,
-                csumSeed ? cast(ushort) UK_NETBUF_F_PARTIAL_CSUM : cast(ushort) 0);
+        return stageTx(pkt, csumSeed);
     }
 
     /// Flushes every staged TX packet on qid in one batch.
     size_t flushAllTx() @trusted
     {
-        immutable size_t pending = txRing.count();
-        if (pending == 0)
+        if (txCount == 0)
             return 0;
-        return flushTx(pending);
+        return flushTx(txCount);
     }
 
-    /// Flushes up to maxBurst staged TX packets on qid.
+    /// Flushes up to maxBurst staged TX packets on qid. A staged
+    /// buffer is already built: submit only. A buffer the driver
+    /// does not consume stays queued for a later flush, as the
+    /// byte-ring path left it. [Ticket 8544104a75]
     size_t flushTx(size_t maxBurst = DEFAULT_TX_BURST) @trusted
     {
-        if (!bound || ops.txOneFn is null || ops.allocNetbufFn is null)
+        if (!bound || ops.txOneFn is null)
             return 0;
 
         size_t sent = 0;
-        while (sent < maxBurst && !txRing.empty())
+        while (sent < maxBurst && txCount > 0)
         {
-            size_t slotIdx;
-            if (!txRing.acquireRead(slotIdx))
-                break;
-
-            const pktSlice = txRing.constSlotAt(slotIdx).constSlice();
-            if (!transmitImmediateSlice(pktSlice, cast(ubyte) txRing.constSlotAt(slotIdx).flags))
-                break;
-
-            txRing.releaseRead();
-            sent++;
+            UkNetbuf* nb = txQ[txHead];
+            immutable int rc = ops.txOneFn(ops.devHandle, qid, nb);
+            if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
+            {
+                txQ[txHead] = null;
+                txHead = (txHead + 1) % RingCap;
+                txCount--;
+                sent++;
+                continue;
+            }
+            break;
         }
         return sent;
     }
