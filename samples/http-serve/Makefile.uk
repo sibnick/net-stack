@@ -12,6 +12,19 @@ ifeq ($(NETKRAFT_SERVE),0)
 GUEST_DFLAGS :=
 endif
 
+# Cycle pump: per-round rdtsc buckets printed as SERVE-PROF lines.
+# NETKRAFT_SERVE_PROF=1 enables it [Ticket d4657a8731].
+ifeq ($(NETKRAFT_SERVE_PROF),1)
+APPNETKRAFT_HTTPSERVE_SRCS-y += $(APPNETKRAFT_HTTPSERVE_BASE)/prof_rdtsc.c
+GUEST_DFLAGS += -d-version=ServeProf
+endif
+
+# SERV counters + the NETKRAFT STATS line the EC2 harness parses.
+# NETKRAFT_SERVE_STATS=1 enables it [Ticket d4657a8731].
+ifeq ($(NETKRAFT_SERVE_STATS),1)
+GUEST_DFLAGS += -d-version=NETKRAFT_SERVE_STATS
+endif
+
 # Pool binding mirrors the shipped gate app [Ticket ab883d028a].
 ifneq ($(NETKRAFT_ALLOCPOOL),0)
 APPNETKRAFT_HTTPSERVE_SRCS-y += $(APPNETKRAFT_HTTPSERVE_BASE)/pool_glue.c

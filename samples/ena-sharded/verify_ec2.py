@@ -321,10 +321,15 @@ terminal_output serial console
 
 menuentry "NetKraft ENA Sharded Validation" {
     echo "GRUB_BOOTING_UNIKRAFT"
-    multiboot /boot/unikraft.bin unikraft --
+    multiboot /boot/unikraft.bin unikraft {KERNEL_ARGS} --
     boot
 }
 """
+    # Kernel command-line words from KERNEL_ARGS (e.g. the http-serve
+    # app takes "ip= gw= port=" on the ENA shape). [Ticket d4657a8731]
+    grub_cfg = grub_cfg.replace(
+        "{KERNEL_ARGS}", os.environ.get("KERNEL_ARGS", "").strip()
+    )
     (boot_dir / "grub" / "grub.cfg").write_text(grub_cfg, encoding="utf-8")
 
     part1_img = build_dir / "part1.img"

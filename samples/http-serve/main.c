@@ -6,6 +6,7 @@ extern int netkraft_guest_init(void);
 extern int netkraft_guest_poll(void);
 extern void netkraft_guest_set_ip(const unsigned char *ip,
                                   const unsigned char *gw);
+extern void netkraft_guest_set_port(unsigned short port);
 
 static int parse_dotted(const char *s, unsigned char out[4]) {
   unsigned long v[4];
@@ -40,11 +41,14 @@ static int parse_dotted(const char *s, unsigned char out[4]) {
 int main(int argc, char *argv[]) {
   unsigned char ip[4] = {10, 0, 2, 15};
   unsigned char gw[4] = {10, 0, 2, 2};
+  unsigned short port = 80;
   int i, rc;
 
   /* -append "ip=a.b.c.d gw=a.b.c.d" overrides the slirp default
    * so the guest can run on the bridge/tap datapath.
-   * [Ticket a7cd39829e] */
+   * [Ticket a7cd39829e]
+   * "port=N" moves the listener off 80 for the EC2 harness shape
+   * where the load client reaches port 8080. [Ticket d4657a8731] */
   for (i = 1; i < argc; i++) {
     if (!strncmp(argv[i], "ip=", 3)) {
       if (parse_dotted(argv[i] + 3, ip))
@@ -52,11 +56,18 @@ int main(int argc, char *argv[]) {
     } else if (!strncmp(argv[i], "gw=", 3)) {
       if (parse_dotted(argv[i] + 3, gw))
         printf("NETKRAFT WARN bad gw arg\n");
+    } else if (!strncmp(argv[i], "port=", 5)) {
+      long v = strtol(argv[i] + 5, NULL, 10);
+      if (v <= 0 || v > 65535)
+        printf("NETKRAFT WARN bad port arg\n");
+      else
+        port = (unsigned short)v;
     }
   }
   netkraft_guest_set_ip(ip, gw);
-  printf("NETKRAFT ARGS ip=%u.%u.%u.%u gw=%u.%u.%u.%u argc=%d\n", ip[0], ip[1],
-         ip[2], ip[3], gw[0], gw[1], gw[2], gw[3], argc);
+  netkraft_guest_set_port(port);
+  printf("NETKRAFT ARGS ip=%u.%u.%u.%u gw=%u.%u.%u.%u port=%u argc=%d\n", ip[0],
+         ip[1], ip[2], ip[3], gw[0], gw[1], gw[2], gw[3], port, argc);
 
   rc = netkraft_guest_init();
 
@@ -65,7 +76,7 @@ int main(int argc, char *argv[]) {
     return 1;
   }
   printf("NETKRAFT READY\n");
-  printf("NETKRAFT HTTP READY :80\n");
+  printf("NETKRAFT HTTP READY :%u\n", port);
   for (;;) {
     rc = netkraft_guest_poll();
     if (rc) {
