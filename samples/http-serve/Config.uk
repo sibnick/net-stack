@@ -1,0 +1,7 @@
+config APPNETKRAFT_HTTPSERVE
+	bool "NetKraft HTTP keep-alive responder (serve profile)"
+	default y
+	select LIBNETKRAFT
+	select LIBPOSIX_SOCKET
+	select LIBPOSIX_POLL
+	select LIBPOSIX_SOCKET_POLLED

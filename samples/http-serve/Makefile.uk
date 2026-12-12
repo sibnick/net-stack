@@ -1,0 +1,24 @@
+$(eval $(call addlib,appnetkraft_httpserve))
+
+APPNETKRAFT_HTTPSERVE_SRCS-y += $(APPNETKRAFT_HTTPSERVE_BASE)/main.c
+APPNETKRAFT_HTTPSERVE_SRCS-y += $(APPNETKRAFT_HTTPSERVE_BASE)/posix_selftest.c
+APPNETKRAFT_HTTPSERVE_OBJS-y += $(APPNETKRAFT_HTTPSERVE_BUILD)/guest.o
+
+# Serve profile by default [Ticket a7cd39829e]: 2048 TCP descriptors,
+# backlog 1024, 16 KiB rings, 2048 TIME_WAIT slots. Set
+# NETKRAFT_SERVE=0 to build the smaller RuntimeLimits profile.
+GUEST_DFLAGS := -d-version=NETKRAFT_SERVE_LIMITS
+ifeq ($(NETKRAFT_SERVE),0)
+GUEST_DFLAGS :=
+endif
+
+# Pool binding mirrors the shipped gate app [Ticket ab883d028a].
+ifneq ($(NETKRAFT_ALLOCPOOL),0)
+APPNETKRAFT_HTTPSERVE_SRCS-y += $(APPNETKRAFT_HTTPSERVE_BASE)/pool_glue.c
+GUEST_DFLAGS += -d-version=UKALLOCPOOL
+endif
+
+# -J adds the app dir so import("response.bin") resolves the served doc.
+$(APPNETKRAFT_HTTPSERVE_BUILD)/guest.o: $(APPNETKRAFT_HTTPSERVE_BASE)/guest.d $(APPNETKRAFT_HTTPSERVE_BASE)/response.bin $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')
+	@mkdir -p $(@D)
+	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft $(GUEST_DFLAGS) -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -J$(APPNETKRAFT_HTTPSERVE_BASE) -c $< -of=$@
