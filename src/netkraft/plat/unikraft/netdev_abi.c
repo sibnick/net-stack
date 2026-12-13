@@ -68,12 +68,20 @@ int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid, uint16_t nb_desc,
   struct uk_netdev_info info = {0};
   struct netkraft_rx_context *ctx;
   struct uk_netdev_rxqueue_conf conf = {0};
+  struct uk_alloc *heap;
   int rc;
 
   if (!allocator)
     return -EINVAL;
   uk_netdev_info_get(dev, &info);
-  ctx = uk_malloc(allocator, sizeof(*ctx));
+  /* The context is a small driver-setup structure, not a packet
+   * buffer, so it belongs on the default heap. The pool bound to the
+   * queue is a fixed-object DMA arena sized for whole netbufs: one
+   * 24-byte request burns a full buffer slot per queue and can fail
+   * outright when the pool has no free object. [Ticket 0ebbf564fa]
+   */
+  heap = uk_alloc_get_default();
+  ctx = uk_malloc(heap, sizeof(*ctx));
   if (!ctx)
     return -ENOMEM;
   /* The pool bound to this queue supplies the refill netbufs.
@@ -83,11 +91,11 @@ int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid, uint16_t nb_desc,
    * allocation that legitimately leaves the pool. [Ticket 30f5e4b2de]
    */
   ctx->allocator = allocator;
-  conf.a = uk_alloc_get_default();
+  conf.a = heap;
   ctx->headroom = info.nb_encap_rx;
   ctx->alignment = info.ioalign ? info.ioalign : sizeof(void *);
   if (uk_netdev_mtu_get(dev) > UINT16_MAX - 18) {
-    uk_free(allocator, ctx);
+    uk_free(heap, ctx);
     return -EINVAL;
   }
   ctx->length = uk_netdev_mtu_get(dev) + 18;
@@ -95,7 +103,7 @@ int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid, uint16_t nb_desc,
   conf.alloc_rxpkts_argp = ctx;
   rc = uk_netdev_rxq_configure(dev, qid, nb_desc, &conf);
   if (rc < 0)
-    uk_free(allocator, ctx);
+    uk_free(heap, ctx);
   /* The queue keeps ctx for its lifetime. */
   return rc;
 }
