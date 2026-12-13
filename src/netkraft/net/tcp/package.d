@@ -31,6 +31,7 @@
 module netkraft.net.tcp;
 
 import netkraft.meta.compiler;
+import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
 
 @safe @nogc nothrow:
 
@@ -400,6 +401,18 @@ struct Model
         return false;
     }
 
+    /// Numeric form of an address or mask value in the integer-time
+    /// model: a raw num, or one wrapped in its model tag (IP, NETMASK).
+    private Value ipWordOf(Value v) @nogc nothrow
+    {
+        if (v.kind == Value.Kind.num)
+            return v;
+        if (v.kind == Value.Kind.ctor && v.seqLen == 1 && it.pool[v.seqStart].kind == Value
+                .Kind.num)
+            return it.pool[v.seqStart];
+        return Value.unknownV();
+    }
+
     Value mapGet(Value m, Value k) @nogc nothrow
     {
         foreach (i; 0 .. m.seqLen / 2)
@@ -411,6 +424,8 @@ struct Model
     Value mapSet(Value m, Value k, Value v) @nogc nothrow
     {
         Value[512] slots;
+        if (m.seqLen + 2 > slots.length)
+            return Value.unknownV(); // overflow: stay unknown, pool untouched
         uint n = 0;
         bool found = false;
         foreach (i; 0 .. m.seqLen / 2)
@@ -431,6 +446,8 @@ struct Model
     Value mapDel(Value m, Value k) @nogc nothrow
     {
         Value[512] slots;
+        if (m.seqLen > slots.length)
+            return Value.unknownV(); // overflow: stay unknown, pool untouched
         uint n = 0;
         foreach (i; 0 .. m.seqLen / 2)
             if (it.eqTri(mapKey(m, i), k) != Tri.yes)
@@ -503,6 +520,8 @@ struct Model
         uint at = idx >= 0 ? cast(uint) idx : uint.max;
         Value[128] merged;
         int[128] names;
+        if (r.seqLen + 1 > merged.length)
+            return Value.unknownV(); // overflow: stay unknown, pool untouched
         uint n = 0;
         foreach (k; 0 .. r.seqLen)
         {
@@ -967,13 +986,16 @@ struct Model
                 for (uint i; i < args[2].seqLen; i++)
                 {
                     Value rte = it.pool[args[2].seqStart + i];
-                    Value dest = recGet(rte, "destination_ip");
-                    Value mask = recGet(rte, "destination_netmask");
+                    Value dst = ipWordOf(args[0]);
+                    Value dest = ipWordOf(recGet(rte, "destination_ip"));
+                    Value mask = ipWordOf(recGet(rte, "destination_netmask"));
                     Value ifid = recGet(rte, "ifid");
-                    if (dest.kind != Value.Kind.num || mask.kind != Value.Kind.num)
+                    if (dst.kind != Value.Kind.num
+                            || dest.kind != Value.Kind.num || mask.kind != Value.Kind.num)
                         return Value.unknownV();
-                    if ((args[0].kind == Value.Kind.num && (args[0].num & mask.num)) != (
-                            dest.num & mask.num))
+                    // routeable (TCP1_preHostTypes.lem 483): masked
+                    // address equality, (i2 AND mask) = (dest AND mask).
+                    if ((dst.num & mask.num) != (dest.num & mask.num))
                         continue;
                     Value[2] fa = [args[3], ifid];
                     Value ifd = atom("FAPPLY", fa[]);
@@ -1070,10 +1092,19 @@ struct Model
             if (args.length == 1 && isNoneOpt(args[0]))
                 return Value.fls();
             return Value.unknownV();
-        case "seq32_diff": // TCP1_baseTypes.lem 801: mod 2^32 difference
+        case "seq32_diff": // TCP1_baseTypes.lem 801: w2i (w_minus n m)
             if (args.length == 2 && args[0].kind == Value.Kind.num && args[1].kind == Value
                     .Kind.num)
-                return mkNum(args[0].num - args[1].num); // ulong wraps mod 2^64; seqs stay < 2^32
+            {
+                // Mod-2^32 difference in the signed 32-bit range (the BSD
+                // SEQ_* reading pinned at TCP1_baseTypes.lem 811-830). The
+                // model value domain is nats: a negative difference cannot
+                // be represented and stays unknown (conservative dispatch).
+                immutable ulong d = (args[0].num + 0x1_0000_0000UL - args[1].num) & 0xFFFF_FFFFUL;
+                if (d >= 0x8000_0000UL)
+                    return Value.unknownV();
+                return mkNum(d);
+            }
             return Value.unknownV();
         case "shift_left": // HOL num shift
             if (args.length == 2 && args[0].kind == Value.Kind.num
@@ -1116,11 +1147,11 @@ struct Model
                 }
             }
             return Value.unknownV();
-        case "TAKE": // list prefix
+        case "TAKE": // list prefix (TCP1_utils.lem 295): min m len elements
             if (args.length == 2 && args[0].kind == Value.Kind.num && it.listShape(args[1]))
             {
-                uint m = cast(uint) args[0].num;
-                uint k = args[1].seqLen < m ? args[1].seqLen : cast(uint) args[1].seqLen;
+                immutable uint k = args[0].num > args[1].seqLen ? args[1].seqLen
+                    : cast(uint) args[0].num;
                 return mkList(it.pool[args[1].seqStart .. args[1].seqStart + k]);
             }
             return Value.unknownV();
@@ -1185,11 +1216,17 @@ struct Model
                             break;
                         }
                 Value rcvq = recGet(args[1], "rcvq");
+                // seq32_geq: rcv_adv must lie at or ahead of rcv_nxt in
+                // mod-2^32 space (TCP1_baseTypes.lem 830).
                 if (rcvAdv.kind == Value.Kind.num && rcvNxt.kind == Value.Kind.num
                         && rcvBuf.kind == Value.Kind.num && it.listShape(rcvq)
-                        && rcvAdv.num >= rcvNxt.num && rcvBuf.num >= rcvq.seqLen)
+                        && SeqForeign(cast(uint) rcvAdv.num).geq(SeqForeign(cast(uint) rcvNxt.num))
+                        && rcvBuf.num >= rcvq.seqLen)
                 {
-                    ulong a = rcvAdv.num - rcvNxt.num;
+                    // num_of_int (seq32_diff rcv_adv rcv_nxt): the forward
+                    // distance is non-negative once ordered, so the mod-2^32
+                    // difference is its nat value.
+                    ulong a = (rcvAdv.num + 0x1_0000_0000UL - rcvNxt.num) & 0xFFFF_FFFFUL;
                     ulong b = rcvBuf.num - rcvq.seqLen;
                     return mkNum(a > b ? a : b);
                 }
@@ -1476,6 +1513,8 @@ struct Model
             if (args.length == 2 && it.listShape(args[1]))
             {
                 Value[64] lst;
+                if (args[1].seqLen + 1 > lst.length)
+                    return Value.unknownV(); // overflow: stay unknown
                 uint n = 0;
                 lst[n++] = args[0];
                 foreach (k; 0 .. args[1].seqLen)
@@ -1487,6 +1526,8 @@ struct Model
             if (args.length == 2 && it.listShape(args[0]) && it.listShape(args[1]))
             {
                 Value[128] lst;
+                if (args[0].seqLen + args[1].seqLen > lst.length)
+                    return Value.unknownV(); // overflow: stay unknown
                 uint n = 0;
                 foreach (k; 0 .. args[0].seqLen)
                     lst[n++] = it.pool[args[0].seqStart + k];
@@ -2146,7 +2187,9 @@ struct Model
         if (takeN > dataPrime.seqLen)
             takeN = dataPrime.seqLen;
         Value data = mkList(it.pool[dataPrime.seqStart .. dataPrime.seqStart + cast(uint) takeN]);
-        immutable bool finSet = finReq && (((sndNxt.num + takeN) & 0xFFFF_FFFFUL) >= lastSeq);
+        // seq32_geq, not raw >=: the tail may cross the 2^32 wrap.
+        immutable bool finSet = finReq && SeqLocal(cast(uint)((sndNxt.num + takeN) & 0xFFFF_FFFFUL))
+            .geq(SeqLocal(cast(uint) lastSeq));
 
         // snd_nxt (lines 1761-1769): retransmit the FIN sequence when the
         // queue is exhausted past a live FIN.
@@ -2202,7 +2245,9 @@ struct Model
         if (rcvScale.num < 16)
             maxAdv = maxAdv << rcvScale.num;
         ulong scaled = avoid < maxAdv ? avoid : maxAdv;
-        ulong ahead = rcvAdv.num >= rcvNxt.num ? rcvAdv.num - rcvNxt.num : 0UL;
+        // seq32 space: the advertised edge may lie across the 2^32 wrap.
+        ulong ahead = SeqForeign(cast(uint) rcvAdv.num).geq(SeqForeign(cast(uint) rcvNxt.num))
+            ? (rcvAdv.num + 0x1_0000_0000UL - rcvNxt.num) & 0xFFFF_FFFFUL : 0UL;
         ulong rcvWnd1 = ahead > scaled ? ahead : scaled;
         immutable ulong adv = rcvScale.num < 16 ? (rcvWnd1 >> rcvScale.num) : 0;
         if (adv > 0xFFFFUL)
@@ -2267,7 +2312,9 @@ struct Model
 
         // Post-output bookkeeping (lines 1845-1895).
         immutable ulong sndNxt2 = (sndNxtPrime + takeN + (finSet ? 1 : 0)) & 0xFFFF_FFFFUL;
-        immutable ulong sndMaxP = sndNxt2 > sndMax.num ? sndNxt2 : sndMax.num;
+        // seq32_gt: snd_max must advance on any sequence-space advance.
+        immutable ulong sndMaxP = SeqLocal(cast(uint) sndNxt2).gt(
+                SeqLocal(cast(uint) sndMax.num)) ? sndNxt2 : sndMax.num;
 
         // tt_rexmt decision (lines 1850-1869).
         Value ttRexmt = recGet(cb, "tt_rexmt");
@@ -2280,7 +2327,8 @@ struct Model
         if (mo.kind == Value.Kind.unknown)
             return Value.unknownV();
         Value ttRexmtPrime;
-        if ((modeNone || (modePersist && !probe)) && sndNxt2 > sndUna.num)
+        if ((modeNone || (modePersist && !probe)) && SeqLocal(cast(uint) sndNxt2)
+                .gt(SeqLocal(cast(uint) sndUna.num)))
         {
             Value[4] sa4 = [archV, mkNum(0), Value.fls(), rttinf];
             ttRexmtPrime = atom("start_tt_rexmt", sa4[]);
@@ -2297,7 +2345,7 @@ struct Model
         Value[1] isa = [tRttseg];
         Value isNone = atom("IS_None", isa[]);
         if (isNone.kind == Value.Kind.true_ && (takeN > 0 || finSet)
-                && sndNxt2 > sndMax.num && !probe)
+                && SeqLocal(cast(uint) sndNxt2).gt(SeqLocal(cast(uint) sndMax.num)) && !probe)
         {
             Value pair = tuplePair(tsValV, mkNum(sndNxtPrime));
             if (pair.kind == Value.Kind.unknown)
@@ -3781,8 +3829,7 @@ int tokenize(string line, ref string[20000] toks) pure @nogc nothrow
 
 /// Optional observer invoked right before `ev time`/`ev deliver` (`before = true`)
 /// and right after `expect <rule>` succeeds (`before = false`).
-alias TraceStepHook = void function(void* ctx, ref Model m, string kind,
-        string expRule, bool before) @trusted nothrow;
+alias TraceStepHook = void function(void* ctx, ref Model m, string kind, string expRule, bool before) @trusted nothrow;
 
 /// One replay: parses a trace, drives the model, and reports the first
 /// mismatch. Returns true when every expectation holds.
