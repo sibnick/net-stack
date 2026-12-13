@@ -180,7 +180,12 @@ struct ReassemblyBuf
         if (data.length == 0)
             return ReasmResult.duplicate;
 
-        // Reserve pool room and a slot.
+        // Reclaim pool holes freed by delivered slots before the
+        // capacity test: the room is the live bytes
+        // (poolUsed - poolHoles), not the high-water mark. compact()
+        // is a no-op when no slot has been delivered (ticket
+        // 0e4adcce1a).
+        compact();
         if (data.length > REASM_CAPACITY - poolUsed)
             return ReasmResult.capacity;
         uint used = 0;
@@ -189,7 +194,6 @@ struct ReassemblyBuf
                 used++;
         if (used == REASM_MAX_SEGMENTS)
             return ReasmResult.capacity;
-        compact();
         insertSorted(seq, cast(uint) data.length, poolUsed);
         pool[poolUsed .. poolUsed + data.length] = data[];
         poolUsed += cast(uint) data.length;
@@ -239,22 +243,39 @@ struct ReassemblyBuf
     }
 
     /// Move live pool bytes to the front so one free run sits above
-    /// poolUsed. Slots keep their sequence order.
+    /// poolUsed. Slots keep their sequence order: only their pool
+    /// offsets move. Runs move in ascending old-offset order, which
+    /// keeps every destination at or below its source, so one forward
+    /// copy in place is safe and needs no scratch buffer (ticket
+    /// 0e4adcce1a removed the 8 KB stack temp).
     private void compact() pure @nogc nothrow
     {
         if (poolHoles == 0)
             return;
-        ubyte[REASM_CAPACITY] tmp;
         uint at = 0;
-        foreach (ref s; slots) // slots are sorted by seq
+        uint done = 0; // bit k marks slot k already moved
+        foreach (round; 0 .. REASM_MAX_SEGMENTS)
         {
-            if (!s.used)
-                continue;
-            tmp[at .. at + s.len] = pool[s.offset .. s.offset + s.len];
-            s.offset = at;
-            at += s.len;
+            int best = -1;
+            foreach (k, ref s; slots)
+            {
+                if (!s.used || (done & (1u << k)) != 0)
+                    continue;
+                if (best < 0 || s.offset < slots[best].offset)
+                    best = cast(int) k;
+            }
+            if (best < 0)
+                break;
+            // at <= slots[best].offset: earlier rounds already moved
+            // every live byte below this source, so the forward copy
+            // never overwrites unread data.
+            immutable uint from = slots[best].offset;
+            foreach (j; 0 .. slots[best].len)
+                pool[at + j] = pool[from + j];
+            slots[best].offset = at;
+            at += slots[best].len;
+            done |= 1u << best;
         }
-        pool[0 .. at] = tmp[0 .. at];
         poolUsed = at;
         poolHoles = 0;
     }
