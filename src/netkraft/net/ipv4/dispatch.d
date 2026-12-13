@@ -4,7 +4,7 @@ module netkraft.net.ipv4.dispatch;
 import netkraft.net.ipv4.arp : ArpCache, ArpPacketResult, ETH_BROADCAST_MAC,
     buildArpRequest, processArpPacket;
 import netkraft.net.ipv4.icmp : ICMP_CODE_PORT_UNREACH, ICMP_CODE_PROTO_UNREACH,
-    IcmpAction, IcmpProcessResult, buildIcmpError, isIcmpErrorType, processIcmpPacket;
+    IcmpAction, IcmpProcessResult, buildIcmpError, processIcmpPacket;
 import netkraft.net.ipv4.pmtu : DEFAULT_ETHER_MTU, PmtuCache;
 import netkraft.net.ipv4.route : RoutingTable, ipToU32, isBroadcastIp, isMulticastIp, isZeroIp;
 import netkraft.net.wire.checksum : internetChecksum, verifyChecksum;
@@ -278,8 +278,11 @@ struct Ipv4Stack
         if (!isForThisHost(ipHdr.dstAddr))
             return res;
 
-        // Update ARP cache with sender's MAC if it is on-link or already tracked.
-        if (!isZeroIp(ipHdr.srcAddr))
+        // Learn the sender's MAC only when it is on-link or already tracked.
+        // An off-link source would otherwise evict on-link entries, such
+        // as the gateway, from the fixed-size ARP cache on routed VPCs.
+        // [Ticket 17801cc675]
+        if (!isZeroIp(ipHdr.srcAddr) && (isOnLink(ipHdr.srcAddr) || arp.hasEntry(ipHdr.srcAddr)))
             arp.update(ipHdr.srcAddr, rxEth.srcMac, nowMs);
 
         const(ubyte)[] l4Payload = ipPacket[ihlBytes .. totalLen];
@@ -347,7 +350,13 @@ struct Ipv4Stack
         }
         else if (icmpRes.action == IcmpAction.pmtuUpdate)
         {
-            if (!isZeroIp(icmpRes.origDstIp) && !isIcmpErrorType(ipHdr.protocol))
+            // processIcmpPacket already routed by ICMP type: only a
+            // Destination Unreachable / Fragmentation Needed message
+            // reaches this branch. The earlier isIcmpErrorType(ipHdr
+            // .protocol) guard was dead: ipHdr.protocol is always
+            // IPPROTO_ICMP here, so the check never gated. [Ticket
+            // 17801cc675]
+            if (!isZeroIp(icmpRes.origDstIp))
             {
                 pmtu.updateFromFragNeeded(icmpRes.origDstIp, icmpRes.nextHopMtu, nowMs);
             }
@@ -363,6 +372,20 @@ struct Ipv4Stack
     private bool isLocalUnicast(const ref ubyte[4] dstIp) const pure
     {
         return dstIp == config.localIp;
+    }
+
+    /// Returns true when ip is directly reachable on the local link:
+    /// a connected route matches it, or it shares the local subnet under
+    /// the configured netmask. [Ticket 17801cc675]
+    private bool isOnLink(const ref ubyte[4] ip) const pure
+    {
+        auto route = routes.lookup(ip);
+        if (route.found && route.onLink)
+            return true;
+        if (!isZeroIp(config.netmask))
+            return (ipToU32(ip) & ipToU32(config.netmask)) == (
+                    ipToU32(config.localIp) & ipToU32(config.netmask));
+        return false;
     }
 
     private bool isForThisHost(const ref ubyte[4] dstIp) const pure
