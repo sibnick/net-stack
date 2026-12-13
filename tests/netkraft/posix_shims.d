@@ -2270,3 +2270,95 @@ unittest
     assert(flags == cast(ubyte)(TCP_PSH | TCP_ACK));
     assert(reply[54 .. 60] == body[1994 .. 2000]);
 }
+
+// ---------------------------------------------------------------------------
+// Full-path inbound handling before the piggyback flush (ticket 9149813262)
+// ---------------------------------------------------------------------------
+
+@("Full-path FIN+ACK with queued TX bytes: the FIN applies and rcv_nxt moves")
+unittest
+{
+    // Ticket 9149813262: the window-reopen flush used to return
+    // before the inbound handling ran. The FIN was dropped and the
+    // slot never opened CLOSE_WAIT.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 0, iss); // peer window closed
+    ubyte[1514] txBuf;
+    ubyte[100] body;
+    body[] = 'f';
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 100 && txLen == 0); // queued only
+
+    // A FIN,ACK opens the window again. The input must fully apply:
+    // CLOSE_WAIT, rcv_nxt past the FIN octet, and EOF at read.
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1,
+            TCP_FIN | TCP_ACK, 8192, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1200, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+    uint iss2, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss2, sndUna, sndNxt, rcvNxt));
+    assert(rcvNxt == 40002);
+    ubyte[8] buf;
+    size_t n;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 0); // EOF
+
+    // The answer is the ACK with the post-FIN rcv_nxt. The queued
+    // run stays for the close() drain.
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40002);
+    assert(flags == TCP_ACK);
+}
+
+@("Full-path DATA+FIN with queued TX bytes: payload lands, rcv_nxt counts the FIN")
+unittest
+{
+    // Ticket 9149813262 defect 2: the DATA+FIN flush path skipped
+    // reassembly, and the finReassembled bump ran only for
+    // data.length == 0. rcv_nxt stayed one short.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 0, iss);
+    ubyte[1514] txBuf;
+    ubyte[100] body;
+    body[] = 'e';
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 100 && txLen == 0);
+
+    ubyte[20] part;
+    part[] = 'x';
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1,
+            TCP_FIN | TCP_PSH | TCP_ACK, 8192, part[], frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1200, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+    uint iss2, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss2, sndUna, sndNxt, rcvNxt));
+    assert(rcvNxt == 40022); // 20 payload bytes plus the FIN octet
+    ubyte[32] buf;
+    size_t n;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 20);
+    assert(buf[0 .. 20] == part[]);
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 0); // EOF
+
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40022);
+    assert(flags == TCP_ACK);
+}

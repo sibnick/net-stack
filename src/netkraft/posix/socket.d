@@ -3261,6 +3261,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
 
         // Acknowledgements advance sndUna, refresh window, and drive persist/FIN-ACK.
+        // Ticket 9149813262: the piggyback flush waits until the
+        // inbound handling below has run. A flush frame carries the
+        // post-segment rcv_nxt, so it still replaces the model ACK.
+        bool ackFlush = false;
         if (th.isAck())
         {
             advanceAck(*s, th.ackNum(), nowMs);
@@ -3288,9 +3292,6 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     s.persistIntvlMs = 0;
                 }
                 syncTimerBit(idx);
-                size_t flen;
-                if (flushSegment(idx, nowMs, txFrameBuf, flen))
-                    return flen;
             }
             // Ticket 7aaa4d588c (from ticket f68a61f8b4 run 3): an ACK
             // with queued bytes must flush the next ring segment. The
@@ -3298,13 +3299,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // covers space that already existed. One frame per input
             // frame: the flush carries the same rcv_nxt the model ACK
             // would, so a suppressed model ACK stays equivalent.
-            if (s.state == TcpState.ESTABLISHED && s.txCount > s.txSent
-                    && s.sndWnd > 0 && !fres.closeSocket)
-            {
-                size_t flenAck;
-                if (flushSegment(idx, nowMs, txFrameBuf, flenAck) && flenAck > 0)
-                    return flenAck;
-            }
+            // Ticket 9149813262: flushSegment owns the state test, so
+            // the flag also covers a draining slot. The attempt runs
+            // after reassembly, the FIN count, and the state move.
+            if (s.txCount > s.txSent && s.sndWnd > 0 && !fres.closeSocket)
+                ackFlush = true;
             if (fres.closeSocket)
             {
                 releaseSlot(idx);
@@ -3337,8 +3336,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
         if (fres.finReassembled)
         {
-            if (data.length == 0)
-                s.rcvNxt = s.rcvNxt.add(1);
+            // Ticket 9149813262: the FIN consumes one number right
+            // after the data. ReassemblyBuf.insert already moved
+            // rcv_nxt over the payload; the +1 covers the FIN octet
+            // in both cases.
+            s.rcvNxt = s.rcvNxt.add(1);
             ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
             if (rb !is null)
                 rb.rcvNxt = s.rcvNxt;
@@ -3346,6 +3348,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
 
         s.state = fres.nextState == TcpState.TIME_WAIT ? TcpState.FIN_WAIT_2 : fres.nextState;
+
+        // Ticket 9149813262: the deferred ACK flush. It runs after the
+        // inbound bookkeeping, so the frame carries the post-segment
+        // rcv_nxt and no payload or FIN is dropped. The flush frame
+        // replaces the model ACK: one frame per input frame still
+        // holds.
+        if (ackFlush)
+        {
+            size_t flenAck;
+            flushSegment(idx, nowMs, txFrameBuf, flenAck);
+            if (flenAck > 0)
+                return flenAck;
+        }
         size_t flen = 0;
         if (fres.hasSegmentOut)
         {
