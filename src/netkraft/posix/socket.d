@@ -134,6 +134,12 @@ enum ulong POSIX_FIN_PUMP_MS = 100;
 /// unanswered probes. [Ticket cf59875abd]
 enum uint POSIX_FIN_PUMP_PROBES_MAX = 300;
 
+/// Retry interval for a flush that deferred with no other clock:
+/// unresolved ARP, a failed segment, or a pacing hold. The persist
+/// timer carries it, so the retry re-enters the flush path.
+/// [Ticket b2f72f1c7e]
+enum ulong POSIX_TX_RETRY_MS = 1_000;
+
 /// Persist probe backoff cap: TCPTV_REXMTMAX = 64 s (TCP1_params.lem,
 /// pinned in netkraft.net.tcp.tcb).
 enum ulong POSIX_PERSIST_MAX_MS = 64_000;
@@ -2206,7 +2212,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // bytes stay queued for the next flush. NewReno and CUBIC
         // report an open schedule, so their releases never wait here.
         if (!s.cc.pacingAllows(ccAlgo, nowMs))
+        {
+            // Ticket b2f72f1c7e: a pacing hold must not strand the
+            // bytes without a clock. Retry on the short TX clock.
+            if (!s.tt_rexmt.armed && !s.tt_persist.armed)
+            {
+                armTxRetry(*s, nowMs);
+                syncTimerBit(tidx);
+            }
             return false;
+        }
         // Model-driven output: tcp_output_really computes this flush's
         // header and payload; the transport below carries whichever
         // segment results (ticket 531cc82d4b).
@@ -2319,9 +2334,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (carryFin)
             sendFlags = cast(ubyte)(sendFlags | TCP_FIN);
         size_t flen;
-        if (sendSlotSegment(*s, sendFlags, sendSeq, sendAck, false, segData,
-                nowMs, txFrameBuf, flen, cast(ushort) gsoSize) != SegSend.sent)
+        immutable SegSend segRes = sendSlotSegment(*s, sendFlags, sendSeq,
+                sendAck, false, segData, nowMs, txFrameBuf, flen, cast(ushort) gsoSize);
+        if (segRes != SegSend.sent)
+        {
+            // Ticket b2f72f1c7e: the ARP-pending attempt wrote its
+            // request frame into txFrameBuf. Hand it to the caller
+            // instead of discarding it. Queue a short retry while the
+            // un-started bytes have no other clock.
+            frameLen = segRes == SegSend.arpPending ? flen : 0;
+            if (!s.tt_rexmt.armed && !s.tt_persist.armed)
+            {
+                armTxRetry(*s, nowMs);
+                syncTimerBit(tidx);
+            }
             return false;
+        }
         s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
         s.txSent += sendLen;
         if (carryFin)
@@ -2360,6 +2388,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.persistIntvlMs = POSIX_PERSIST_BASE_MS;
         s.tt_persist.arm(nowMs + s.persistIntvlMs);
         noteDeadline(s.persistIntvlMs + nowMs);
+    }
+
+    /// Arm the short TX retry clock. A deferred flush with queued
+    /// bytes and no unacked data has no other timer: the RTO clock
+    /// only runs after a successful flush. [Ticket b2f72f1c7e]
+    private void armTxRetry(ref TcpSlot s, ulong nowMs) pure @nogc nothrow
+    {
+        s.persistIntvlMs = POSIX_TX_RETRY_MS;
+        s.tt_persist.arm(nowMs + POSIX_TX_RETRY_MS);
+        noteDeadline(s.tt_persist.deadline);
     }
 
     /// Timer expired with retries exhausted (timer_tt_rexmtsyn_1) or
@@ -2493,7 +2531,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             if (s.sndWnd > 0)
             {
-                flushSegment(idx, nowMs, txFrameBuf, flen);
+                immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, flen);
                 txLen = flen;
                 // Ticket 2b0ac86a6b: a deferred close keeps the timer
                 // as a pump while the ring still holds bytes; the
@@ -2504,6 +2542,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     s.persistIntvlMs = POSIX_FIN_PUMP_MS;
                     s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
                     noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
+                }
+                else if (!flushed && s.txCount > s.txSent && !s.tt_rexmt.armed)
+                {
+                    // Ticket b2f72f1c7e: the retry deferred again, for
+                    // example the ARP entry is still pending. Keep the
+                    // short clock so the bytes never sit un-timed.
+                    armTxRetry(*s, nowMs);
                 }
                 else
                 {
@@ -3226,7 +3271,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
                             if (s.txCount > s.txSent && s.sndWnd > 0)
                             {
                                 size_t flenFast;
-                                if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
+                                // Ticket b2f72f1c7e: the call also hands
+                                // out an ARP request frame; check the
+                                // length, not the flush result.
+                                flushSegment(idx, nowMs, txFrameBuf, flenFast);
+                                if (flenFast > 0)
                                     return flenFast;
                             }
                             return 0;
@@ -3239,7 +3288,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     if (s.txCount > s.txSent && s.sndWnd > 0)
                     {
                         size_t flenFast;
-                        if (flushSegment(idx, nowMs, txFrameBuf, flenFast) && flenFast > 0)
+                        // Ticket b2f72f1c7e: an ARP request frame from
+                        // the call also counts as output.
+                        flushSegment(idx, nowMs, txFrameBuf, flenFast);
+                        if (flenFast > 0)
                             return flenFast;
                     }
                     return 0;

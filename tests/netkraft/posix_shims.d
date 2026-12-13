@@ -2449,3 +2449,45 @@ unittest
     assert(txLen == 0);
     assert(!e.tbl.isOpen(cli));
 }
+
+// ---------------------------------------------------------------------------
+// ARP request emission and the short TX retry clock (ticket b2f72f1c7e)
+// ---------------------------------------------------------------------------
+
+@("TX with unresolved ARP emits the ARP request and retries after resolve")
+unittest
+{
+    // Ticket b2f72f1c7e: flushSegment dropped the ARP request frame
+    // and left the queued bytes with no timer at all.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    // Drop the ARP entry while the connection lives. The send runs
+    // past the request retry window, so the request goes out.
+    e.stack.arp.markIncomplete(e.localIp, 1200);
+    ubyte[100] body;
+    body[] = 'a';
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 2200, txBuf[], wrote, txLen) == SocketError.ok);
+    // Old code: txLen 0, the request discarded, no timer armed.
+    assert(wrote == 100 && txLen == 42);
+    assert(txBuf[12 .. 14] == cast(const(ubyte)[])[0x08, 0x06]);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && t.persistArmed);
+    assert(t.persistDeadline == 2200 + POSIX_TX_RETRY_MS);
+
+    // ARP resolves; the retry tick flushes the queued response.
+    reseed(e, 2500);
+    assert(e.tbl.tickTimers(3200, txBuf[], txLen) == 1);
+    assert(txLen == 54 + 100);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == cast(ubyte)(TCP_PSH | TCP_ACK));
+    assert(txBuf[54 .. 154] == body[]);
+}
