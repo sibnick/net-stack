@@ -17,10 +17,9 @@ import netkraft.net.tcp.model_output : ModelSegment, ModelSockState, ModelTimerO
 import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : readU16BE, readU32BE, writeU16BE, writeU32BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP,
-    IPV4_FLAG_DF, IPV4_HLEN_MIN, Ipv4Header, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH,
-    TCP_RST, TCP_SYN, TCP_URG, TcpHeader, parseIpv4Header, parseTcpHeader,
-    writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, IPV4_FLAG_DF,
+    IPV4_HLEN_MIN, Ipv4Header, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG, TcpHeader,
+    parseIpv4Header, parseTcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.posix.socket : SocketError, SocketTable, SocketType;
 
@@ -73,8 +72,8 @@ private Value mkRexmtTimerVal(ref Model m, ref const(RexmtTimer) t) @trusted @no
 {
     if (!t.armed)
         return m.none();
-    string modeStr = t.mode == RexmtMode.RexmtSyn ? "RexmtSyn"
-        : (t.mode == RexmtMode.Rexmt ? "Rexmt" : "Persist");
+    string modeStr = t.mode == RexmtMode.RexmtSyn
+        ? "RexmtSyn" : (t.mode == RexmtMode.Rexmt ? "Rexmt" : "Persist");
     Value[2] payload = [m.mkAtom(modeStr), m.mkNum(t.shift)];
     Value[2] ta = [m.mkList(payload[]), m.mkNum(t.deadline)];
     return m.some(m.mkCtor("Timed", null, ta[]));
@@ -196,8 +195,8 @@ private void setupModelFromFlat(ref Model m, ref const(FlatSocketState) s) @trus
         m.none(), m.mkAtom("NO_OOBDATA")
     ];
     int[8] tcpIds = [
-        strId("st"), strId("cb"), strId("lis"), strId("sndq"),
-        strId("sndurp"), strId("rcvq"), strId("rcvurp"), strId("iobc")
+        strId("st"), strId("cb"), strId("lis"), strId("sndq"), strId("sndurp"),
+        strId("rcvq"), strId("rcvurp"), strId("iobc")
     ];
     Value tcpSock = m.mkCtor("TCP_Sock", tcpIds[], tcpArgs[]);
 
@@ -207,10 +206,10 @@ private void setupModelFromFlat(ref Model m, ref const(FlatSocketState) s) @trus
         m.some(m.mkCtor("FID", null, fidA[])), sfv,
         mkIpOpt(m, s.hasLocalIp, s.localIp),
         mkPortOpt(m, s.hasLocalPort, s.localPort),
-        mkIpOpt(m, s.hasPeerIp, s.peerIp),
-        mkPortOpt(m, s.hasPeerPort, s.peerPort),
-        mkSoftErrorOpt(m, s.error), m.mkBool(s.cantsndmore),
-        m.mkBool(s.cantrcvmore), m.mkCtor("TCP_PROTO", null, prA[])
+        mkIpOpt(m, s.hasPeerIp, s.peerIp), mkPortOpt(m, s.hasPeerPort,
+                s.peerPort), mkSoftErrorOpt(m, s.error),
+        m.mkBool(s.cantsndmore), m.mkBool(s.cantrcvmore),
+        m.mkCtor("TCP_PROTO", null, prA[])
     ];
     int[10] sockIds = [
         strId("fid"), strId("sf"), strId("is1"), strId("ps1"), strId("is2"),
@@ -526,11 +525,12 @@ unittest
         strId("mss"), strId("tcpSegment_ts"), strId("data")
     ];
     Value[18] sv = [
-        m.some(m.mkCtor("IP", null, i1A[])), m.some(m.mkCtor("IP", null, i2A[])),
-        m.some(m.mkCtor("Port", null, p1A[])), m.some(m.mkCtor("Port", null, p2A[])),
-        m.mkNum(1000), m.mkNum(3), Value.fls(), Value.tru(), Value.fls(),
-        Value.fls(), Value.fls(), Value.fls(), m.mkNum(57_342), m.none(),
-        m.mkNum(0), m.none(), m.none(), m.mkList(null)
+        m.some(m.mkCtor("IP", null, i1A[])), m.some(m.mkCtor("IP", null,
+                i2A[])), m.some(m.mkCtor("Port", null, p1A[])),
+        m.some(m.mkCtor("Port", null, p2A[])), m.mkNum(1000), m.mkNum(3),
+        Value.fls(), Value.tru(), Value.fls(), Value.fls(), Value.fls(),
+        Value.fls(), m.mkNum(57_342), m.none(), m.mkNum(0), m.none(), m.none(),
+        m.mkList(null)
     ];
     m.bindVar("win_", m.mkNum(57_342));
     m.bindVar("ts", m.none());
@@ -703,7 +703,7 @@ unittest
     assert(r2.matched && r2.ruleId == "timer_tt_persist_1");
     assert(r2.hasSegmentOut);
     assert(sp.cb.tt_rexmt.armed && sp.cb.tt_rexmt.mode == RexmtMode.Persist);
-    assert(sp.cb.tt_rexmt.shift == 1 && sp.cb.tt_rexmt.deadline == 16);
+    assert(sp.cb.tt_rexmt.shift == 1 && sp.cb.tt_rexmt.deadline == 70);
     assert(perSeg.dataLen == 1 && perSeg.data[0] == 1);
     assert(sp.cb.snd_nxt == SeqLocal(1002));
 
@@ -905,7 +905,6 @@ unittest
     assert(rOut.matched && rOut.hasSegment && !rOut.closeSocket);
     assert(rOut.seg.seq == 1001 && rOut.seg.dataLen == 2 && rOut.seg.data[0 .. 2] == PAY[]);
 }
-
 
 @("flat deliver_in_1/2/3 and RST rules match HOL4 semantics across states")
 unittest
@@ -1128,8 +1127,8 @@ private size_t buildTestTcpFrame(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
     assert(tbl.listen(lfd, 4) == SocketError.ok);
 
     // Three-way handshake.
-    size_t rlen = buildTestTcpFrame(peerIp, hostIp, peerMac, hostMac, 31337, 8080,
-            700_000, 0, TCP_SYN, 16384, null, rxBuf[]);
+    size_t rlen = buildTestTcpFrame(peerIp, hostIp, peerMac, hostMac, 31337,
+            8080, 700_000, 0, TCP_SYN, 16384, null, rxBuf[]);
     size_t tlen = tbl.ingest(rxBuf[0 .. rlen], 100, txBuf[]);
     assert(tlen > 0);
     int cfd;
@@ -1154,8 +1153,8 @@ private size_t buildTestTcpFrame(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
             700_001, hostIss + 2, TCP_ACK, 16384, null, rxBuf[]);
     assert(tbl.ingest(rxBuf[0 .. rlen], 210, txBuf[]) == 0);
 
-    size_t finFrameLen = buildTestTcpFrame(peerIp, hostIp, peerMac, hostMac, 31337, 8080,
-            700_001, hostIss + 2, TCP_FIN | TCP_ACK, 16384, null, rxBuf[]);
+    size_t finFrameLen = buildTestTcpFrame(peerIp, hostIp, peerMac, hostMac,
+            31337, 8080, 700_001, hostIss + 2, TCP_FIN | TCP_ACK, 16384, null, rxBuf[]);
     tlen = tbl.ingest(rxBuf[0 .. finFrameLen], 220, txBuf[]);
     assert(tlen > 0); // initial ACK emitted, then lost in transit!
     assert(!tbl.isOpen(cfd));

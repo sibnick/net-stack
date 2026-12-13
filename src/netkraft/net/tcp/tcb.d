@@ -271,10 +271,12 @@ enum uint TCP_MAXRXTSHIFT = 12;
 
 /// BSD_SYN_BACKOFFS for FreeBSD (TCP1_params.lem, tcp_syn_backoffs):
 /// retransmit interval multipliers for shifts 0..TCP_MAXRXTSHIFT-1.
-enum uint[12] BSD_TCP_SYN_BACKOFFS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+/// The list holds the base for the first five shifts, then doubles.
+enum uint[12] BSD_TCP_SYN_BACKOFFS = [1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 64];
 
-/// BSD backoffs list for FreeBSD (TCP1_params.lem, tcp_backoffs).
-enum uint[12] BSD_TCP_BACKOFFS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+/// BSD backoffs list for FreeBSD (TCP1_params.lem, tcp_backoffs):
+/// exponential doubling, saturated at 64 (the 64 s cap follows).
+enum uint[12] BSD_TCP_BACKOFFS = [1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64];
 
 /// `initial_cb` (TCP1_auxFns.lem): the all-zero control block with the
 /// pinned window, mss, and rtt constants.
@@ -284,8 +286,8 @@ TcpCb initialTcpCb() pure @nogc nothrow
     cb.snd_cwnd = TCP_INITIAL_CWND;
     cb.snd_ssthresh = TCP_INITIAL_CWND;
     cb.t_maxseg = MSSDFLT;
-    cb.t_rttinf.t_srtt = 3; // the raw nat in initial_cb (TCPTV_RTOBASE)
-    cb.t_rttinf.t_rttmin = 1; // TCPTV_MIN as the raw nat
+    cb.t_rttinf.t_srtt = TCPTV_RTOBASE_TICKS; // TCPTV_RTOBASE = 3 s in ms (ticket 74978079ca)
+    cb.t_rttinf.t_rttmin = TCPTV_MIN_TICKS; // TCPTV_MIN = 1 s in ms: one tick is one ms
     cb.ts_recent = TimeWindow(false, 0); // TimeWindowClosed
     return cb;
 }
@@ -301,7 +303,7 @@ private ulong computedRto(const uint[12] backoffs, uint shift, ref const(RttInf)
     ulong base = ri.t_srtt + 4UL * ri.t_rttvar;
     if (base < ri.t_rttmin)
         base = ri.t_rttmin;
-    immutable uint mult = shift < backoffs.length ? backoffs[shift] : 13;
+    immutable uint mult = shift < backoffs.length ? backoffs[shift] : 64;
     return base * mult;
 }
 
@@ -373,8 +375,8 @@ unittest
     assert(!cb.tf_needfin && !cb.tf_shouldacknow && !cb.bsd_cantconnect);
     assert(!cb.tf_doing_ws && !cb.tf_doing_tstmp && !cb.tf_req_tstmp);
     assert(!cb.tf_rxwin0sent);
-    assert(cb.t_rttinf.t_srtt == 3 && !cb.t_rttinf.tf_srtt_valid);
-    assert(cb.t_rttinf.t_rttmin == 1);
+    assert(cb.t_rttinf.t_srtt == TCPTV_RTOBASE_TICKS && !cb.t_rttinf.tf_srtt_valid);
+    assert(cb.t_rttinf.t_rttmin == TCPTV_MIN_TICKS);
     assert(!cb.t_rttinf.t_wassyn);
     assert(!cb.tt_rexmt.armed && !cb.tt_keep.armed && !cb.tt_2msl.armed);
     assert(!cb.tt_delack.armed && !cb.tt_conn_est.armed && !cb.tt_fin_wait_2.armed);
@@ -415,15 +417,20 @@ unittest
     ri.t_rttmin = TCPTV_MIN_TICKS;
     RexmtTimer tt;
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 0, 100);
-    // shift 0 multiplies the rttmin floor by backoffs[0] = 2.
+    // shift 0 keeps the rttmin floor: backoffs[0] = 1 (ticket
+    // 74978079ca restored the pinned exponential lists).
     assert(tt.armed && tt.mode == RexmtMode.RexmtSyn && tt.shift == 0);
-    assert(tt.deadline == 100 + 2 * TCPTV_MIN_TICKS);
+    assert(tt.deadline == 100 + TCPTV_MIN_TICKS);
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 11, 100);
-    assert(tt.deadline == 100 + 13 * TCPTV_MIN_TICKS);
+    assert(tt.deadline == 100 + 64 * TCPTV_MIN_TICKS);
+    // Past the table the fallback multiplier is the saturation value
+    // 64, so the interval stays on the cap.
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 12, 100);
+    assert(tt.deadline == 100 + 64_000);
     // computed_rxtcur caps the backed-off interval at TCPTV_REXMTMAX =
     // 64 s = 64_000 ticks (TCP1_params.lem).
     ri.t_rttmin = 40_000;
-    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 1, 100);
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 7, 100);
     assert(tt.deadline == 100 + 64_000);
     static assert(TCP_MAXRXTSHIFT == 12);
     static assert(BSD_TCP_SYN_BACKOFFS.length == TCP_MAXRXTSHIFT);

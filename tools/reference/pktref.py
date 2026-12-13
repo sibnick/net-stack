@@ -55,7 +55,7 @@ Pinned constants (source -> meaning):
   net/ipv4/icmp.d     error quote length = original IHL + 8 bytes.
   net/wire/headers.d  flag and protocol byte values, header lengths.
   net/tcp/tcb.d       RTO base TCPTV_RTOBASE 3 s, floor TCPTV_MIN 1 s,
-                      BSD backoff list 2..13, TCPTV_REXMTMAX 64 s,
+                      exponential BSD backoff lists, TCPTV_REXMTMAX 64 s,
                       TCP_MAXRXTSHIFT 12.
   posix/socket.d timers  shim RttInf pins TCPTV_RTOBASE/TCPTV_MIN;
                       persist base 6000 ms doubling to the 64 s cap;
@@ -178,12 +178,12 @@ must(
 )
 must(
     TCB_SRC,
-    r"BSD_TCP_BACKOFFS = \[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13\];",
+    r"BSD_TCP_BACKOFFS = \[1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64\];",
     "BSD backoff list",
 )
 must(
     TCB_SRC,
-    r"BSD_TCP_SYN_BACKOFFS = \[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13\];",
+    r"BSD_TCP_SYN_BACKOFFS = \[1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 64\];",
     "BSD SYN backoff list",
 )
 must(SOCKET_SRC, r"ri\.t_srtt = TCPTV_RTOBASE_TICKS;", "shim RttInf pins RTO base")
@@ -239,7 +239,8 @@ FIN, SYN, RST, PSH, ACK = 0x01, 0x02, 0x04, 0x08, 0x10
 RTO_BASE = 3000
 REXMTMAX = 64000
 MAXRXTSHIFT = 12
-BSD_BACKOFFS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+BSD_BACKOFFS = [1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64]
+BSD_SYN_BACKOFFS = [1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 64, 64]
 PERSIST_BASE = 6000
 PERSIST_MAX = 64000
 KEEP_IDLE = 75000
@@ -507,10 +508,11 @@ class Ref:
 
     # -- timer mirror (socket.d tickTimers, ticket 30c78c23e2) ----------
 
-    def _rto(self, shift):
+    def _rto(self, shift, mode="data"):
         """computed_rto with the shim RttInf: 3000 ms base times the
         pinned BSD backoff entry, capped at TCPTV_REXMTMAX."""
-        mult = BSD_BACKOFFS[shift] if shift < len(BSD_BACKOFFS) else 13
+        table = BSD_SYN_BACKOFFS if mode == "syn" else BSD_BACKOFFS
+        mult = table[shift] if shift < len(table) else 64
         iv = RTO_BASE * mult
         return min(iv, REXMTMAX)
 
@@ -647,7 +649,9 @@ class Ref:
                 seg = self._rexmit_seg(s)
                 last_tx = self.wrap(seg) if seg is not None else None
                 s["rexmt"]["shift"] += 1
-                s["rexmt"]["deadline"] = ms + self._rto(s["rexmt"]["shift"])
+                s["rexmt"]["deadline"] = ms + self._rto(
+                    s["rexmt"]["shift"], s["rexmt"]["mode"]
+                )
             if s["state"] == "closed":
                 continue
             if s["persist"] is not None and s["persist"]["deadline"] <= ms:
@@ -716,7 +720,7 @@ class Ref:
         s["state"] = "synSent"
         s["since"] = ms
         # connect arms tt_rexmt with the RexmtSyn mode (pinned).
-        s["rexmt"] = {"shift": 0, "deadline": ms + self._rto(0), "mode": "syn"}
+        s["rexmt"] = {"shift": 0, "deadline": ms + self._rto(0, "syn"), "mode": "syn"}
         seg = self.tcp_seg(
             s["lport"],
             port,
@@ -1074,7 +1078,11 @@ class Ref:
             self.tcp[cidx] = child
             s["backlog"].append(cidx)
             # The child arms tt_rexmt (RexmtSyn) for its SYN,ACK.
-            child["rexmt"] = {"shift": 0, "deadline": ms + self._rto(0), "mode": "syn"}
+            child["rexmt"] = {
+                "shift": 0,
+                "deadline": ms + self._rto(0, "syn"),
+                "mode": "syn",
+            }
             return self.tcp_seg(
                 child["lport"],
                 sp,
@@ -1257,7 +1265,9 @@ class Ref:
         if s["sndUna"] == s["sndNxt"]:
             s["rexmt"] = None
         elif s["rexmt"] is not None:
-            s["rexmt"]["deadline"] = ms + self._rto(s["rexmt"]["shift"])
+            s["rexmt"]["deadline"] = ms + self._rto(
+                s["rexmt"]["shift"], s["rexmt"]["mode"]
+            )
         if s["synAcked"] and s["state"] == "synRcvd":
             s["state"] = "established"
 
@@ -1588,7 +1598,7 @@ def scenario_tcp_rexmt():
         "# Direction tags: 'ingest' frames travel peer->host; each 'out' is",
         "# the byte-exact host->peer frame. 'tick <ms> <fired>' advances",
         "# the timer clock; RTO deadlines follow the pinned arithmetic",
-        "# (RTO base 3000 ms, BSD backoff multipliers 2, 3, 4, ...).",
+        "# (RTO base 3000 ms, exponential BSD multipliers 1, 2, 4, ...).",
     )
     lines += [
         "host 10.0.2.15 255.255.255.0 10.0.2.2 52:54:00:12:34:56",
@@ -1597,7 +1607,7 @@ def scenario_tcp_rexmt():
     r = Ref(lines)
     lines.append("")
     lines.append(
-        "# -- SYN loss: connect at 1000 arms the RTO at 1000 + 3000 * 2 = 7000."
+        "# -- SYN loss: connect at 1000 arms the RTO at 1000 + 3000 * 1 = 4000."
     )
     fd = r.socket("stream")
     r.connect(fd, "10.0.2.2", 8099, 1000)
@@ -1605,8 +1615,8 @@ def scenario_tcp_rexmt():
     r.tick(6999)
     lines.append("")
     lines.append(
-        "# First RTO repeats the SYN octet (same seq, same MSS"
-        " option); the shift backs off to 3."
+        "# The tick jump delivers the 4000 ms fire; the shift backs off"
+        " to 1 and the timer rearms for the next 3000 ms step."
     )
     r.tick(7000)
     r.state(fd, "synSent")
@@ -1621,8 +1631,8 @@ def scenario_tcp_rexmt():
     r.tick(28000)
     lines.append("")
     lines.append(
-        "# -- Data loss: the ACK never arrives; the RTO"
-        " retransmits the unacked octets at 22600 and 31600."
+        "# -- Data loss: the ACK never arrives; the RTO at 19600 fires on"
+        " the tick to 22600 and the re-arm at 28600 on the tick to 31600."
     )
     r.send(fd, b"hi", 16600, '"hi"')
     r.tick(22600)
