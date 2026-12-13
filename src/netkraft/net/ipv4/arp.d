@@ -59,11 +59,12 @@ struct ArpCache
     ulong retryIntervalMs = ARP_DEFAULT_RETRY_MS;
     uint maxRetries = ARP_DEFAULT_MAX_RETRIES;
 
-    /// Bumped whenever an entry's MAC or reachability changes. TX
+    /// Bumped whenever an entry's MAC, ip, or reachability changes. TX
     /// code caches a resolved MAC with the epoch it saw; a mismatch
-    /// voids the cache. Unchanged re-learns (same MAC, same state)
-    /// do not bump, so steady inbound traffic keeps caches alive.
-    /// [Ticket 7aaa4d588c]
+    /// voids the cache. Slot eviction and TTL expiry bump the epoch, so
+    /// a cached route does not outlive its entry. Unchanged re-learns
+    /// (same ip, same MAC, same state) do not bump, so steady inbound
+    /// traffic keeps caches alive. [Ticket 7aaa4d588c, 17801cc675]
     uint epoch;
 
     /// Current change counter. See epoch.
@@ -125,9 +126,11 @@ struct ArpCache
 
         size_t idx = findOrAllocSlot(ip);
         // Only a visible change bumps the epoch: the RX path re-learns
-        // the same MAC on every packet. [Ticket 7aaa4d588c]
+        // the same MAC on every packet. A reused slot carries a different
+        // ip, so compare ipAddr too; that is a cache eviction. [Ticket
+        // 7aaa4d588c, 17801cc675]
         immutable bool changed = entries[idx].state != ArpState.reachable
-            || entries[idx].macAddr != mac;
+            || entries[idx].ipAddr != ip || entries[idx].macAddr != mac;
         entries[idx].ipAddr = ip;
         entries[idx].macAddr = mac;
         entries[idx].updatedMs = nowMs;
@@ -198,6 +201,8 @@ struct ArpCache
     }
 
     /// Expires stale reachable entries and failed incomplete entries.
+    /// Each transition changes reachability, so it bumps the epoch for
+    /// TX-path users that cache a resolved MAC. [Ticket 17801cc675]
     void expire(ulong nowMs)
     {
         foreach (ref entry; entries)
@@ -205,7 +210,10 @@ struct ArpCache
             if (entry.state == ArpState.reachable)
             {
                 if (nowMs >= entry.updatedMs && (nowMs - entry.updatedMs) >= entryTtlMs)
+                {
                     entry.state = ArpState.stale;
+                    epoch += 1; // reachable entry expired
+                }
             }
             else if (entry.state == ArpState.incomplete)
             {
@@ -213,6 +221,7 @@ struct ArpCache
                         && (nowMs - entry.updatedMs) >= retryIntervalMs)
                 {
                     entry.state = ArpState.empty;
+                    epoch += 1; // failed incomplete entry evicted
                 }
             }
         }
