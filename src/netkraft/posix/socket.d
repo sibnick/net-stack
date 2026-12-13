@@ -128,6 +128,12 @@ enum ulong POSIX_PERSIST_BASE_MS = 6_000;
 /// sends no further ACKs.
 enum ulong POSIX_FIN_PUMP_MS = 100;
 
+/// Zero-window probes for a deferred close before the connection
+/// dies with a latched timeout. The cap bounds the pump at
+/// POSIX_FIN_PUMP_PROBES_MAX * POSIX_FIN_PUMP_MS = 30 s of
+/// unanswered probes. [Ticket cf59875abd]
+enum uint POSIX_FIN_PUMP_PROBES_MAX = 300;
+
 /// Persist probe backoff cap: TCPTV_REXMTMAX = 64 s (TCP1_params.lem,
 /// pinned in netkraft.net.tcp.tcb).
 enum ulong POSIX_PERSIST_MAX_MS = 64_000;
@@ -374,6 +380,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte delackSegs; // in-order segments waiting for their ACK
         ulong persistIntvlMs; // current persist probe interval
         ubyte keepProbes; // keep-alive probes sent since the last peer answer
+        uint finPumpProbes; // zero-window pumps sent since a deferred close
         CcState cc; // pacing schedule (ticket e8a828d3b3)
         void* osSockHandle;
     }
@@ -1130,6 +1137,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     s.osSockHandle = null;
                     s.tt_keep.clear();
                     s.persistIntvlMs = POSIX_FIN_PUMP_MS;
+                    s.finPumpProbes = 0; // ticket cf59875abd: fresh budget
                     s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
                     noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
                     syncTimerBit(tidx);
@@ -1149,6 +1157,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.tt_keep.clear();
                 s.tt_persist.clear();
                 s.persistIntvlMs = 0;
+                // Ticket cf59875abd: the FIN is on the wire and still
+                // unacked. Arm the RTO clock so the retransmit path
+                // re-emits it. The retry budget ends in dropTimedOut,
+                // so one lost FIN no longer leaks the slot forever.
+                if (!s.tt_rexmt.armed)
+                {
+                    armShimRexmt(s.tt_rexmt, RexmtMode.Rexmt, 0, nowMs);
+                    noteDeadline(s.tt_rexmt.deadline);
+                }
                 syncTimerBit(tidx);
                 return SocketError.ok;
             }
@@ -2365,6 +2382,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.delackSegs = 0;
         s.keepProbes = 0;
         s.persistIntvlMs = 0;
+        s.finPumpProbes = 0; // ticket cf59875abd: reset with the slot
         s.finPending = false; // ticket 2b0ac86a6b: the pump dies with the slot
         s.state = TcpState.CLOSED;
         s.softError = SocketError.timeout;
@@ -2403,6 +2421,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     false, chunk[0 .. n], nowMs, txFrameBuf, frameLen);
             return;
         }
+        // Ticket cf59875abd: the FIN is outstanding. Re-emit it at the
+        // number the close path gave it, one below snd_nxt.
+        if (s.finSent)
+        {
+            sendSlotSegment(s, TCP_FIN | TCP_ACK, s.sndNxt.raw - 1, s.rcvNxt.raw,
+                    false, null, nowMs, txFrameBuf, frameLen);
+            return;
+        }
     }
 
     /// Drive one descriptor's timers at nowMs. See tickTimers. txLen is
@@ -2438,8 +2464,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 evalTt.shift = cast(ubyte)(TCP_MAXRXTSHIFT - 1);
 
             if (modelTickRexmt(q, s.state, evalTt, outcome) && outcome.matched
-                    && outcome.hasSegment && (!s.synAcked || outcome.seg.dataLen > 0 || s.txSent
-                        == 0))
+                    && outcome.hasSegment && (!s.synAcked
+                        || outcome.seg.dataLen > 0 || s.txSent == 0) // Ticket cf59875abd: when the outstanding octet is
+                    // our FIN and the model output does not carry it,
+                    // rexmitSlot re-emits the FIN below.
+                     && !(s.finSent && s.sndUna != s.sndNxt
+                        && outcome.seg.dataLen == 0 && (outcome.seg.flags & TCP_FIN) == 0))
             {
                 sendSlotSegment(*s, outcome.seg.flags, outcome.seg.seq,
                         outcome.seg.ack, outcome.hasMss,
@@ -2484,6 +2514,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 return 1;
             }
             size_t plen;
+            // Ticket cf59875abd: a deferred close under a closed window
+            // has a probe budget. Past the cap the connection dies with
+            // a latched timeout instead of pumping forever.
+            if (s.finPending)
+            {
+                s.finPumpProbes += 1;
+                if (s.finPumpProbes > POSIX_FIN_PUMP_PROBES_MAX)
+                {
+                    dropTimedOut(idx);
+                    return 1;
+                }
+            }
             ModelSockState pq = makeModelSockState(*s, nowMs, false);
             ModelTimerOutcome pOutcome;
             if (modelTickPersist(pq, s.tt_persist.deadline, true, pOutcome)

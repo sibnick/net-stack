@@ -2297,8 +2297,7 @@ unittest
     // CLOSE_WAIT, rcv_nxt past the FIN octet, and EOF at read.
     ubyte[1514] frame;
     size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
-            8099, e.tbl.localPortOf(cli), 40001, iss + 1,
-            TCP_FIN | TCP_ACK, 8192, null, frame[]);
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1, TCP_FIN | TCP_ACK, 8192, null, frame[]);
     assert(flen > 0);
     assert(e.tbl.ingest(frame[0 .. flen], 1200, txBuf[]) > 0);
     TcpState st;
@@ -2361,4 +2360,92 @@ unittest
     tcpOf(txBuf[], seq, ack, flags);
     assert(seq == iss + 1 && ack == 40022);
     assert(flags == TCP_ACK);
+}
+
+// ---------------------------------------------------------------------------
+// FIN retransmit and bounded finPending pumps (ticket cf59875abd)
+// ---------------------------------------------------------------------------
+
+@("TCP: close arms the RTO clock and a dropped FIN retransmits")
+unittest
+{
+    // Ticket cf59875abd: the immediate close path sent the FIN with
+    // no retransmit clock. One lost FIN leaked the slot forever.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    immutable ushort cliPort = e.tbl.localPortOf(cli); // the fd dies at close
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    // close() emits the FIN and arms tt_rexmt on the RTO base.
+    assert(e.tbl.close(cli, 1100, txBuf[], txLen) == SocketError.ok);
+    assert(txLen == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
+
+    // The FIN vanishes. The RTO base deadline re-emits it; before
+    // the fix the slot stayed silent forever (ticket cf59875abd).
+    assert(e.tbl.tickTimers(7099, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(7100, txBuf[], txLen) == 1);
+    assert(txLen == 54);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
+
+    // The clock backs off: the next fire sits at 7100 + 3000 * 3.
+    assert(e.tbl.tickTimers(16099, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(16100, txBuf[], txLen) == 1);
+    assert(txLen == 54);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
+
+    // The peer finally acknowledges the FIN: the clock stops.
+    ubyte[1514] reply;
+    ingestAckTo(e, cliPort, 40001, iss + 2, 16384, 16200, reply[]);
+    assert(e.tbl.tickTimers(28100, txBuf[], txLen) == 0 && txLen == 0);
+}
+
+@("TCP: finPending zero-window pump is bounded")
+unittest
+{
+    // Ticket cf59875abd: finPending with a closed window re-armed the
+    // persist timer forever. The pump now has a probe budget.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 0, iss); // the peer window stays closed
+    ubyte[1514] txBuf;
+    ubyte[300] body;
+    body[] = 'p';
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 300 && txLen == 0);
+
+    // The deferred close arms the 100 ms pump (ticket 2b0ac86a6b).
+    assert(e.tbl.close(cli, 1200, txBuf[], txLen) == SocketError.ok);
+    assert(txLen == 0);
+
+    ulong ms = 1300;
+    foreach (i; 0 .. POSIX_FIN_PUMP_PROBES_MAX)
+    {
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 54);
+        uint seq, ack;
+        ubyte flags;
+        tcpOf(txBuf[], seq, ack, flags);
+        assert(flags == TCP_ACK && seq == iss + 1);
+        ms += 100;
+    }
+
+    // One more firing passes the cap: the connection dies with a
+    // latched timeout and the slot releases. No endless pumping.
+    assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1);
+    assert(txLen == 0);
+    assert(!e.tbl.isOpen(cli));
 }
