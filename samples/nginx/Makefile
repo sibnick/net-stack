@@ -6,7 +6,7 @@
 # checkout. Override any of them on the make command line.
 
 CUR_DIR      := $(CURDIR)
-UK_ROOT      ?= $(abspath $(CUR_DIR)/../../../unikraft)
+UK_ROOT      ?= $(abspath $(CUR_DIR)/../../.unikraft/unikraft) # pinned tree, one default repo-wide [Ticket 41f6a196e6]
 UK_LIBS      ?= $(CUR_DIR)/workdir/libs/nginx:$(CUR_DIR)/workdir/libs/musl
 UK_BUILD     ?= $(CUR_DIR)/workdir/build
 UK_CONFIG    ?= $(UK_BUILD)/.config

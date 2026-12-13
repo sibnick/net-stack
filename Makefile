@@ -147,9 +147,29 @@ conformance:
 	else echo "FAIL rfc-vectors"; fail=1; fi; \
 	if $(MAKE) test-qemu-host; then echo "PASS qemu-host"; \
 	else echo "FAIL qemu-host"; fail=1; fi; \
-	if [ $$fail -eq 0 ]; then echo "CONFORMANCE PASS (7 groups)"; \
+	if $(MAKE) test-sharding; then echo "PASS sharding"; \
+	else echo "FAIL sharding"; fail=1; fi; \
+	if $(MAKE) test-offload; then echo "PASS offload"; \
+	else echo "FAIL offload"; fail=1; fi; \
+	if $(MAKE) test-ddos-flood; then echo "PASS ddos-flood"; \
+	else echo "FAIL ddos-flood"; fail=1; fi; \
+	if $(MAKE) test-flat-equiv; then echo "PASS flat-equiv"; \
+	else echo "FAIL flat-equiv"; fail=1; fi; \
+	if [ $$fail -eq 0 ]; then echo "CONFORMANCE PASS (11 groups)"; \
 	else echo "CONFORMANCE FAIL"; fi; \
 	exit $$fail
+
+# Offload and DDoS unit suites as standalone gate binaries
+# (ticket 41f6a196e6). Same per-suite idiom as test-sharding.
+test-offload:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/csum_offload.d -of=$(BUILD_DIR)/netkraft_offload
+	$(BUILD_DIR)/netkraft_offload
+
+test-ddos-flood:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/ddos_flood.d -of=$(BUILD_DIR)/netkraft_ddos_flood
+	$(BUILD_DIR)/netkraft_ddos_flood
 
 
 # Flat CTFE equivalence gate (ticket dcbb49d00f): replays all 14 Netsem
@@ -240,7 +260,9 @@ $(HOST_BIN): $(SRCS) $(HOST_SRCS)
 # unittests (tests/netkraft/host_smoke.d) run inside make test.
 test-host: $(HOST_BIN)
 
-test: test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host $(SRCS) $(TESTS)
+# Ticket 41f6a196e6: the -betterC library build is a hard prerequisite of
+# make test, so a -betterC break can never pass the test gate silently.
+test: $(LIB_TARGET) test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	$(TEST_BIN)

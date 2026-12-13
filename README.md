@@ -41,7 +41,7 @@ The repository is structured to isolate compile-time meta-synthesis from low-lev
 │       └── plat/
 │           ├── host/     # Linux TAP/loopback device layer, HostRuntime, sample apps
 │           └── unikraft/ # uknetdev shims, ukalloc wrappers, platform clock
-├── samples/              # Standalone host server, nginx unikernel, Spring Boot unikernel
+├── samples/              # Host server, ENA-sharded HTTP, HTTP-parity, nginx, Spring Boot
 ├── tests/                # 14 Netsem traces, 7 RFC packet traces, DDoS/flat tests, wire suites
 ├── Makefile              # Host build, test, and conformance system
 ├── Makefile.uk           # Unikraft external library build rules
@@ -77,6 +77,21 @@ F-Stack achieves high throughput by pairing DPDK with the FreeBSD network subsys
 * Layer 4: Full RFC 793 / 1323 / 2018 TCP semantics (Window Scaling, SACK, Fast Retransmit, Retransmission Timeouts).
 * Congestion Control: Pluggable NewReno, CUBIC, and BBR algorithms.
 * Sockets API: Fully compliant non-blocking and epoll-ready POSIX interfaces for Unikraft web servers, databases, and microservices.
+
+### NIC Checksum and Segment Offload
+NetKraft negotiates offloads with the driver once at bring-up and falls
+back to software paths when a feature is absent.
+* **Checksum offload:** the stack marks TX frames partial only when the
+  device advertises `UK_NETDEV_F_PARTIAL_CSUM`. The TX seed covers the
+  pseudo-header and the transport length, per emitted segment. On RX the
+  stack skips the software verify only for frames flagged `DATA_VALID`
+  by the netdev shim.
+* **TSO4/GSO emission:** when the device advertises `UK_NETDEV_F_TSO4`,
+  the POSIX send path emits one GSO netbuf with `gso_size` and
+  `header_len` set instead of per-MSS software segments. A GSO frame
+  never carries FIN; the last bytes ride a non-GSO frame. With the
+  feature off, software segmentation stays byte-identical, which
+  `make test-flat-equiv` enforces.
 
 ---
 
@@ -136,7 +151,7 @@ make
 # Verify CTFE state generation and run meta compiler unit tests
 make test-meta
 
-# Run the 7-group hermetic conformance suite
+# Run the 11-group hermetic conformance suite
 make conformance
 
 # Run the flat CTFE equivalence gate
@@ -178,6 +193,26 @@ Library users drive `HostRuntime` directly: it owns `Ipv4Stack` and
 produced frame to a caller callback. `tests/netkraft/host_smoke.d`
 shows the pattern with a loopback device and a virtual clock. The
 tapnet conformance harness builds on the same modules.
+
+### Unikraft samples (samples/ena-sharded, samples/http-serve)
+`samples/ena-sharded` is the multi-queue ENA HTTP server used for EC2
+gate runs. It steers flows to per-queue `SocketTable` shards and pumps
+each shard in run-to-completion order. `samples/http-serve` is the
+single-queue HTTP-parity server, with a QEMU shape and an ENA shape
+(`UK_DEFCONFIG=defconfig-ena`).
+
+Build them inside the repo checkout:
+
+```bash
+make -C samples/ena-sharded   # needs the ENA driver tree
+make -C samples/http-serve
+```
+
+Every Makefile in the repo defaults `UK_ROOT` to the pinned Unikraft
+tree under `.unikraft/unikraft` (ticket 41f6a196e6). Set
+`UK_ROOT=/path/to/unikraft` to build against another checkout. The ENA
+samples also read `ENA_ROOT`, which defaults to a sibling
+`Unikraft-ENA` checkout.
 
 ### Unikraft queue and core ownership
 

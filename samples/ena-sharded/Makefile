@@ -1,4 +1,7 @@
-UK_ROOT ?= $(abspath $(CURDIR)/../../../unikraft)
+# One UK_ROOT default repo-wide (ticket 41f6a196e6): the pinned tree under
+# .unikraft/unikraft, matching the root Makefile and tests/unikraft/Makefile.
+# Override with UK_ROOT=/path/to/unikraft to build against another checkout.
+UK_ROOT ?= $(abspath $(CURDIR)/../../.unikraft/unikraft)
 ENA_ROOT ?= $(abspath $(CURDIR)/../../../Unikraft-ENA)
 LIBNETKRAFT_ROOT ?= $(abspath $(CURDIR)/../..)
 UK_BUILD ?= $(abspath $(CURDIR)/../../build/ena-sharded)

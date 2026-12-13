@@ -4,7 +4,9 @@
 # checkout (default: sibling ../unikraft). Set NETKRAFT_SERVE=0 to
 # shrink the socket-table profile to RuntimeLimits.
 
-UK_ROOT    ?= $(abspath $(CURDIR)/../../unikraft)
+# One UK_ROOT default repo-wide (ticket 41f6a196e6): the pinned tree under
+# .unikraft/unikraft. Override with UK_ROOT=/path/to/unikraft.
+UK_ROOT    ?= $(abspath $(CURDIR)/../../.unikraft/unikraft)
 UK_BUILD   ?= $(CURDIR)/../../build/http-serve
 UK_CONFIG  ?= $(UK_BUILD)/.config
 LIBNETKRAFT_ROOT ?= $(realpath $(CURDIR)/../..)

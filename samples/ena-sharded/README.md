@@ -13,7 +13,9 @@ Each CPU polls one ENA queue pair and owns one `SocketShardT` instance.
 
 ## Build
 
-Build the Unikraft image against the sibling `../unikraft` and `../Unikraft-ENA` trees:
+Build the Unikraft image against the pinned Unikraft tree under
+`.unikraft/unikraft` (the repo-wide `UK_ROOT` default) and the sibling
+`Unikraft-ENA` tree (`ENA_ROOT`):
 
 ```bash
 make -C samples/ena-sharded all
