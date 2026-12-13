@@ -21,7 +21,6 @@ import netkraft.posix.epoll;
 import netkraft.posix.socket;
 import netkraft.proto.types : RexmtMode;
 
-
 @safe @nogc nothrow:
 
 // ---------------------------------------------------------------------------
@@ -2174,4 +2173,321 @@ unittest
     assert(e.tbl.hasPendingEvent(c1));
     int c2 = e.tbl.socket(SocketType.stream);
     assert(c2 == c1 && e.tbl.fdGenOf(c1 - e.tbl.descriptorBase()) == 2);
+}
+
+// ---------------------------------------------------------------------------
+// GSO/TSO4 staging-buffer size and clamp (ticket 322fc89639)
+// ---------------------------------------------------------------------------
+
+/// Captures the last frame the POSIX bridge pushed to the netdev.
+private ubyte[3072] bridgeSinkBuf;
+private size_t bridgeSinkLen;
+
+private int bridgeSinkFlush(const(ubyte)* d, size_t l) @trusted @nogc nothrow
+{
+    if (l <= bridgeSinkBuf.length)
+    {
+        bridgeSinkBuf[0 .. l] = d[0 .. l];
+        bridgeSinkLen = l;
+    }
+    else
+        bridgeSinkLen = 0;
+    return 1;
+}
+
+@("bridge GSO: bridgeSendTo flushes a >1994-byte TSO4 response as one GSO frame")
+@trusted unittest
+{
+    // Ticket 322fc89639: the 2048-byte shard scratch rejected the
+    // 2-MSS GSO frame. The ring stalled with no timer armed. The
+    // scratch is 3072 now, so the full frame reaches the sink.
+    static ShimEnv e;
+    assert(e.setup(true, true)); // ARP resolved, TSO4 negotiated
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    resetPosixBridge();
+    assert(bindThreadToPosixShard(-1)); // no stale shard affinity
+    registerPosixTable(&e.tbl, &bridgeSinkFlush);
+    bridgeSinkLen = 0;
+
+    ubyte[2000] body;
+    body[] = 'g';
+    immutable long sent = bridgeSendTo(cli, null, 0, body.ptr, body.length, 1100);
+    assert(sent == 2000);
+    assert(bridgeSinkLen == 54 + 2000); // one GSO frame, not a stall
+    assert(bridgeSinkBuf[12 .. 14] == cast(const(ubyte)[])[0x08, 0x00]);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(bridgeSinkBuf[0 .. bridgeSinkLen], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == cast(ubyte)(TCP_PSH | TCP_ACK));
+    immutable mark = e.tbl.takeTxOffload();
+    assert(mark.gsoTcp4 && mark.gsoSize == POSIX_TCP_MSS);
+
+    // The ring drained: nothing is left queued behind the frame.
+    uint iss2, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss2, sndUna, sndNxt, rcvNxt));
+    assert(sndNxt == iss + 2001);
+
+    resetPosixBridge();
+}
+
+@("GSO clamp: merge stays inside a short staging buffer and keeps flushing")
+unittest
+{
+    // Ticket 322fc89639: gsoCap is clamped to the buffer minus the
+    // headers. A 2048-byte buffer takes a 1994-byte merged payload;
+    // the rest flushes after the peer acknowledges.
+    static ShimEnv e;
+    assert(e.setup(true, true));
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    immutable ushort cliPort = e.tbl.localPortOf(cli);
+
+    ubyte[2000] body;
+    body[] = 'h';
+    ubyte[2048] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 2000 && txLen == 2048);
+    immutable mark = e.tbl.takeTxOffload();
+    assert(mark.gsoTcp4 && mark.gsoSize == POSIX_TCP_MSS);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == TCP_ACK); // the tail stays queued: no PSH yet
+
+    // The peer answers for the clamped frame: the 6-byte tail
+    // flushes as one plain segment on the ACK.
+    ubyte[1514] reply;
+    assert(ingestAckTo(e, cliPort, 40001, iss + 1995, 16384, 1200, reply[]) == 54 + 6);
+    tcpOf(reply[], seq, ack, flags);
+    assert(seq == iss + 1995);
+    assert(flags == cast(ubyte)(TCP_PSH | TCP_ACK));
+    assert(reply[54 .. 60] == body[1994 .. 2000]);
+}
+
+// ---------------------------------------------------------------------------
+// Full-path inbound handling before the piggyback flush (ticket 9149813262)
+// ---------------------------------------------------------------------------
+
+@("Full-path FIN+ACK with queued TX bytes: the FIN applies and rcv_nxt moves")
+unittest
+{
+    // Ticket 9149813262: the window-reopen flush used to return
+    // before the inbound handling ran. The FIN was dropped and the
+    // slot never opened CLOSE_WAIT.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 0, iss); // peer window closed
+    ubyte[1514] txBuf;
+    ubyte[100] body;
+    body[] = 'f';
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 100 && txLen == 0); // queued only
+
+    // A FIN,ACK opens the window again. The input must fully apply:
+    // CLOSE_WAIT, rcv_nxt past the FIN octet, and EOF at read.
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1, TCP_FIN | TCP_ACK, 8192, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1200, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+    uint iss2, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss2, sndUna, sndNxt, rcvNxt));
+    assert(rcvNxt == 40002);
+    ubyte[8] buf;
+    size_t n;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 0); // EOF
+
+    // The answer is the ACK with the post-FIN rcv_nxt. The queued
+    // run stays for the close() drain.
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40002);
+    assert(flags == TCP_ACK);
+}
+
+@("Full-path DATA+FIN with queued TX bytes: payload lands, rcv_nxt counts the FIN")
+unittest
+{
+    // Ticket 9149813262 defect 2: the DATA+FIN flush path skipped
+    // reassembly, and the finReassembled bump ran only for
+    // data.length == 0. rcv_nxt stayed one short.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 0, iss);
+    ubyte[1514] txBuf;
+    ubyte[100] body;
+    body[] = 'e';
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 100 && txLen == 0);
+
+    ubyte[20] part;
+    part[] = 'x';
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1,
+            TCP_FIN | TCP_PSH | TCP_ACK, 8192, part[], frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1200, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+    uint iss2, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss2, sndUna, sndNxt, rcvNxt));
+    assert(rcvNxt == 40022); // 20 payload bytes plus the FIN octet
+    ubyte[32] buf;
+    size_t n;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 20);
+    assert(buf[0 .. 20] == part[]);
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 0); // EOF
+
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40022);
+    assert(flags == TCP_ACK);
+}
+
+// ---------------------------------------------------------------------------
+// FIN retransmit and bounded finPending pumps (ticket cf59875abd)
+// ---------------------------------------------------------------------------
+
+@("TCP: close arms the RTO clock and a dropped FIN retransmits")
+unittest
+{
+    // Ticket cf59875abd: the immediate close path sent the FIN with
+    // no retransmit clock. One lost FIN leaked the slot forever.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    immutable ushort cliPort = e.tbl.localPortOf(cli); // the fd dies at close
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    // close() emits the FIN and arms tt_rexmt on the RTO base.
+    assert(e.tbl.close(cli, 1100, txBuf[], txLen) == SocketError.ok);
+    assert(txLen == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
+
+    // The FIN vanishes. The RTO base deadline re-emits it; before
+    // the fix the slot stayed silent forever (ticket cf59875abd).
+    assert(e.tbl.tickTimers(7099, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(7100, txBuf[], txLen) == 1);
+    assert(txLen == 54);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
+
+    // The clock backs off: the next fire sits at 7100 + 3000 * 3.
+    assert(e.tbl.tickTimers(16099, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(16100, txBuf[], txLen) == 1);
+    assert(txLen == 54);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
+
+    // The peer finally acknowledges the FIN: the clock stops.
+    ubyte[1514] reply;
+    ingestAckTo(e, cliPort, 40001, iss + 2, 16384, 16200, reply[]);
+    assert(e.tbl.tickTimers(28100, txBuf[], txLen) == 0 && txLen == 0);
+}
+
+@("TCP: finPending zero-window pump is bounded")
+unittest
+{
+    // Ticket cf59875abd: finPending with a closed window re-armed the
+    // persist timer forever. The pump now has a probe budget.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 0, iss); // the peer window stays closed
+    ubyte[1514] txBuf;
+    ubyte[300] body;
+    body[] = 'p';
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 300 && txLen == 0);
+
+    // The deferred close arms the 100 ms pump (ticket 2b0ac86a6b).
+    assert(e.tbl.close(cli, 1200, txBuf[], txLen) == SocketError.ok);
+    assert(txLen == 0);
+
+    ulong ms = 1300;
+    foreach (i; 0 .. POSIX_FIN_PUMP_PROBES_MAX)
+    {
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 54);
+        uint seq, ack;
+        ubyte flags;
+        tcpOf(txBuf[], seq, ack, flags);
+        assert(flags == TCP_ACK && seq == iss + 1);
+        ms += 100;
+    }
+
+    // One more firing passes the cap: the connection dies with a
+    // latched timeout and the slot releases. No endless pumping.
+    assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1);
+    assert(txLen == 0);
+    assert(!e.tbl.isOpen(cli));
+}
+
+// ---------------------------------------------------------------------------
+// ARP request emission and the short TX retry clock (ticket b2f72f1c7e)
+// ---------------------------------------------------------------------------
+
+@("TX with unresolved ARP emits the ARP request and retries after resolve")
+unittest
+{
+    // Ticket b2f72f1c7e: flushSegment dropped the ARP request frame
+    // and left the queued bytes with no timer at all.
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    // Drop the ARP entry while the connection lives. The send runs
+    // past the request retry window, so the request goes out.
+    e.stack.arp.markIncomplete(e.localIp, 1200);
+    ubyte[100] body;
+    body[] = 'a';
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 2200, txBuf[], wrote, txLen) == SocketError.ok);
+    // Old code: txLen 0, the request discarded, no timer armed.
+    assert(wrote == 100 && txLen == 42);
+    assert(txBuf[12 .. 14] == cast(const(ubyte)[])[0x08, 0x06]);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && t.persistArmed);
+    assert(t.persistDeadline == 2200 + POSIX_TX_RETRY_MS);
+
+    // ARP resolves; the retry tick flushes the queued response.
+    reseed(e, 2500);
+    assert(e.tbl.tickTimers(3200, txBuf[], txLen) == 1);
+    assert(txLen == 54 + 100);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == cast(ubyte)(TCP_PSH | TCP_ACK));
+    assert(txBuf[54 .. 154] == body[]);
 }
