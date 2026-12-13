@@ -38,6 +38,12 @@ static inline uint16_t nk_swap16(uint16_t v)
 #define nk_htons(v) nk_swap16(v)
 #define nk_ntohs(v) nk_swap16(v)
 
+/* Largest message this shim gathers into one send. It matches
+ * UDP_MAX_DATAGRAM in src/netkraft/net/udp/endpoint.d: a datagram
+ * larger than this never reaches the wire, so gathering above it buys
+ * nothing. Keep the two values equal. */
+#define NK_UDP_MAX_DATAGRAM 1472
+
 /* D bridge entry points. */
 extern int netkraft_posix_create(int type);
 
@@ -83,14 +89,68 @@ static int nk_fd(posix_sock *sock)
 	return (int) (intptr_t) posix_sock_get_data(sock) - 1;
 }
 
+/* poll(2) bits as the D readiness bridge reports them. See POLL_IN,
+ * POLL_OUT, POLL_ERR and POLL_HUP in src/netkraft/posix/epoll.d. */
+#define NK_POLL_IN  0x0001
+#define NK_POLL_OUT 0x0004
+#define NK_POLL_ERR 0x0008
+#define NK_POLL_HUP 0x0010
+
+/* ukfile poll event groups. uk_file_event_set takes these, not the
+ * poll(2) bits. The D wake path uses the same values as WAKE_POLLIN,
+ * WAKE_POLLOUT, WAKE_POLLERR and WAKE_POLLHUP in
+ * src/netkraft/posix/shard.d. */
+#define NK_EV_POLLIN  0x141
+#define NK_EV_POLLOUT 0x304
+#define NK_EV_POLLERR 0x008
+#define NK_EV_POLLHUP 0x010
+
+/* Maps the poll(2) level of one descriptor to ukfile event bits. */
+static uk_pollevent nk_level_events(short level)
+{
+	uk_pollevent ev = 0;
+
+	if (level & NK_POLL_IN)
+		ev |= NK_EV_POLLIN;
+	if (level & NK_POLL_OUT)
+		ev |= NK_EV_POLLOUT;
+	if (level & NK_POLL_ERR)
+		ev |= NK_EV_POLLERR;
+	if (level & NK_POLL_HUP)
+		ev |= NK_EV_POLLHUP;
+	return ev;
+}
+
+/* Raises the current readiness level on the socket file. */
+static void nk_publish_level(posix_sock *sock, int fd)
+{
+	uk_pollevent ev = nk_level_events(uk_posix_poll_one(fd));
+
+	if (ev)
+		uk_file_event_set(sock, ev);
+}
+
 /* Track the posix_sock* inside the D descriptor slot so wakeups work
- * for any SocketLimits capacity without a fixed C array. */
+ * for any SocketLimits capacity without a fixed C array.
+ *
+ * A descriptor that becomes tracked here may already hold readiness
+ * the D side reported while no file existed: that wake had nowhere to
+ * go, and the D wake pass has since committed the level. Publish the
+ * fresh level on attach so a waiter cannot sleep through it. The
+ * polled hook stays the truth; these bits only break the wait. */
 static void nk_track(posix_sock *sock)
 {
 	int fd = nk_fd(sock);
+	void *old;
 
-	if (fd >= 0 && netkraft_posix_get_sock_handle(fd) != sock)
-		netkraft_posix_set_sock_handle(fd, sock);
+	if (fd < 0)
+		return;
+	old = netkraft_posix_get_sock_handle(fd);
+	if (old == sock)
+		return;
+	netkraft_posix_set_sock_handle(fd, sock);
+	if (!old)
+		nk_publish_level(sock, fd);
 }
 
 void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr)
@@ -129,10 +189,13 @@ static int nk_ipv4(const struct sockaddr *addr, socklen_t len,
 
 	if (!addr)
 		return -EINVAL;
-	if (addr->sa_family != AF_INET)
-		return -EAFNOSUPPORT;
+	/* Check the length before reading any field. A short len can
+	 * point at fewer bytes than sa_family occupies, so reading the
+	 * family first reads past the caller's buffer. */
 	if (len < sizeof(sin))
 		return -EINVAL;
+	if (addr->sa_family != AF_INET)
+		return -EAFNOSUPPORT;
 	memcpy(&sin, addr, sizeof(sin));
 	memcpy(ip, &sin.sin_addr.s_addr, 4);
 	*port = nk_ntohs(sin.sin_port);
@@ -247,25 +310,67 @@ static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 	return n;
 }
 
-static ssize_t nk_sendmsg(posix_sock *sock, const struct msghdr *msg,
-                          int flags)
+/* Sends the buffers of one writev(2)/sendmsg(2) call as one message.
+ *
+ * Under the gather limit, the helper copies every buffer into one
+ * staging block and sends it once. A datagram socket then keeps one
+ * datagram instead of one datagram per buffer, and a stream socket
+ * sends the same bytes in the same order.
+ *
+ * Over the limit, the helper sends buffer by buffer and stops at the
+ * first short write. The count it returns is what the stream took.
+ * Sending the next buffer as well would push bytes the peer never
+ * acknowledged past the ones it still waits for. */
+static ssize_t nk_send_iov(posix_sock *sock, const struct iovec *iov,
+                           size_t iovcnt, int flags,
+                           const struct sockaddr *name, socklen_t namelen)
 {
-	nk_track(sock);
-	const struct iovec *iov = msg->msg_iov;
-	ssize_t total = 0;
+	unsigned char stage[NK_UDP_MAX_DATAGRAM];
+	size_t need = 0;
+	size_t off = 0;
 	size_t i;
+	ssize_t total = 0;
 
-	if (msg->msg_iovlen == 0)
+	if (iovcnt == 0)
 		return 0;
-	for (i = 0; i < msg->msg_iovlen; i++) {
+	for (i = 0; i < iovcnt && need <= NK_UDP_MAX_DATAGRAM; i++) {
+		if (!iov[i].iov_base && iov[i].iov_len) {
+			need = NK_UDP_MAX_DATAGRAM + 1; /* let sendto report it */
+			break;
+		}
+		need += iov[i].iov_len;
+	}
+	if (need <= NK_UDP_MAX_DATAGRAM) {
+		for (i = 0; i < iovcnt; i++) {
+			if (iov[i].iov_len) {
+				memcpy(stage + off, iov[i].iov_base, iov[i].iov_len);
+				off += iov[i].iov_len;
+			}
+		}
+		return nk_sendto(sock, stage, off, flags, name, namelen);
+	}
+	for (i = 0; i < iovcnt; i++) {
 		ssize_t n = nk_sendto(sock, iov[i].iov_base, iov[i].iov_len,
-		                      flags, msg->msg_name, msg->msg_namelen);
+		                      flags, name, namelen);
 
 		if (n < 0)
 			return total ? total : n;
 		total += n;
+		if ((size_t) n < iov[i].iov_len)
+			break; /* short write: report the partial count */
 	}
 	return total;
+}
+
+static ssize_t nk_sendmsg(posix_sock *sock, const struct msghdr *msg,
+                          int flags)
+{
+	nk_track(sock);
+
+	if (msg->msg_iovlen == 0)
+		return 0;
+	return nk_send_iov(sock, msg->msg_iov, msg->msg_iovlen, flags,
+	                   msg->msg_name, msg->msg_namelen);
 }
 
 static ssize_t nk_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
@@ -294,18 +399,7 @@ static ssize_t nk_write(posix_sock *sock, const struct iovec *iov,
                         size_t iovcnt)
 {
 	nk_track(sock);
-	ssize_t total = 0;
-	size_t i;
-
-	for (i = 0; i < iovcnt; i++) {
-		ssize_t n = netkraft_posix_sendto(nk_fd(sock), NULL, 0,
-		                                  iov[i].iov_base, iov[i].iov_len);
-
-		if (n < 0)
-			return total ? total : n;
-		total += n;
-	}
-	return total;
+	return nk_send_iov(sock, iov, iovcnt, 0, NULL, 0);
 }
 
 static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
@@ -438,9 +532,15 @@ static unsigned int nk_poll(posix_sock *sock, unsigned int mask)
 }
 #endif
 
-static void nk_poll_setup(posix_sock *sock __unused)
+/* Registers the descriptor for polling. Track it here: the readiness
+ * wake pass already committed its snapshot for this descriptor, so a
+ * wake that fired before this call had nowhere to go. Tracking makes
+ * the D side replay that edge (see setOsSockHandle in
+ * src/netkraft/posix/socket.d), and the polled hook below reports the
+ * fresh level, so the wait cannot miss the event either. */
+static void nk_poll_setup(posix_sock *sock)
 {
-	/* The shim is non-blocking; readiness is queried on demand. */
+	nk_track(sock);
 }
 
 static const struct posix_socket_ops netkraft_socket_ops = {
@@ -469,15 +569,19 @@ static const struct posix_socket_ops netkraft_socket_ops = {
 };
 
 /* Expose the epoll readiness view for one netkraft socket file so the
-   posix epoll shim can call it. The mapping lives in the D bridge. */
+   posix epoll shim can call it. The mapping lives in the D bridge.
+   Track the descriptor first: epoll_ctl(ADD) can be the first call on
+   a socket file, and an untracked descriptor receives no wake. */
 unsigned int uk_posix_netkraft_epoll_events(posix_sock *sock)
 {
+	nk_track(sock);
 	return uk_posix_epoll_events(nk_fd(sock));
 }
 
 /* Expose the poll(2) readiness view for one netkraft socket file. */
 short uk_posix_netkraft_poll_one(posix_sock *sock)
 {
+	nk_track(sock);
 	return uk_posix_poll_one(nk_fd(sock));
 }
 

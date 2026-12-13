@@ -4040,10 +4040,63 @@ void registerPosixTable(SocketLimits L)(SocketTableT!L* table, GlueFlush flush) 
     registerPosixShard!L(0, table, flush);
 }
 
+// TX hold for the bridge emit path (ticket 4320fdb3f7). A frame the
+// sink cannot take stays here for the next push instead of getting
+// dropped. SocketShardT applies the same hold-and-retry rule to a
+// saturated queue (stageTxOrHold, retryHeldTx). One slot per shard
+// keeps the wire order: the held frame goes first, and the stack
+// retransmits any newer byte the sink refused. Each slot is the size
+// of txScratch, so any frame the table emits fits it.
+private __gshared ubyte[2048][POSIX_MAX_SHARDS] shardTxHold;
+private __gshared size_t[POSIX_MAX_SHARDS] shardTxHoldLen;
+private __gshared GlueFlush[POSIX_MAX_SHARDS] shardTxHoldSink;
+
+/// Hands the held frame of this shard to its sink before any new work.
+/// Returns true when the shard holds nothing anymore. A hold whose sink
+/// is gone is dropped: that binding no longer owns the frame.
+private bool retryShardTxHold(PosixShardBinding* b) @trusted @nogc nothrow
+{
+    immutable size_t sid = b.shardId;
+    if (shardTxHoldLen[sid] == 0)
+        return true;
+    immutable GlueFlush holdSink = shardTxHoldSink[sid];
+    if (b.flush is null || holdSink !is b.flush)
+    {
+        shardTxHoldLen[sid] = 0;
+        shardTxHoldSink[sid] = null;
+        return true;
+    }
+    if (b.flush(shardTxHold[sid].ptr, shardTxHoldLen[sid]) <= 0)
+        return false; // still saturated
+    shardTxHoldLen[sid] = 0;
+    shardTxHoldSink[sid] = null;
+    return true;
+}
+
+/// Emits the frame the table left in this shard's scratch buffer.
+/// A sink that reports saturation (return 0) holds the frame for the
+/// next push instead of losing it (ticket 4320fdb3f7).
 private void pushShard(PosixShardBinding* b, size_t txLen) @trusted @nogc nothrow
 {
-    if (txLen != 0 && b !is null && b.flush !is null)
-        b.flush(b.txScratch.ptr, txLen);
+    if (b is null || b.shardId >= POSIX_MAX_SHARDS)
+        return;
+    if (!retryShardTxHold(b))
+        return; // the older frame keeps its place on the wire
+    if (txLen == 0 || b.flush is null)
+        return; // nothing to emit, or the guest pump emits frames itself
+    immutable size_t sid = b.shardId;
+    if (txLen > shardTxHold[sid].length)
+    {
+        b.flush(b.txScratch.ptr, txLen); // too big to hold: one attempt only
+        return;
+    }
+    if (b.flush(b.txScratch.ptr, txLen) <= 0)
+    {
+        // The sink is full: keep the frame and send it on the next push.
+        shardTxHold[sid][0 .. txLen] = b.txScratch[0 .. txLen];
+        shardTxHoldLen[sid] = txLen;
+        shardTxHoldSink[sid] = b.flush;
+    }
 }
 
 private ubyte[4] fromPtr(const(ubyte)* p) @trusted @nogc nothrow
