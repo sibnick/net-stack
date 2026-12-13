@@ -65,8 +65,9 @@ import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
 import netkraft.net.wire.checksum : partialChecksumSeed, tcpChecksum, transportChecksum;
 import netkraft.net.wire.endian : readU32BE, writeU16BE;
-import netkraft.net.wire.headers : IPPROTO_TCP, IPPROTO_UDP, Ipv4Header, TCP_ACK, TCP_FIN,
-    TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header,
+    TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader,
+    parseTcpHeader, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.proto.types : RexmtMode;
 public import netkraft.proto.types : TcpState;
@@ -2220,7 +2221,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         size_t gsoSize = 0;
         if (trivial && stack_.config.txSegmentOffload)
         {
-            immutable size_t gsoCap = POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS;
+            // Ticket 322fc89639: the merged frame must fit the caller's
+            // staging buffer. Cap the merge at the buffer minus the
+            // Ethernet, IPv4, and TCP headers. The 3072-byte bridge
+            // scratch holds a full 2-MSS frame; shorter buffers clamp.
+            immutable size_t frameHead = cast(size_t)(ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN);
+            immutable size_t headroom = txFrameBuf.length > frameHead
+                ? txFrameBuf.length - frameHead : 0;
+            immutable size_t fullCap = POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS;
+            immutable size_t gsoCap = headroom < fullCap ? headroom : fullCap;
             size_t g = unsent < gsoCap ? unsent : gsoCap;
             if (g > room)
                 g = room;
@@ -3811,7 +3820,9 @@ align(64) private struct PosixShardBinding
     int fdEnd;
     ushort shardId;
     bool active;
-    ubyte[2048] txScratch;
+    // Sized like SocketShardT.txBuf: one full GSO frame (2 x MSS of
+    // payload plus the headers) must fit the scratch. [Ticket 322fc89639]
+    ubyte[3072] txScratch;
 }
 
 // __gshared: process-wide shard table read by the POSIX C driver across threads.

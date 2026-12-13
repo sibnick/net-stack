@@ -21,7 +21,6 @@ import netkraft.posix.epoll;
 import netkraft.posix.socket;
 import netkraft.proto.types : RexmtMode;
 
-
 @safe @nogc nothrow:
 
 // ---------------------------------------------------------------------------
@@ -2174,4 +2173,100 @@ unittest
     assert(e.tbl.hasPendingEvent(c1));
     int c2 = e.tbl.socket(SocketType.stream);
     assert(c2 == c1 && e.tbl.fdGenOf(c1 - e.tbl.descriptorBase()) == 2);
+}
+
+// ---------------------------------------------------------------------------
+// GSO/TSO4 staging-buffer size and clamp (ticket 322fc89639)
+// ---------------------------------------------------------------------------
+
+/// Captures the last frame the POSIX bridge pushed to the netdev.
+private ubyte[3072] bridgeSinkBuf;
+private size_t bridgeSinkLen;
+
+private int bridgeSinkFlush(const(ubyte)* d, size_t l) @trusted @nogc nothrow
+{
+    if (l <= bridgeSinkBuf.length)
+    {
+        bridgeSinkBuf[0 .. l] = d[0 .. l];
+        bridgeSinkLen = l;
+    }
+    else
+        bridgeSinkLen = 0;
+    return 1;
+}
+
+@("bridge GSO: bridgeSendTo flushes a >1994-byte TSO4 response as one GSO frame")
+@trusted unittest
+{
+    // Ticket 322fc89639: the 2048-byte shard scratch rejected the
+    // 2-MSS GSO frame. The ring stalled with no timer armed. The
+    // scratch is 3072 now, so the full frame reaches the sink.
+    static ShimEnv e;
+    assert(e.setup(true, true)); // ARP resolved, TSO4 negotiated
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    resetPosixBridge();
+    assert(bindThreadToPosixShard(-1)); // no stale shard affinity
+    registerPosixTable(&e.tbl, &bridgeSinkFlush);
+    bridgeSinkLen = 0;
+
+    ubyte[2000] body;
+    body[] = 'g';
+    immutable long sent = bridgeSendTo(cli, null, 0, body.ptr, body.length, 1100);
+    assert(sent == 2000);
+    assert(bridgeSinkLen == 54 + 2000); // one GSO frame, not a stall
+    assert(bridgeSinkBuf[12 .. 14] == cast(const(ubyte)[])[0x08, 0x00]);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(bridgeSinkBuf[0 .. bridgeSinkLen], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == cast(ubyte)(TCP_PSH | TCP_ACK));
+    immutable mark = e.tbl.takeTxOffload();
+    assert(mark.gsoTcp4 && mark.gsoSize == POSIX_TCP_MSS);
+
+    // The ring drained: nothing is left queued behind the frame.
+    uint iss2, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss2, sndUna, sndNxt, rcvNxt));
+    assert(sndNxt == iss + 2001);
+
+    resetPosixBridge();
+}
+
+@("GSO clamp: merge stays inside a short staging buffer and keeps flushing")
+unittest
+{
+    // Ticket 322fc89639: gsoCap is clamped to the buffer minus the
+    // headers. A 2048-byte buffer takes a 1994-byte merged payload;
+    // the rest flushes after the peer acknowledges.
+    static ShimEnv e;
+    assert(e.setup(true, true));
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    immutable ushort cliPort = e.tbl.localPortOf(cli);
+
+    ubyte[2000] body;
+    body[] = 'h';
+    ubyte[2048] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 2000 && txLen == 2048);
+    immutable mark = e.tbl.takeTxOffload();
+    assert(mark.gsoTcp4 && mark.gsoSize == POSIX_TCP_MSS);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(seq == iss + 1 && ack == 40001);
+    assert(flags == TCP_ACK); // the tail stays queued: no PSH yet
+
+    // The peer answers for the clamped frame: the 6-byte tail
+    // flushes as one plain segment on the ACK.
+    ubyte[1514] reply;
+    assert(ingestAckTo(e, cliPort, 40001, iss + 1995, 16384, 1200, reply[]) == 54 + 6);
+    tcpOf(reply[], seq, ack, flags);
+    assert(seq == iss + 1995);
+    assert(flags == cast(ubyte)(TCP_PSH | TCP_ACK));
+    assert(reply[54 .. 60] == body[1994 .. 2000]);
 }
