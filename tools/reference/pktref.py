@@ -54,7 +54,9 @@ Pinned constants (source -> meaning):
   net/wire/checksum.d  a UDP zero checksum maps to 0xFFFF.
   net/ipv4/icmp.d     error quote length = original IHL + 8 bytes.
   net/wire/headers.d  flag and protocol byte values, header lengths.
-  net/tcp/tcb.d       RTO base TCPTV_RTOBASE 3 s, floor TCPTV_MIN 1 s,
+  net/tcp/tcb.d       RTO base TCPTV_RTOBASE 3 s (model seed), RFC 6298
+                      initial RTO 1 s for unmeasured srtt (timer path,
+                      ticket 8da92f8137), floor TCPTV_MIN 1 s,
                       exponential BSD backoff lists, TCPTV_REXMTMAX 64 s,
                       TCP_MAXRXTSHIFT 12.
   posix/socket.d timers  shim RttInf pins TCPTV_RTOBASE/TCPTV_MIN;
@@ -188,6 +190,11 @@ must(
 )
 must(SOCKET_SRC, r"ri\.t_srtt = TCPTV_RTOBASE_TICKS;", "shim RttInf pins RTO base")
 must(SOCKET_SRC, r"ri\.t_rttmin = TCPTV_MIN_TICKS;", "shim RttInf pins RTO floor")
+must(
+    TCB_SRC,
+    r"RFC6298_INITIAL_RTO_TICKS = 1_000;",
+    "RFC 6298 initial RTO 1 s (ticket 8da92f8137)",
+)
 must(SOCKET_SRC, r"POSIX_PERSIST_BASE_MS = 6_000;", "persist base 6 s")
 must(SOCKET_SRC, r"POSIX_PERSIST_MAX_MS = 64_000;", "persist cap 64 s")
 must(SOCKET_SRC, r"POSIX_KEEP_IDLE_MS = 75_000;", "keep-alive idle 75 s")
@@ -233,10 +240,11 @@ must(WIRE_SRC, r"ETH_P_IP = 0x0800;", "ethertype IP")
 
 FIN, SYN, RST, PSH, ACK = 0x01, 0x02, 0x04, 0x08, 0x10
 
-# Timer constants (pinned above): the shim RttInf starts at
-# TCPTV_RTOBASE with TCPTV_MIN as floor, so computed_rto = 3000 *
-# backoffs[shift], capped at TCPTV_REXMTMAX.
-RTO_BASE = 3000
+# Timer constants (pinned above): the shim RttInf carries no measured
+# sample, so the timer path programs the RFC 6298 2.3 initial RTO of
+# 1 s (ticket 8da92f8137), not the TCPTV_RTOBASE seed: computed_rto =
+# 1000 * backoffs[shift], capped at TCPTV_REXMTMAX.
+RTO_BASE = 1000
 REXMTMAX = 64000
 MAXRXTSHIFT = 12
 BSD_BACKOFFS = [1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64]
@@ -512,8 +520,9 @@ class Ref:
     # -- timer mirror (socket.d tickTimers, ticket 30c78c23e2) ----------
 
     def _rto(self, shift, mode="data"):
-        """computed_rto with the shim RttInf: 3000 ms base times the
-        pinned BSD backoff entry, capped at TCPTV_REXMTMAX."""
+        """computed_rto with the shim RttInf (never measured): the
+        RFC 6298 1 s initial RTO times the pinned BSD backoff entry,
+        capped at TCPTV_REXMTMAX (ticket 8da92f8137)."""
         table = BSD_SYN_BACKOFFS if mode == "syn" else BSD_BACKOFFS
         mult = table[shift] if shift < len(table) else 64
         iv = RTO_BASE * mult
@@ -1628,7 +1637,9 @@ def scenario_tcp_rexmt():
         "# Direction tags: 'ingest' frames travel peer->host; each 'out' is",
         "# the byte-exact host->peer frame. 'tick <ms> <fired>' advances",
         "# the timer clock; RTO deadlines follow the pinned arithmetic",
-        "# (RTO base 3000 ms, exponential BSD multipliers 1, 2, 4, ...).",
+        "# (RTO base 1000 ms: the RFC 6298 initial value for unmeasured",
+        "# srtt (ticket 8da92f8137), times exponential BSD multipliers",
+        "# 1, 2, 4, ...).",
     )
     lines += [
         "host 10.0.2.15 255.255.255.0 10.0.2.2 52:54:00:12:34:56",
@@ -1637,7 +1648,7 @@ def scenario_tcp_rexmt():
     r = Ref(lines)
     lines.append("")
     lines.append(
-        "# -- SYN loss: connect at 1000 arms the RTO at 1000 + 3000 * 1 = 4000."
+        "# -- SYN loss: connect at 1000 arms the RTO at 1000 + 1000 * 1 = 2000."
     )
     fd = r.socket("stream")
     r.connect(fd, "10.0.2.2", 8099, 1000)
@@ -1645,8 +1656,8 @@ def scenario_tcp_rexmt():
     r.tick(6999)
     lines.append("")
     lines.append(
-        "# The tick jump delivers the 4000 ms fire; the shift backs off"
-        " to 1 and the timer rearms for the next 3000 ms step."
+        "# The tick jump delivers the 2000 ms fire; the shift backs off"
+        " to 1 and the timer rearms for the next 1000 ms step."
     )
     r.tick(7000)
     r.state(fd, "synSent")
@@ -1661,8 +1672,8 @@ def scenario_tcp_rexmt():
     r.tick(28000)
     lines.append("")
     lines.append(
-        "# -- Data loss: the ACK never arrives; the RTO at 19600 fires on"
-        " the tick to 22600 and the re-arm at 28600 on the tick to 31600."
+        "# -- Data loss: the ACK never arrives; the RTO at 17600 fires on"
+        " the tick to 22600 and the re-arm at 24600 on the tick to 31600."
     )
     r.send(fd, b"hi", 16600, '"hi"')
     r.tick(22600)
@@ -1721,7 +1732,8 @@ def scenario_tcp_persist():
     lines.append(
         "# The peer reopens the window (8192): the persist timer"
         " stops and the queued bytes flush with this ACK; the data"
-        " send arms the RTO at 101000."
+        " send arms the RTO one RFC initial step later (ticket"
+        " 8da92f8137)."
     )
     r.ingest_tcp(95000, 7, 49152, 9001, 2001, ACK, 8192)
     r.ingest_tcp(95100, 7, 49152, 9001, 2006, ACK, 8192)

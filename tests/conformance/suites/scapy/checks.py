@@ -359,6 +359,10 @@ def check_bad_checksums(net):
     send_data(net, 50061, irs, b"x")
     if echoed(net) != b"x":
         raise CheckFail("connection died after a bad-checksum segment")
+    # Acknowledge the echo: an unacked reply retransmits at the RFC
+    # 6298 initial 1 s base (ticket 8da92f8137) and the frame would
+    # land in the UDP silence windows below.
+    net.send(net.tcp(50061, ECHO_PORT, "A", irs + 1, iss + 2))
     # UDP: nonzero bad checksum drops. Zero checksum is legal IPv4
     # (RFC 768, project policy). A good one echoes.
     net.mark_now()
@@ -422,6 +426,9 @@ def check_seq_overlap(net):
     send_data(net, 50080, irs, b"AB")
     if echoed(net) != b"AB":
         raise CheckFail("first segment not echoed")
+    # Acknowledge the echo (ticket 8da92f8137): an unacked reply
+    # retransmits at the 1 s initial base into the windows below.
+    net.send(net.tcp(50080, ECHO_PORT, "A", irs + 2, iss + 3))
     # Duplicate retransmit: exactly one repeated ACK, no new echo bytes.
     send_data(net, 50080, irs, b"A")
     net.expect_one("duplicate octet", want_ack(irs + 2))
@@ -434,6 +441,8 @@ def check_seq_overlap(net):
     acks = [f[TCP].ack for f in got if TCP in f]
     if not acks or max(acks) != irs + 3:
         raise CheckFail(f"rcv_nxt must be {irs + 3}, saw acks {acks}")
+    # Stop the C echo from retransmitting into the next check.
+    net.send(net.tcp(50080, ECHO_PORT, "A", irs + 3, iss + 4))
 
 
 def check_flag_edges(net):
@@ -499,12 +508,16 @@ def check_paws_wrap_accept(net):
     net.send(net.tcp(50110, ECHO_PORT, "PA", irs, 0, b"hi", options=tsopt(0xFFFFFF00)))
     if echoed(net) != b"hi":
         raise CheckFail("first timestamp not accepted")
+    # Acknowledge both echoes (ticket 8da92f8137): unacked replies
+    # retransmit at the 1 s initial base into later check windows.
+    net.send(net.tcp(50110, ECHO_PORT, "A", irs + 2, iss + 3))
     net.mark_now()
     net.send(
         net.tcp(50110, ECHO_PORT, "PA", irs + 2, 0, b"lo", options=tsopt(0x00000020))
     )
     if echoed(net) != b"lo":
         raise CheckFail("wrapped timestamp must be newer, not old")
+    net.send(net.tcp(50110, ECHO_PORT, "A", irs + 4, iss + 5))
 
 
 def check_syn_flood(net):
@@ -516,8 +529,9 @@ def check_syn_flood(net):
     if echoed(net) != b"s":
         raise CheckFail("survivor connection not usable")
     # Acknowledge the echo: the survivor must hold no unacked octet,
-    # or its RTO (base 3000 ms, ticket 74978079ca) retransmits into
-    # one of the waits below.
+    # or its RTO (base 1000 ms, the RFC 6298 initial value, tickets
+    # 74978079ca and 8da92f8137) retransmits into one of the waits
+    # below.
     net.send(net.tcp(50120, ECHO_PORT, "A", irs + 1, iss + 2))
     time.sleep(0.15)  # let the acknowledge settle before the flood
 
@@ -543,6 +557,7 @@ def check_syn_flood(net):
     send_data(net, 50120, irs + 1, b"t")
     if echoed(net) != b"t":
         raise CheckFail("survivor connection died during the flood")
+    net.send(net.tcp(50120, ECHO_PORT, "A", irs + 2, iss + 3))
 
     # Bounded half-open state: the fixed descriptor table holds
     # POSIX_MAX_TCP_SOCKETS slots. The descriptors the stack under test
@@ -556,10 +571,22 @@ def check_syn_flood(net):
         and "A" in str(f[TCP].flags)
         and f[TCP].dport in flood
     ]
-    if len(synacks) != FLOOD_SYNACKS:
+    # One SYN,ACK per half-open child: a child whose SYN,ACK the
+    # flood never acknowledges retransmits it, and the RFC 6298 1 s
+    # initial base (ticket 8da92f8137) moves those repeats into this
+    # window. They are byte-identical, so count distinct destination
+    # ports: the bound under test is child slots, not frames.
+    distinct = {int(f[TCP].dport) for f in synacks}
+    if len(distinct) != FLOOD_SYNACKS:
         raise CheckFail(
-            f"want exactly {FLOOD_SYNACKS} SYN,ACK responses, got {len(synacks)}"
+            f"want exactly {FLOOD_SYNACKS} SYN,ACK responses, got {len(distinct)}"
         )
+    # Clean up: RST each counted child so its SYN,ACK retransmit
+    # clock (1 s initial base, ticket 8da92f8137) stops before the
+    # next checks open their sniff windows.
+    for sport in sorted(distinct):
+        seq = next(1000 + i for i, f in enumerate(flood) if f == sport)
+        net.send(net.tcp(sport, ECHO_PORT, "RA", seq + 1, 0))
 
 
 def check_timewait_lost_ack_retrans_fin(net):

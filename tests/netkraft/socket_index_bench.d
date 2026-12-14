@@ -304,10 +304,11 @@ unittest
     assert(e.tbl.activeTimersCount() == 1);
 
     // Not due yet: bitset skips 1023 idle slots and checks only slot 1023.
-    assert(e.tbl.tickTimers(102_999, f[], txLen) == 0);
-    // Due at 103_000: fires SYN retransmit on slot 1023.
-    assert(e.tbl.tickTimers(103_000, f[], txLen) == 1 && txLen > 0);
+    assert(e.tbl.tickTimers(100_999, f[], txLen) == 0);
+    // Due at 101_000: fires SYN retransmit on slot 1023 (connect at
+    // 100_000 plus the RFC 6298 initial RTO, ticket 8da92f8137).
+    assert(e.tbl.tickTimers(101_000, f[], txLen) == 1 && txLen > 0);
 
-    assert(e.tbl.close(lastFd, 103_001, f[], txLen) == SocketError.ok);
+    assert(e.tbl.close(lastFd, 101_001, f[], txLen) == SocketError.ok);
     assert(e.tbl.activeTimersCount() == 0);
 }
