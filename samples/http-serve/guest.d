@@ -290,12 +290,13 @@ extern (C) int netkraft_guest_poll() @trusted
     }
 
     version (ServeProf) immutable profIg0 = netkraft_prof_rdtsc();
-    while (device.recvPacket(rxBuffer[], len, tsNs))
+    bool hwValid = false;
+    while (device.recvPacketChecked(rxBuffer[], len, tsNs, hwValid))
     {
         version (NETKRAFT_SERVE_STATS)
             statRxPackets++;
         nowMs = tsNs / 1_000_000;
-        size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[]);
+        size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[], hwValid);
         flush(txLen);
         if (device.txPending() >= TX_HIGH_WATER)
         {
