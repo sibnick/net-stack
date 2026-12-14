@@ -1,0 +1,45 @@
+diff --git a/Makefile.uk b/Makefile.uk
+index 29db863..180ca0b 100644
+--- a/Makefile.uk
++++ b/Makefile.uk
+@@ -132,6 +132,7 @@ LIBNGINX_SRCS-y += $(LIBNGINX_SRC)/core/ngx_syslog.c
+ LIBNGINX_SRCS-y += $(LIBNGINX_SRC)/core/ngx_times.c
+ LIBNGINX_SRCS-$(CONFIG_LIBPCRE) += $(LIBNGINX_SRC)/core/ngx_regex.c
+ LIBNGINX_SRCS-y += $(LIBNGINX_SRC)/event/modules/ngx_select_module.c
++LIBNGINX_SRCS-y += $(LIBNGINX_SRC)/event/modules/ngx_epoll_module.c
+ LIBNGINX_SRCS-y += $(LIBNGINX_SRC)/event/ngx_event_accept.c
+ LIBNGINX_SRCS-y += $(LIBNGINX_SRC)/event/ngx_event.c
+ LIBNGINX_SRCS-y += $(LIBNGINX_SRC)/event/ngx_event_connect.c
+diff --git a/include/ngx_auto_config.h b/include/ngx_auto_config.h
+index 1e4075d..1ec3e1c 100644
+--- a/include/ngx_auto_config.h
++++ b/include/ngx_auto_config.h
+@@ -39,7 +39,7 @@
+ #endif
+ 
+ #ifndef NGX_HAVE_EPOLL
+-#define NGX_HAVE_EPOLL  0
++#define NGX_HAVE_EPOLL  1
+ #endif
+ 
+ #ifndef NGX_HAVE_CLEAR_EVENT
+diff --git a/ngx_modules.c b/ngx_modules.c
+index 3015582..0419051 100644
+--- a/ngx_modules.c
++++ b/ngx_modules.c
+@@ -7,6 +7,7 @@ extern ngx_module_t  ngx_errlog_module;
+ extern ngx_module_t  ngx_conf_module;
+ extern ngx_module_t  ngx_events_module;
+ extern ngx_module_t  ngx_event_core_module;
++extern ngx_module_t  ngx_epoll_module;
+ extern ngx_module_t  ngx_select_module;
+ 
+ #ifdef CONFIG_LIBNGINX_HTTP
+@@ -341,6 +342,7 @@ ngx_module_t *ngx_modules[] = {
+     &ngx_conf_module,
+     &ngx_events_module,
+     &ngx_event_core_module,
++    &ngx_epoll_module,
+     &ngx_select_module,
+ 
+ #ifdef CONFIG_LIBNGINX_HTTP
