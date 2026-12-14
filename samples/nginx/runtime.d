@@ -100,6 +100,15 @@ extern (C) int netkraft_nginx_poll() @trusted
     // flushed, or pulsed a wake. The pump loop skips its idle wait on
     // a busy round so request round-trips are not floored at the
     // poll interval. [Ticket c2bcedcfb0]
+    //
+    // TX backpressure is NOT an error: a full staging ring (stageOut
+    // false) or a driver ring that refuses the whole flush (flushAllTx
+    // 0) only ends the round early. Frames already staged stay in the
+    // ring and go out on a later round; the batch that did not fit is
+    // dropped and TCP recovers. A simultaneous-connect burst (256
+    // SYN-ACKs in one round on the vhost lens) makes both refusals
+    // routine under load, and treating them as fatal killed the pump
+    // via errx() and took the whole cell with it. [Ticket 78729e6f79]
     int work = 0;
 
     device.pollRx();
@@ -118,7 +127,7 @@ extern (C) int netkraft_nginx_poll() @trusted
             nowMs = pktMs;
         size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[], hwCsumValid);
         if (!stageOut(txLen))
-            return -6;
+            break; // staging ring full: stop producing, flush what we have
     }
 
     // Drive the shim timer clock (retransmit, persist, keep-alive)
@@ -128,14 +137,13 @@ extern (C) int netkraft_nginx_poll() @trusted
     {
         work = 1;
         if (!stageOut(len))
-            return -7;
+            break; // same backpressure rule as the ingest loop
     }
 
     if (device.txPending() > 0)
     {
         work = 1;
-        if (device.flushAllTx() == 0)
-            return -6;
+        device.flushAllTx(); // a refused batch stays staged and retries
     }
 
     if (deliverReadiness(nowMs))

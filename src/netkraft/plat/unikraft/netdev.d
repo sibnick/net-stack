@@ -57,14 +57,17 @@ private bool rxStatusTransient(int rc) pure nothrow
     return rc == cast(int) NetdevStatus.errAgain || (rc >= 0 && (rc & UK_NETDEV_STATUS_UNDERRUN) != 0);
 }
 
+extern (C) @nogc nothrow void _uk_printk(int flags, ushort libid,
+        const(char)* srcname, uint srcline, const(char)* fmt, ...);
+
 /// Prints one diagnostic line for the hard RX status that latched
 /// ioError. Callers invoke it only on the latch transition, so a
-/// queue that already latched stays silent. [Ticket 57287a2053]
+/// queue that already latched stays silent. Writes via uk_printk so
+/// the line reaches the serial console even when the application
+/// redirects stderr. [Ticket 78729e6f79]
 private void logRxIoError(int rc) @trusted @nogc nothrow
 {
-    import core.stdc.stdio : printf;
-
-    printf("netkraft netdev: RX hard status rc=%d\n", rc);
+    _uk_printk(3, 0, "netkraft", 0, "netkraft netdev: RX hard status rc=%d\n", rc);
 }
 
 /// Completes a driver-marked partial transport checksum in software.
