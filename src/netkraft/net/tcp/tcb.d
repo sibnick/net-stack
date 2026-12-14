@@ -253,6 +253,13 @@ enum uint TCPTV_RTOBASE_TICKS = 3_000;
 /// TCPTV_MIN = 1 s (TCP1_params.lem); initial_cb t_rttmin.
 enum uint TCPTV_MIN_TICKS = 1_000;
 
+/// RFC 6298 2.3 initial RTO for a connection with no measured RTT
+/// sample (ticket 8da92f8137): 1 s in ms. The timer programming path
+/// uses this while `tf_srtt_valid` is false instead of the BSD
+/// TCPTV_RTOBASE seed. The seed stays in the control block (the spec
+/// pins it); only the programmed interval changes.
+enum uint RFC6298_INITIAL_RTO_TICKS = 1_000;
+
 /// TCPTV_MSL = 30 s (TCP1_params.lem); the 2MSL wait is 2 * MSL.
 enum ulong TCPTV_2MSL_TICKS = 2 * 30_000;
 
@@ -298,9 +305,15 @@ TcpCb initialTcpCb() pure @nogc nothrow
 
 /// `computed_rto`: max(t_rttmin, t_srtt + 4 * t_rttvar) scaled by the
 /// backoff entry for `shift`. Tick arithmetic stays in the integer model.
+/// With no measured sample (`tf_srtt_valid` false) the RFC 6298 2.3
+/// initial RTO replaces the BSD RTOBASE seed (ticket 8da92f8137): the
+/// unmeasured floor TCPTV_MIN equals the clamp, so the floor is inert
+/// for that case. The Lem model keeps the seeded rule unchanged; this
+/// is a deliberate timer-programming deviation, documented in
+/// netkraft.meta.flat.
 private ulong computedRto(const uint[12] backoffs, uint shift, ref const(RttInf) ri) pure @nogc nothrow
 {
-    ulong base = ri.t_srtt + 4UL * ri.t_rttvar;
+    ulong base = ri.tf_srtt_valid ? ri.t_srtt + 4UL * ri.t_rttvar : RFC6298_INITIAL_RTO_TICKS;
     if (base < ri.t_rttmin)
         base = ri.t_rttmin;
     immutable uint mult = shift < backoffs.length ? backoffs[shift] : 64;

@@ -9,8 +9,9 @@ import netkraft.net.tcp.reassembly;
 import netkraft.net.tcp.sack : SackScoreboard, sackBlocksAcceptable;
 import netkraft.net.tcp.seq : SeqForeign;
 import netkraft.net.tcp.options : OutOptions, SackBlock, writeOptions;
-import netkraft.net.tcp.tcb : BSD_TCP_BACKOFFS, BSD_TCP_SYN_BACKOFFS, RttInf,
-    RexmtTimer, TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, initialTcpCb, startRexmtTimer;
+import netkraft.net.tcp.tcb : BSD_TCP_BACKOFFS, BSD_TCP_SYN_BACKOFFS, RttInf, RexmtTimer,
+    RFC6298_INITIAL_RTO_TICKS, TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS,
+    initialTcpCb, startRexmtTimer;
 import netkraft.proto.types : RexmtMode;
 
 @safe @nogc nothrow:
@@ -49,16 +50,17 @@ unittest
 unittest
 {
     // The shim estimator (posix/socket.d shimRttInf): srtt at
-    // TCPTV_RTOBASE, rttvar 0, rttmin at TCPTV_MIN. Ticket 8da92f8137
-    // needs a keep-alive stall of 3 s at the first retransmit, not 6 s.
+    // TCPTV_RTOBASE, rttvar 0, rttmin at TCPTV_MIN. The seed never
+    // reaches the timer while the sample is unmeasured: RFC 6298 2.3
+    // clamps the base to the 1 s initial RTO (ticket 8da92f8137).
     RttInf ri;
     ri.t_srtt = TCPTV_RTOBASE_TICKS;
     ri.t_rttmin = TCPTV_MIN_TICKS;
     RexmtTimer tt;
     startRexmtTimer(tt, ri, RexmtMode.Rexmt, 0, 500);
-    assert(tt.deadline == 500 + 3_000);
+    assert(tt.deadline == 500 + 1_000);
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 0, 500);
-    assert(tt.deadline == 500 + 3_000);
+    assert(tt.deadline == 500 + 1_000);
 }
 
 @("RTO backoff grows exponentially up to the 64 s cap")
@@ -68,11 +70,12 @@ unittest
     ri.t_srtt = TCPTV_RTOBASE_TICKS;
     ri.t_rttmin = TCPTV_MIN_TICKS;
     RexmtTimer tt;
-    // Data shifts 0..11: interval = 3 s * [1,2,4,8,...] capped at
-    // TCPTV_REXMTMAX = 64 s.
+    // Unmeasured connections program the 1 s RFC base (ticket
+    // 8da92f8137). Data shifts 0..11: interval = 1 s * [1,2,4,8,...]
+    // capped at TCPTV_REXMTMAX = 64 s.
     enum uint[12] want = [
-            3_000, 6_000, 12_000, 24_000, 48_000, 64_000, 64_000, 64_000,
-            64_000, 64_000, 64_000, 64_000
+            1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 64_000, 64_000,
+            64_000, 64_000, 64_000
         ];
     foreach (shift; 0 .. 12)
     {
@@ -82,11 +85,11 @@ unittest
     // SYN table: the interval stays at the base for shifts 0..4, then
     // doubles per shift like the pinned tcp_syn_backoffs list.
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 4, 0);
-    assert(tt.deadline == 3_000);
+    assert(tt.deadline == 1_000);
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 5, 0);
-    assert(tt.deadline == 6_000);
+    assert(tt.deadline == 2_000);
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 8, 0);
-    assert(tt.deadline == 48_000);
+    assert(tt.deadline == 16_000);
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 11, 0);
     assert(tt.deadline == 64_000);
 }
@@ -618,4 +621,78 @@ unittest
     // The fresh slot re-opens its PAWS window on the first timestamp.
     assert(ep.pawsAcceptFor(7, true, 5));
     assert(ep.rfcFor(7).tsRecent == 5);
+}
+
+// ---------------------------------------------------------------------------
+// Ticket 8da92f8137: RFC 6298 2.3 initial RTO for unmeasured srtt
+// ---------------------------------------------------------------------------
+
+@("an unmeasured connection arms the data RTO at 1000 ms")
+unittest
+{
+    // The wrk failure class: a connection with no RTT sample must
+    // retransmit inside the client 2 s timeout. The shim estimator is
+    // the unmeasured case (posix/socket.d shimRttInf).
+    RttInf ri;
+    ri.t_srtt = TCPTV_RTOBASE_TICKS; // the seed must NOT reach the timer
+    ri.t_rttmin = TCPTV_MIN_TICKS;
+    RexmtTimer tt;
+    startRexmtTimer(tt, ri, RexmtMode.Rexmt, 0, 700);
+    assert(tt.armed && tt.shift == 0);
+    assert(tt.deadline == 700 + RFC6298_INITIAL_RTO_TICKS);
+    assert(tt.deadline == 1_700);
+}
+
+@("the first SYN retransmit also arms at 1000 ms")
+unittest
+{
+    // The SYN is exactly the unmeasured case: the first connect
+    // retransmit moves with the clamp (RexmtSyn mode).
+    RttInf ri;
+    ri.t_srtt = TCPTV_RTOBASE_TICKS;
+    ri.t_rttmin = TCPTV_MIN_TICKS;
+    RexmtTimer tt;
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 0, 1_000);
+    assert(tt.mode == RexmtMode.RexmtSyn && tt.deadline == 2_000);
+    // The pinned SYN list still holds the base through shift 4.
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 4, 1_000);
+    assert(tt.deadline == 2_000);
+}
+
+@("the second unmeasured retransmit doubles per the table")
+unittest
+{
+    // Backoff keeps the pinned shape from the new base: 1000, 2000,
+    // 4000, ... (data list multipliers 1, 2, 4).
+    RttInf ri;
+    ri.t_srtt = TCPTV_RTOBASE_TICKS;
+    ri.t_rttmin = TCPTV_MIN_TICKS;
+    RexmtTimer tt;
+    startRexmtTimer(tt, ri, RexmtMode.Rexmt, 1, 1_700);
+    assert(tt.deadline == 1_700 + 2_000);
+    startRexmtTimer(tt, ri, RexmtMode.Rexmt, 2, 3_700);
+    assert(tt.deadline == 3_700 + 4_000);
+}
+
+@("a measured sample switches the timer to srtt + 4 rttvar")
+unittest
+{
+    // Once updateRtt sets tf_srtt_valid the clamp is gone: the
+    // interval uses the measured estimate, floor and cap as before.
+    RttInf ri;
+    ri.t_srtt = 1_500;
+    ri.t_rttvar = 200; // 1500 + 4 * 200 = 2300 > floor and clamp
+    ri.t_rttmin = TCPTV_MIN_TICKS;
+    ri.tf_srtt_valid = true;
+    RexmtTimer tt;
+    startRexmtTimer(tt, ri, RexmtMode.Rexmt, 0, 0);
+    assert(tt.deadline == 2_300);
+    // Backoff multiplies the measured base, not the clamp.
+    startRexmtTimer(tt, ri, RexmtMode.Rexmt, 1, 0);
+    assert(tt.deadline == 4_600);
+    // A measured sum under the floor still takes the floor.
+    ri.t_srtt = 600;
+    ri.t_rttvar = 50; // 800 < 1000
+    startRexmtTimer(tt, ri, RexmtMode.Rexmt, 0, 0);
+    assert(tt.deadline == TCPTV_MIN_TICKS);
 }

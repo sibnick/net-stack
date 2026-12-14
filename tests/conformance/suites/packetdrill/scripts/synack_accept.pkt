@@ -2,18 +2,19 @@
 // RFC 793 SYN-SENT processing). The control port orders a connect.
 // The script answers with a SYN,ACK whose ACK field does not
 // acknowledge the outstanding SYN: NetKraft must discard it. The
-// proof is the SYN retransmitting 3000 ms of virtual time after the
-// connect (SYN multiplier 1 at speed 10: wall 300 ms from the SYN,
-// ticket 74978079ca; the expectation below is the accumulated wall
-// offset). The correct SYN,ACK then lands, completes the handshake,
-// and data on the connection is acknowledged. The connect socket
-// carries no echo service, so its window keeps showing the buffered
-// octets.
+// proof is the SYN retransmitting 1000 ms of virtual time after the
+// connect: the RFC 6298 initial RTO for the unmeasured connection
+// (SYN multiplier 1 at speed 10: wall 100 ms from the SYN, tickets
+// 74978079ca and 8da92f8137; the expectation below is the
+// accumulated wall offset). The correct SYN,ACK then lands, completes
+// the handshake, and data on the connection is acknowledged. The
+// connect socket carries no echo service, so its window keeps
+// showing the buffered octets.
 
 +0 `/bin/bash -c 'echo -n "connect 192.0.2.55 7" > /dev/udp/10.88.0.2/9'`
 +0 > S 0:0(0) win 2048 <mss 1460>
 +.05 < S. 0:0(0) ack 7 win 14600
-+.257 > S 0:0(0) win 2048 <mss 1460>
++.057 > S 0:0(0) win 2048 <mss 1460>
 +.05 < S. 0:0(0) ack 1 win 14600
 +.002 > . 1:1(0) ack 1 win 2048
 +.05 < . 1:4(3) ack 1 win 14600

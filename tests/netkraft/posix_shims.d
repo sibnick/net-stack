@@ -582,12 +582,13 @@ unittest
     size_t txLen;
     assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
 
-    // connect arms tt_rexmt in RexmtSyn mode at the base RTO:
-    // 1000 + 3000 ms * SYN multiplier 1 = 4000 (ticket 74978079ca).
+    // connect arms tt_rexmt in RexmtSyn mode at the RFC initial RTO:
+    // 1000 + 1000 ms * SYN multiplier 1 = 2000 (tickets 74978079ca
+    // and 8da92f8137: the unmeasured timer base is the 1 s clamp).
     ShimTimers t;
     assert(e.tbl.timersOf(cli, t));
     assert(t.rexmtArmed && t.rexmtMode == RexmtMode.RexmtSyn && t.rexmtShift == 0);
-    assert(t.rexmtDeadline == 4000);
+    assert(t.rexmtDeadline == 2000);
     assert(!t.persistArmed && !t.keepArmed);
 
     // The SYN,ACK acknowledges the SYN octet fully: the timer stops.
@@ -682,11 +683,12 @@ unittest
     assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
 
     // Nothing fires one ms early.
-    assert(e.tbl.tickTimers(3999, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(1999, txBuf[], txLen) == 0 && txLen == 0);
 
-    // shift 0 -> 1: deadline 4000 + 3000 * 1 = 7000 (the SYN list
+    // shift 0 -> 1: deadline 2000 + 1000 * 1 = 3000 (the unmeasured
+    // base is the RFC 6298 1 s clamp, ticket 8da92f8137; the SYN list
     // holds the base for shifts 0..4, ticket 74978079ca).
-    assert(e.tbl.tickTimers(4000, txBuf[], txLen) == 1);
+    assert(e.tbl.tickTimers(2000, txBuf[], txLen) == 1);
     assert(txLen == 58); // the repeated SYN carries the MSS option
     uint seq, ack;
     ubyte flags;
@@ -694,15 +696,15 @@ unittest
     assert((flags & TCP_SYN) != 0 && ack == 0);
     ShimTimers t;
     assert(e.tbl.timersOf(cli, t));
-    assert(t.rexmtArmed && t.rexmtShift == 1 && t.rexmtDeadline == 7000);
+    assert(t.rexmtArmed && t.rexmtShift == 1 && t.rexmtDeadline == 3000);
 
-    // shift 1 -> 2: deadline 7000 + 3000 * 1 = 10000.
-    assert(e.tbl.tickTimers(7000, txBuf[], txLen) == 1);
-    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 2 && t.rexmtDeadline == 10000);
+    // shift 1 -> 2: deadline 3000 + 1000 * 1 = 4000.
+    assert(e.tbl.tickTimers(3000, txBuf[], txLen) == 1);
+    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 2 && t.rexmtDeadline == 4000);
 
-    // shift 2 -> 3: deadline 10000 + 3000 * 1 = 13000.
-    assert(e.tbl.tickTimers(10000, txBuf[], txLen) == 1);
-    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 3 && t.rexmtDeadline == 13000);
+    // shift 2 -> 3: deadline 4000 + 1000 * 1 = 5000.
+    assert(e.tbl.tickTimers(4000, txBuf[], txLen) == 1);
+    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 3 && t.rexmtDeadline == 5000);
 }
 
 @("TCP: a partial ack restarts the RTO at the current shift; a full ack stops it")
@@ -722,24 +724,24 @@ unittest
     ShimTimers t;
     assert(e.tbl.timersOf(cli, t));
     assert(t.rexmtMode == RexmtMode.Rexmt && t.rexmtShift == 0);
-    assert(t.rexmtDeadline == 2000 + 3000);
+    assert(t.rexmtDeadline == 2000 + 1000); // RFC initial RTO base (8da92f8137)
 
     // The ACK never arrives: the RTO retransmits the whole segment
     // and arms shift 1.
-    assert(e.tbl.tickTimers(4999, txBuf[], txLen) == 0);
-    assert(e.tbl.tickTimers(5000, txBuf[], txLen) == 1);
+    assert(e.tbl.tickTimers(2999, txBuf[], txLen) == 0);
+    assert(e.tbl.tickTimers(3000, txBuf[], txLen) == 1);
     assert(txLen == 59);
     uint seq, ack;
     ubyte flags;
     tcpOf(txBuf[], seq, ack, flags);
     assert(seq == iss + 1 && ack == 40001);
     assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 1);
-    assert(t.rexmtDeadline == 5000 + 6000);
+    assert(t.rexmtDeadline == 3000 + 2000);
 
     // A partial ack (3 of 5 octets) restarts the timer at shift 1.
     ingestAck(e, cli, 40001, iss + 4, 16384, 9000);
     assert(e.tbl.timersOf(cli, t) && t.rexmtArmed && t.rexmtShift == 1);
-    assert(t.rexmtDeadline == 9000 + 6000);
+    assert(t.rexmtDeadline == 9000 + 2000);
 
     // The full ack stops the timer.
     ingestAck(e, cli, 40001, iss + 6, 16384, 9500);
@@ -790,10 +792,10 @@ unittest
     ingestAck(e, cli, 40001, iss + 1, 8192, 95000);
     assert(e.tbl.timersOf(cli, t));
     assert(!t.persistArmed);
-    assert(t.rexmtArmed && t.rexmtShift == 0 && t.rexmtDeadline == 98000);
+    assert(t.rexmtArmed && t.rexmtShift == 0 && t.rexmtDeadline == 96000);
 
     // The data send armed the RTO; one fire repeats the segment.
-    assert(e.tbl.tickTimers(98000, txBuf[], txLen) == 1);
+    assert(e.tbl.tickTimers(96000, txBuf[], txLen) == 1);
     assert(txLen == 59);
     assert(txBuf[54 .. 59] == cast(const(ubyte)[]) "stuck");
 }
@@ -1100,28 +1102,29 @@ unittest
     assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
 
     // Thirteen fires retransmit the SYN through the whole pinned BSD
-    // backoff list: shift 0..12. The pinned tcp_syn_backoffs list
-    // holds the base for shifts 0..4 and doubles after; past index
-    // 11 the fallback is the saturation value, so the last intervals
-    // sit on the 64 s cap (ticket 74978079ca).
+    // backoff list: shift 0..12. The unmeasured base is the RFC 6298
+    // 1 s clamp (ticket 8da92f8137); the pinned tcp_syn_backoffs list
+    // holds the base for shifts 0..4 and doubles after; past index 11
+    // the fallback is the saturation value, so the last intervals sit
+    // on the 64 s cap (ticket 74978079ca).
     enum ulong[13] fires = [
-            4000, 7000, 10000, 13000, 16000, 22000, 34000, 58000, 106000,
-            170000, 234000, 298000, 362000
+            2000, 3000, 4000, 5000, 6000, 8000, 12000, 20000, 36000, 68000,
+            132000, 196000, 260000
         ];
     ShimTimers t;
     foreach (i, ms; fires)
     {
-        if (ms == 362000)
-            reseed(e, 350000);
+        if (ms == 260000)
+            reseed(e, 250000);
         assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 58);
         assert(e.tbl.timersOf(cli, t));
         assert(t.rexmtArmed && t.rexmtShift == cast(ubyte)(i + 1));
-        assert(t.rexmtDeadline == (i + 1 < 13 ? fires[i + 1] : 426000));
+        assert(t.rexmtDeadline == (i + 1 < 13 ? fires[i + 1] : 324000));
     }
 
     // The fourteenth fire finds shift 13 > TCP_MAXRXTSHIFT: the
     // connection drops with a latched timeout and no frame.
-    assert(e.tbl.tickTimers(426000, txBuf[], txLen) == 1);
+    assert(e.tbl.tickTimers(324000, txBuf[], txLen) == 1);
     assert(txLen == 0);
     assert(e.tbl.softError(cli) == SocketError.timeout);
     assert((e.tbl.ready(cli) & READY_ERROR) != 0);
@@ -1184,15 +1187,16 @@ unittest
     size_t txLen;
 
     // Both connects start at 1000: both arm the SYN retransmit at
-    // the same 4000 deadline, so one tick sees two due slots.
+    // the same 2000 deadline (RFC initial RTO, ticket 8da92f8137), so
+    // one tick sees two due slots.
     assert(e.tbl.connect(cli1, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
     assert(e.tbl.connect(cli2, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
     ShimTimers t;
-    assert(e.tbl.timersOf(cli1, t) && t.rexmtDeadline == 4000);
-    assert(e.tbl.timersOf(cli2, t) && t.rexmtDeadline == 4000);
+    assert(e.tbl.timersOf(cli1, t) && t.rexmtDeadline == 2000);
+    assert(e.tbl.timersOf(cli2, t) && t.rexmtDeadline == 2000);
 
     // First call: the earlier descriptor retransmits its SYN.
-    assert(e.tbl.tickTimers(4000, txBuf[], txLen) == 1);
+    assert(e.tbl.tickTimers(2000, txBuf[], txLen) == 1);
     assert(txLen == 58);
     ubyte[1514] f1;
     f1[0 .. txLen] = txBuf[0 .. txLen];
@@ -1206,7 +1210,7 @@ unittest
     // Second call: the later descriptor's frame is intact, not a
     // copy of the first. The buffers must differ (distinct source
     // ports and checksums).
-    assert(e.tbl.tickTimers(4000, txBuf[], txLen) == 1);
+    assert(e.tbl.tickTimers(2000, txBuf[], txLen) == 1);
     assert(txLen == 58);
     ubyte[1514] f2;
     f2[0 .. txLen] = txBuf[0 .. txLen];
@@ -1217,11 +1221,11 @@ unittest
     assert(f1[0 .. 58] != f2[0 .. 58]);
 
     // Each slot backed off its own timer from its own retransmit.
-    assert(e.tbl.timersOf(cli1, t) && t.rexmtShift == 1 && t.rexmtDeadline == 7000);
-    assert(e.tbl.timersOf(cli2, t) && t.rexmtShift == 1 && t.rexmtDeadline == 7000);
+    assert(e.tbl.timersOf(cli1, t) && t.rexmtShift == 1 && t.rexmtDeadline == 3000);
+    assert(e.tbl.timersOf(cli2, t) && t.rexmtShift == 1 && t.rexmtDeadline == 3000);
 
     // Both firings done: the same stamp now reports nothing due.
-    assert(e.tbl.tickTimers(4000, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(2000, txBuf[], txLen) == 0 && txLen == 0);
 }
 
 @("bbr pacing: a burst waits for the schedule, then flushes in order")
@@ -2402,18 +2406,18 @@ unittest
 
     // The FIN vanishes. The RTO base deadline re-emits it; before
     // the fix the slot stayed silent forever (ticket cf59875abd).
-    // The base is 3000 ms (ticket 74978079ca retarget: the fallback
-    // unit is milliseconds, and the shift list starts at 1).
-    assert(e.tbl.tickTimers(4099, txBuf[], txLen) == 0 && txLen == 0);
-    assert(e.tbl.tickTimers(4100, txBuf[], txLen) == 1);
+    // The unmeasured base is the RFC 6298 1 s clamp (tickets
+    // 74978079ca and 8da92f8137).
+    assert(e.tbl.tickTimers(2099, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(2100, txBuf[], txLen) == 1);
     assert(txLen == 54);
     tcpOf(txBuf[], seq, ack, flags);
     assert(seq == iss + 1 && ack == 40001);
     assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
 
-    // The clock backs off: the next fire sits at 4100 + 3000 * 2.
-    assert(e.tbl.tickTimers(10099, txBuf[], txLen) == 0 && txLen == 0);
-    assert(e.tbl.tickTimers(10100, txBuf[], txLen) == 1);
+    // The clock backs off: the next fire sits at 2100 + 1000 * 2.
+    assert(e.tbl.tickTimers(4099, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(4100, txBuf[], txLen) == 1);
     assert(txLen == 54);
     tcpOf(txBuf[], seq, ack, flags);
     assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));

@@ -228,7 +228,10 @@ struct ShimTimers
 /// The pinned RTT estimator for the shim sequencer: no measured
 /// samples exist at this layer, so computed_rto starts from
 /// TCPTV_RTOBASE (3 s) and floors at TCPTV_MIN (1 s), exactly as
-/// initial_cb programs the model cb (TCP1_auxFns.lem).
+/// initial_cb programs the model cb (TCP1_auxFns.lem). The timer
+/// path still applies the RFC 6298 2.3 clamp (ticket 8da92f8137):
+/// while tf_srtt_valid is false the programmed base is the 1 s
+/// initial RTO, not this seed.
 private RttInf shimRttInf() pure @nogc nothrow
 {
     RttInf ri;
