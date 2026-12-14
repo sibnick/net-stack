@@ -101,9 +101,17 @@ extern (C) int netkraft_spring_init() @trusted
     return 0;
 }
 
-/// Last readiness snapshot per descriptor, so the wake pass only
-/// reports transitions.
-private __gshared ubyte[table.NDESCRIPTORS] prevReady;
+/// Readiness bits currently latched on the socket files, per
+/// descriptor. The wake pass makes the latch equal the fresh level
+/// every round, so this is the published state, not a table cache.
+/// Backport of the samples/nginx fix (ticket 8a83b9795e): publishing
+/// transitions only strands waiters whose level fell and rose
+/// between two pump rounds.
+private __gshared int[table.NDESCRIPTORS] published;
+
+/// Last publish stamp per descriptor, in platform ms. Drives the
+/// 1 ms steady-readiness re-arm beat. [Ticket 8a83b9795e]
+private __gshared ulong[table.NDESCRIPTORS] lastPulse;
 
 extern (C) int netkraft_spring_poll() @trusted
 {
@@ -135,41 +143,48 @@ extern (C) int netkraft_spring_poll() @trusted
     if (device.txPending() > 0 && device.flushAllTx() == 0)
         return -6;
 
-    deliverReadiness();
+    deliverReadiness(nowMs);
     return 0;
 }
 
-/// Deliver readiness changes to blocked waiters: for every descriptor
-/// whose ready bits moved, set or clear the matching posix events so
-/// epoll_wait(2) and poll(2) callers re-query the driver poll hook.
-private void deliverReadiness() @trusted
+/// Deliver the CURRENT readiness level of every descriptor to the
+/// posix files as an absolute pulse: clear the stale latched bits,
+/// then set the fresh ones. Publish on every change, and re-arm
+/// steady readiness on a 1 ms beat, so a level that fell and rose
+/// between two rounds still emits a set transition for edge and
+/// latched waiters. The cooperative scheduler prevents waiters
+/// observing the clear/set interleave. [Ticket 8a83b9795e]
+private void deliverReadiness(ulong nowMs) @trusted
 {
-    for (int fd; fd < prevReady.length; fd++)
+    for (int fd; fd < published.length; fd++)
     {
-        ubyte cur = table.ready(fd);
-        ubyte prev = prevReady[fd];
-        if (cur == prev)
+        int cur = wakeEvents(table.ready(fd));
+        int prev = published[fd];
+        bool changed = cur != prev;
+        bool rearm = cur != 0 && nowMs - lastPulse[fd] >= 1;
+        if (!changed && !rearm)
             continue;
-        prevReady[fd] = cur;
-
-        ubyte rising = cur & cast(ubyte)~prev;
-        ubyte falling = prev & cast(ubyte)~cur;
-        int evset;
-        int evclr;
-        if (rising & READY_READABLE)
-            evset |= WAKE_POLLIN;
-        if (rising & READY_WRITABLE)
-            evset |= WAKE_POLLOUT;
-        if (rising & READY_ERROR)
-            evset |= WAKE_POLLERR;
-        if (falling & READY_READABLE)
-            evclr |= WAKE_POLLIN;
-        if (falling & READY_WRITABLE)
-            evclr |= WAKE_POLLOUT;
-        if (falling & READY_ERROR)
-            evclr |= WAKE_POLLERR;
-        netkraft_posix_wake(fd, evset, evclr);
+        lastPulse[fd] = nowMs;
+        published[fd] = cur;
+        if (prev != 0)
+            netkraft_posix_wake(fd, 0, prev);
+        if (cur != 0)
+            netkraft_posix_wake(fd, cur, 0);
     }
+}
+
+/// Maps the table ready bits to the ukfile event groups the wake
+/// bridge takes.
+private int wakeEvents(ubyte ready) @safe @nogc nothrow pure
+{
+    int ev;
+    if (ready & READY_READABLE)
+        ev |= WAKE_POLLIN;
+    if (ready & READY_WRITABLE)
+        ev |= WAKE_POLLOUT;
+    if (ready & READY_ERROR)
+        ev |= WAKE_POLLERR;
+    return ev;
 }
 
 private bool stageOut(size_t txLen) @trusted
