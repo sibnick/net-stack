@@ -1,0 +1,11 @@
+$(eval $(call addlib,appnginxnk))
+
+APPNGINXNK_SRCS-y += $(APPNGINXNK_BASE)/main.c
+APPNGINXNK_SRCS-y += $(LIBNETKRAFT_BASE)/tests/unikraft/posix_selftest.c
+APPNGINXNK_OBJS-y += $(APPNGINXNK_BUILD)/runtime.o
+
+# The stack pump is D code. Compile it with the same flags the library
+# build uses (see the repo-root Makefile.uk).
+$(APPNGINXNK_BUILD)/runtime.o: $(APPNGINXNK_BASE)/runtime.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')
+	@mkdir -p $(@D)
+	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
