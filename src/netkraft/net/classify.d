@@ -7,12 +7,11 @@ module netkraft.net.classify;
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, nextPow2AtLeast;
 import netkraft.net.wire.checksum : internetChecksum, transportChecksum;
 import netkraft.net.wire.endian : readU16BE, readU32BE, writeU16BE, writeU32BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader,
-    ICMP_DEST_UNREACH, ICMP_TIME_EXCEEDED, IPPROTO_ICMP, IPPROTO_TCP,
-    IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_SYN,
-    TcpHeader, UDP_HLEN, UdpHeader, parseEthHeader, parseIpv4Header,
-    parseTcpHeader, parseUdpHeader, writeEthHeader, writeIpv4Header,
-    writeTcpHeader, writeUdpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader, ICMP_DEST_UNREACH, ICMP_TIME_EXCEEDED,
+    IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_ACK,
+    TCP_HLEN_MIN, TCP_SYN, TcpHeader, UDP_HLEN,
+    UdpHeader, parseEthHeader, parseIpv4Header, parseTcpHeader, parseUdpHeader,
+    writeEthHeader, writeIpv4Header, writeTcpHeader, writeUdpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
@@ -149,8 +148,8 @@ ulong sipHash24(const(ubyte)[] msg, const ref ubyte[16] key) pure @nogc nothrow
 }
 
 /// Computes the 64-bit SipHash-2-4 MAC for a Phase 1 UDP fast-path token.
-ulong computeUdpTokenMac(const FlowTuple tuple, ubyte ver, ubyte tier,
-        ushort keyId, uint timestampSec, const ref ubyte[16] key) pure @nogc nothrow
+ulong computeUdpTokenMac(const FlowTuple tuple, ubyte ver, ubyte tier, ushort keyId,
+        uint timestampSec, const ref ubyte[16] key) pure @nogc nothrow
 {
     ubyte[20] input;
     writeU32BE(input[0 .. 4], tuple.peerIp);
@@ -443,8 +442,8 @@ struct PolicyStateT(size_t MaxFlows = DEFAULT_POLICY_FLOWS)
 /// Default PolicyState capacity (1024 concurrent flow overrides).
 alias PolicyState = PolicyStateT!DEFAULT_POLICY_FLOWS;
 
-private ClassifyVerdict finalizeVerdict(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy,
-        ClassifyVerdict v, ulong nowMs) @safe @nogc nothrow
+private ClassifyVerdict finalizeVerdict(size_t MaxFlows)(
+        ref PolicyStateT!MaxFlows policy, ClassifyVerdict v, ulong nowMs) @safe @nogc nothrow
 {
     if (policy.loadLevel >= 2 && v == ClassifyVerdict.low)
         v = ClassifyVerdict.drop;
@@ -494,9 +493,8 @@ uint computeSynCookieIsn(const FlowTuple tuple, uint clientIsn, ubyte epoch5,
     input[20] = cast(ubyte)(epoch5 & 0x1F);
     input[21] = cast(ubyte)(mssIdx & 0x07);
     immutable ulong mac = sipHash24(input[], key);
-    return (cast(uint)(epoch5 & 0x1F) << 27)
-        | (cast(uint)(mssIdx & 0x07) << 24)
-        | (cast(uint) mac & 0x00FF_FFFFU);
+    return (cast(uint)(epoch5 & 0x1F) << 27) | (cast(uint)(mssIdx & 0x07) << 24) | (
+            cast(uint) mac & 0x00FF_FFFFU);
 }
 
 /// Generates a stateless SYN-cookie ISN from the active policy key at nowMs.
@@ -521,8 +519,7 @@ bool verifySynCookie(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
     immutable ubyte epoch5 = cast(ubyte)((cookieIsn >> 27) & 0x1F);
     immutable ubyte mssIdx = cast(ubyte)((cookieIsn >> 24) & 0x07);
     immutable ubyte curEpoch = cast(ubyte)((nowMs / SYN_COOKIE_EPOCH_MS) & 0x1F);
-    immutable bool epochOk = (epoch5 == curEpoch)
-        || (epoch5 == cast(ubyte)((curEpoch - 1) & 0x1F));
+    immutable bool epochOk = (epoch5 == curEpoch) || (epoch5 == cast(ubyte)((curEpoch - 1) & 0x1F));
     if (!epochOk)
         return false;
 
@@ -574,7 +571,8 @@ private ushort parseSynMssOption(const(ubyte)[] opts) pure @safe @nogc nothrow
 size_t buildStatelessSynCookieFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy,
         const(ubyte)[] synFrame, ulong nowMs, ubyte[] outBuf) @safe @nogc nothrow
 {
-    if (outBuf.length < SYN_COOKIE_FRAME_LEN || synFrame.length < ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN)
+    if (outBuf.length < SYN_COOKIE_FRAME_LEN
+            || synFrame.length < ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN)
         return 0;
 
     PacketSlice ps = PacketSlice(synFrame);
@@ -611,7 +609,8 @@ size_t buildStatelessSynCookieFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows p
             synMss = parseSynMssOption(tcpOpts);
     }
 
-    auto tuple = FlowTuple.fromBytes(ip.dstAddr, th.dstPort(), ip.srcAddr, th.srcPort(), IPPROTO_TCP);
+    auto tuple = FlowTuple.fromBytes(ip.dstAddr, th.dstPort(), ip.srcAddr,
+            th.srcPort(), IPPROTO_TCP);
     uint cookieIsn;
     if (!generateSynCookie(policy, tuple, th.seqNum(), synMss, nowMs, cookieIsn))
         return 0;
@@ -648,7 +647,8 @@ size_t buildStatelessSynCookieFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows p
     thOut.setDataOffset(6);
     thOut.flags = TCP_SYN | TCP_ACK;
     thOut.window(65_535);
-    auto ts = MutPacketSlice(outBuf[ETH_HLEN + IPV4_HLEN_MIN .. ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN]);
+    auto ts = MutPacketSlice(
+            outBuf[ETH_HLEN + IPV4_HLEN_MIN .. ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN]);
     if (!writeTcpHeader(ts, thOut))
         return 0;
 
@@ -666,8 +666,7 @@ size_t buildStatelessSynCookieFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows p
 }
 
 /// Computes the 64-bit SipHash-2-4 MAC for an IP-invariant QUIC DCID tier tag.
-ulong computeQuicDcidMac(ubyte ver, ubyte tier, ushort keyId, uint nonce,
-        const ref ubyte[16] key) pure @safe @nogc nothrow
+ulong computeQuicDcidMac(ubyte ver, ubyte tier, ushort keyId, uint nonce, const ref ubyte[16] key) pure @safe @nogc nothrow
 {
     ubyte[12] input;
     input[0] = cast(ubyte) 'N';
@@ -685,8 +684,8 @@ ulong computeQuicDcidMac(ubyte ver, ubyte tier, ushort keyId, uint nonce,
 bool writeQuicDcidTag(ubyte[] outBuf, ClassifyVerdict tier, ushort keyId,
         uint nonce, const ref ubyte[16] key) pure @safe @nogc nothrow
 {
-    if (outBuf.length < QUIC_DCID_LEN
-            || tier < ClassifyVerdict.control || tier > ClassifyVerdict.low)
+    if (outBuf.length < QUIC_DCID_LEN || tier < ClassifyVerdict.control || tier > ClassifyVerdict
+            .low)
         return false;
     outBuf[0] = QUIC_DCID_TAG_VERSION;
     outBuf[1] = cast(ubyte) tier;
@@ -745,8 +744,8 @@ ulong computeQuicRetryTokenMac(const FlowTuple tuple, const(ubyte)[] dcid,
 }
 
 /// Writes a 16-byte stateless QUIC Retry token bound to tuple and DCID.
-bool writeQuicRetryToken(ubyte[] outBuf, const FlowTuple tuple, const(ubyte)[] dcid,
-        ushort keyId, uint tsSec, const ref ubyte[16] key) pure @safe @nogc nothrow
+bool writeQuicRetryToken(ubyte[] outBuf, const FlowTuple tuple,
+        const(ubyte)[] dcid, ushort keyId, uint tsSec, const ref ubyte[16] key) pure @safe @nogc nothrow
 {
     if (outBuf.length < QUIC_RETRY_TOKEN_LEN)
         return false;
@@ -874,7 +873,16 @@ size_t buildStatelessQuicRetryFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows p
     if (policy.quicPort != 0 && uh.dstPort() != policy.quicPort)
         return 0;
 
-    const(ubyte)[] udpPayload = initFrame[ETH_HLEN + ihlBytes + UDP_HLEN .. $];
+    // Clamp the UDP payload view to the UDP length and reject a length
+    // past the IPv4 payload end. Padding past the UDP length is not QUIC
+    // payload. [Ticket 56ec4bfb84]
+    immutable size_t initIpTotal = ip.totalLength();
+    immutable ushort initUdpLen = uh.length();
+    if (initIpTotal < ihlBytes || initUdpLen > initIpTotal - ihlBytes)
+        return 0;
+    immutable size_t initUdpEnd = ETH_HLEN + ihlBytes + initUdpLen;
+    immutable size_t initViewEnd = initUdpEnd < initFrame.length ? initUdpEnd : initFrame.length;
+    const(ubyte)[] udpPayload = initFrame[ETH_HLEN + ihlBytes + UDP_HLEN .. initViewEnd];
     uint ver;
     const(ubyte)[] origDcid;
     const(ubyte)[] clientScid;
@@ -907,7 +915,8 @@ size_t buildStatelessQuicRetryFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows p
     if (outBuf.length < total)
         return 0;
 
-    auto tuple = FlowTuple.fromBytes(ip.dstAddr, uh.dstPort(), ip.srcAddr, uh.srcPort(), IPPROTO_UDP);
+    auto tuple = FlowTuple.fromBytes(ip.dstAddr, uh.dstPort(), ip.srcAddr,
+            uh.srcPort(), IPPROTO_UDP);
     ubyte[QUIC_RETRY_TOKEN_LEN] retryTok;
     if (!writeQuicRetryToken(retryTok[], tuple, serverScid[], keyId,
             cast(uint)(nowMs / 1000UL), key))
@@ -1021,8 +1030,7 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
     if (ipHdr.protocol == IPPROTO_ICMP)
     {
         ubyte icmpType;
-        if (ps.peekU8(icmpType) && (icmpType == ICMP_DEST_UNREACH
-                || icmpType == ICMP_TIME_EXCEEDED))
+        if (ps.peekU8(icmpType) && (icmpType == ICMP_DEST_UNREACH || icmpType == ICMP_TIME_EXCEEDED))
             return finalizeVerdict(policy, ClassifyVerdict.control, nowMs);
         return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
     }
@@ -1043,15 +1051,19 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
             policy.stats.flowHits += 1;
             return finalizeVerdict(policy, fTier, nowMs);
         }
-        if (policy.synCookieEnabled && policy.loadLevel >= 2
-                && th.isAck() && !th.isSyn() && !th.isRst())
+        if (policy.synCookieEnabled && policy.loadLevel >= 2 && th.isAck()
+                && !th.isSyn() && !th.isRst())
         {
             ushort decodedMss;
-            if (verifySynCookie(policy, tuple, th.seqNum() - 1U, th.ackNum() - 1U, nowMs, decodedMss))
+            if (verifySynCookie(policy, tuple, th.seqNum() - 1U,
+                    th.ackNum() - 1U, nowMs, decodedMss))
             {
                 policy.stats.synCookieValid += 1;
                 return finalizeVerdict(policy, ClassifyVerdict.high, nowMs);
             }
+            // The ACK carried no cookie this policy can accept: count the
+            // failed validation. [Ticket 56ec4bfb84]
+            policy.stats.synCookieInvalid += 1;
         }
         if (policy.loadLevel >= 2 && th.isSyn() && !th.isAck())
             return finalizeVerdict(policy, ClassifyVerdict.low, nowMs);
@@ -1064,6 +1076,19 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
         if (!parseUdpHeader(ps, uh) || !uh.isValid())
             return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
 
+        // Clamp the L4 view to the UDP length and drop a length that
+        // exceeds the IPv4 payload. Bytes past the UDP length ride with
+        // short frames as Ethernet padding; they carry no token and no
+        // QUIC payload. [Ticket 56ec4bfb84]
+        immutable size_t ipTotal = ipHdr.totalLength();
+        immutable ushort udpLen = uh.length();
+        if (ipTotal < ihlBytes || udpLen > ipTotal - ihlBytes)
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        immutable size_t udpStart = ETH_HLEN + ihlBytes + UDP_HLEN;
+        immutable size_t udpEnd = ETH_HLEN + ihlBytes + udpLen;
+        immutable size_t viewEnd = udpEnd < headView.length ? udpEnd : headView.length;
+        const(ubyte)[] udpView = headView[udpStart .. viewEnd];
+
         FlowTuple tuple = FlowTuple.fromBytes(ipHdr.dstAddr, uh.dstPort(),
                 ipHdr.srcAddr, uh.srcPort(), IPPROTO_UDP);
         ClassifyVerdict fTier;
@@ -1073,9 +1098,9 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
             return finalizeVerdict(policy, fTier, nowMs);
         }
 
-        const(ubyte)[] tok;
-        if (policy.udpTokenEnabled && ps.peek(UDP_TOKEN_LEN, tok))
+        if (policy.udpTokenEnabled && udpView.length >= UDP_TOKEN_LEN)
         {
+            const(ubyte)[] tok = udpView[0 .. UDP_TOKEN_LEN];
             if (tok[0] == UDP_TOKEN_VERSION)
             {
                 immutable ubyte tierRaw = tok[1];
@@ -1092,9 +1117,9 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
                 immutable ulong macGot = readU64BE(tok[8 .. 16]);
 
                 immutable uint nowSec = cast(uint)(nowMs / 1000UL);
-                immutable bool tsOk = (tsSec <= nowSec
-                        && (nowSec - tsSec) <= policy.replayWindowSec)
-                    || (tsSec > nowSec && (tsSec - nowSec) <= policy.maxFutureSkewSec);
+                immutable bool tsOk = (tsSec <= nowSec && (nowSec - tsSec) <= policy
+                        .replayWindowSec) || (tsSec > nowSec
+                        && (tsSec - nowSec) <= policy.maxFutureSkewSec);
                 if (!tsOk)
                 {
                     policy.stats.tokenReplay += 1;
@@ -1123,7 +1148,7 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
 
         if (policy.quicEnabled && (policy.quicPort == 0 || uh.dstPort() == policy.quicPort))
         {
-            const(ubyte)[] qRem = headView[ETH_HLEN + ihlBytes + UDP_HLEN .. $];
+            const(ubyte)[] qRem = udpView; // clamped above: padding stays out
             if (qRem.length == 0)
                 return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
             immutable ubyte b0 = qRem[0];
@@ -1171,8 +1196,8 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
 
         if (policy.requireUdpToken)
             return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
-        return finalizeVerdict(policy,
-                policy.udpTokenEnabled ? ClassifyVerdict.low : ClassifyVerdict.normal, nowMs);
+        return finalizeVerdict(policy, policy.udpTokenEnabled
+                ? ClassifyVerdict.low : ClassifyVerdict.normal, nowMs);
     }
 
     return finalizeVerdict(policy, ClassifyVerdict.low, nowMs);
@@ -1229,7 +1254,8 @@ private size_t buildTestUdpFrame(const ref ubyte[4] srcIp, ushort sport,
 private size_t buildTestTcpFrame(const ref ubyte[4] srcIp, ushort sport,
         const ref ubyte[4] dstIp, ushort dport, ubyte flags, ubyte[] outBuf) pure @nogc nothrow
 {
-    import netkraft.net.wire.headers : TCP_HLEN_MIN, writeEthHeader, writeIpv4Header, writeTcpHeader;
+    import netkraft.net.wire.headers : TCP_HLEN_MIN, writeEthHeader,
+        writeIpv4Header, writeTcpHeader;
     import netkraft.net.wire.slice : MutPacketSlice;
 
     immutable size_t ipTotal = IPV4_HLEN_MIN + TCP_HLEN_MIN;
@@ -1269,12 +1295,12 @@ private size_t buildTestTcpFrame(const ref ubyte[4] srcIp, ushort sport,
 unittest
 {
     static immutable ubyte[16] key = [
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+        0x0c, 0x0d, 0x0e, 0x0f
     ];
     static immutable ubyte[15] msg = [
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+        0x0c, 0x0d, 0x0e
     ];
     assert(sipHash24(msg[], key) == 0xa129_ca61_49be_45e5UL);
     assert(ctEq64(0x1234UL, 0x1234UL));
@@ -1303,7 +1329,8 @@ unittest
     ubyte[1500] frame;
     ubyte[1458] udpPayload;
     udpPayload[] = 0xAA;
-    assert(writeUdpToken(udpPayload[0 .. UDP_TOKEN_LEN], tuple, ClassifyVerdict.high, 1, 100, key1));
+    assert(writeUdpToken(udpPayload[0 .. UDP_TOKEN_LEN], tuple,
+            ClassifyVerdict.high, 1, 100, key1));
     immutable size_t fullLen = buildTestUdpFrame(srcIp, 40000, dstIp, 7777, udpPayload[], frame[]);
     assert(fullLen == 1500);
 
@@ -1406,12 +1433,12 @@ unittest
 {
     PolicyState p;
     static immutable ubyte[16] k1 = [
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+        0xdd, 0xee, 0xff, 0x00,
     ];
     static immutable ubyte[16] k2 = [
-        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
-        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x01, 0x23, 0x45, 0x67,
+        0x89, 0xab, 0xcd, 0xef,
     ];
     p.installKey(1, k1, 0);
     p.synCookieEnabled = true;
@@ -1445,7 +1472,8 @@ unittest
     ubyte[128] synBuf;
     immutable size_t synLen = buildTestTcpFrame(srcIp, 52000, dstIp, 443, TCP_SYN, synBuf[]);
     ubyte[128] synAckBuf;
-    immutable size_t synAckLen = buildStatelessSynCookieFrame(p, synBuf[0 .. synLen], 20_000UL, synAckBuf[]);
+    immutable size_t synAckLen = buildStatelessSynCookieFrame(p,
+            synBuf[0 .. synLen], 20_000UL, synAckBuf[]);
     assert(synAckLen == SYN_COOKIE_FRAME_LEN);
     assert(p.stats.synCookieSent == 1);
 
@@ -1466,7 +1494,8 @@ unittest
     immutable size_t ackLen = buildTestTcpFrame(srcIp, 52000, dstIp, 443, TCP_ACK, ackBuf[]);
     // Patch seq = 1 (clientIsn 0 + 1) and ack = rth.seqNum() + 1 matching helper buildTestTcpFrame(seq=0).
     writeU32BE(ackBuf[ETH_HLEN + IPV4_HLEN_MIN + 4 .. ETH_HLEN + IPV4_HLEN_MIN + 8], 1U);
-    writeU32BE(ackBuf[ETH_HLEN + IPV4_HLEN_MIN + 8 .. ETH_HLEN + IPV4_HLEN_MIN + 12], rth.seqNum() + 1U);
+    writeU32BE(ackBuf[ETH_HLEN + IPV4_HLEN_MIN + 8 .. ETH_HLEN + IPV4_HLEN_MIN + 12],
+            rth.seqNum() + 1U);
     assert(classifyPacket(p, ackBuf[0 .. ackLen], ackLen, 20_500UL) == ClassifyVerdict.high);
     assert(p.stats.synCookieValid == 1);
 }
@@ -1476,8 +1505,8 @@ unittest
 {
     PolicyState p;
     static immutable ubyte[16] qKey = [
-        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02,
-        0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+        0x07, 0x08, 0x09, 0x0a,
     ];
     p.installKey(7, qKey, 0);
     p.quicEnabled = true;
@@ -1511,7 +1540,9 @@ unittest
 
     // QUIC Initial without token triggers Retry <= 96 bytes whose token admits Initial #2.
     static immutable ubyte[8] origDcidSeed = [1, 2, 3, 4, 5, 6, 7, 8];
-    static immutable ubyte[8] clientScidSeed = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    static immutable ubyte[8] clientScidSeed = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
+    ];
     ubyte[40] init1;
     size_t idx = 0;
     init1[idx++] = 0xC3; // Long Header Initial
@@ -1542,7 +1573,8 @@ unittest
     immutable ubyte scidOutLen = retryBuf[scidOff];
     assert(scidOutLen == QUIC_RETRY_SCID_LEN);
     const(ubyte)[] serverScid = retryBuf[scidOff + 1 .. scidOff + 1 + scidOutLen];
-    const(ubyte)[] rTok = retryBuf[scidOff + 1 + scidOutLen .. scidOff + 1 + scidOutLen + QUIC_RETRY_TOKEN_LEN];
+    const(ubyte)[] rTok = retryBuf[scidOff + 1 + scidOutLen .. scidOff + 1
+        + scidOutLen + QUIC_RETRY_TOKEN_LEN];
 
     ubyte[64] init2;
     size_t j = 0;

@@ -179,6 +179,12 @@ struct SocketShardT(SocketLimits L = TestLimits)
     // (ticket 81e97e63fb; was 2048 for single-MSS frames)
     ubyte[Table.NDESCRIPTORS] prevReady;
     uint[Table.NDESCRIPTORS] prevGen; // slot generations (ticket 583967efd0)
+    // OS handle snapshot per descriptor (ticket 4320fdb3f7). A wake
+    // that fires before accept() or a poll hook attaches the posix
+    // socket handle has no file to reach, so the pass commits the
+    // level and drops the delta. The snapshot lets the next pass
+    // replay that level once the descriptor is tracked.
+    void*[Table.NDESCRIPTORS] prevHandle;
     ushort shardId;
     ushort shardCount = 1;
     ushort queueId;
@@ -209,6 +215,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
             return false;
         prevReady[] = 0;
         prevGen[] = 0;
+        prevHandle[] = null;
         stats = ShardStats.init;
         txHoldMark = TxOffloadMark.init;
         if (!stack.init(cfg))
@@ -363,13 +370,21 @@ struct SocketShardT(SocketLimits L = TestLimits)
             immutable int fd = fdBase() + i;
             immutable ubyte cur = table.ready(fd);
             immutable uint gen = table.fdGenOf(i);
+            void* handle = table.osSockHandleOf(fd);
             ubyte prev = prevReady[i];
-            if (gen != prevGen[i])
+            if (gen != prevGen[i] || (handle !is null && handle !is prevHandle[i]))
             {
-                // A reused index starts from the closed state.
+                // A reused index starts from the closed state. So does a
+                // descriptor that gains a posix socket handle: the pass that
+                // ran before the handle existed had no file to wake, so its
+                // level never reached an application. Replaying from the
+                // closed state reports that level to the new handle (ticket
+                // 4320fdb3f7). A detached handle keeps its snapshot, so a
+                // close still reports its move to the empty level.
                 prev = 0;
                 prevGen[i] = gen;
             }
+            prevHandle[i] = handle;
             table.clearWakeEvent(i);
             prevReady[i] = cur;
             if (cur == prev)

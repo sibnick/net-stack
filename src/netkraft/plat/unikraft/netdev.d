@@ -832,25 +832,28 @@ struct NetdevShim
         return true;
     }
 
-    /// Allocates and submits one packet directly to the driver TX queue.
-    private bool transmitImmediateSlice(const(ubyte)[] pktSlice, const ubyte offloadFlags = 0) @trusted
+    /// Allocates and submits one packet directly to the driver TX queue
+    /// and reports how the driver answered. See NetdevQueueT.flushTx for
+    /// the accepted, retryable, and hard-error rules.
+    /// [Ticket 0ebbf564fa]
+    private TxSubmit transmitImmediateStatus(const(ubyte)[] pktSlice, const ubyte offloadFlags = 0) @trusted
     {
         if (!started || ops.txOneFn is null || ops.allocNetbufFn is null || txQueueCount == 0)
-            return false;
+            return TxSubmit.retryable;
 
         ushort leadQid = cast(ushort)(txQueueCursor % txQueueCount);
         void* txSrc = txPoolBound[leadQid] ? txPools[leadQid].rawHandle() : alloc.rawHandle();
         UkNetbuf* nb = ops.allocNetbufFn(ops.devHandle, txSrc, pktSlice.length,
                 devInfo.nbEncapTx, devInfo.ioAlign);
         if (nb is null)
-            return false;
+            return TxSubmit.retryable;
 
         void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(nb);
         if (data is null || ops.netbufSetLengthFn is null)
         {
             if (ops.freeNetbufFn !is null)
                 ops.freeNetbufFn(ops.devHandle, nb);
-            return false;
+            return TxSubmit.retryable;
         }
         ubyte* dst = cast(ubyte*) data;
         // Ticket 8544104a75: one block copy replaces the scalar loop.
@@ -870,6 +873,7 @@ struct NetdevShim
                 ops.netbufSetPartialCsumFn(nb, csumStart, csumOffset);
         }
 
+        bool retryable = false;
         for (size_t qOffset; qOffset < txQueueCount; qOffset++)
         {
             ushort qid = cast(ushort)((txQueueCursor + qOffset) % txQueueCount);
@@ -877,12 +881,20 @@ struct NetdevShim
             if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
             {
                 txQueueCursor = cast(ushort)((qid + 1) % txQueueCount);
-                return true;
+                return TxSubmit.accepted;
             }
+            if (isTxRetryable(rc))
+                retryable = true;
         }
         if (ops.freeNetbufFn !is null)
             ops.freeNetbufFn(ops.devHandle, nb);
-        return false;
+        return retryable ? TxSubmit.retryable : TxSubmit.hardError;
+    }
+
+    /// Submits one frame and reports only whether a queue took it.
+    private bool transmitImmediateSlice(const(ubyte)[] pktSlice, const ubyte offloadFlags = 0) @trusted
+    {
+        return transmitImmediateStatus(pktSlice, offloadFlags) == TxSubmit.accepted;
     }
 
     /// Sends a small (<= 96 byte) control packet directly, bypassing txRing.
@@ -937,25 +949,38 @@ struct NetdevShim
         return flushTx(pending);
     }
 
-    /// Flushes up to maxBurst staged TX packets to the driver.
+    /// Flushes up to maxBurst staged TX packets to the driver. A frame a
+    /// driver ring refuses stays in the ring for a later flush. A frame
+    /// every queue rejects with a hard driver error leaves the ring and
+    /// sets ioError, so it cannot block the frames behind it forever.
+    /// [Ticket 0ebbf564fa]
     size_t flushTx(size_t maxBurst = DEFAULT_TX_BURST) @trusted
     {
         if (!started || ops.txOneFn is null || ops.allocNetbufFn is null)
             return 0;
 
         size_t sent = 0;
-        while (sent < maxBurst && !txRing.empty())
+        size_t tried = 0;
+        while (tried < maxBurst && !txRing.empty())
         {
             size_t slotIdx;
             if (!txRing.acquireRead(slotIdx))
                 break;
+            tried++;
 
             const pktSlice = txRing.constSlotAt(slotIdx).constSlice();
-            if (!transmitImmediateSlice(pktSlice, cast(ubyte) txRing.constSlotAt(slotIdx).flags))
+            immutable TxSubmit outcome = transmitImmediateStatus(pktSlice,
+                    cast(ubyte) txRing.constSlotAt(slotIdx).flags);
+            if (outcome == TxSubmit.accepted)
+            {
+                txRing.releaseRead();
+                sent++;
+                continue;
+            }
+            if (outcome == TxSubmit.retryable)
                 break;
-
+            ioError = true;
             txRing.releaseRead();
-            sent++;
         }
         return sent;
     }
@@ -1049,6 +1074,25 @@ private ushort gsoHeaderLen(const(ubyte)[] frame) pure @safe @nogc nothrow
     return cast(ushort)(l4Off + tcphlen);
 }
 
+/// Reports true when a TX status only says "the driver ring is full":
+/// no SUCCESS bit, or -EAGAIN. Both mean the same buffer can go
+/// through on a later flush. Any other negative status is a hard driver
+/// error, so the caller must release the buffer it submitted.
+/// [Ticket 0ebbf564fa]
+private bool isTxRetryable(int rc) pure @safe @nogc nothrow
+{
+    return rc >= 0 || rc == cast(int) NetdevStatus.errAgain;
+}
+
+/// Outcome of one TX submit attempt. See NetdevQueueT.flushTx.
+/// [Ticket 0ebbf564fa]
+private enum TxSubmit
+{
+    accepted,
+    retryable,
+    hardError,
+}
+
 private bool pushClassifiedRx(size_t RingCap)(ref TieredRxRings!RingCap rxRings,
         ref NetdevClassifierStats stats, ref bool ioError, bool hasPolicy,
         RxTier tier, const(ubyte)[] view, ulong ts, ushort pktFlags = 0) @safe @nogc nothrow
@@ -1092,6 +1136,10 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     private void bindFromShim(UkNetdevOps driverOps, UkNetdevInfo info, UkAllocator txAllocator,
             PlatformClock clk, ushort queueId, PolicyState* p, size_t inspectLimit) @trusted
     {
+        // A rebind over a live handle must release the buffers the
+        // previous binding staged: the old ops table is the only one
+        // that can free them. [Ticket 0ebbf564fa]
+        drainTxQueue();
         ops = driverOps;
         devInfo = info;
         txAlloc = txAllocator;
@@ -1107,6 +1155,24 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         lastRxTsNs = 0;
         ioError = false;
         bound = true;
+    }
+
+    /// Tears the handle down: frees every staged TX buffer, clears the
+    /// RX rings, and leaves the handle unbound. Call it when a queue
+    /// goes away, so no driver buffer stays unreleased. stageTx and the
+    /// poll paths refuse to run afterwards until the queue binds again.
+    /// [Ticket 0ebbf564fa]
+    void reset() @trusted
+    {
+        drainTxQueue();
+        rxRings.reset();
+        txQ[] = null;
+        txHead = 0;
+        txCount = 0;
+        classifierStats = NetdevClassifierStats.init;
+        lastRxTsNs = 0;
+        ioError = false;
+        bound = false;
     }
 
     /// Returns true after bindQueue initializes this queue handle.
@@ -1260,7 +1326,10 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     /// Polls packets exclusively from queue qid up to an inspection budget.
     size_t pollRx(size_t maxBurst = DEFAULT_RX_BURST, size_t inspectBudget = 0) @trusted
     {
-        if (!bound || ops.rxOneFn is null)
+        // Either pop path is enough: the batch shim works without
+        // rxOneFn, and pullRx falls back to rxOneFn without the shim.
+        // [Ticket 0ebbf564fa]
+        if (!bound || (ops.rxOneFn is null && ops.rxBurstFn is null))
             return 0;
 
         immutable bool hasPolicy = policy !is null;
@@ -1366,6 +1435,14 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             return pollRx(maxBurst);
 
         size_t want = maxBurst > DEFAULT_RX_BURST ? DEFAULT_RX_BURST : maxBurst;
+        // A paused or short burst stages the frames it already holds in
+        // the normal tier. Never pull more frames than that tier can
+        // hold: a staging push that fails sets a sticky ioError, so the
+        // burst size must follow the ring, exactly as pollRx does.
+        // [Ticket 0ebbf564fa]
+        immutable size_t avail = rxRings.available(RxTier.normal);
+        if (avail < want)
+            want = avail;
         if (want == 0)
             return 0;
 
@@ -1633,30 +1710,71 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     }
 
     /// Flushes up to maxBurst staged TX packets on qid. A staged
-    /// buffer is already built: submit only. A buffer the driver
-    /// does not consume stays queued for a later flush, as the
-    /// byte-ring path left it. [Ticket 8544104a75]
+    /// buffer is already built: submit only. Three driver answers exist:
+    /// accepted (the SUCCESS bit is set), retryable (no SUCCESS bit, or
+    /// -EAGAIN: the driver ring is full), and hard error (any other
+    /// negative status). An accepted buffer leaves the queue. A
+    /// retryable buffer stays for a later flush, as the byte-ring path
+    /// left it. A hard-error buffer is popped and freed and sets
+    /// ioError, so one rejected frame cannot strand the queue.
+    /// [Ticket 8544104a75, 0ebbf564fa]
     size_t flushTx(size_t maxBurst = DEFAULT_TX_BURST) @trusted
     {
         if (!bound || ops.txOneFn is null)
             return 0;
 
         size_t sent = 0;
-        while (sent < maxBurst && txCount > 0)
+        size_t tried = 0;
+        while (tried < maxBurst && txCount > 0)
         {
             UkNetbuf* nb = txQ[txHead];
             immutable int rc = ops.txOneFn(ops.devHandle, qid, nb);
+            tried++;
             if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
             {
-                txQ[txHead] = null;
-                txHead = (txHead + 1) % RingCap;
-                txCount--;
+                // The driver owns the accepted buffer: pop only.
+                popTxHead();
                 sent++;
                 continue;
             }
-            break;
+            if (isTxRetryable(rc))
+                break;
+            // Hard driver error: the buffer is still ours. Pop it and
+            // free it, then keep draining the frames behind it.
+            ioError = true;
+            popTxHead();
+            freeNetbuf(nb);
         }
         return sent;
+    }
+
+    /// Frees one driver buffer the queue no longer owns.
+    private void freeNetbuf(UkNetbuf* nb) @trusted
+    {
+        if (nb !is null && ops.freeNetbufFn !is null)
+            ops.freeNetbufFn(ops.devHandle, nb);
+    }
+
+    /// Removes the head buffer from txQ. The caller frees the buffer
+    /// itself, so a driver that already took it is not freed twice.
+    private void popTxHead()
+    {
+        txQ[txHead] = null;
+        txHead = (txHead + 1) % RingCap;
+        txCount--;
+    }
+
+    /// Drains txQ and frees every staged buffer the driver never took.
+    /// It also runs without a free op: then the pointers are dropped so
+    /// a later pass cannot hand the same buffer out twice.
+    private void drainTxQueue() @trusted
+    {
+        while (txCount > 0)
+        {
+            UkNetbuf* nb = txQ[txHead];
+            popTxHead();
+            freeNetbuf(nb);
+        }
     }
 }
 
@@ -1843,22 +1961,24 @@ unittest
     mockDev.mac.addrBytes = [0x02, 0x00, 0x00, 0x11, 0x22, 0x33];
 
     UkNetdevOps ops;
-    () @trusted { ops.devHandle = &mockDev; }();
-    ops.infoGetFn = &mockInfoGet;
-    ops.configureFn = &mockConfigure;
-    ops.rxqConfigureFn = &mockRxqConf;
-    ops.txqConfigureFn = &mockTxqConf;
-    ops.startFn = &mockStart;
-    ops.stopFn = &mockStop;
-    ops.hwaddrGetFn = &mockHwaddrGet;
-    ops.mtuGetFn = &mockMtuGet;
-    ops.rxOneFn = &mockRxOne;
-    ops.txOneFn = &mockTxOne;
-    ops.allocNetbufFn = &mockAllocNetbuf;
-    ops.netbufDataFn = &mockNetbufData;
-    ops.netbufLengthFn = &mockNetbufLength;
-    ops.netbufSetLengthFn = &mockSetNetbufLength;
-    ops.freeNetbufFn = &mockFreeNetbuf;
+    () @trusted {
+        ops.devHandle = &mockDev;
+        ops.infoGetFn = &mockInfoGet;
+        ops.configureFn = &mockConfigure;
+        ops.rxqConfigureFn = &mockRxqConf;
+        ops.txqConfigureFn = &mockTxqConf;
+        ops.startFn = &mockStart;
+        ops.stopFn = &mockStop;
+        ops.hwaddrGetFn = &mockHwaddrGet;
+        ops.mtuGetFn = &mockMtuGet;
+        ops.rxOneFn = &mockRxOne;
+        ops.txOneFn = &mockTxOne;
+        ops.allocNetbufFn = &mockAllocNetbuf;
+        ops.netbufDataFn = &mockNetbufData;
+        ops.netbufLengthFn = &mockNetbufLength;
+        ops.netbufSetLengthFn = &mockSetNetbufLength;
+        ops.freeNetbufFn = &mockFreeNetbuf;
+    }();
 
     MockLoopbackDev invalidDev;
     UkNetdevOps invalidOps = ops;
@@ -1944,7 +2064,7 @@ unittest
     assert(shim.stageTx(frame[]));
     assert(shim.flushTx(16) == 1);
 
-    ops.rxOneFn = &mockRxError;
+    () @trusted { ops.rxOneFn = &mockRxError; }();
     shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
     assert(shim.pollRx() == 0);
     assert(shim.hasIoError());
