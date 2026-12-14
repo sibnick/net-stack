@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <uk/print.h>
 #include <unistd.h>
 
 extern int netkraft_nginx_init(void);
@@ -50,8 +51,13 @@ static void *pump_main(void *arg __attribute__((unused))) {
 
   while (1) {
     int rv = netkraft_nginx_poll();
-    if (rv < 0)
+    if (rv < 0) {
+      /* Diagnostics on the kernel console: the app redirects stderr,
+       * so the errx() message alone never reaches the serial.
+       * [Ticket 78729e6f79] */
+      uk_pr_err("netkraft pump: poll error rv=%d, exiting\n", rv);
       errx(1, "netkraft pump: netdev or stack error");
+    }
     if (rv == 0) {
       /* Nothing moved: wait shortly, then poll
        * again. The sleep yields to nginx. */
