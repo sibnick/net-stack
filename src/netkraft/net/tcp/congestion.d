@@ -174,9 +174,22 @@ void onAck(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const CcAck 
         // RFC 5681 3.1: slow start below ssthresh, additive growth at
         // or above it.
         if (cb.snd_cwnd < cb.snd_ssthresh)
-            cb.snd_cwnd += e.ackedBytes > e.mss ? e.mss : e.ackedBytes;
+        {
+            immutable uint incSs = e.ackedBytes > e.mss ? e.mss : e.ackedBytes;
+            immutable ulong sumSs = cast(ulong) cb.snd_cwnd + incSs;
+            cb.snd_cwnd = sumSs > uint.max ? uint.max : cast(uint) sumSs;
+        }
+        else if (cb.snd_cwnd == 0)
+            cb.snd_cwnd = mss(e); // nothing to divide by: one segment
         else
-            cb.snd_cwnd += e.mss * e.mss / cb.snd_cwnd;
+        {
+            // Floor the increment at one byte: above cwnd = MSS^2 the
+            // quotient truncates to zero and growth stalls (ticket
+            // b8c0db3996). The ulong sum keeps cwnd from wrapping.
+            immutable uint inc = cast(uint)(cast(ulong) e.mss * e.mss / cb.snd_cwnd);
+            immutable ulong sum = cast(ulong) cb.snd_cwnd + (inc > 0 ? inc : 1);
+            cb.snd_cwnd = sum > uint.max ? uint.max : cast(uint) sum;
+        }
         break;
     case CongestionAlgo.cubic:
         cubicAck(cb, st, e);
@@ -271,10 +284,13 @@ uint cubicTargetMss(const uint wmaxMss, const ulong tFp) pure @nogc nothrow
     immutable long u = cast(long) tFp - k * CUBIC_FP; // fixed-point (t-K)
     if (u <= 0)
         return wmaxMss; // below the plateau
-    // 0.4 * u^3 in fixed point: u^3 scales by 1024^3.
-    immutable ulong num = cast(ulong) u * cast(ulong) u * cast(ulong) u;
+    // Saturation clamps (ticket b8c0db3996): cap u before cubing so
+    // u^3 stays inside ulong, and cap the window sum inside uint.
+    immutable long uCap = u > 2_000_000L ? 2_000_000L : u;
+    immutable ulong num = cast(ulong) uCap * cast(ulong) uCap * cast(ulong) uCap;
     immutable ulong add = num * 2UL / (5UL * CUBIC_FP * CUBIC_FP * CUBIC_FP);
-    return wmaxMss + cast(uint) add;
+    immutable ulong sum = cast(ulong) wmaxMss + add;
+    return sum > uint.max ? uint.max : cast(uint) sum;
 }
 
 /// RFC 8312 5.3 (friendly mode): the Reno-equivalent estimate
@@ -301,6 +317,9 @@ private void cubicAck(ref TcpCb cb, ref CcState st, const CcAck e) pure @nogc no
         return;
     }
     // RTT-boundary update: advance one MSS worth of RTT per window.
+    // Zero inputs leave nothing to divide by (ticket b8c0db3996).
+    if (e.mss == 0 || e.srttTicks == 0)
+        return;
     immutable ulong elapsed = e.nowTicks > st.lossTick ? e.nowTicks - st.lossTick : 0;
     if (elapsed < e.srttTicks)
         return; // inside the first RTT after the loss epoch
@@ -311,6 +330,11 @@ private void cubicAck(ref TcpCb cb, ref CcState st, const CcAck e) pure @nogc no
     immutable bool friendlyRegion = target < friendly; // RFC 8312 5.3
     uint next = friendlyRegion ? friendly > wMss ? friendly : wMss + 1 : target > wMss
         ? target : wMss + 1;
+    // The cube clamp can hand back a near-UINT_MAX target: keep the
+    // byte product inside uint (ticket b8c0db3996).
+    immutable uint mssCap = uint.max / e.mss;
+    if (next > mssCap)
+        next = mssCap;
     if (next > cb.snd_cwnd / e.mss) // never shrink at an RTT boundary
         cb.snd_cwnd = next * e.mss;
 }
@@ -565,10 +589,13 @@ private uint cwndTarget(const Bbr b, const uint mss) pure @nogc nothrow
 {
     immutable uint bdp = bbrBdp(b);
     if (bdp == 0)
-        return 0; // no model yet: leave cwnd as the caller set it
+        return mss > 0 ? mss : 1; // no model yet: one segment (ticket
+    // b8c0db3996: the mode branches assign this straight to snd_cwnd)
     immutable ulong t = bdp * bbrGain16(b) / 16;
     immutable ulong cap = 2UL * bdp + BBR_CWND_HEADROOM_MSS * mss;
-    return cast(uint)(t < cap ? t : cap);
+    immutable ulong mssFloor = mss > 0 ? mss : 1;
+    immutable ulong v = t < cap ? t : cap;
+    return cast(uint)(v > mssFloor ? v : mssFloor);
 }
 
 // ---------------------------------------------------------------------------

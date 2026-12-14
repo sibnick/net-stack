@@ -162,12 +162,14 @@ unittest
     assert(drain.n == 1 + REASM_CAPACITY);
     assert(!r.hasOutOfOrder());
 }
+
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP, Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_SYN, TcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP, Ipv4Header, TCP_ACK,
+    TCP_HLEN_MIN, TCP_SYN, TcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice;
 import netkraft.posix.socket : ShimTimers, SocketError, SocketTable, SocketType;
 import netkraft.proto.types : TcpState;
@@ -223,7 +225,6 @@ unittest
     SackBlock[1] empty = [SackBlock(2000, 2000)];
     assert(!sackBlocksAcceptable(empty[], 1000));
 }
-
 
 private struct WinEnv
 {
@@ -297,8 +298,8 @@ private size_t makeWinFrame(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
         return 0;
     if (!ts.writeBytes(payload))
         return 0;
-    writeU16BE(frame[tcpStart + 16 .. tcpStart + 18],
-            tcpChecksum(srcIp, dstIp, frame[tcpStart .. tcpStart + tcpLen]));
+    writeU16BE(frame[tcpStart + 16 .. tcpStart + 18], tcpChecksum(srcIp, dstIp,
+            frame[tcpStart .. tcpStart + tcpLen]));
     writeU16BE(frame[ETH_HLEN + 10 .. ETH_HLEN + 12],
             internetChecksum(frame[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
     return frameLen;
@@ -306,19 +307,16 @@ private size_t makeWinFrame(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
 
 /// Connect to port 8099 and answer with a SYN,ACK that advertises
 /// `window`. Returns through `iss` the stack initial sequence number.
-private void handshakeWin(ref WinEnv e, int cli, uint peerSeq, ushort window,
-        ref uint iss)
+private void handshakeWin(ref WinEnv e, int cli, uint peerSeq, ushort window, ref uint iss)
 {
     ubyte[1514] txBuf;
     size_t txLen;
-    assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen)
-            == SocketError.wouldBlock);
+    assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
     uint sndUna, sndNxt, rcvNxt;
     assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
     ubyte[1514] frame;
     immutable size_t flen = makeWinFrame(e.localIp, e.localIp, 8099,
-            e.tbl.localPortOf(cli), peerSeq, iss + 1, TCP_SYN | TCP_ACK,
-            window, null, frame[]);
+            e.tbl.localPortOf(cli), peerSeq, iss + 1, TCP_SYN | TCP_ACK, window, null, frame[]);
     assert(flen > 0);
     assert(e.tbl.ingest(frame[0 .. flen], 1010, txBuf[]) > 0);
     TcpState st;
@@ -332,8 +330,7 @@ private size_t ingestWinAck(ref WinEnv e, int cli, uint peerSeq, uint ack,
 {
     ubyte[1514] frame;
     immutable size_t flen = makeWinFrame(e.localIp, e.localIp, 8099,
-            e.tbl.localPortOf(cli), peerSeq, ack, TCP_ACK, window, null,
-            frame[]);
+            e.tbl.localPortOf(cli), peerSeq, ack, TCP_ACK, window, null, frame[]);
     assert(flen > 0);
     return e.tbl.ingest(frame[0 .. flen], ms, reply);
 }
@@ -357,16 +354,14 @@ unittest
     size_t wrote, txLen;
     ubyte[20] payload;
     payload[] = 7;
-    assert(e.tbl.send(cli, payload[], 1100, txBuf[], wrote, txLen)
-            == SocketError.ok);
+    assert(e.tbl.send(cli, payload[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
     assert(wrote == 20);
     assert(txLen == 54 + 10); // the peer window caps the first flush
 
     // A partial ACK (5 of the 10 octets on the wire) with window
     // 65535: the window opens and the rest of the queue flushes in
     // the same segment.
-    immutable size_t n = ingestWinAck(e, cli, 40001, iss + 6, 65535, 1200,
-            txBuf[]);
+    immutable size_t n = ingestWinAck(e, cli, 40001, iss + 6, 65535, 1200, txBuf[]);
     assert(n == 54 + 10);
     assert(txBuf[54 .. 64] == cast(const(ubyte)[])[7, 7, 7, 7, 7, 7, 7, 7, 7, 7]);
 }
@@ -388,8 +383,7 @@ unittest
     size_t wrote, txLen;
     ubyte[8] payload;
     payload[] = 3;
-    assert(e.tbl.send(cli, payload[], 1100, txBuf[], wrote, txLen)
-            == SocketError.ok);
+    assert(e.tbl.send(cli, payload[], 1100, txBuf[], wrote, txLen) == SocketError.ok);
     assert(txLen == 54 + 8);
     // The pure ACK from the peer needs no answer frame: the queue
     // drained and the RTO timer stops with it.
@@ -402,7 +396,226 @@ unittest
     // still leaves immediately.
     assert(ingestWinAck(e, cli, 40001, iss + 9, 0, 1300, txBuf[]) == 0);
     assert(e.tbl.timersOf(cli, t) && !t.persistArmed);
-    assert(e.tbl.send(cli, payload[], 1400, txBuf[], wrote, txLen)
-            == SocketError.ok);
+    assert(e.tbl.send(cli, payload[], 1400, txBuf[], wrote, txLen) == SocketError.ok);
     assert(wrote == 8 && txLen == 54 + 8);
+}
+
+import netkraft.net.tcp.congestion : CUBIC_FP, CcAck, CcState, BbrMode,
+    cubicTargetMss, icbrt, onAck;
+import netkraft.net.tcp.endpoint : EndpointRfc;
+import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept;
+import netkraft.net.tcp.seq : SeqLocal;
+import netkraft.net.tcp.tcb : TcpCb;
+import netkraft.meta.config : CongestionAlgo;
+
+// ---------------------------------------------------------------------------
+// Ticket b8c0db3996: congestion-control overflow and zero guards,
+// PAWS refresh, option padding, and slot reset
+// ---------------------------------------------------------------------------
+
+/// Control block for the congestion tests: `cwnd` and `ssthresh` set
+/// the slow-start or congestion-avoidance branch.
+private TcpCb ccCb(const uint cwnd, const uint ssthresh, const uint mss) pure @nogc nothrow
+{
+    TcpCb cb;
+    cb.snd_cwnd = cwnd;
+    cb.snd_ssthresh = ssthresh;
+    cb.snd_una = SeqLocal(0);
+    cb.snd_nxt = SeqLocal(cwnd);
+    cb.snd_max = SeqLocal(cwnd);
+    cb.snd_recover = SeqLocal(0);
+    cb.t_maxseg = mss;
+    return cb;
+}
+
+@("CUBIC clamps a huge elapsed time instead of wrapping the cube")
+unittest
+{
+    // W_cubic(t) = C (t - K)^3 + W_max in fixed point. Past the clamp
+    // the cube must stop growing: an uncapped ulong wraps and the
+    // target lands below W_max (ticket b8c0db3996).
+    immutable uint wmax = 1000;
+    immutable ulong kFp = icbrt(3 * wmax / 4) * CUBIC_FP;
+    assert(cubicTargetMss(wmax, kFp) == wmax); // unchanged below the clamp
+    immutable uint a = cubicTargetMss(wmax, 4_000_000_000_000UL);
+    immutable uint b = cubicTargetMss(wmax, 9_000_000_000_000UL);
+    assert(a == b); // both sit on the clamp
+    assert(a > wmax); // the clamp stays above the plateau
+    assert(cubicTargetMss(0, b) == 0); // no loss history: no target
+}
+
+@("CUBIC ignores an RTT boundary while srtt is unknown")
+unittest
+{
+    // srttTicks 0 means no smoothed RTT yet. The RTT-boundary update
+    // divides by it, so it must bail out instead of trapping.
+    TcpCb cb = ccCb(70_000, 1_073_725_440, 1000);
+    CcState st;
+    st.wmaxMss = 100;
+    st.lossTick = 0;
+    onAck(cb, st, CongestionAlgo.cubic, CcAck(1000, 70_000, 69_000, 1000, 0, 50_000));
+    assert(cb.snd_cwnd == 70_000); // untouched, and no divide by zero
+    // One tick of srtt resumes the boundary update path.
+    onAck(cb, st, CongestionAlgo.cubic, CcAck(1000, 70_000, 69_000, 1000, 1, 50_000));
+    assert(cb.snd_cwnd >= 70_000);
+}
+
+@("NewReno congestion avoidance keeps a positive increment")
+unittest
+{
+    // RFC 5681 3.1 grows by MSS*MSS/cwnd. That quotient truncates to
+    // zero once cwnd passes MSS^2, so a large window must still
+    // advance by one byte, and a zero cwnd must not divide
+    // (ticket b8c0db3996).
+    TcpCb cb = ccCb(4_000_000_000, 1_073_725_440, 1000);
+    CcState st;
+    onAck(cb, st, CongestionAlgo.newReno, CcAck(1000, 4_000_000_000, 3_999_999_000, 1000, 10, 1));
+    assert(cb.snd_cwnd == 4_000_000_001); // floor of one byte
+    // A cwnd of zero cannot divide: the step becomes one segment.
+    TcpCb z = ccCb(0, 0, 1460);
+    onAck(z, st, CongestionAlgo.newReno, CcAck(1460, 0, 0, 1460, 10, 2));
+    assert(z.snd_cwnd == 1460);
+    // The normal path is unchanged: 1_000_000 / 8000 = 125.
+    TcpCb n = ccCb(8000, 8000, 1000);
+    onAck(n, st, CongestionAlgo.newReno, CcAck(1000, 8000, 7000, 1000, 10, 3));
+    assert(n.snd_cwnd == 8125);
+}
+
+@("BBR cwnd target never pins the window to zero")
+unittest
+{
+    // The mode branches assign cwndTarget straight to cb.snd_cwnd.
+    // With no BDP in the model yet, or a gain product under one
+    // segment, the floor of one MSS keeps the sender probing
+    // (ticket b8c0db3996). The probe ACKs carry no new octets, so
+    // they leave the bandwidth filter alone.
+    TcpCb cb = ccCb(50_000, 1_073_725_440, 1500);
+    CcState st;
+    st.bbr.mode = BbrMode.probeBw;
+    st.bbr.btlBwBps = 500; // BDP = 500 B/s * 1 ms = 0 bytes
+    st.bbr.rtpropTicks = 1;
+    onAck(cb, st, CongestionAlgo.bbr, CcAck(0, 40_000, 40_000, 1500, 1, 5));
+    assert(cb.snd_cwnd == 1500); // one MSS, not zero
+    assert(st.bbr.btlBwBps == 500);
+
+    // ProbeRTT exit multiplies a two-byte BDP by 1.25: also under one
+    // segment, and the floor applies there too.
+    TcpCb cb2 = ccCb(50_000, 1_073_725_440, 1500);
+    CcState st2;
+    st2.bbr.mode = BbrMode.probeRtt;
+    st2.bbr.btlBwBps = 2000; // BDP = 2 bytes
+    st2.bbr.rtpropTicks = 1;
+    st2.bbr.probeRttUntil = 1; // the ProbeRTT window is over
+    onAck(cb2, st2, CongestionAlgo.bbr, CcAck(0, 40_000, 40_000, 1500, 1, 5));
+    assert(st2.bbr.mode == BbrMode.probeBw);
+    assert(cb2.snd_cwnd == 1500);
+}
+
+@("pawsAccept keeps the recent window open while timestamps arrive")
+unittest
+{
+    // RFC 7323 4.2.4.2: the age clock measures silence, not the life
+    // of the connection. An accepted timestamp — younger or equal —
+    // refreshes it, so the window cannot expire while segments keep
+    // it current (ticket b8c0db3996).
+    uint recent = 0;
+    bool open_ = false;
+    ulong opened = 0;
+    enum ulong fourMin = 240_000;
+    assert(pawsAccept(recent, open_, opened, true, 1000, 0, fourMin));
+    assert(open_ && recent == 1000 && opened == 0);
+    // An equal timestamp is acceptable and refreshes the clock.
+    assert(pawsAccept(recent, open_, opened, true, 1000, 200_000, fourMin));
+    assert(recent == 1000 && opened == 200_000);
+    // 40 s later the window is still young: a stale value drops.
+    assert(!pawsAccept(recent, open_, opened, true, 999, 240_001, fourMin));
+    // A younger timestamp refreshes too.
+    assert(pawsAccept(recent, open_, opened, true, 1001, 240_002, fourMin));
+    assert(recent == 1001 && opened == 240_002);
+    // Real silence still ages the window out (case 3).
+    assert(pawsAccept(recent, open_, opened, true, 500, 500_000, fourMin));
+    assert(recent == 500 && opened == 500_000);
+}
+
+@("writeOptions always returns a four-byte aligned length")
+unittest
+{
+    // RFC 793 3.1: the option area is a whole number of 32-bit words.
+    // The ten-byte timestamp made every set without SACK-OK land two
+    // bytes off a word (ticket b8c0db3996).
+    SackBlock[1] blocks = [SackBlock(1000, 2000)];
+    foreach (withTs; [false, true])
+        foreach (withSackOK; [false, true])
+            foreach (withWs; [false, true])
+                foreach (withMss; [false, true])
+                    foreach (withSack; [false, true])
+                    {
+                        OutOptions o;
+                        o.withTs = withTs;
+                        o.tsval = 42;
+                        o.tsecr = 7;
+                        o.withSackOK = withSackOK;
+                        o.withWs = withWs;
+                        o.ws = 4;
+                        o.withMss = withMss;
+                        o.mss = 1460;
+                        if (withSack)
+                            o.sack = blocks[];
+                        ubyte[64] buf;
+                        auto view = buf[];
+                        immutable uint n = writeOptions(o, view);
+                        assert((n & 3) == 0, "unaligned option area");
+                        RcvOptions r;
+                        assert(parseOptions(buf[0 .. n], r));
+                        assert(!r.stoppedEarly);
+                        assert(r.hasTs == withTs && r.hasWs == withWs);
+                        assert(r.hasMss == withMss && r.sackPermitted == withSackOK);
+                        assert(r.nSack == (withSack ? 1 : 0));
+                        assert(!withTs || (r.tsval == 42 && r.tsecr == 7));
+                    }
+    // A buffer that cannot hold the timestamp padding still encodes
+    // the ten timestamp bytes it does hold.
+    OutOptions o;
+    o.withTs = true;
+    o.tsval = 9;
+    ubyte[10] tight;
+    auto tightView = tight[];
+    assert(writeOptions(o, tightView) == 10);
+}
+
+@("resetSlot clears PAWS, SACK, and congestion state for a reused sid")
+unittest
+{
+    // A caller that reuses a socket id must not inherit the old PAWS
+    // window, SACK scoreboard, scales, or congestion history (ticket
+    // b8c0db3996).
+    TcpEndpoint ep;
+    assert(ep.pawsAcceptFor(7, true, 4000));
+    EndpointRfc* r = ep.rfcFor(7);
+    assert(r !is null && r.tsRecentOpen && r.tsRecent == 4000);
+    r.peerWs = true;
+    r.peerTs = true;
+    r.peerSackPermitted = true;
+    r.sndScale = 3;
+    r.sack.insert(1000, 2000);
+    r.cc.inRecovery = true;
+    r.cc.wmaxMss = 40;
+    ReassemblyBuf* rb = ep.reassemblyFor(7);
+    assert(rb !is null);
+    CountSink sink;
+    ubyte[4] blob = [1, 2, 3, 4];
+    assert(rb.insert(SeqForeign(11), blob[], 4096, &sink.put) == ReasmResult.buffered);
+
+    ep.resetSlot(7);
+    EndpointRfc* n = ep.rfcFor(7);
+    assert(n !is null && !n.tsRecentOpen && n.tsRecent == 0);
+    assert(!n.peerWs && !n.peerTs && !n.peerSackPermitted && n.sndScale == 0);
+    assert(n.sack.n == 0);
+    assert(!n.cc.inRecovery && n.cc.wmaxMss == 0);
+    assert(ep.reassemblyFor(7).buffered() == 0);
+    // An out-of-range id does nothing.
+    ep.resetSlot(TcpEndpoint.MAX_ENDPOINT_SOCKETS);
+    // The fresh slot re-opens its PAWS window on the first timestamp.
+    assert(ep.pawsAcceptFor(7, true, 5));
+    assert(ep.rfcFor(7).tsRecent == 5);
 }
