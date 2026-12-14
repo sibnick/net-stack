@@ -2402,16 +2402,18 @@ unittest
 
     // The FIN vanishes. The RTO base deadline re-emits it; before
     // the fix the slot stayed silent forever (ticket cf59875abd).
-    assert(e.tbl.tickTimers(7099, txBuf[], txLen) == 0 && txLen == 0);
-    assert(e.tbl.tickTimers(7100, txBuf[], txLen) == 1);
+    // The base is 3000 ms (ticket 74978079ca retarget: the fallback
+    // unit is milliseconds, and the shift list starts at 1).
+    assert(e.tbl.tickTimers(4099, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(4100, txBuf[], txLen) == 1);
     assert(txLen == 54);
     tcpOf(txBuf[], seq, ack, flags);
     assert(seq == iss + 1 && ack == 40001);
     assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
 
-    // The clock backs off: the next fire sits at 7100 + 3000 * 3.
-    assert(e.tbl.tickTimers(16099, txBuf[], txLen) == 0 && txLen == 0);
-    assert(e.tbl.tickTimers(16100, txBuf[], txLen) == 1);
+    // The clock backs off: the next fire sits at 4100 + 3000 * 2.
+    assert(e.tbl.tickTimers(10099, txBuf[], txLen) == 0 && txLen == 0);
+    assert(e.tbl.tickTimers(10100, txBuf[], txLen) == 1);
     assert(txLen == 54);
     tcpOf(txBuf[], seq, ack, flags);
     assert(flags == cast(ubyte)(TCP_FIN | TCP_ACK));
