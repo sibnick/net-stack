@@ -123,36 +123,37 @@ extern (C) int netkraft_nginx_poll() @trusted
     return 0;
 }
 
-/// Deliver readiness changes to blocked waiters: for every descriptor
-/// whose ready bits moved, set or clear the matching posix events so
-/// select(2) and poll(2) callers re-query the driver poll hook. The
-/// hook reports fresh levels on every query, so the event bits only
-/// need to break the wait.
+/// Deliver the CURRENT readiness level of every descriptor to the
+/// posix files: set the bits the level holds, clear the bits it does
+/// not. Publish transitions only, and a level-triggered consumer that
+/// consumed the latch while no waiter existed never sees the data
+/// again: core posix-socket files carry no poll hook of their own
+/// (socket_file_ops has no .poll/POLLCTL), so for a POLLED driver the
+/// pump's notifications are the only event source the core wait paths
+/// can consult - select(2) cannot re-seed a level it never latched.
+/// A missed edge with an unchanged level is then a permanent stall
+/// (ticket 8a83b9795e). Assigning the level every pass is idempotent
+/// (the core notifies only on newly raised bits) and self-healing.
 private void deliverReadiness() @trusted
 {
     for (int fd; fd < prevReady.length; fd++)
     {
         ubyte cur = table.ready(fd);
-        ubyte prev = prevReady[fd];
-        if (cur == prev)
-            continue;
         prevReady[fd] = cur;
 
-        ubyte rising = cur & cast(ubyte)~prev;
-        ubyte falling = prev & cast(ubyte)~cur;
         int evset;
         int evclr;
-        if (rising & READY_READABLE)
+        if (cur & READY_READABLE)
             evset |= WAKE_POLLIN;
-        if (rising & READY_WRITABLE)
+        if (cur & READY_WRITABLE)
             evset |= WAKE_POLLOUT;
-        if (rising & READY_ERROR)
+        if (cur & READY_ERROR)
             evset |= WAKE_POLLERR;
-        if (falling & READY_READABLE)
+        if (!(cur & READY_READABLE))
             evclr |= WAKE_POLLIN;
-        if (falling & READY_WRITABLE)
+        if (!(cur & READY_WRITABLE))
             evclr |= WAKE_POLLOUT;
-        if (falling & READY_ERROR)
+        if (!(cur & READY_ERROR))
             evclr |= WAKE_POLLERR;
         netkraft_posix_wake(fd, evset, evclr);
     }
