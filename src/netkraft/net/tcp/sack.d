@@ -62,6 +62,19 @@ struct SackScoreboard
             }
             if (r.lt(seqf(blocks[pos].left)))
                 isNew = true; // disjoint gap before blocks[pos]
+            else if (l.lt(seqf(blocks[pos].left)))
+            {
+                // Left overlap: the new block starts inside
+                // blocks[pos]. Lower that left edge, raise the right
+                // edge when the new block reaches past it, and merge
+                // onward (RFC 2018 3: the receiver records union
+                // coverage).
+                blocks[pos].left = left;
+                if (r.gt(seqf(blocks[pos].right)))
+                    blocks[pos].right = right;
+                absorb(pos);
+                return true;
+            }
             else if (r.leq(seqf(blocks[pos].right)))
                 return true; // fully covered by blocks[pos]
             else
@@ -159,25 +172,22 @@ struct SackScoreboard
     }
 }
 
-/// Validate one received SACK option: blocks must lie at or after the
-/// cumulative acknowledgment, be left-to-right ordered, and not
-/// overlap (RFC 2018 3: the receiver "simply discards" the whole
-/// option otherwise).
+/// Validate one received SACK option: no block edge may lie below
+/// the cumulative acknowledgment, and no block may be empty or
+/// ordered backwards (RFC 2018 3: the receiver "simply discards" the
+/// whole option otherwise). RFC 2018 section 4 sends the most
+/// recently transmitted block first, so the option may arrive
+/// unsorted and overlapping; the scoreboard insert merges either
+/// shape. Ticket deffa899f5 dropped the sorted-order requirement.
 bool sackBlocksAcceptable(const SackBlock[] blocks, uint rcvNxt) pure @nogc nothrow
 {
     immutable SeqForeign n = seqf(rcvNxt);
-    bool first = true;
-    SeqForeign last;
     foreach (b; blocks)
     {
         immutable SeqForeign l = seqf(b.left);
         immutable SeqForeign r = seqf(b.right);
         if (l.lt(n) || r.leq(l))
             return false; // edge below the ACK or reversed
-        if (!first && l.lt(last))
-            return false; // out of order, or overlapping
-        last = r;
-        first = false;
     }
     return true;
 }
@@ -278,15 +288,18 @@ unittest
     assert(s.sacked(SeqForeign(0xFFFF_F800u)));
 }
 
-@("sackBlocksAcceptable follows RFC 2018 ordering")
+@("sackBlocksAcceptable follows RFC 2018 nonsense rules")
 unittest
 {
     SackBlock[2] good = [SackBlock(2000, 3000), SackBlock(4000, 5000)];
     assert(sackBlocksAcceptable(good[], 1000));
+    // RFC 2018 4: the first block reports the most recent segment,
+    // so unsorted and overlapping sets are legitimate. The
+    // scoreboard merges them on insert (ticket deffa899f5).
     SackBlock[2] unsorted = [SackBlock(4000, 5000), SackBlock(2000, 3000)];
-    assert(!sackBlocksAcceptable(unsorted[], 1000));
+    assert(sackBlocksAcceptable(unsorted[], 1000));
     SackBlock[2] overlap = [SackBlock(2000, 4500), SackBlock(4000, 5000)];
-    assert(!sackBlocksAcceptable(overlap[], 1000));
+    assert(sackBlocksAcceptable(overlap[], 1000));
     SackBlock[1] stale = [SackBlock(500, 1500)];
     assert(!sackBlocksAcceptable(stale[], 1000)); // left below rcv_nxt
     SackBlock[1] rev = [SackBlock(3000, 2000)];

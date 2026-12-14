@@ -884,9 +884,11 @@ unittest
     assert(e.setup());
     int cli = e.tbl.socket(SocketType.stream);
     uint iss;
-    handshakePeer(e, cli, 500, 16384, iss);
+    // The SYN,ACK itself advertises window 0 (ticket deffa899f5: a
+    // duplicate ACK with no new progress cannot close the window, so
+    // the peer starts with it closed).
+    handshakePeer(e, cli, 500, 0, iss);
     immutable ushort cliPort = e.tbl.localPortOf(cli); // the fd dies at close
-    ingestAck(e, cli, 40001, iss + 1, 0, 550); // peer closes its window
     ubyte[2048] body;
     body[] = 'b';
     ubyte[1514] txBuf;
@@ -919,13 +921,14 @@ unittest
     assert(e.setup());
     int cli = e.tbl.socket(SocketType.stream);
     uint iss;
-    handshakePeer(e, cli, 500, 16384, iss);
+    // The SYN,ACK itself advertises window 0 (ticket deffa899f5: the
+    // duplicate ACK form of a window close no longer sticks).
+    handshakePeer(e, cli, 500, 0, iss);
     immutable ushort cliPort = e.tbl.localPortOf(cli); // the fd dies at close
 
     ubyte[1514] txBuf;
 
-    // The window closes and the bytes queue while still ESTABLISHED.
-    ingestAck(e, cli, 40001, iss + 1, 0, 550);
+    // The bytes queue behind the closed window while ESTABLISHED.
     ubyte[300] body;
     body[] = 'c';
     size_t wrote, txLen;

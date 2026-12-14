@@ -432,6 +432,9 @@ class Ref:
             "sndNxt": 0,
             "rcvNxt": 0,
             "sndWnd": 0,
+            "sndWl1": 0,
+            "sndWl2": 0,
+            "sndWlValid": False,
             "synAcked": False,
             "finSent": False,
             "eof": False,
@@ -1050,6 +1053,9 @@ class Ref:
                 "sndNxt": 0,
                 "rcvNxt": (seq + 1) & 0xFFFFFFFF,
                 "sndWnd": wnd,
+                "sndWl1": (seq + 1) & 0xFFFFFFFF,
+                "sndWl2": 0,
+                "sndWlValid": True,
                 "synAcked": False,
                 "finSent": False,
                 "eof": False,
@@ -1105,6 +1111,9 @@ class Ref:
                 return None
             s["rcvNxt"] = (seq + 1) & 0xFFFFFFFF
             s["sndWnd"] = wnd
+            s["sndWl1"] = s["rcvNxt"]
+            s["sndWl2"] = ack
+            s["sndWlValid"] = True
             s["synAcked"] = True
             s["sndUna"] = ack
             s["rexmt"] = None  # full ack: the RTO timer stops
@@ -1122,8 +1131,13 @@ class Ref:
 
         if flags & ACK:
             self._advance_ack(s, ack, ms)
-            if ack == s["sndNxt"]:
+            # RFC 793 3.9 window rule via the tracking pair (ticket
+            # deffa899f5), mirroring windowMayAdvance in socket.d.
+            if self._window_may_advance(s, seq, ack, wnd, bool(flags & FIN)):
                 s["sndWnd"] = wnd
+                s["sndWl1"] = seq
+                s["sndWl2"] = ack
+                s["sndWlValid"] = True
             if s["sndWnd"] == 0 and len(s["tx"]) > s["txSent"] and s["persist"] is None:
                 s["persistIntvl"] = PERSIST_BASE
                 s["persist"] = {"deadline": ms + PERSIST_BASE}
@@ -1244,6 +1258,22 @@ class Ref:
                 s["peer"][0],
             )
         return None
+
+    def _window_may_advance(self, s, seq, ack, win, has_fin):
+        # RFC 793 3.9, mirroring windowMayAdvance in socket.d (ticket
+        # deffa899f5). A SYN-RECEIVED slot takes every window without
+        # a FIN; otherwise the segment must pass the wl1/wl2 image.
+        if s["state"] == "synRcvd" and not has_fin:
+            return True
+        if not s["sndWlValid"]:
+            return True
+        w1 = s["sndWl1"]
+        if seq_gt(seq, w1):
+            return True
+        if seq != w1:
+            return False
+        w2 = s["sndWl2"]
+        return seq_gt(ack, w2) or (ack == w2 and win > s["sndWnd"])
 
     def _advance_ack(self, s, ack, ms):
         if not (
@@ -1665,12 +1695,16 @@ def scenario_tcp_persist():
     ]
     r = Ref(lines)
     lines.append("")
-    lines.append("# Handshake at 500; the peer then closes its window.")
+    lines.append(
+        "# Handshake at 500. The SYN,ACK already advertises window 0:"
+        " a duplicate ACK with a smaller window carries no reliable"
+        " progress, so only the first window image can close the"
+        " window (ticket deffa899f5)."
+    )
     fd = r.socket("stream")
     r.connect(fd, "10.0.2.2", 7, 500)
-    r.ingest_tcp(510, 7, 49152, 9000, 2001, SYN | ACK, 16384)
+    r.ingest_tcp(510, 7, 49152, 9000, 2001, SYN | ACK, 0)
     r.state(fd, "established")
-    r.ingest_tcp(600, 7, 49152, 9001, 2001, ACK, 0)
     lines.append("")
     lines.append(
         "# Five octets buffer in the ring: the zero window leaves"
