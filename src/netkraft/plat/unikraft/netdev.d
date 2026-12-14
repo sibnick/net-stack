@@ -3,6 +3,9 @@ module netkraft.plat.unikraft.netdev;
 
 import netkraft.net.classify : ClassifyVerdict, PolicyState, SYN_COOKIE_FRAME_LEN,
     buildStatelessQuicRetryFrame, buildStatelessSynCookieFrame, classifyPacket;
+import netkraft.net.wire.checksum : tcpChecksum, udpChecksum;
+import netkraft.net.wire.headers : ETH_HLEN, IPV4_HLEN_MIN, IPPROTO_TCP,
+    IPPROTO_UDP, TCP_HLEN_MIN, UDP_HLEN;
 import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
 import netkraft.plat.unikraft.clock : PlatformClock;
 import netkraft.plat.unikraft.ring : DEFAULT_RING_CAPACITY, MAX_PACKET_LEN,
@@ -44,6 +47,86 @@ enum uint UK_NETDEV_F_TSO4 = 1 << 3;
 enum ubyte UK_NETBUF_F_DATA_VALID = 1 << 0;
 enum ubyte UK_NETBUF_F_PARTIAL_CSUM = 1 << 1;
 enum ubyte UK_NETBUF_F_GSO_TCPV4 = 1 << 2;
+
+/// True for the transient RX drain ends: -EAGAIN (the queue is not
+/// ready) and the UNDERRUN bit (the driver could not refill its
+/// receive buffers). Like an empty ring they stop the drain and
+/// carry no fault. [Ticket 57287a2053]
+private bool rxStatusTransient(int rc) pure nothrow
+{
+    return rc == cast(int) NetdevStatus.errAgain || (rc >= 0 && (rc & UK_NETDEV_STATUS_UNDERRUN) != 0);
+}
+
+/// Prints one diagnostic line for the hard RX status that latched
+/// ioError. Callers invoke it only on the latch transition, so a
+/// queue that already latched stays silent. [Ticket 57287a2053]
+private void logRxIoError(int rc) @trusted @nogc nothrow
+{
+    import core.stdc.stdio : printf;
+
+    printf("netkraft netdev: RX hard status rc=%d\n", rc);
+}
+
+/// Completes a driver-marked partial transport checksum in software.
+/// A virtio device that negotiated GUEST_CSUM hands RX frames over
+/// with the PARTIAL_CSUM netbuf flag while the transport checksum
+/// field still holds only the seed: the device did not compute the
+/// final checksum, and the stack software verify silently drops such
+/// a frame. The shim owns the buffer until it frees it, so it
+/// finishes the checksum here: zero the field, recompute the full
+/// IPv4 transport checksum over the segment, and store it. The frame
+/// then carries DATA_VALID, so every RX consumer sees a validated
+/// frame. Frames the shim cannot complete - non-IPv4, fragmented,
+/// unknown protocol, or truncated - only lose the partial mark and
+/// stay on the software verify. [Ticket 57287a2053]
+private void completeRxPartialCsum(void* data, ushort len, ref ubyte flags) @trusted
+{
+    if ((flags & UK_NETBUF_F_PARTIAL_CSUM) == 0)
+        return;
+    flags = cast(ubyte)(flags & ~UK_NETBUF_F_PARTIAL_CSUM);
+    if (data is null || len < ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN)
+        return;
+    ubyte[] frame = (cast(ubyte*) data)[0 .. len];
+    if (frame[12] != 0x08 || frame[13] != 0x00)
+        return; // not IPv4
+    immutable size_t ihlBytes = cast(size_t)(frame[14] & 0x0F) * 4;
+    if (ihlBytes < IPV4_HLEN_MIN || ETH_HLEN + ihlBytes + UDP_HLEN > len)
+        return;
+    immutable ushort totalLen = cast(ushort)((cast(ushort) frame[16] << 8) | frame[17]);
+    if (totalLen < ihlBytes || ETH_HLEN + totalLen > len)
+        return;
+    // IPv4 flags ride in the top three bits of byte 6: bit 0x20 is MF,
+    // the rest plus byte 7 carry the fragment offset.
+    if ((frame[ETH_HLEN + 6] & 0x20) != 0 || (frame[ETH_HLEN + 6] & 0x1F) != 0
+            || frame[ETH_HLEN + 7] != 0)
+        return; // fragment: the transport checksum model does not apply
+    immutable size_t l4 = ETH_HLEN + ihlBytes;
+    immutable size_t l4End = ETH_HLEN + totalLen;
+    immutable ubyte proto = frame[ETH_HLEN + 9];
+    ubyte[4] srcIp;
+    srcIp[] = frame[ETH_HLEN + 12 .. ETH_HLEN + 16];
+    ubyte[4] dstIp;
+    dstIp[] = frame[ETH_HLEN + 16 .. ETH_HLEN + 20];
+    if (proto == IPPROTO_TCP)
+    {
+        if (l4End < l4 + TCP_HLEN_MIN)
+            return;
+        frame[l4 + 16 .. l4 + 18] = 0;
+        immutable ushort csum = tcpChecksum(srcIp, dstIp, frame[l4 .. l4End]);
+        frame[l4 + 16] = cast(ubyte)(csum >> 8);
+        frame[l4 + 17] = cast(ubyte) csum;
+        flags |= UK_NETBUF_F_DATA_VALID;
+        return;
+    }
+    if (proto == IPPROTO_UDP)
+    {
+        frame[l4 + 6 .. l4 + 8] = 0;
+        immutable ushort csum = udpChecksum(srcIp, dstIp, frame[l4 .. l4End]);
+        frame[l4 + 6] = cast(ubyte)(csum >> 8);
+        frame[l4 + 7] = cast(ubyte) csum;
+        flags |= UK_NETBUF_F_DATA_VALID;
+    }
+}
 
 /// Offload description for one staged TX frame. partialCsum keeps the
 /// checksum-seed mark of ticket f68a61f8b4. gsoTcp4 with gsoSize above
@@ -592,10 +675,22 @@ struct NetdevShim
         return (devInfo.features & UK_NETDEV_F_TSO4) != 0;
     }
 
-    /// Returns true if the driver reported an RX error.
+    /// Returns true after a hard RX driver status latched the sticky
+    /// error flag. Transient drain ends - an empty ring, -EAGAIN, and
+    /// the UNDERRUN bit - never set it. [Ticket 57287a2053]
     bool hasIoError() const
     {
         return ioError;
+    }
+
+    /// Latches the sticky RX ioError on a hard driver status and
+    /// prints the status once per latch. Transient drain ends never
+    /// reach here. [Ticket 57287a2053]
+    private void latchIoError(int rc) @trusted
+    {
+        if (!ioError)
+            logRxIoError(rc);
+        ioError = true;
     }
 
     /// Returns the configured RX queue count.
@@ -720,24 +815,43 @@ struct NetdevShim
                 {
                     UkNetbuf* pkt = null;
                     int rc = ops.rxOneFn(ops.devHandle, qid, &pkt);
-                    if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
-                        ioError = true;
-                    if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+                    // Ticket 57287a2053: -EAGAIN and the UNDERRUN bit
+                    // are transient drain ends, like an empty ring.
+                    // They stop the drain and never latch ioError, as
+                    // the TX three-way rule of ticket 0ebbf564fa keeps
+                    // -EAGAIN retryable. A hard negative status, or a
+                    // status that disagrees with the delivered buffer,
+                    // stays fatal.
+                    immutable bool success = rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0;
+                    if (pkt !is null)
                     {
-                        if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
-                            ioError = true;
-                        if (pkt !is null && ops.freeNetbufFn !is null)
-                            ops.freeNetbufFn(ops.devHandle, pkt);
+                        if (!success)
+                        {
+                            latchIoError(rc); // buffer without SUCCESS
+                            if (ops.freeNetbufFn !is null)
+                                ops.freeNetbufFn(ops.devHandle, pkt);
+                            hitEnd = true;
+                            break;
+                        }
+                        burst[burstLen++] = pkt;
+                        inspected++;
+                        if (rxStatusTransient(rc) || (rc & UK_NETDEV_STATUS_MORE) == 0)
+                        {
+                            hitEnd = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (success)
+                    {
+                        latchIoError(rc); // SUCCESS without a buffer
                         hitEnd = true;
                         break;
                     }
-                    burst[burstLen++] = pkt;
-                    inspected++;
-                    if ((rc & UK_NETDEV_STATUS_MORE) == 0)
-                    {
-                        hitEnd = true;
-                        break;
-                    }
+                    if (rc != 0 && !rxStatusTransient(rc))
+                        latchIoError(rc); // hard error
+                    hitEnd = true;
+                    break;
                 }
 
                 foreach (i; 0 .. burstLen)
@@ -745,10 +859,14 @@ struct NetdevShim
                     UkNetbuf* pkt = burst[i];
                     void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
                     ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
-                    immutable ushort pktFlags = ops.netbufFlagsFn is null ? 0 : ops.netbufFlagsFn(
-                            pkt);
+                    ubyte pktFlags = ops.netbufFlagsFn is null ? 0 : ops.netbufFlagsFn(pkt);
                     if (data !is null && len > 0 && len <= MAX_PACKET_LEN)
                     {
+                        // Ticket 57287a2053: finish a driver-marked partial
+                        // transport checksum while the shim still owns the
+                        // buffer, so the staged copy carries the full
+                        // checksum plus the DATA_VALID mark.
+                        completeRxPartialCsum(data, len, pktFlags);
                         const(ubyte)[] view = (cast(const(ubyte)*) data)[0 .. len];
                         ulong ts = clock.monotonicNs();
                         if (ts < lastRxTsNs)
@@ -1187,10 +1305,22 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         return qid;
     }
 
-    /// Returns true when the driver reported an RX error on this queue.
+    /// Returns true when a hard RX driver status latched the sticky
+    /// error flag on this queue. Transient drain ends never set it.
+    /// [Ticket 57287a2053]
     bool hasIoError() const
     {
         return ioError;
+    }
+
+    /// Latches the sticky RX ioError on a hard driver status and
+    /// prints the status once per latch. Transient drain ends never
+    /// reach here. [Ticket 57287a2053]
+    private void latchIoError(int rc) @trusted
+    {
+        if (!ioError)
+            logRxIoError(rc);
+        ioError = true;
     }
 
     /// Returns true when the bound device completes partial transport
@@ -1261,8 +1391,10 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     /// Pulls up to slots.length frames from the device into slots. One
     /// batch call through ops.rxBurstFn when present; otherwise per-packet
     /// pops with the same status rules. Delivered buffers stay owned by
-    /// the caller until it frees each slot. ioError follows the pop
-    /// rules, including the underrun status bit. [Ticket 8544104a75]
+    /// the caller until it frees each slot. ioError follows the three-way
+    /// status rule: transient drain ends (empty ring, -EAGAIN, the
+    /// underrun bit) stop the drain silently; hard statuses latch
+    /// ioError. [Ticket 8544104a75, 57287a2053]
     private size_t pullRx(UkRxSlot[] slots, ref size_t inspected) @trusted
     {
         if (ops.rxBurstFn !is null)
@@ -1270,19 +1402,31 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             UkRxEnd end;
             immutable int got = ops.rxBurstFn(ops.devHandle, qid, slots.ptr,
                     cast(int) slots.length, &end);
-            if (end.underrun != 0)
-                ioError = true;
+            // Ticket 57287a2053: the underrun report is transient -
+            // the driver could not refill its buffers. It ends the
+            // drain like an empty ring and never latches ioError.
             if (end.bad != 0)
             {
-                if (end.rc < 0 || (end.rc & UK_NETDEV_STATUS_UNDERRUN) != 0
-                        || (end.rc >= 0 && (end.rc & UK_NETDEV_STATUS_SUCCESS) != 0)
-                        || end.pkt !is null)
-                    ioError = true;
+                immutable bool badFatal = end.rc < 0 ? end.pkt !is null
+                    || !rxStatusTransient(end.rc) : (
+                            (end.rc & UK_NETDEV_STATUS_SUCCESS) != 0) != (end.pkt !is null);
+                if (badFatal)
+                    latchIoError(end.rc);
                 if (end.pkt !is null && ops.freeNetbufFn !is null)
                     ops.freeNetbufFn(ops.devHandle, end.pkt);
             }
-            inspected += got > 0 ? cast(size_t) got : 0;
-            return got > 0 ? cast(size_t) got : 0;
+            immutable size_t delivered = got > 0 ? cast(size_t) got : 0;
+            // Ticket 57287a2053: complete partial transport checksums
+            // while the buffers are still owned here, before any
+            // consumer copies or hashes the frame.
+            foreach (i; 0 .. delivered)
+            {
+                ubyte sflags = slots[i].flags;
+                completeRxPartialCsum(slots[i].data, slots[i].len, sflags);
+                slots[i].flags = sflags;
+            }
+            inspected += delivered;
+            return delivered;
         }
 
         size_t n = 0;
@@ -1290,24 +1434,34 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         {
             UkNetbuf* pkt = null;
             int rc = ops.rxOneFn(ops.devHandle, qid, &pkt);
-            if (rc < 0 || (rc & UK_NETDEV_STATUS_UNDERRUN) != 0)
-                ioError = true;
-            if (rc < 0 || (rc & UK_NETDEV_STATUS_SUCCESS) == 0 || pkt is null)
+            // Ticket 57287a2053: same three-way RX status rule as
+            // NetdevShim.pollRx.
+            immutable bool success = rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0;
+            if (pkt !is null)
             {
-                if ((rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0) || pkt !is null)
-                    ioError = true;
-                if (pkt !is null && ops.freeNetbufFn !is null)
-                    ops.freeNetbufFn(ops.devHandle, pkt);
-                break;
+                if (!success)
+                {
+                    latchIoError(rc); // buffer without SUCCESS
+                    if (ops.freeNetbufFn !is null)
+                        ops.freeNetbufFn(ops.devHandle, pkt);
+                    break;
+                }
+                void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
+                ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
+                ubyte flags = ops.netbufFlagsFn is null ? 0 : ops.netbufFlagsFn(pkt);
+                completeRxPartialCsum(data, len, flags);
+                slot = UkRxSlot(pkt, data, len, flags);
+                n++;
+                inspected++;
+                if (rxStatusTransient(rc) || (rc & UK_NETDEV_STATUS_MORE) == 0)
+                    break;
+                continue;
             }
-            void* data = ops.netbufDataFn is null ? null : ops.netbufDataFn(pkt);
-            ushort len = ops.netbufLengthFn is null ? 0 : ops.netbufLengthFn(pkt);
-            ubyte flags = ops.netbufFlagsFn is null ? 0 : ops.netbufFlagsFn(pkt);
-            slot = UkRxSlot(pkt, data, len, flags);
-            n++;
-            inspected++;
-            if ((rc & UK_NETDEV_STATUS_MORE) == 0)
-                break;
+            if (success)
+                latchIoError(rc); // SUCCESS without a buffer
+            else if (rc != 0 && !rxStatusTransient(rc))
+                latchIoError(rc); // hard error
+            break;
         }
         return n;
     }
