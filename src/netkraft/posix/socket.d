@@ -358,6 +358,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         SeqLocal sndNxt;
         SeqForeign rcvNxt;
         uint sndWnd; // peer-advertised window
+        // RFC 793 3.9 window tracking pair: the sequence and
+        // acknowledgement numbers of the segment that last moved
+        // sndWnd. A later segment may carry a window update only
+        // when it passes this image. (Ticket deffa899f5)
+        uint sndWl1; // raw seg seq of the last window image
+        uint sndWl2; // raw seg ack of the last window image
+        bool sndWlValid; // false until the first window image
         uint tsRecent; // RFC 7323 PAWS recent value (ticket f206c3baa3)
         bool tsRecentOpen; // the PAWS recent window is open
         ulong tsRecentOpenedAt; // virtual ms when the window opened
@@ -2923,6 +2930,31 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return fs;
     }
 
+    /// RFC 793 3.9 window rule, mirroring flatUpdateSendWindow in
+    /// flat.d and the di3_datastuff order the model applies: a
+    /// SYN-RECEIVED slot takes every advertised window while no FIN
+    /// is in the segment; otherwise the segment must carry new
+    /// reliable progress past the sndWl1/sndWl2 image. Ticket
+    /// deffa899f5 replaced the old "full ack only" gate, which
+    /// dropped window updates riding partial acknowledgements.
+    private static bool windowMayAdvance(const ref TcpSlot s, uint segSeq,
+            uint segAck, uint segWin, bool hasFin) pure @nogc nothrow
+    {
+        if (s.state == TcpState.SYN_RECEIVED && !hasFin)
+            return true;
+        if (!s.sndWlValid)
+            return true;
+        immutable SeqForeign w1 = SeqForeign(s.sndWl1);
+        immutable SeqForeign q = SeqForeign(segSeq);
+        if (w1.lt(q))
+            return true;
+        if (w1 != q)
+            return false;
+        immutable SeqForeign w2 = SeqForeign(s.sndWl2);
+        immutable SeqForeign a = SeqForeign(segAck);
+        return w2.lt(a) || (w2 == a && segWin > s.sndWnd);
+    }
+
     /// Opens a passive child descriptor from a verified `deliver_in_1` output state.
     private size_t spawnPassiveChild(int listenIdx,
             ref const(FlatSocketState) childFs, ulong nowMs, ubyte[] txFrameBuf)
@@ -2953,6 +2985,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         c.sndNxt = SeqLocal(c.iss + 1);
         c.rcvNxt = childFs.cb.rcv_nxt;
         c.sndWnd = childFs.cb.snd_wnd;
+        // The SYN that opened this child is its first window image.
+        // The model seeds snd_wl1 the same way (flat.d).
+        c.sndWl1 = childFs.cb.rcv_nxt.raw;
+        c.sndWl2 = 0;
+        c.sndWlValid = true;
         c.sinceMs = nowMs;
         if (childFs.cb.ts_recent.open_)
         {
@@ -3008,6 +3045,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         c.sndNxt = SeqLocal(th.ackNum());
         c.rcvNxt = SeqForeign(th.seqNum());
         c.sndWnd = th.window();
+        // This ACK completed the cookie handshake: it is the child's
+        // first window image (ticket deffa899f5).
+        c.sndWl1 = th.seqNum();
+        c.sndWl2 = th.ackNum();
+        c.sndWlValid = true;
         c.sinceMs = nowMs;
         addPortRef(c.localPort);
         tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
@@ -3217,8 +3259,17 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     // Ack and window mirror of the isAck block below.
                     advanceAck(*s, fastAck, nowMs);
                     syncTimerBit(idx);
-                    if (fastAck == s.sndNxt.raw)
+                    // RFC 793 3.9 through the same tracking pair as
+                    // the isAck block: without a newer window image
+                    // the window stands (ticket deffa899f5).
+                    if (windowMayAdvance(*s, th.seqNum(), fastAck,
+                            th.window(), (th.flags & TCP_FIN) != 0))
+                    {
                         s.sndWnd = th.window();
+                        s.sndWl1 = th.seqNum();
+                        s.sndWl2 = fastAck;
+                        s.sndWlValid = true;
+                    }
                     if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
                     {
                         armPersist(*s, nowMs);
@@ -3326,6 +3377,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (fres.ackAdvanced)
             {
                 s.sndWnd = fs.cb.snd_wnd;
+                // The model seeds the pair on this transition
+                // (flat.d SYN-SENT): seed the slot to match.
+                s.sndWl1 = fs.cb.snd_wl1.raw;
+                s.sndWl2 = fs.cb.snd_wl2.raw;
+                s.sndWlValid = true;
                 advanceAck(*s, th.ackNum(), nowMs);
             }
             s.state = fres.nextState;
@@ -3363,8 +3419,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             advanceAck(*s, th.ackNum(), nowMs);
             syncTimerBit(idx);
-            if (th.ackNum() == s.sndNxt.raw)
-                s.sndWnd = fs.cb.snd_wnd;
+            if (windowMayAdvance(*s, th.seqNum(), th.ackNum(), th.window(),
+                    (th.flags & TCP_FIN) != 0))
+            {
+                s.sndWnd = th.window();
+                s.sndWl1 = th.seqNum();
+                s.sndWl2 = th.ackNum();
+                s.sndWlValid = true;
+            }
             if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
             {
                 armPersist(*s, nowMs);

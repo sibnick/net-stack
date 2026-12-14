@@ -197,8 +197,14 @@ bool pawsAccept(ref uint recentSeq, ref bool recentOpen, ref ulong recentOpenedA
         recentOpen = true;
         recentOpenedAt = nowTicks;
     }
-    else if (SeqForeign(recentSeq).lt(SeqForeign(tsval)))
-        recentSeq = tsval; // younger value inside the window
+    else if (!SeqForeign(tsval).lt(SeqForeign(recentSeq)))
+    {
+        // Equal or younger inside the window: accept, move ts_recent,
+        // and refresh the age clock (ticket b8c0db3996): age measures
+        // silence, not connection life.
+        recentSeq = tsval;
+        recentOpenedAt = nowTicks;
+    }
     return true;
 }
 
@@ -307,6 +313,11 @@ uint writeOptions(const OutOptions o, ref ubyte[] buf) pure @nogc nothrow
                     buf[n++] = TCPOPT_NOP;
         }
     }
+    // Tail pad to a word boundary (ticket b8c0db3996): the timestamp
+    // set is ten bytes, and RFC 793 3.1 keeps the option area a whole
+    // number of 32-bit words. A buffer too small keeps what fits.
+    while ((n & 3) != 0 && buf.length > n)
+        buf[n++] = TCPOPT_NOP;
     return n;
 }
 
@@ -490,8 +501,9 @@ unittest
     ubyte[16] buf;
     auto view = buf[];
     immutable n = writeOptions(o, view);
-    // TS 10 + WS 4: an 8-byte SACK block (10 with header) does not fit.
-    assert(n == 14);
+    // TS 10 + WS 4 = 14, padded with 2 NOP to a word (ticket b8c0db3996):
+    // an 8-byte SACK block (10 with header) does not fit.
+    assert(n == 16);
     RcvOptions r;
     assert(parseOptions(buf[0 .. n], r));
     assert(r.hasTs && r.tsval == 1);

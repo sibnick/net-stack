@@ -476,6 +476,12 @@ def check_paws_old_drop(net):
     net.send(net.tcp(50100, ECHO_PORT, "PA", irs, 0, b"one", options=tsopt(1000)))
     if echoed(net) != b"one":
         raise CheckFail("new timestamp was not accepted")
+    # Acknowledge the echoed octets. A peer that never acknowledges
+    # leaves the retransmit timer armed, and the base RTO of 3000 ms
+    # (ticket 74978079ca) would retransmit the whole unacked window
+    # into a later wait window.
+    net.send(net.tcp(50100, ECHO_PORT, "A", irs + 3, iss + 4))
+    time.sleep(0.15)  # let the acknowledge settle before the probe
     net.mark_now()
     net.send(net.tcp(50100, ECHO_PORT, "PA", irs + 3, 0, b"old", options=tsopt(500)))
     net.expect_silence("old timestamp")
@@ -509,6 +515,11 @@ def check_syn_flood(net):
     send_data(net, 50120, irs, b"s")
     if echoed(net) != b"s":
         raise CheckFail("survivor connection not usable")
+    # Acknowledge the echo: the survivor must hold no unacked octet,
+    # or its RTO (base 3000 ms, ticket 74978079ca) retransmits into
+    # one of the waits below.
+    net.send(net.tcp(50120, ECHO_PORT, "A", irs + 1, iss + 2))
+    time.sleep(0.15)  # let the acknowledge settle before the flood
 
     flood = list(range(51000, 51000 + max(8, FLOOD_SYNACKS + 2)))
     flood_mark = len(net.frames())
@@ -551,8 +562,6 @@ def check_syn_flood(net):
         )
 
 
-
-
 def check_timewait_lost_ack_retrans_fin(net):
     """Lost TIME_WAIT FIN-ACK triggers re-ACK on peer FIN retransmit."""
     iss, irs = handshake(net, 50130)
@@ -564,7 +573,9 @@ def check_timewait_lost_ack_retrans_fin(net):
     net.mark_now()
     net.send(net.tcp(50130, ECHO_PORT, "FA", irs, iss + 1))
     replies = net.answers()
-    if not any(TCP in f and "A" in str(f[TCP].flags) and f[TCP].ack == irs + 1 for f in replies):
+    if not any(
+        TCP in f and "A" in str(f[TCP].flags) and f[TCP].ack == irs + 1 for f in replies
+    ):
         raise CheckFail("peer FIN did not draw ACK")
     # Retransmitted FIN at irs must still draw an ACK even if previous ACK was lost.
     net.mark_now()

@@ -299,6 +299,21 @@ struct TcpEndpointT(SocketLimits L = TestLimits)
         return e is null ? null : &e.rfc;
     }
 
+    /// Release socket `sid`: drop the reassembly buffer and the RFC
+    /// 1323/2018/congestion state, so a recycled `sid` never inherits
+    /// the old connection's PAWS window, SACK scoreboard, scales, or
+    /// congestion history (ticket b8c0db3996). Callers invoke this
+    /// when the socket closes. An out-of-range id does nothing.
+    void resetSlot(uint sid)
+    {
+        if (sid >= MAX_ENDPOINT_SOCKETS)
+            return;
+        EndpointSocket* e = &slots[sid];
+        e.used = false;
+        e.rfc = EndpointRfc.init;
+        e.reasm.reset(SeqForeign(0));
+    }
+
     /// PAWS check (RFC 7323 4.2.4.2) for one timestamp received on
     /// socket `sid` at the endpoint clock. Returns false for a stale
     /// timestamp; the window bookkeeping updates `rfcFor(sid)`.
