@@ -1,7 +1,7 @@
 /// Multi-queue AWS ENA guest driver and per-CPU shard runtime.
 module netkraft.ena_sharded;
 
-version (Unikraft)  : import core.atomic : MemoryOrder, atomicLoad, atomicStore;
+version (Unikraft)  : import core.atomic : MemoryOrder, atomicLoad, atomicOp, atomicStore;
 import netkraft.meta.config : AppLimits;
 import netkraft.net.flow_steer : FlowSteerConfig;
 import netkraft.net.ipv4.arp : buildArpRequest;
@@ -124,24 +124,31 @@ version (ProfRdtsc)
 {
     extern (C) ulong netkraft_prof_rdtsc();
 
-    __gshared ulong[SHARD_COUNT] profRx;
-    __gshared ulong[SHARD_COUNT] profTmr;
-    __gshared ulong[SHARD_COUNT] profHttp;
-    __gshared ulong[SHARD_COUNT] profRdy; // deliverReadiness (583967efd0)
-    __gshared ulong[SHARD_COUNT] profHscan; // app event-gate skips (583967efd0)
-    // Per-call buckets for ticket 7aaa4d588c's exit gate: ing wraps
-    // each table.ingest call, hsend each response send and stage.
-    // The call counters let the report divide per frame and per req.
-    __gshared ulong[SHARD_COUNT] profIng;
-    __gshared ulong[SHARD_COUNT] profHsend;
-    __gshared ulong[SHARD_COUNT] profIngCalls;
-    __gshared ulong[SHARD_COUNT] profHsendCalls;
-    // Fast-path share of the in-order event class (7aaa4d588c): the
-    // guard count and hit count for the ESTABLISHED in-order branch.
-    __gshared ulong[SHARD_COUNT] profFastTry;
-    __gshared ulong[SHARD_COUNT] profFastHit;
-    __gshared ulong[SHARD_COUNT] profFastDataHit;
-    __gshared ulong[SHARD_COUNT] profTotal;
+    // Per-shard profile counters. One cache-line padded struct per
+    // shard: a neighbouring shard never shares a line with the bucket
+    // it writes (the old ulong[SHARD_COUNT] arrays false-shared 4 ways).
+    // The owning shard writes plain; CPU 0 snapshots with atomic loads
+    // in netkraft_ena_get_prof. [Ticket 086e775c0b]
+    align(64) private struct ProfShardState
+    {
+        shared ulong rx;
+        shared ulong tmr;
+        shared ulong http;
+        shared ulong rdy; // deliverReadiness (583967efd0)
+        shared ulong hscan; // app event-gate skips (583967efd0)
+        // Per-call buckets for ticket 7aaa4d588c's exit gate: ing wraps
+        // each table.ingest call, hsend each response send and stage.
+        // The call counters let the report divide per frame and per req.
+        shared ulong ing;
+        shared ulong hsend;
+        shared ulong ingCalls;
+        shared ulong hsendCalls;
+        shared ulong total;
+    }
+
+    static assert(ProfShardState.sizeof % 64 == 0); // no false sharing between elements
+
+    __gshared ProfShardState[SHARD_COUNT] profStats;
     __gshared ulong profPairOverhead;
 
     private void profCalibrate() nothrow @nogc @trusted
@@ -159,11 +166,11 @@ version (ProfRdtsc)
         profPairOverhead = 2 * (acc / 1024);
     }
 
-    private void profAdd(ref ulong bucket, ulong from, ulong to, ulong pairs) nothrow @nogc @trusted
+    private void profAdd(ref shared ulong bucket, ulong from, ulong to, ulong pairs) nothrow @nogc @trusted
     {
         immutable long d = cast(long)(to - from) - cast(long)(pairs * profPairOverhead);
         if (d > 0)
-            bucket += cast(ulong) d;
+            atomicOp!"+="(bucket, cast(ulong) d);
     }
 }
 
@@ -301,8 +308,8 @@ private bool rxSinkDirect(void* ctx, const(ubyte)[] frame, ulong tsNs, bool hwCs
     immutable size_t txLen = c.sh.ingest(frame, c.nowMs, c.sh.txBuf[], hwCsumValid);
     version (ProfRdtsc)
     {
-        profAdd(profIng[c.sid], profIg0, netkraft_prof_rdtsc(), 1);
-        profIngCalls[c.sid] += 1;
+        profAdd(profStats[c.sid].ing, profIg0, netkraft_prof_rdtsc(), 1);
+        atomicOp!"+="(profStats[c.sid].ingCalls, 1UL);
     }
     if (txLen > 0)
     {
@@ -337,9 +344,9 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
             version (ProfRdtsc) immutable ulong profRd0 = netkraft_prof_rdtsc();
             sh.deliverReadiness();
             version (ProfRdtsc)
-                profAdd(profRdy[sid], profRd0, netkraft_prof_rdtsc(), 1);
+                profAdd(profStats[sid].rdy, profRd0, netkraft_prof_rdtsc(), 1);
             version (ProfRdtsc)
-                profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
+                profAdd(profStats[sid].total, profT0, netkraft_prof_rdtsc(), 1);
             return 0;
         }
     }
@@ -385,8 +392,8 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         immutable size_t txLen = sh.ingest(w.rxBuf[0 .. len], nowMs, sh.txBuf[], hwCsumValid);
         version (ProfRdtsc)
         {
-            profAdd(profIng[sid], profIg0, netkraft_prof_rdtsc(), 1);
-            profIngCalls[sid] += 1;
+            profAdd(profStats[sid].ing, profIg0, netkraft_prof_rdtsc(), 1);
+            atomicOp!"+="(profStats[sid].ingCalls, 1UL);
         }
         if (txLen > 0)
         {
@@ -412,7 +419,7 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
         w.localIoErrors += 1;
         atomicStore!(MemoryOrder.raw)(w.ioErrors, w.localIoErrors);
         version (ProfRdtsc)
-            profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
+            profAdd(profStats[sid].total, profT0, netkraft_prof_rdtsc(), 1);
         return -3;
     }
     if (sinkCtx.nowMs > nowMs)
@@ -420,30 +427,30 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
 
     version (ProfRdtsc) immutable ulong profT1 = netkraft_prof_rdtsc();
     version (ProfRdtsc)
-        profAdd(profRx[sid], profT0, profT1, 1);
+        profAdd(profStats[sid].rx, profT0, profT1, 1);
 
     if (!txPaused && sh.tickShardTimers(*q, nowMs) != 0)
     {
         version (ProfRdtsc)
-            profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 1);
+            profAdd(profStats[sid].total, profT0, netkraft_prof_rdtsc(), 1);
         return -1; // queue mismatch: a setup error, not backpressure
     }
     version (ProfRdtsc) immutable ulong profT2 = netkraft_prof_rdtsc();
     version (ProfRdtsc)
-        profAdd(profTmr[sid], profT1, profT2, 1);
+        profAdd(profStats[sid].tmr, profT1, profT2, 1);
 
     if (!txPaused)
         serviceHttpShard(sid, cpuId, *sh, *q, *w, nowMs);
     version (ProfRdtsc) immutable ulong profT3 = netkraft_prof_rdtsc();
     version (ProfRdtsc)
-        profAdd(profHttp[sid], profT2, profT3, 1);
+        profAdd(profStats[sid].http, profT2, profT3, 1);
 
     sh.flushQueueTx(*q);
 
     version (ProfRdtsc) immutable ulong profRd1 = netkraft_prof_rdtsc();
     sh.deliverReadiness();
     version (ProfRdtsc)
-        profAdd(profRdy[sid], profRd1, netkraft_prof_rdtsc(), 1);
+        profAdd(profStats[sid].rdy, profRd1, netkraft_prof_rdtsc(), 1);
 
     atomicStore!(MemoryOrder.raw)(w.rxFrames, w.localRxFrames);
     atomicStore!(MemoryOrder.raw)(w.txFrames, w.localTxFrames);
@@ -451,7 +458,7 @@ extern (C) int netkraft_ena_poll_shard(ushort sid, uint cpuId) @trusted
     atomicStore!(MemoryOrder.raw)(w.tcpAccepted, w.localTcpAccepted);
     atomicStore!(MemoryOrder.raw)(w.httpServed, w.localHttpServed);
     version (ProfRdtsc)
-        profAdd(profTotal[sid], profT0, netkraft_prof_rdtsc(), 2);
+        profAdd(profStats[sid].total, profT0, netkraft_prof_rdtsc(), 2);
     return 0;
 }
 
@@ -499,16 +506,22 @@ extern (C) void netkraft_ena_get_prof(ushort sid, ulong* rx, ulong* tmr,
             *fastDataHit = 0;
             return;
         }
-        *rx = profRx[sid];
-        *tmr = profTmr[sid];
-        *http = profHttp[sid];
-        *rdy = profRdy[sid];
-        *hscan = profHscan[sid];
-        *total = profTotal[sid];
-        *ing = profIng[sid];
-        *hsend = profHsend[sid];
-        *ingCalls = profIngCalls[sid];
-        *hsendCalls = profHsendCalls[sid];
+        // Snapshot with relaxed atomic loads: each shard writes only
+        // its own padded struct, so a torn or stale plain read is the
+        // only remaining hazard. [Ticket 086e775c0b]
+        auto ps = &profStats[sid];
+        *rx = atomicLoad!(MemoryOrder.raw)(ps.rx);
+        *tmr = atomicLoad!(MemoryOrder.raw)(ps.tmr);
+        *http = atomicLoad!(MemoryOrder.raw)(ps.http);
+        *rdy = atomicLoad!(MemoryOrder.raw)(ps.rdy);
+        *hscan = atomicLoad!(MemoryOrder.raw)(ps.hscan);
+        *total = atomicLoad!(MemoryOrder.raw)(ps.total);
+        *ing = atomicLoad!(MemoryOrder.raw)(ps.ing);
+        *hsend = atomicLoad!(MemoryOrder.raw)(ps.hsend);
+        *ingCalls = atomicLoad!(MemoryOrder.raw)(ps.ingCalls);
+        *hsendCalls = atomicLoad!(MemoryOrder.raw)(ps.hsendCalls);
+        // Fast-path share of the in-order event class (7aaa4d588c)
+        // lives on the socket table.
         auto ft = &shardSet.shard(sid).table;
         *fastTry = ft.profFastTry;
         *fastHit = ft.profFastHit;
@@ -624,7 +637,7 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
             if (!sh.table.hasPendingEvent(fd))
             {
                 version (ProfRdtsc)
-                    profAdd(profHscan[sid], profHs0, netkraft_prof_rdtsc(), 1);
+                    profAdd(profStats[sid].hscan, profHs0, netkraft_prof_rdtsc(), 1);
                 idx += 1; // no marked event: ready() cannot have moved
                 continue;
             }
@@ -671,8 +684,8 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                     version (ProfRdtsc)
                     {
                         // hsend as the ticket defines it: send plus stage.
-                        profAdd(profHsend[sid], profHsnd0, netkraft_prof_rdtsc(), 1);
-                        profHsendCalls[sid] += 1;
+                        profAdd(profStats[sid].hsend, profHsnd0, netkraft_prof_rdtsc(), 1);
+                        atomicOp!"+="(profStats[sid].hsendCalls, 1UL);
                     }
                     if (sendErr != SocketError.ok || wrote < respLen)
                     {
@@ -695,7 +708,9 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                             // Serve the FIN after the ring drains.
                             w.closePending[idx] = true;
                             w.rxLen[idx] = 0; // request consumed
-                            break;
+                            // A held frame owns sh.txBuf: stop here, or the
+                            // next child stages onto it and drops the frame.
+                            return false; // [Ticket 086e775c0b]
                         }
                         done = true;
                         break;
@@ -745,16 +760,20 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
             }
             size_t closeTx;
             sh.table.close(fd, nowMs, sh.txBuf[], closeTx);
+            bool finHeld = false;
             if (closeTx > 0)
             {
                 w.localTxFrames += 1;
                 // Ticket 2b0ac86a6b: the FIN state lives in the table
                 // once close() ran. A queue-full hold keeps the frame
                 // in the shard tx hold, retried by the shard pump, so
-                // the child entry can go.
-                sh.stageTxOrHold(q, closeTx);
+                // the child entry can go. [Ticket 086e775c0b] The hold
+                // owns sh.txBuf: stop visiting children until it drains.
+                finHeld = !sh.stageTxOrHold(q, closeTx);
             }
             removeChild(w, idx);
+            if (finHeld)
+                return false;
             continue;
         }
         sh.table.takePendingEvent(fd); // drained: the ring reported wouldBlock
