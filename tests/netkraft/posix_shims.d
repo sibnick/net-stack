@@ -2509,3 +2509,32 @@ unittest
     assert(flags == cast(ubyte)(TCP_PSH | TCP_ACK));
     assert(txBuf[54 .. 154] == body[]);
 }
+
+// ---------------------------------------------------------------------------
+// Out-of-window seq/ack cannot poison sndWl1/sndWl2 (ticket 356480eee1)
+// ---------------------------------------------------------------------------
+
+@("out-of-window seq or future ack with zero window cannot wedge sndWnd")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+
+    // 1) Out-of-window sequence number (far past rcvNxt + rcvWnd) with window 0.
+    ingestAck(e, cli, 40001 + 100_000, iss + 1, 0, 1100);
+
+    // 2) Future acknowledgement (past sndNxt) with window 0.
+    ingestAck(e, cli, 40001, iss + 500, 0, 1110);
+
+    // Send window must remain open: a normal send flushes immediately.
+    ubyte[64] payload;
+    payload[] = 'x';
+    assert(e.tbl.send(cli, payload[], 1120, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 64 && txLen == 54 + 64);
+}
