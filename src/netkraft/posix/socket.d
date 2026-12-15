@@ -70,6 +70,7 @@ import netkraft.net.wire.headers : ETH_HLEN, IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO
     parseTcpHeader, writeTcpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.proto.types : RexmtMode;
+import netkraft.util.checked : addExact, subExact, toExact;
 public import netkraft.proto.types : TcpState;
 import netkraft.meta.config : TargetArch;
 
@@ -1086,7 +1087,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // [Ticket 7aaa4d588c]
             ringPeek(s.rxRing, s.rxHead, m, buf[0 .. m]);
             s.rxHead = (s.rxHead + m) & (s.rxRing.length - 1);
-            s.rxCount -= m;
+            s.rxCount = subExact(s.rxCount, m);
             n = m;
             return SocketError.ok;
         }
@@ -2003,8 +2004,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         q.sndNxt = s.sndNxt.raw;
         q.sndWnd = s.sndWnd;
         q.rcvNxt = s.rcvNxt.raw;
-        q.rcvBuf = cast(uint) s.rxRing.length;
-        q.rcvWnd = cast(uint)(s.rxRing.length > s.rxCount ? s.rxRing.length - s.rxCount : 0);
+        q.rcvBuf = toExact!uint(s.rxRing.length);
+        q.rcvWnd = toExact!uint(s.rxRing.length > s.rxCount
+                ? subExact(s.rxRing.length, s.rxCount) : 0);
         q.tMaxseg = POSIX_TCP_MSS;
         q.nowMs = nowMs;
         // The ring content from snd_una on: octets in flight plus
@@ -2134,8 +2136,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // its own pseudo-header and rewrites this field. The first
             // segment's seed stays in the field as the wire convention
             // the gate run inspects. [Ticket 81e97e63fb]
-            immutable ushort seedLen = gsoSize != 0 ? cast(ushort)(hlen + (data.length < gsoSize
-                    ? data.length : gsoSize)) : cast(ushort) len;
+            immutable ushort seedLen = gsoSize != 0 ? toExact!ushort(addExact(hlen,
+                    data.length < gsoSize ? data.length : gsoSize)) : toExact!ushort(len);
             writeU16BE(seg[16 .. 18], partialChecksumSeed(srcIp, dstIp, IPPROTO_TCP, seedLen));
         }
         else
@@ -2685,8 +2687,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ackedData = cast(uint) s.txSent;
         if (s.txRing.length > 0)
             s.txHead = (s.txHead + ackedData) & (s.txRing.length - 1);
-        s.txCount -= ackedData;
-        s.txSent -= ackedData;
+        s.txCount = subExact(s.txCount, cast(size_t) ackedData);
+        s.txSent = subExact(s.txSent, cast(size_t) ackedData);
         s.sndUna = ack;
         if (s.sndUna == s.sndNxt)
             s.tt_rexmt.clear();

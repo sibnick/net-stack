@@ -18,6 +18,7 @@
 module netkraft.net.tcp.reassembly;
 
 import netkraft.net.tcp.seq;
+import netkraft.util.checked : addExact, subExact;
 
 @safe @nogc nothrow:
 
@@ -83,7 +84,7 @@ struct ReassemblyBuf
         uint n = 0;
         foreach (ref s; slots)
             if (s.used)
-                n += s.len;
+                n = addExact(n, s.len);
         return n;
     }
 
@@ -91,7 +92,7 @@ struct ReassemblyBuf
     /// right edge shrinks as the queue grows).
     uint advertise() const pure @nogc nothrow
     {
-        return REASM_CAPACITY - buffered();
+        return subExact(REASM_CAPACITY, buffered());
     }
 
     /// True when the queue holds gaps: the receiver owes duplicate ACKs
@@ -196,7 +197,7 @@ struct ReassemblyBuf
             return ReasmResult.capacity;
         insertSorted(seq, cast(uint) data.length, poolUsed);
         pool[poolUsed .. poolUsed + data.length] = data[];
-        poolUsed += cast(uint) data.length;
+        poolUsed = addExact(poolUsed, cast(uint) data.length);
         return ReasmResult.buffered;
     }
 
@@ -217,17 +218,17 @@ struct ReassemblyBuf
                 if (s.end().leq(rcvNxt))
                 {
                     s.used = false;
-                    poolHoles += s.len;
+                    poolHoles = addExact(poolHoles, s.len);
                     progressed = true;
                     continue;
                 }
                 if (s.seq.lt(rcvNxt))
                 {
                     immutable uint drop = s.seq.forward(rcvNxt);
-                    s.offset += drop;
-                    s.len -= drop;
+                    s.offset = addExact(s.offset, drop);
+                    s.len = subExact(s.len, drop);
                     s.seq = rcvNxt;
-                    poolHoles += drop;
+                    poolHoles = addExact(poolHoles, drop);
                     progressed = true;
                 }
                 if (s.seq == rcvNxt)
@@ -235,7 +236,7 @@ struct ReassemblyBuf
                     sink(pool[s.offset .. s.offset + s.len]);
                     rcvNxt = rcvNxt.add(s.len);
                     s.used = false;
-                    poolHoles += s.len;
+                    poolHoles = addExact(poolHoles, s.len);
                     progressed = true;
                 }
             }
@@ -273,7 +274,7 @@ struct ReassemblyBuf
             foreach (j; 0 .. slots[best].len)
                 pool[at + j] = pool[from + j];
             slots[best].offset = at;
-            at += slots[best].len;
+            at = addExact(at, slots[best].len);
             done |= 1u << best;
         }
         poolUsed = at;
