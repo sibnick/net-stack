@@ -60,7 +60,9 @@ BENCH_BIN      := $(BUILD_DIR)/netkraft_checkedint_bench
 # checkout read-only at /netkraft and QEMU reads the guest kernel from
 # there, so the guest image has to live inside the checkout. When
 # UK_BUILD points elsewhere, the tap gate reports the missing image.
-UK_KERNEL   ?= $(UK_BUILD)/unikraft_qemu-x86_64
+# The gate app builds via kraft (tests/unikraft/Kraftfile), landing in
+# the app's .unikraft/build workspace.
+UK_KERNEL   ?= $(CURDIR)/tests/unikraft/.unikraft/build/unikraft_qemu-x86_64
 NK_KERNEL   ?= $(if $(filter $(CURDIR)/%,$(UK_KERNEL)),/netkraft/$(patsubst $(CURDIR)/%,%,$(UK_KERNEL)),$(UK_KERNEL))
 
 PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
@@ -310,14 +312,14 @@ test: $(LIB_TARGET) test-hygiene test-meta test-spec test-reference test-packetr
 unikraft: test-unikraft
 
 test-unikraft:
-	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) UK_BUILD=$(UK_BUILD) all
-	python3 -B tests/unikraft/check_frames.py $(UK_BUILD)/unikraft_qemu-x86_64.dbg
+	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) all
+	python3 -B tests/unikraft/check_frames.py $(UK_KERNEL).dbg
 
 test-qemu: test-unikraft
-	python3 tests/unikraft/qemu_gate.py --kernel $(UK_BUILD)/unikraft_qemu-x86_64 --log-dir $(BUILD_DIR)/qemu
+	python3 tests/unikraft/qemu_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu
 
 test-qemu-ddos: test-unikraft
-	python3 tests/unikraft/ddos_priority_gate.py --kernel $(UK_BUILD)/unikraft_qemu-x86_64 --log-dir $(BUILD_DIR)/qemu-ddos
+	python3 tests/unikraft/ddos_priority_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu-ddos
 
 clean:
 	rm -rf $(BUILD_DIR)
