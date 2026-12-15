@@ -31,7 +31,7 @@ SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
 # runner.d carries the real main() of the tapnet runner; make test
 # builds it through its own target instead (ticket 729b145583).
-TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d,$(shell find tests -name '*.d' | sort))
+TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
