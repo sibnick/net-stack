@@ -13,9 +13,12 @@ NK_DFLAGS := -d-version=NETKRAFT_SERVE_LIMITS
 ifeq ($(NETKRAFT_SERVE),0)
 NK_DFLAGS :=
 endif
+ifeq ($(CHECKED_INT),off)
+NK_DFLAGS += -d-version=CheckedIntOff
+endif
 
 # The stack pump is D code. Compile it with the same flags the library
 # build uses (see the repo-root Makefile.uk).
-$(APPNGINXNK_BUILD)/runtime.o: $(APPNGINXNK_BASE)/runtime.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')
+$(APPNGINXNK_BUILD)/runtime.o: $(APPNGINXNK_BASE)/runtime.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d') $(LIBNETKRAFT_BASE)/spec/ast/synth_data.d
 	@mkdir -p $(@D)
 	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft $(NK_DFLAGS) -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
