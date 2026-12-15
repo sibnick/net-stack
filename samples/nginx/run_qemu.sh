@@ -8,7 +8,9 @@
 set -eu
 
 SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-BUILD_DIR="${UK_BUILD_DIR:-$SAMPLE_DIR/workdir/build}"
+# kraft build lands the kernel in <sample>/.unikraft/build; the
+# legacy make flow used workdir/build. Search both unless overridden.
+BUILD_DIR="${UK_BUILD_DIR:-$(ls -d "$SAMPLE_DIR/.unikraft/build" 2>/dev/null || echo "$SAMPLE_DIR/workdir/build")}"
 HOST_PORT="${HOST_PORT:-8080}"
 
 KERNEL=$(find "$BUILD_DIR" -maxdepth 1 -name '*x86_64' \

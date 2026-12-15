@@ -1,0 +1,46 @@
+# Kraftfile for the NetKraft http-serve sample (kraftbuild pilot).
+#
+# Replaces the `make -C $(UK_ROOT) A=.. L=.. UK_DEFCONFIG=..` flow with
+# `kraft build`.  The app's existing Makefile.uk/Config.uk stay as the
+# build rules; kraft only drives the core build system.
+#
+# Core pin: the gate in tests/unikraft/Makefile requires the
+# integration/smp-scalability lineage (pin dd99f749, contained in the
+# local checkout).  Point `kernel.source` at that checkout; switch to
+# `source: ssh://git@github.com/sibnick/unikraft` + `version: <commit>`
+# once remote fetching is wanted.
+spec: v0.7
+
+name: http-serve
+
+targets:
+  - qemu/x86_64
+
+unikraft:
+  # NOTE: kraft 0.13.1's v0.7 loader accepts `unikraft:` but not the
+  # newer `kernel:` alias documented on unikraft.com; stick to
+  # `unikraft:`.  Spec v0.7 performs no env interpolation; override the
+  # core with scripts/kraft-build.sh --core /path/to/unikraft (e.g. the
+  # integration/smp-scalability checkout; the vendored default predates
+  # the burst/pool APIs the samples use).
+  source: ../../.unikraft/unikraft
+  kconfig:
+    # Mirrors samples/http-serve/defconfig.  ARCH/PLAT come from the
+    # target tuple; the app selects posix-socket/poll itself.
+    CONFIG_LIBNETKRAFT: "y"
+    CONFIG_LIBPOSIX_SOCKET: "y"
+    CONFIG_LIBPOSIX_SOCKET_POLLED: "y"
+    CONFIG_LIBPOSIX_POLL: "y"
+    CONFIG_LIBVIRTIO_NET: "y"
+    CONFIG_LIBVIRTIO_PCI: "y"
+    # Pool-fed queues by default [Ticket ab883d028a].
+    CONFIG_LIBUKALLOCPOOL: "y"
+    # Model dispatch chain needs a 256 KiB thread stack [Ticket 531cc82d4b].
+    CONFIG_STACK_SIZE_PAGE_ORDER: "6"
+
+libraries:
+  # Local path to the net-stack checkout: the library's root
+  # Config.uk (menuconfig LIBNETKRAFT) + Makefile.uk (ldc2 rules) are
+  # consumed unchanged.
+  netkraft:
+    source: ../..

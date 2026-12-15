@@ -1,0 +1,61 @@
+# Kraftfile for the nginx-on-NetKraft sample.
+#
+# Mirrors samples/nginx/Makefile + defconfig.  Prerequisite unchanged:
+# run ./fetch_deps.sh first (workdir/libs/{nginx,musl}) and keep
+# initrd.cpio current via ./build_initrd.sh (the rootfs is EINITRD-
+# embedded into the kernel by CONFIG_LIBVFSCORE_AUTOMOUNT_CI_EINITRD,
+# so no kraft `rootfs:` element is used: the archive is a build input,
+# not a runtime mount).
+spec: v0.7
+
+name: nginx
+
+# Embedded rootfs content: kraft materializes this CPIO as
+# <outDir>/initramfs-x86_64.cpio, which is exactly where vfscore's
+# EINITRD object looks for it under kraft (kraft sets
+# CONFIG_LIBVFSCORE_AUTOMOUNT_EINITRD_PATH to its own initramfs).
+# Keep initrd.cpio current with ./build_initrd.sh, same as before.
+rootfs: ./initrd.cpio
+
+targets:
+  - qemu/x86_64
+
+unikraft:
+  # Spec v0.7 performs no env interpolation; override the core with
+  # scripts/kraft-build.sh --core /path/to/unikraft (the vendored
+  # default predates the SMP/pool APIs this sample uses).
+  source: ../../.unikraft/unikraft
+  kconfig:
+    # Mirrors samples/nginx/defconfig ("is not set" entries made
+    # explicit; values quoted for the kraft 0.13.1 v0.7 loader).
+    CONFIG_APPNGINXNK: "y"
+    CONFIG_LIBNGINX: "y"
+    CONFIG_LIBNGINX_HTTP: "y"
+    CONFIG_LIBNGINX_HTTP_V2: "n"
+    CONFIG_LIBNGINX_MAIN_FUNCTION: "n"
+    CONFIG_LIBMUSL: "y"
+    # NetKraft serves the AF_INET socket family for nginx; lwIP off.
+    CONFIG_LIBNETKRAFT: "y"
+    CONFIG_LIBPOSIX_SOCKET: "y"
+    CONFIG_LIBPOSIX_POLL: "y"
+    # nginx reads conf/html/logs from the embedded cpio initrd.
+    CONFIG_LIBVFSCORE: "y"
+    CONFIG_LIBRAMFS: "y"
+    CONFIG_LIBUKCPIO: "y"
+    CONFIG_LIBVFSCORE_AUTOMOUNT: "y"
+    CONFIG_LIBVFSCORE_AUTOMOUNT_CI: "y"
+    CONFIG_LIBVFSCORE_AUTOMOUNT_CI_EINITRD: "y"
+    CONFIG_LIBVIRTIO_NET: "y"
+    CONFIG_LIBVIRTIO_PCI: "y"
+    CONFIG_LIBUKBOOT_MAINTHREAD: "y"
+    CONFIG_LIBUKBOOT_HEAP_NBPAGES: "16384"
+    # Model dispatch chain needs a 256 KiB stack [Ticket 531cc82d4b].
+    CONFIG_STACK_SIZE_PAGE_ORDER: "6"
+
+libraries:
+  nginx:
+    source: ./workdir/libs/nginx
+  musl:
+    source: ./workdir/libs/musl
+  netkraft:
+    source: ../..
