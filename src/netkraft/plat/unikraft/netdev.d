@@ -21,6 +21,7 @@ enum NetdevStatus : int
     errIo = -5,
     errAgain = -11,
     errNomem = -12,
+    errBusy = -16,
     errInvalid = -22,
 }
 
@@ -1071,6 +1072,26 @@ struct NetdevShim
                 csumSeed ? cast(ushort) UK_NETBUF_F_PARTIAL_CSUM : cast(ushort) 0);
     }
 
+    /// Frame sink for the POSIX bridge (GlueFlush in netkraft.posix.socket).
+    /// Stages pkt, then tries one flush so the frame leaves without
+    /// waiting for the next pump round. The result reports the staging
+    /// step only. A staged frame belongs to the TX ring: a driver ring
+    /// that refuses the flush keeps it staged, and a later flushAllTx
+    /// sends it. Returns false only when the frame could not be staged.
+    ///
+    /// Ticket 8d296d1753: the sample sinks returned "staged and flushed".
+    /// A full driver ring then made the bridge hold a copy of a frame
+    /// that was already staged. The copy went out twice, and while the
+    /// hold stayed busy the bridge dropped each newer frame. A dropped
+    /// response segment waits for the 1 s minimum RTO.
+    bool stageAndKick(const(ubyte)[] pkt, const bool csumSeed = false) @trusted
+    {
+        if (!stageTxBatched(pkt, csumSeed))
+            return false;
+        flushAllTx(); // a refused batch stays staged for the pump
+        return true;
+    }
+
     /// Flushes every currently staged TX packet to the driver in one batch.
     size_t flushAllTx() @trusted
     {
@@ -1206,13 +1227,13 @@ private ushort gsoHeaderLen(const(ubyte)[] frame) pure @safe @nogc nothrow
 }
 
 /// Reports true when a TX status only says "the driver ring is full":
-/// no SUCCESS bit, or -EAGAIN. Both mean the same buffer can go
-/// through on a later flush. Any other negative status is a hard driver
-/// error, so the caller must release the buffer it submitted.
-/// [Ticket 0ebbf564fa]
+/// no SUCCESS bit, -EAGAIN, or -EBUSY (ENA TX ring or bounce pool full).
+/// These mean the same buffer can go through on a later flush. Any other
+/// negative status is a hard driver error, so the caller must release the
+/// buffer it submitted. [Ticket 0ebbf564fa, 8d296d1753]
 private bool isTxRetryable(int rc) pure @safe @nogc nothrow
 {
-    return rc >= 0 || rc == cast(int) NetdevStatus.errAgain;
+    return rc >= 0 || rc == cast(int) NetdevStatus.errAgain || rc == cast(int) NetdevStatus.errBusy;
 }
 
 /// Outcome of one TX submit attempt. See NetdevQueueT.flushTx.
