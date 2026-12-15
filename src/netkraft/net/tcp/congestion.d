@@ -463,10 +463,9 @@ struct Bbr
             return t;
         }
         // Wait for the deficit: one tick credits `rate` milli-bytes.
-        // The credit is bounded by `need + rate`, so these saturate
-        // without changing any in-range value (ticket f01cf298b3).
+        // (deficit - 1) / rate + 1 avoids ulong wrap when rate is large.
         immutable ulong deficit = need - pacingBudget;
-        immutable ulong wait = (deficit + rate - 1) / rate;
+        immutable ulong wait = (deficit - 1) / rate + 1;
         pacingBudget = subSat(addSat(pacingBudget, mulSat(wait, rate)), need);
         pacingStamp = t + wait;
         pacingNextTick = t + wait;
