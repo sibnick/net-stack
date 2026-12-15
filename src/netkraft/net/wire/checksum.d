@@ -1,27 +1,100 @@
 /// RFC 1071 Internet checksum and IPv4 transport pseudo-header checksums.
 module netkraft.net.wire.checksum;
 
+import core.stdc.string : memcpy;
+
 @safe @nogc nothrow pure:
 
 /// Accumulates big-endian 16-bit words from a byte slice into a 32-bit sum.
 /// Pads a trailing odd byte with a zero byte on the right.
-uint checksumAdd(uint sum, const(ubyte)[] data)
+/// The body processes sixteen bytes per iteration over an eight-byte
+/// fallback (ticket 580396e83e). Each load extracts the big-endian
+/// words with shifts and byte masks, two words in parallel per 32-bit
+/// half, and adds them into two 64-bit accumulators. The accumulators
+/// cannot overflow for buffers below 2^32 bytes: the per-iteration
+/// bound is 8 * 0xFFFF. The final fold stays exact because a 64-bit
+/// value folds mod 65535 by base-2^16 digit sums (2^16 = 1 mod 65535).
+/// The folded result matches the per-word scalar definition bit for bit.
+uint checksumAdd(uint sum, const(ubyte)[] data) @trusted
 {
+    ulong acc = 0;
+    ulong acc2 = 0;
     size_t i = 0;
+    while (i + 16 <= data.length)
+    {
+        ulong w;
+        ulong x;
+        memcpy(&w, data.ptr + i, 8);
+        memcpy(&x, data.ptr + i + 8, 8);
+        version (LittleEndian)
+        {
+            immutable uint lo = cast(uint) w;
+            immutable uint hi = cast(uint)(w >> 32);
+            immutable uint lo2 = cast(uint) x;
+            immutable uint hi2 = cast(uint)(x >> 32);
+            acc += cast(ulong)(((lo << 8) & 0xFF00U) + ((lo >> 8) & 0xFFFFU) + (lo >> 24));
+            acc2 += cast(ulong)(((hi << 8) & 0xFF00U) + ((hi >> 8) & 0xFFFFU) + (hi >> 24));
+            acc += cast(ulong)(((lo2 << 8) & 0xFF00U) + ((lo2 >> 8) & 0xFFFFU) + (lo2 >> 24));
+            acc2 += cast(ulong)(((hi2 << 8) & 0xFF00U) + ((hi2 >> 8) & 0xFFFFU) + (hi2 >> 24));
+        }
+        else version (BigEndian)
+        {
+            acc += cast(ulong)((w >> 48) + ((w >> 32) & 0xFFFFUL) + (
+                    (w >> 16) & 0xFFFFUL) + (w & 0xFFFFUL));
+            acc2 += cast(ulong)((x >> 48) + ((x >> 32) & 0xFFFFUL) + (
+                    (x >> 16) & 0xFFFFUL) + (x & 0xFFFFUL));
+        }
+        else
+        {
+            static assert(false, "checksumAdd supports little-endian and big-endian targets");
+        }
+        i += 16;
+    }
+    while (i + 8 <= data.length)
+    {
+        ulong w;
+        memcpy(&w, data.ptr + i, 8);
+        version (LittleEndian)
+        {
+            // LE load reverses each 4-byte group. For one group d,
+            // the two big-endian words sum to ((d << 8) & 0xFF00)
+            // (high bytes) + ((d >> 8) & 0xFFFF) (low0, high1)
+            // + (d >> 24) (low1). The same terms cover both groups.
+            immutable uint lo = cast(uint) w;
+            immutable uint hi = cast(uint)(w >> 32);
+            acc += cast(ulong)(((lo << 8) & 0xFF00U) + ((lo >> 8) & 0xFFFFU) + (
+                    lo >> 24) + ((hi << 8) & 0xFF00U) + ((hi >> 8) & 0xFFFFU) + (hi >> 24));
+        }
+        else version (BigEndian)
+        {
+            // BE load keeps word order: four 16-bit lanes hold words.
+            acc += cast(ulong)((w >> 48) + ((w >> 32) & 0xFFFFUL) + (
+                    (w >> 16) & 0xFFFFUL) + (w & 0xFFFFUL));
+        }
+        else
+        {
+            static assert(false, "checksumAdd supports little-endian and big-endian targets");
+        }
+        i += 8;
+    }
     while (i + 1 < data.length)
     {
-        sum += (cast(uint) data[i] << 8) | cast(uint) data[i + 1];
+        acc += (cast(ulong) data[i] << 8) | cast(ulong) data[i + 1];
         i += 2;
     }
     if (i < data.length)
     {
-        sum += cast(uint) data[i] << 8;
+        acc += cast(ulong) data[i] << 8;
     }
-    while (sum >> 16)
+    acc += acc2;
+    acc += sum;
+    // Fold base-2^16 digits. Each step shrinks any 64-bit value, so
+    // at most five steps run.
+    while (acc >> 16)
     {
-        sum = (sum & 0xFFFFU) + (sum >> 16);
+        acc = (acc & 0xFFFFUL) + (acc >> 16);
     }
-    return sum;
+    return cast(uint) acc;
 }
 
 /// Folds 32-bit carries into the low 16 bits. Returns the folded sum
