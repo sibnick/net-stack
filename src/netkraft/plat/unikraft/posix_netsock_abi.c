@@ -357,8 +357,11 @@ static int nk_iov_plan(const struct iovec *iov, size_t iovcnt, int dgram)
 	if (!iov)
 		return -EINVAL;
 	for (i = 0; i < iovcnt; i++) {
-		if (!iov[i].iov_base && iov[i].iov_len)
+		if (!iov[i].iov_base && iov[i].iov_len) {
+			if (dgram)
+				return -EFAULT;
 			return NK_IOV_SPLIT; /* let sendto report it */
+		}
 		if (iov[i].iov_len > NK_UDP_MAX_DATAGRAM - need) {
 			if (dgram)
 				return -EMSGSIZE;
@@ -408,6 +411,8 @@ static ssize_t nk_send_iov(posix_sock *sock, const struct iovec *iov,
 		return nk_sendto(sock, stage, off, flags, name, namelen);
 	}
 	for (i = 0; i < iovcnt; i++) {
+		if (iov[i].iov_len == 0)
+			continue;
 		ssize_t n = nk_sendto(sock, iov[i].iov_base, iov[i].iov_len,
 		                      flags, name, namelen);
 
