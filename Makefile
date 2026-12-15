@@ -7,14 +7,25 @@ BUILD_DIR   ?= build
 UK_ROOT     ?= $(CURDIR)/.unikraft/unikraft
 UK_BUILD    ?= $(abspath $(BUILD_DIR)/unikraft)
 
-DFLAGS      ?= -betterC -O2 -w -Isrc -Jspec/ast
+# Overflow-checked arithmetic switch (ticket 5fce520246). on selects the
+# source default: core.checkedint operations halt on overflow. off adds
+# -d-version=CheckedIntOff, the plain wrapping path for performance A/B
+# runs (ticket f1a77ce5fa). See src/netkraft/util/checked.d.
+CHECKED_INT ?= on
+ifeq ($(CHECKED_INT),off)
+CHECKED_DFLAGS := -d-version=CheckedIntOff
+else
+CHECKED_DFLAGS :=
+endif
+
+DFLAGS      ?= -betterC -O2 -w -Isrc -Jspec/ast $(CHECKED_DFLAGS)
 # Runtime unit tests need druntime's runner: LDC's -betterC -main emits an
 # empty main, so -betterC would silently skip every unittest block. The
 # library build stays -betterC; the CTFE static asserts still gate it at
 # compile time either way.
 # Test binaries also resolve the Phase 7 harness modules under tests/
 # by their netkraft.conformance.* names (ticket 729b145583).
-TEST_DFLAGS ?= -g -unittest -w -Isrc -Itests -Jspec/ast -J.
+TEST_DFLAGS ?= -g -unittest -w -Isrc -Itests -Jspec/ast -J. $(CHECKED_DFLAGS)
 
 SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
@@ -33,7 +44,7 @@ RFC_BIN     := $(BUILD_DIR)/netkraft_rfc_vectors
 # any host libraries; the container bind-mounts it from build/.
 TAPNET_BIN   := $(BUILD_DIR)/conformance/bin/netkraft_tapnet
 TAPNET_SRCS  := $(filter tests/netkraft/conformance/%,$(TESTS)) tests/netkraft/conformance/tapnet/runner.d
-TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast
+TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast $(CHECKED_DFLAGS)
 # Host platform sample server (ticket 890759119f). The stack running
 # on Linux without Unikraft, through the plat/host device layer.
 HOST_BIN     := $(BUILD_DIR)/netkraft_host

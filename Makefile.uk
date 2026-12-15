@@ -13,6 +13,13 @@ LIBNETKRAFT_DOBJS-y := $(patsubst $(LIBNETKRAFT_BASE)/src/%.d,$(LIBNETKRAFT_BUIL
 # Ticket 8544104a75: release profile -O3. LTO stays off: Unikraft links
 # through gcc/BFD, which cannot consume LLVM bitcode from ldc2 objects.
 LIBNETKRAFT_DFLAGS-y += -betterC -enable-asserts=true -checkaction=halt -O3 -w -d-version=Unikraft
+
+# Checked arithmetic switch shared with the root Makefile (ticket
+# 5fce520246). The checked path is the source default; CHECKED_INT=off
+# selects the plain wrapping path for performance A/B runs.
+ifeq ($(CHECKED_INT),off)
+LIBNETKRAFT_DFLAGS-y += -d-version=CheckedIntOff
+endif
 LIBNETKRAFT_DFLAGS-y += -I$(LIBNETKRAFT_BASE)/src
 LIBNETKRAFT_DFLAGS-y += -J$(LIBNETKRAFT_BASE)/spec/ast
 
