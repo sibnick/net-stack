@@ -98,7 +98,7 @@ private void completeRxPartialCsum(void* data, ushort len, ref ubyte flags) @tru
     if (data is null || len < ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN)
         return;
     ubyte[] frame = (cast(ubyte*) data)[0 .. len];
-    if (frame[12] != 0x08 || frame[13] != 0x00)
+    if (frame[12] != 0x08 || frame[13] != 0x00 || (frame[ETH_HLEN] >> 4) != 4)
         return; // not IPv4
     immutable size_t ihlBytes = cast(size_t)(frame[14] & 0x0F) * 4;
     if (ihlBytes < IPV4_HLEN_MIN || ETH_HLEN + ihlBytes + UDP_HLEN > len)
@@ -131,6 +131,8 @@ private void completeRxPartialCsum(void* data, ushort len, ref ubyte flags) @tru
     }
     if (proto == IPPROTO_UDP)
     {
+        if (l4End < l4 + UDP_HLEN)
+            return;
         frame[l4 + 6 .. l4 + 8] = 0;
         immutable ushort csum = udpChecksum(srcIp, dstIp, frame[l4 .. l4End]);
         frame[l4 + 6] = cast(ubyte)(csum >> 8);
@@ -1420,7 +1422,8 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             {
                 immutable bool badFatal = end.rc < 0 ? end.pkt !is null
                     || !rxStatusTransient(end.rc) : (
-                            (end.rc & UK_NETDEV_STATUS_SUCCESS) != 0) != (end.pkt !is null);
+                            ((end.rc & UK_NETDEV_STATUS_SUCCESS) != 0) != (end.pkt !is null)
+                            || (end.pkt is null && end.rc != 0 && !rxStatusTransient(end.rc)));
                 if (badFatal)
                     latchIoError(end.rc);
                 if (end.pkt !is null && ops.freeNetbufFn !is null)

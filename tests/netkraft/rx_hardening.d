@@ -810,3 +810,69 @@ unittest
     assert(queue.pollRx() == 1);
     assert(queue.hasIoError());
 }
+
+@("completeRxPartialCsum rejects truncated IPv4 UDP inside padded Ethernet frame")
+unittest
+{
+    // Ticket 61827a7637: 60-byte padded Ethernet frame whose IPv4 totalLen
+    // is 24 (20-byte IPv4 header + only 4 bytes of UDP). Must not touch
+    // bytes past l4End or set UK_NETBUF_F_DATA_VALID.
+    MockRxDev dev;
+    dev.mac.addrBytes = HOST_MAC;
+    UkNetdevOps ops = mockOps(dev);
+    auto shim = NetdevShim.create(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert(shim.init(64, 64, 1, 1));
+    assert(shim.start());
+    NetdevQueue queue;
+    assert(shim.bindQueue(0, queue));
+
+    ubyte[60] frame;
+    frame[] = 0xAA;
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    frame[14] = 0x45; // IPv4, IHL=5 (20 bytes)
+    frame[16] = 0x00;
+    frame[17] = 24;   // totalLen = 24 -> l4End = 38 < l4 + UDP_HLEN (42)
+    frame[20] = 0x00;
+    frame[21] = 0x00; // non-fragment
+    frame[23] = 17;   // IPPROTO_UDP
+
+    dev.queueRx(frame[], UK_NETBUF_F_PARTIAL_CSUM);
+    assert(queue.pollRx() == 1);
+    assert(!queue.hasIoError());
+
+    ubyte[256] dst;
+    size_t len;
+    ulong ts;
+    bool hwValid;
+    assert(queue.recvPacketChecked(dst[], len, ts, hwValid));
+    assert(len == 60);
+    assert(!hwValid);
+    // Bytes at l4 + 6 .. l4 + 8 (offsets 40..42) must stay untouched.
+    assert(dst[40] == 0xAA && dst[41] == 0xAA);
+}
+
+@("Burst RX: positive non-transient tail status without pkt latches ioError")
+unittest
+{
+    // Ticket 61827a7637: parity with rxOneFn when rc == UK_NETDEV_STATUS_MORE
+    // and pkt is null.
+    MockRxDev dev;
+    dev.mac.addrBytes = HOST_MAC;
+    UkNetdevOps ops = mockOps(dev);
+    () @trusted { ops.rxBurstFn = &mRxBurst; }();
+    auto shim = NetdevShim.create(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert(shim.init(64, 64, 1, 1));
+    assert(shim.start());
+    NetdevQueue queue;
+    assert(shim.bindQueue(0, queue));
+
+    ubyte[96] frame;
+    immutable size_t frameLen = buildTcpFrame(51009, 80, 16, 0, 0x10,
+            CsumMode.full, false, frame[]);
+    assert(frameLen > 0);
+    dev.queueRx(frame[0 .. frameLen], 0);
+    dev.queueRxStop(UK_NETDEV_STATUS_MORE);
+    assert(queue.pollRx() == 1);
+    assert(queue.hasIoError());
+}
