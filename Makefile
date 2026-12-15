@@ -77,7 +77,7 @@ LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 LEM_SRCS    := $(wildcard spec/upstream/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host bench-checkedint clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host bench-checkedint clean
 
 all: $(LIB_TARGET)
 
@@ -87,21 +87,27 @@ $(BENCH_BIN): tests/netkraft/checkedint_bench.d $(SRCS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TAPNET_DFLAGS) -link-defaultlib-shared=false -L-static $(SRCS) $< -of=$@
 
-$(BUILD_DIR)/obj/%.o: src/%.d
+# Modules string-import the generated spec/ast tables through -Jspec/ast,
+# so every object depends on the regenerated artifacts (ticket 0aa4518f9f).
+$(BUILD_DIR)/obj/%.o: src/%.d $(AST_SPECS)
 	@mkdir -p $(dir $@)
 	$(LDC2) $(DFLAGS) -c $< -of=$@
 
-$(LIB_TARGET): $(OBJS) $(AST_SPECS)
+# Archive the objects only. The spec/ast artifacts are build inputs, not
+# library members, so they never join libnetkraft.a (ticket 0aa4518f9f).
+$(LIB_TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
 # Timestamp-driven regeneration: Make reruns the parser only when a Lem
 # source or parser file is newer than the artifacts. A no-op run costs
-# one parser invocation.
+# one parser invocation. One parser run writes all three files, so the
+# & groups them as one rule. Make -j runs it once and sees all three
+# outputs from the single invocation (ticket 0aa4518f9f).
 .PHONY: spec-ast
 spec-ast: $(AST_SPECS)
 
-$(AST_SPECS): $(LEM_PARSER_BIN) $(LEM_SRCS) $(PARSER_SRCS)
+$(AST_SPECS) &: $(LEM_PARSER_BIN) $(LEM_SRCS) $(PARSER_SRCS)
 	@mkdir -p $(BUILD_DIR)
 	$(LEM_PARSER_BIN) --out spec/ast/protocol_ir.json
 
