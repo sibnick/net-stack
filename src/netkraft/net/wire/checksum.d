@@ -2,6 +2,7 @@
 module netkraft.net.wire.checksum;
 
 import core.stdc.string : memcpy;
+import netkraft.util.checked : toExact;
 
 @safe @nogc nothrow pure:
 
@@ -169,10 +170,14 @@ ushort partialChecksumSeed(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
 }
 
 /// Computes an IPv4 transport checksum over a pseudo-header and segment bytes.
+/// toExact guards the length term: a segment past 65535 bytes would
+/// silently fold a truncated length into the checksum (ticket
+/// 512f86486d). Every caller today passes MTU-bound segments, so the
+/// check is a net, not a new limit.
 ushort transportChecksum(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
         ubyte protocol, const(ubyte)[] segment)
 {
-    uint sum = pseudoHeaderSum(srcIp, dstIp, protocol, cast(ushort) segment.length);
+    uint sum = pseudoHeaderSum(srcIp, dstIp, protocol, toExact!ushort(segment.length));
     sum = checksumAdd(sum, segment);
     return checksumFold(sum);
 }
