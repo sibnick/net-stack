@@ -36,26 +36,34 @@
 module netkraft.util.checked;
 
 import core.checkedint : addu, subu, mulu, adds, subs, muls;
+import std.traits : Unqual; // compile-time metadata only
 
 @safe:
 @nogc:
 nothrow:
 pure:
 
+// Call sites use `immutable` locals everywhere, so the templates match
+// on Unqual!T and compute in the plain type.
+
 /// Unsigned addition that reports its carry. The result wraps; the flag
 /// records the carry out of the top bit.
-T addChecked(T)(T x, T y, ref bool overflow) if (is(T == uint) || is(T == ulong))
+T addChecked(T)(T x, T y, ref bool overflow)
+        if (is(Unqual!T == uint) || is(Unqual!T == ulong))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
-        immutable T r = x + y;
-        overflow = overflow || r < x;
+        immutable R a = x, b = y;
+        immutable R r = a + b;
+        overflow = overflow || r < a;
         return r;
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        immutable T r = addu(x, y, ovf);
+        immutable R r = addu(a, b, ovf);
         overflow = overflow || ovf;
         return r;
     }
@@ -63,18 +71,22 @@ T addChecked(T)(T x, T y, ref bool overflow) if (is(T == uint) || is(T == ulong)
 
 /// Unsigned subtraction that reports its borrow. The result wraps; the
 /// flag records the borrow below zero.
-T subChecked(T)(T x, T y, ref bool overflow) if (is(T == uint) || is(T == ulong))
+T subChecked(T)(T x, T y, ref bool overflow)
+        if (is(Unqual!T == uint) || is(Unqual!T == ulong))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
-        immutable T r = x - y;
-        overflow = overflow || r > x;
+        immutable R a = x, b = y;
+        immutable R r = a - b;
+        overflow = overflow || r > a;
         return r;
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        immutable T r = subu(x, y, ovf);
+        immutable R r = subu(a, b, ovf);
         overflow = overflow || ovf;
         return r;
     }
@@ -82,28 +94,32 @@ T subChecked(T)(T x, T y, ref bool overflow) if (is(T == uint) || is(T == ulong)
 
 /// Unsigned multiplication that reports overflow beyond the type range.
 /// The result wraps to the low bits.
-T mulChecked(T)(T x, T y, ref bool overflow) if (is(T == uint) || is(T == ulong))
+T mulChecked(T)(T x, T y, ref bool overflow)
+        if (is(Unqual!T == uint) || is(Unqual!T == ulong))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
-        static if (T.max == ulong.max)
+        immutable R a = x, b = y;
+        static if (R.max == ulong.max)
         {
             // The ulong product would itself wrap, so guard with a
             // divide. The multiply deliberately wraps to the low bits.
-            overflow = overflow || (y != 0 && x > T.max / y);
-            return x * y;
+            overflow = overflow || (b != 0 && a > R.max / b);
+            return a * b;
         }
         else
         {
-            immutable ulong product = cast(ulong) x * cast(ulong) y;
-            overflow = overflow || product > T.max;
-            return cast(T) product;
+            immutable ulong product = cast(ulong) a * cast(ulong) b;
+            overflow = overflow || product > R.max;
+            return cast(R) product;
         }
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        immutable T r = mulu(x, y, ovf);
+        immutable R r = mulu(a, b, ovf);
         overflow = overflow || ovf;
         return r;
     }
@@ -111,19 +127,22 @@ T mulChecked(T)(T x, T y, ref bool overflow) if (is(T == uint) || is(T == ulong)
 
 /// Addition that must not overflow. Halts on overflow.
 T addExact(T)(T x, T y)
-        if (is(T == uint) || is(T == ulong) || is(T == int) || is(T == long))
+        if (is(Unqual!T == uint) || is(Unqual!T == ulong)
+            || is(Unqual!T == int) || is(Unqual!T == long))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
         return x + y;
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        static if (T.min == 0)
-            immutable T r = addu(x, y, ovf);
+        static if (R.min == 0)
+            immutable R r = addu(a, b, ovf);
         else
-            immutable T r = adds(x, y, ovf);
+            immutable R r = adds(a, b, ovf);
         assert(!ovf, "checked arithmetic: addExact overflow");
         return r;
     }
@@ -131,19 +150,22 @@ T addExact(T)(T x, T y)
 
 /// Subtraction that must not underflow or overflow. Halts on overflow.
 T subExact(T)(T x, T y)
-        if (is(T == uint) || is(T == ulong) || is(T == int) || is(T == long))
+        if (is(Unqual!T == uint) || is(Unqual!T == ulong)
+            || is(Unqual!T == int) || is(Unqual!T == long))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
         return x - y;
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        static if (T.min == 0)
-            immutable T r = subu(x, y, ovf);
+        static if (R.min == 0)
+            immutable R r = subu(a, b, ovf);
         else
-            immutable T r = subs(x, y, ovf);
+            immutable R r = subs(a, b, ovf);
         assert(!ovf, "checked arithmetic: subExact overflow");
         return r;
     }
@@ -151,19 +173,22 @@ T subExact(T)(T x, T y)
 
 /// Multiplication that must stay inside the type range. Halts on overflow.
 T mulExact(T)(T x, T y)
-        if (is(T == uint) || is(T == ulong) || is(T == int) || is(T == long))
+        if (is(Unqual!T == uint) || is(Unqual!T == ulong)
+            || is(Unqual!T == int) || is(Unqual!T == long))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
         return x * y;
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        static if (T.min == 0)
-            immutable T r = mulu(x, y, ovf);
+        static if (R.min == 0)
+            immutable R r = mulu(a, b, ovf);
         else
-            immutable T r = muls(x, y, ovf);
+            immutable R r = muls(a, b, ovf);
         assert(!ovf, "checked arithmetic: mulExact overflow");
         return r;
     }
@@ -171,47 +196,56 @@ T mulExact(T)(T x, T y)
 
 /// Unsigned addition clamped at the type maximum. Saturating is the
 /// result in both builds: the CheckedIntOff flag does not relax it.
-T addSat(T)(T x, T y) if (is(T == uint) || is(T == ulong))
+T addSat(T)(T x, T y) if (is(Unqual!T == uint) || is(Unqual!T == ulong))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
-        return y > T.max - x ? T.max : x + y;
+        immutable R a = x, b = y;
+        return b > R.max - a ? R.max : a + b;
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        immutable T r = addu(x, y, ovf);
-        return ovf ? T.max : r;
+        immutable R r = addu(a, b, ovf);
+        return ovf ? R.max : r;
     }
 }
 
 /// Unsigned subtraction clamped at zero.
-T subSat(T)(T x, T y) if (is(T == uint) || is(T == ulong))
+T subSat(T)(T x, T y) if (is(Unqual!T == uint) || is(Unqual!T == ulong))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
-        return y > x ? 0 : x - y;
+        immutable R a = x, b = y;
+        return b > a ? 0 : a - b;
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        immutable T r = subu(x, y, ovf);
+        immutable R r = subu(a, b, ovf);
         return ovf ? 0 : r;
     }
 }
 
 /// Unsigned multiplication clamped at the type maximum.
-T mulSat(T)(T x, T y) if (is(T == uint) || is(T == ulong))
+T mulSat(T)(T x, T y) if (is(Unqual!T == uint) || is(Unqual!T == ulong))
 {
+    alias R = Unqual!T;
     version (CheckedIntOff)
     {
-        return y != 0 && x > T.max / y ? T.max : x * y;
+        immutable R a = x, b = y;
+        return b != 0 && a > R.max / b ? R.max : a * b;
     }
     else
     {
+        immutable R a = x, b = y;
         bool ovf;
-        immutable T r = mulu(x, y, ovf);
-        return ovf ? T.max : r;
+        immutable R r = mulu(a, b, ovf);
+        return ovf ? R.max : r;
     }
 }
 
@@ -219,38 +253,41 @@ T mulSat(T)(T x, T y) if (is(T == uint) || is(T == ulong))
 /// Use it wherever a wider length or count crosses into a wire field
 /// or a stored narrower type.
 T toExact(T, U)(U value)
-        if ((is(T == ushort) || is(T == uint) || is(T == ulong) || is(T == int))
-            && (is(U == int) || is(U == uint) || is(U == long) || is(U == ulong)))
+        if ((is(Unqual!T == ushort) || is(Unqual!T == uint)
+            || is(Unqual!T == ulong) || is(Unqual!T == int)) && (is(Unqual!U == int)
+            || is(Unqual!U == uint) || is(Unqual!U == long) || is(Unqual!U == ulong)))
 {
+    alias Dst = Unqual!T;
+    alias Src = Unqual!U;
     version (CheckedIntOff)
     {
         return cast(T) value;
     }
     else
     {
-        enum srcUnsigned = U.min == 0;
-        enum dstUnsigned = T.min == 0;
+        immutable Src v = value;
+        enum srcUnsigned = Src.min == 0;
+        enum dstUnsigned = Dst.min == 0;
         static if (srcUnsigned)
         {
-            assert(value <= cast(U) T.max, "checked arithmetic: toExact truncation");
+            assert(v <= cast(Src) Dst.max, "checked arithmetic: toExact truncation");
         }
         else static if (dstUnsigned)
         {
-            // U is signed here, so compare where T.max always fits: a
+            // Src is signed here, so compare where Dst.max always fits: a
             // ulong target covers every non-negative value, and any
-            // smaller unsigned T.max fits in long. Casting T.max to U
-            // would wrap negative for U == int.
-            static if (T.max == ulong.max)
-                assert(value >= 0, "checked arithmetic: toExact truncation");
+            // smaller unsigned Dst.max fits in long. Casting Dst.max to
+            // Src would wrap negative for Src == int.
+            static if (Dst.max == ulong.max)
+                assert(v >= 0, "checked arithmetic: toExact truncation");
             else
-                assert(value >= 0 && value <= cast(long) T.max,
-                        "checked arithmetic: toExact truncation");
+                assert(v >= 0 && v <= cast(long) Dst.max, "checked arithmetic: toExact truncation");
         }
         else
         {
-            assert(value >= T.min && value <= T.max, "checked arithmetic: toExact truncation");
+            assert(v >= Dst.min && v <= Dst.max, "checked arithmetic: toExact truncation");
         }
-        return cast(T) value;
+        return cast(T) v;
     }
 }
 
@@ -303,6 +340,19 @@ T toExact(T, U)(U value)
     assert(toExact!uint(7) == 7u);
     assert(toExact!uint(int.max) == 2147483647u);
     assert(toExact!ulong(0) == 0UL);
+}
+
+@system unittest
+{
+    // Qualified arguments work: call sites pass immutable locals.
+    immutable uint big = uint.max - 1;
+    assert(addExact(big, 1u) == uint.max);
+    assert(addSat(big, 2u) == uint.max);
+    assert(toExact!uint(big) == big);
+    immutable ulong ubig = ulong.max - 1;
+    assert(addExact(ubig, 1UL) == ulong.max);
+    bool ovf;
+    assert(addChecked(ubig, 2UL, ovf) == 0UL && ovf);
 }
 
 // The checked path also computes at compile time, so the model

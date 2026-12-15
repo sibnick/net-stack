@@ -14,6 +14,7 @@
 module netkraft.net.tcp.options;
 
 import netkraft.net.tcp.seq : SeqForeign;
+import netkraft.util.checked : mulExact;
 
 @safe @nogc nothrow pure:
 
@@ -323,11 +324,13 @@ uint writeOptions(const OutOptions o, ref ubyte[] buf) pure @nogc nothrow
 
 /// Applies one window-scale factor to a header window (RFC 1323
 /// section 2). The product is capped at TCP_MAXWIN << TCP_MAXWINSCALE
-/// (1073676288), which fits a uint.
+/// (1073676288), which fits a uint. A caller that hands in a
+/// pre-scaled window would cross the uint bound; mulExact halts there
+/// instead of wrapping (ticket 512f86486d).
 uint scaleWindow(uint hdrWindow, uint scale) pure @nogc nothrow
 {
     immutable uint s = scale > TCP_MAXWINSCALE ? TCP_MAXWINSCALE : scale;
-    return hdrWindow << s;
+    return mulExact(hdrWindow, 1u << s);
 }
 
 private ushort rd16(const(ubyte)[] b) pure @nogc nothrow

@@ -37,6 +37,7 @@ module netkraft.net.tcp.congestion;
 import netkraft.meta.config : CongestionAlgo;
 import netkraft.net.tcp.seq : SeqLocal;
 import netkraft.net.tcp.tcb : TcpCb;
+import netkraft.util.checked : addExact, addSat, mulExact, subExact, toExact;
 
 @safe @nogc nothrow pure:
 
@@ -130,7 +131,7 @@ bool onDupAck(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const uin
     {
         // RFC 6582 section 3.4: each further duplicate ACK inflates
         // cwnd by one segment so the sender can probe the path.
-        cb.snd_cwnd += mss;
+        cb.snd_cwnd = addSat(cb.snd_cwnd, mss);
         return false;
     }
     if (cb.t_dupacks < ubyte.max)
@@ -142,7 +143,7 @@ bool onDupAck(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const uin
     cb.snd_recover = SeqLocal(cb.snd_nxt.raw);
     lossResponse(cb, st, algo, mss, priorFlight, nowTicks, true);
     if (algo != CongestionAlgo.bbr)
-        cb.snd_cwnd += 3 * mss; // RFC 6582 reno inflation
+        cb.snd_cwnd = addSat(cb.snd_cwnd, mulExact(3u, mss)); // RFC 6582 reno inflation
     return true;
 }
 
@@ -165,7 +166,8 @@ void onAck(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const CcAck 
         // RFC 6582 3.4/3.5 partial acknowledgement: cwnd accounts the
         // flight the ACK moved out, plus one segment.
         immutable uint moved = e.priorFlight > e.inFlight ? e.priorFlight - e.inFlight : 0;
-        cb.snd_cwnd = cb.snd_cwnd > moved + mss(e) ? cb.snd_cwnd - moved + mss(e) : mss(e);
+        immutable uint want = addSat(moved, mss(e));
+        cb.snd_cwnd = cb.snd_cwnd > want ? addSat(subExact(cb.snd_cwnd, moved), mss(e)) : mss(e);
         return;
     }
     switch (algo)
@@ -176,8 +178,7 @@ void onAck(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const CcAck 
         if (cb.snd_cwnd < cb.snd_ssthresh)
         {
             immutable uint incSs = e.ackedBytes > e.mss ? e.mss : e.ackedBytes;
-            immutable ulong sumSs = cast(ulong) cb.snd_cwnd + incSs;
-            cb.snd_cwnd = sumSs > uint.max ? uint.max : cast(uint) sumSs;
+            cb.snd_cwnd = addSat(cb.snd_cwnd, incSs);
         }
         else if (cb.snd_cwnd == 0)
             cb.snd_cwnd = mss(e); // nothing to divide by: one segment
@@ -185,10 +186,9 @@ void onAck(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const CcAck 
         {
             // Floor the increment at one byte: above cwnd = MSS^2 the
             // quotient truncates to zero and growth stalls (ticket
-            // b8c0db3996). The ulong sum keeps cwnd from wrapping.
+            // b8c0db3996). addSat clamps cwnd at the uint bound.
             immutable uint inc = cast(uint)(cast(ulong) e.mss * e.mss / cb.snd_cwnd);
-            immutable ulong sum = cast(ulong) cb.snd_cwnd + (inc > 0 ? inc : 1);
-            cb.snd_cwnd = sum > uint.max ? uint.max : cast(uint) sum;
+            cb.snd_cwnd = addSat(cb.snd_cwnd, inc > 0 ? inc : 1);
         }
         break;
     case CongestionAlgo.cubic:
@@ -217,7 +217,8 @@ void onTimeout(ref TcpCb cb, ref CcState st, const CongestionAlgo algo, const ui
         st.bbr.mode = BbrMode.probeRtt;
         st.bbr.probeRttStart = nowTicks;
         st.bbr.probeRttUntil = nowTicks + 200; // 200 ms (1 tick = 1 ms)
-        cb.snd_cwnd = 4 * mss < priorFlight ? 4 * mss : priorFlight;
+        immutable uint fourMss = mulExact(4u, mss);
+        cb.snd_cwnd = fourMss < priorFlight ? fourMss : priorFlight;
         if (cb.snd_cwnd < mss)
             cb.snd_cwnd = mss;
     }
@@ -301,8 +302,8 @@ uint cubicFriendlyMss(const uint wmaxMss, const ulong tFp) pure @nogc nothrow
     immutable long base = cast(long) wmaxMss * 7L / 10L * CUBIC_FP;
     immutable long grow = 3L * (cast(long) tFp - k * CUBIC_FP) / 2L;
     if (grow <= 0)
-        return cast(uint)(base / CUBIC_FP);
-    return cast(uint)((base + grow) / CUBIC_FP);
+        return toExact!uint(base / CUBIC_FP);
+    return toExact!uint((base + grow) / CUBIC_FP);
 }
 
 private void cubicAck(ref TcpCb cb, ref CcState st, const CcAck e) pure @nogc nothrow
@@ -311,9 +312,9 @@ private void cubicAck(ref TcpCb cb, ref CcState st, const CcAck e) pure @nogc no
     {
         // No loss history: plain slow start (RFC 8312 section 4.2).
         if (cb.snd_cwnd < cb.snd_ssthresh)
-            cb.snd_cwnd += e.ackedBytes > e.mss ? e.mss : e.ackedBytes;
+            cb.snd_cwnd = addSat(cb.snd_cwnd, e.ackedBytes > e.mss ? e.mss : e.ackedBytes);
         else
-            cb.snd_cwnd += e.mss;
+            cb.snd_cwnd = addSat(cb.snd_cwnd, e.mss);
         return;
     }
     // RTT-boundary update: advance one MSS worth of RTT per window.
@@ -328,15 +329,15 @@ private void cubicAck(ref TcpCb cb, ref CcState st, const CcAck e) pure @nogc no
     immutable uint target = cubicTargetMss(st.wmaxMss, tFp);
     immutable uint friendly = cubicFriendlyMss(st.wmaxMss, tFp);
     immutable bool friendlyRegion = target < friendly; // RFC 8312 5.3
-    uint next = friendlyRegion ? friendly > wMss ? friendly : wMss + 1 : target > wMss
-        ? target : wMss + 1;
+    uint next = friendlyRegion ? friendly > wMss ? friendly : addExact(wMss,
+            1u) : target > wMss ? target : addExact(wMss, 1u);
     // The cube clamp can hand back a near-UINT_MAX target: keep the
     // byte product inside uint (ticket b8c0db3996).
     immutable uint mssCap = uint.max / e.mss;
     if (next > mssCap)
         next = mssCap;
     if (next > cb.snd_cwnd / e.mss) // never shrink at an RTT boundary
-        cb.snd_cwnd = next * e.mss;
+        cb.snd_cwnd = mulExact(next, e.mss);
 }
 
 /// Integer cube root (floor), binary search over uint range.
@@ -440,7 +441,7 @@ struct Bbr
         }
         // Accrue the budget at the pacing rate; credit caps at one
         // segment so an idle sender does not bank a large burst.
-        pacingBudget += rate * (t > pacingStamp ? t - pacingStamp : 0);
+        pacingBudget = addExact(pacingBudget, mulExact(rate, t > pacingStamp ? t - pacingStamp : 0));
         if (pacingBudget > need)
             pacingBudget = need;
         if (pacingBudget >= need)
@@ -453,7 +454,7 @@ struct Bbr
         // Wait for the deficit: one tick credits `rate` milli-bytes.
         immutable ulong deficit = need - pacingBudget;
         immutable ulong wait = (deficit + rate - 1) / rate;
-        pacingBudget += wait * rate - need;
+        pacingBudget = subExact(addExact(pacingBudget, mulExact(wait, rate)), need);
         pacingStamp = t + wait;
         pacingNextTick = t + wait;
         return t + wait;
@@ -485,7 +486,7 @@ private void bwInsert(ref Bbr b, ulong rate) pure @nogc nothrow
 /// BBR's BDP in bytes: BtlBw * RTprop (RTT in ms = ticks).
 uint bbrBdp(const Bbr b) pure @nogc nothrow
 {
-    return cast(uint)(b.btlBwBps * b.rtpropTicks / 1000UL);
+    return toExact!uint(b.btlBwBps * b.rtpropTicks / 1000UL);
 }
 
 /// The current pacing gain in 1/16 units.
@@ -523,7 +524,7 @@ private void bbrAck(ref TcpCb cb, ref Bbr b, const CcAck e) pure @nogc nothrow
     immutable ulong rate = deliveryRate(e);
     if (rate > 0)
         bwInsert(b, rate);
-    b.delivered += e.ackedBytes;
+    b.delivered = addExact(b.delivered, cast(ulong) e.ackedBytes);
     // ProbeRTT bookkeeping first.
     if (b.mode == BbrMode.probeRtt)
     {
@@ -577,7 +578,8 @@ private void bbrAck(ref TcpCb cb, ref Bbr b, const CcAck e) pure @nogc nothrow
         b.mode = BbrMode.probeRtt;
         b.probeRttStart = e.nowTicks;
         b.probeRttUntil = e.nowTicks + BBR_PROBE_RTT_DURATION;
-        cb.snd_cwnd = 4 * e.mss < e.inFlight ? 4 * e.mss : e.inFlight;
+        immutable uint fourSeg = mulExact(4u, e.mss);
+        cb.snd_cwnd = fourSeg < e.inFlight ? fourSeg : e.inFlight;
         if (cb.snd_cwnd < e.mss)
             cb.snd_cwnd = e.mss;
     }
@@ -595,7 +597,7 @@ private uint cwndTarget(const Bbr b, const uint mss) pure @nogc nothrow
     immutable ulong cap = 2UL * bdp + BBR_CWND_HEADROOM_MSS * mss;
     immutable ulong mssFloor = mss > 0 ? mss : 1;
     immutable ulong v = t < cap ? t : cap;
-    return cast(uint)(v > mssFloor ? v : mssFloor);
+    return toExact!uint(v > mssFloor ? v : mssFloor);
 }
 
 // ---------------------------------------------------------------------------
