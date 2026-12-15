@@ -148,6 +148,10 @@ script remembers the mirror path and the push URL.
 # Build the -betterC static library (build/libnetkraft.a)
 make
 
+# Build with plain wrapping arithmetic instead of the default checked
+# arithmetic (netkraft.util.checked; for performance A/B runs only)
+make CHECKED_INT=off
+
 # Verify CTFE state generation and run meta compiler unit tests
 make test-meta
 
