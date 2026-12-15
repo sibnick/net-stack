@@ -50,8 +50,16 @@ NK_KERNEL   ?= $(if $(filter $(CURDIR)/%,$(UK_KERNEL)),/netkraft/$(patsubst $(CU
 PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
 LEM_PARSER_BIN := $(BUILD_DIR)/lem_parser
 LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
+# Pinned Lem specification inputs and the committed spec/ast artifacts.
+# A build regenerates the artifacts in place when a Lem source or the
+# parser is newer than them (the parser run costs about 0.3 s). The
+# artifacts stay committed; commit regenerated artifacts together with
+# the source change. The test-spec gate still checks byte-identity with
+# `lem_parser --verify`.
+LEM_SRCS    := $(wildcard spec/upstream/*.lem)
+AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
 
 all: $(LIB_TARGET)
 
@@ -59,9 +67,19 @@ $(BUILD_DIR)/obj/%.o: src/%.d
 	@mkdir -p $(dir $@)
 	$(LDC2) $(DFLAGS) -c $< -of=$@
 
-$(LIB_TARGET): $(OBJS)
+$(LIB_TARGET): $(OBJS) $(AST_SPECS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
+
+# Timestamp-driven regeneration: Make reruns the parser only when a Lem
+# source or parser file is newer than the artifacts. A no-op run costs
+# one parser invocation.
+.PHONY: spec-ast
+spec-ast: $(AST_SPECS)
+
+$(AST_SPECS): $(LEM_PARSER_BIN) $(LEM_SRCS) $(PARSER_SRCS)
+	@mkdir -p $(BUILD_DIR)
+	$(LEM_PARSER_BIN) --out spec/ast/protocol_ir.json
 
 $(LEM_PARSER_BIN): $(PARSER_SRCS)
 	@mkdir -p $(BUILD_DIR)

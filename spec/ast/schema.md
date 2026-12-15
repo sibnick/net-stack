@@ -99,7 +99,13 @@ Each rule object has these fields:
 
 ## Regeneration and Verification
 
-Build the D Lem parser, regenerate `protocol_ir.json`, and run all corpus tests:
+The committed artifacts in this directory regenerate automatically during
+the build: Make reruns the parser in place when a `spec/upstream/*.lem`
+file or `spec/parser/*.d` file is newer than them. Commit regenerated
+artifacts together with the source change that produced them. Do not edit
+these files by hand.
+
+To regenerate manually, build the D Lem parser and rerun all corpus tests:
 
 ```bash
 make lem-parser
