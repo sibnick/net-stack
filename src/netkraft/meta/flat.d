@@ -264,7 +264,11 @@ import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, 
     /// while tf_srtt_valid is false. The Lem model encodes the unmeasured
     /// case as the initial_cb seed instead, so a model run arms an
     /// unmeasured retransmit at the 3 s seed; measured-sample behavior is
-    /// identical on both sides.
+    /// identical on both sides. Divergence extended by ticket
+    /// b74518d85d: the platform also switches an unmeasured RexmtSyn to
+    /// the exponential table, as RFC 6298 5.5 requires on the 1 s base.
+    /// The model keeps the pinned fixed SYN list on its 3 s seed, so the
+    /// unmeasured SYN arming stays a documented platform-only deviation.
     ulong flatComputedRto(const uint[12] backoffs, uint shift, ref const(RttInf) ri) pure @nogc nothrow
     {
         ulong base = cast(ulong) ri.t_srtt + 4UL * cast(ulong) ri.t_rttvar;

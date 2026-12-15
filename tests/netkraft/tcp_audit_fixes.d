@@ -82,14 +82,17 @@ unittest
         startRexmtTimer(tt, ri, RexmtMode.Rexmt, shift, 0);
         assert(tt.deadline == want[shift]);
     }
-    // SYN table: the interval stays at the base for shifts 0..4, then
-    // doubles per shift like the pinned tcp_syn_backoffs list.
-    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 4, 0);
-    assert(tt.deadline == 1_000);
-    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 5, 0);
+    // Unmeasured SYN retransmits follow the exponential table on the
+    // 1 s RFC base (ticket b74518d85d, RFC 6298 2.1 and 5.5): the
+    // fixed SYN list applies only once a measured sample exists.
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 1, 0);
     assert(tt.deadline == 2_000);
-    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 8, 0);
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 4, 0);
     assert(tt.deadline == 16_000);
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 5, 0);
+    assert(tt.deadline == 32_000);
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 8, 0);
+    assert(tt.deadline == 64_000);
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 11, 0);
     assert(tt.deadline == 64_000);
 }
@@ -654,9 +657,10 @@ unittest
     RexmtTimer tt;
     startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 0, 1_000);
     assert(tt.mode == RexmtMode.RexmtSyn && tt.deadline == 2_000);
-    // The pinned SYN list still holds the base through shift 4.
-    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 4, 1_000);
-    assert(tt.deadline == 2_000);
+    // Shift 1 already doubles the base: exponential SYN backoff on
+    // the 1 s clamp (ticket b74518d85d, RFC 6298 5.5).
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 1, 1_000);
+    assert(tt.deadline == 3_000);
 }
 
 @("the second unmeasured retransmit doubles per the table")
@@ -695,4 +699,55 @@ unittest
     ri.t_rttvar = 50; // 800 < 1000
     startRexmtTimer(tt, ri, RexmtMode.Rexmt, 0, 0);
     assert(tt.deadline == TCPTV_MIN_TICKS);
+}
+
+// ---------------------------------------------------------------------------
+// Ticket b74518d85d: SYN backoff on the 1 s RFC initial RTO
+// ---------------------------------------------------------------------------
+
+@("unmeasured SYN retransmits double every shift up to the 64 s cap")
+unittest
+{
+    // RFC 6298 2.1 and 5.5: with the 1 s initial RTO the SYN clock
+    // must double on every loss. The old fixed SYN list sent five
+    // back-to-back 1 s retransmits first.
+    RttInf ri;
+    ri.t_srtt = TCPTV_RTOBASE_TICKS; // seed: unused while unmeasured
+    ri.t_rttmin = TCPTV_MIN_TICKS;
+    RexmtTimer tt;
+    enum uint[12] want = [
+            1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 64_000, 64_000,
+            64_000, 64_000, 64_000
+        ];
+    foreach (shift; 0 .. 12)
+    {
+        startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, shift, 0);
+        assert(tt.mode == RexmtMode.RexmtSyn);
+        assert(tt.deadline == want[shift]);
+    }
+}
+
+@("a measured SYN timer keeps the pinned fixed-base SYN list")
+unittest
+{
+    // Once tf_srtt_valid is set the Lem-pinned schedule returns:
+    // base * tcp_syn_backoffs[shift], so shifts 0..4 hold the base.
+    RttInf ri;
+    ri.t_srtt = 1_500;
+    ri.t_rttvar = 200; // base = 1500 + 4 * 200 = 2300
+    ri.t_rttmin = TCPTV_MIN_TICKS;
+    ri.tf_srtt_valid = true;
+    RexmtTimer tt;
+    foreach (shift; 0 .. 5)
+    {
+        startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, shift, 0);
+        assert(tt.deadline == 2_300);
+    }
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 5, 0);
+    assert(tt.deadline == 4_600);
+    startRexmtTimer(tt, ri, RexmtMode.RexmtSyn, 6, 0);
+    assert(tt.deadline == 9_200);
+    // Data retransmits stay exponential for the measured base too.
+    startRexmtTimer(tt, ri, RexmtMode.Rexmt, 4, 0);
+    assert(tt.deadline == 2_300 * 16);
 }

@@ -685,9 +685,9 @@ unittest
     // Nothing fires one ms early.
     assert(e.tbl.tickTimers(1999, txBuf[], txLen) == 0 && txLen == 0);
 
-    // shift 0 -> 1: deadline 2000 + 1000 * 1 = 3000 (the unmeasured
-    // base is the RFC 6298 1 s clamp, ticket 8da92f8137; the SYN list
-    // holds the base for shifts 0..4, ticket 74978079ca).
+    // shift 0 -> 1: deadline 2000 + 1000 * 2 = 4000 (the unmeasured
+    // base is the RFC 6298 1 s clamp, ticket 8da92f8137; SYN losses
+    // double on it from the first repeat, ticket b74518d85d).
     assert(e.tbl.tickTimers(2000, txBuf[], txLen) == 1);
     assert(txLen == 58); // the repeated SYN carries the MSS option
     uint seq, ack;
@@ -696,15 +696,15 @@ unittest
     assert((flags & TCP_SYN) != 0 && ack == 0);
     ShimTimers t;
     assert(e.tbl.timersOf(cli, t));
-    assert(t.rexmtArmed && t.rexmtShift == 1 && t.rexmtDeadline == 3000);
+    assert(t.rexmtArmed && t.rexmtShift == 1 && t.rexmtDeadline == 4000);
 
-    // shift 1 -> 2: deadline 3000 + 1000 * 1 = 4000.
-    assert(e.tbl.tickTimers(3000, txBuf[], txLen) == 1);
-    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 2 && t.rexmtDeadline == 4000);
-
-    // shift 2 -> 3: deadline 4000 + 1000 * 1 = 5000.
+    // shift 1 -> 2: deadline 4000 + 1000 * 4 = 8000.
     assert(e.tbl.tickTimers(4000, txBuf[], txLen) == 1);
-    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 3 && t.rexmtDeadline == 5000);
+    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 2 && t.rexmtDeadline == 8000);
+
+    // shift 2 -> 3: deadline 8000 + 1000 * 8 = 16000.
+    assert(e.tbl.tickTimers(8000, txBuf[], txLen) == 1);
+    assert(e.tbl.timersOf(cli, t) && t.rexmtShift == 3 && t.rexmtDeadline == 16000);
 }
 
 @("TCP: a partial ack restarts the RTO at the current shift; a full ack stops it")
@@ -1103,28 +1103,28 @@ unittest
 
     // Thirteen fires retransmit the SYN through the whole pinned BSD
     // backoff list: shift 0..12. The unmeasured base is the RFC 6298
-    // 1 s clamp (ticket 8da92f8137); the pinned tcp_syn_backoffs list
-    // holds the base for shifts 0..4 and doubles after; past index 11
-    // the fallback is the saturation value, so the last intervals sit
-    // on the 64 s cap (ticket 74978079ca).
+    // 1 s clamp (ticket 8da92f8137) and SYN losses back off
+    // exponentially on it (ticket b74518d85d, RFC 6298 2.1 and 5.5),
+    // so the interval doubles per shift; past index 11 the fallback
+    // is the saturation value, so the tail sits on the 64 s cap.
     enum ulong[13] fires = [
-            2000, 3000, 4000, 5000, 6000, 8000, 12000, 20000, 36000, 68000,
-            132000, 196000, 260000
+            2000, 4000, 8000, 16000, 32000, 64000, 128000, 192000, 256000,
+            320000, 384000, 448000, 512000
         ];
     ShimTimers t;
     foreach (i, ms; fires)
     {
-        if (ms == 260000)
-            reseed(e, 250000);
+        if (ms == 320000)
+            reseed(e, 310000);
         assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 58);
         assert(e.tbl.timersOf(cli, t));
         assert(t.rexmtArmed && t.rexmtShift == cast(ubyte)(i + 1));
-        assert(t.rexmtDeadline == (i + 1 < 13 ? fires[i + 1] : 324000));
+        assert(t.rexmtDeadline == (i + 1 < 13 ? fires[i + 1] : 576000));
     }
 
     // The fourteenth fire finds shift 13 > TCP_MAXRXTSHIFT: the
     // connection drops with a latched timeout and no frame.
-    assert(e.tbl.tickTimers(324000, txBuf[], txLen) == 1);
+    assert(e.tbl.tickTimers(576000, txBuf[], txLen) == 1);
     assert(txLen == 0);
     assert(e.tbl.softError(cli) == SocketError.timeout);
     assert((e.tbl.ready(cli) & READY_ERROR) != 0);
@@ -1221,8 +1221,9 @@ unittest
     assert(f1[0 .. 58] != f2[0 .. 58]);
 
     // Each slot backed off its own timer from its own retransmit.
-    assert(e.tbl.timersOf(cli1, t) && t.rexmtShift == 1 && t.rexmtDeadline == 3000);
-    assert(e.tbl.timersOf(cli2, t) && t.rexmtShift == 1 && t.rexmtDeadline == 3000);
+    // Unmeasured SYN repeats double on the 1 s base (ticket b74518d85d).
+    assert(e.tbl.timersOf(cli1, t) && t.rexmtShift == 1 && t.rexmtDeadline == 4000);
+    assert(e.tbl.timersOf(cli2, t) && t.rexmtShift == 1 && t.rexmtDeadline == 4000);
 
     // Both firings done: the same stamp now reports nothing due.
     assert(e.tbl.tickTimers(2000, txBuf[], txLen) == 0 && txLen == 0);
