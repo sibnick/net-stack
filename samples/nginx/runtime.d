@@ -146,6 +146,12 @@ extern (C) int netkraft_nginx_poll() @trusted
         device.flushAllTx(); // a refused batch stays staged and retries
     }
 
+    if (hasPosixTxHold(0))
+    {
+        work = 1;
+        flushPosixTxHold(0);
+    }
+
     if (deliverReadiness(nowMs))
         work = 1;
     return work;
@@ -210,9 +216,11 @@ private bool stageOut(size_t txLen) @trusted
 }
 
 /// Frame sink the posix_netsock bridge calls to emit one Ethernet
-/// frame onto the netdev. Returns 1 when the frame left the shim.
+/// frame onto the netdev. Returns 1 when the shim staged the frame.
 private int glueFlush(const ubyte* data, size_t len) @trusted
 {
-    return device.stageTxBatched(data[0 .. len], table.takeTxChecksumSeed())
-        && device.flushAllTx() >= 1 ? 1 : 0;
+    // 1 means staged, not flushed: a full driver ring keeps the frame
+    // staged for the pump. Returning 0 for a staged frame made the
+    // bridge hold a duplicate and drop newer frames. [Ticket 8d296d1753]
+    return device.stageAndKick(data[0 .. len], table.takeTxChecksumSeed()) ? 1 : 0;
 }
