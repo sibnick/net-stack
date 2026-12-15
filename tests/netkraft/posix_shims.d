@@ -2538,3 +2538,52 @@ unittest
     assert(e.tbl.send(cli, payload[], 1120, txBuf[], wrote, txLen) == SocketError.ok);
     assert(wrote == 64 && txLen == 54 + 64);
 }
+
+// ---------------------------------------------------------------------------
+// Ticket a7a4d73b85: finPending open-window cap, setOsSockHandle wake,
+// and shardTxHold capacity/reset
+// ---------------------------------------------------------------------------
+
+@("finPending with open window and unresolved ARP stops after probe cap")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    e.stack.arp.markIncomplete(e.localIp, 1200);
+    ubyte[64] body;
+    body[] = 'z';
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, body[], 2200, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 64);
+    assert(e.tbl.close(cli, 2210, txBuf[], txLen) == SocketError.ok);
+
+    ulong ms = 2200 + POSIX_TX_RETRY_MS;
+    foreach (i; 0 .. POSIX_FIN_PUMP_PROBES_MAX)
+    {
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1);
+        assert(e.tbl.activeRingsCount() == 1);
+        ms += POSIX_FIN_PUMP_MS;
+    }
+    assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1);
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.tickTimers(ms + POSIX_FIN_PUMP_MS, txBuf[], txLen) == 0);
+}
+
+@("setOsSockHandle marks wake event when attaching a handle")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    e.tbl.clearWakeEvent(cli);
+    assert(!e.tbl.anyWakeEvents());
+
+    int dummy;
+    assert(() @trusted { return e.tbl.setOsSockHandle(cli, &dummy); }());
+    assert(e.tbl.anyWakeEvents());
+}
