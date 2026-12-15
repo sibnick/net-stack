@@ -1467,12 +1467,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int idx;
         if (resolveUdp(fd, idx))
         {
+            immutable bool attached = handle !is null && uslots[idx].osSockHandle !is handle;
             uslots[idx].osSockHandle = handle;
+            if (attached)
+                markEvent(FD_UDP_BASE + idx);
             return true;
         }
         if (resolveTcp(fd, idx))
         {
+            immutable bool attached = handle !is null && tslots[idx].osSockHandle !is handle;
             tslots[idx].osSockHandle = handle;
+            if (attached)
+                markEvent(FD_TCP_BASE + idx);
             return true;
         }
         return false;
@@ -2545,12 +2551,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, flen);
                 txLen = flen;
-                // Ticket 2b0ac86a6b: a deferred close keeps the timer
-                // as a pump while the ring still holds bytes; the
-                // pump interval stays fixed. A plain persisting slot
-                // clears it like before.
+                if (flushed)
+                    s.finPumpProbes = 0;
+                // Ticket 2b0ac86a6b / a7a4d73b85: a deferred close keeps the
+                // timer as a pump while the ring still holds bytes, bounded
+                // by POSIX_FIN_PUMP_PROBES_MAX when flushes keep failing with
+                // no rexmt timer running.
                 if (s.finPending && s.txCount > s.txSent)
                 {
+                    if (!flushed && !s.tt_rexmt.armed)
+                    {
+                        s.finPumpProbes += 1;
+                        if (s.finPumpProbes > POSIX_FIN_PUMP_PROBES_MAX)
+                        {
+                            dropTimedOut(idx);
+                            return 1;
+                        }
+                    }
                     s.persistIntvlMs = POSIX_FIN_PUMP_MS;
                     s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
                     noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
@@ -4089,6 +4106,8 @@ void resetPosixBridge() @trusted @nogc nothrow
         shardBindings[i].fdEnd = 0;
         shardBindings[i].shardId = 0;
         shardBindings[i].active = false;
+        shardTxHoldLen[i] = 0;
+        shardTxHoldSink[i] = null;
     }
     registeredShardCount = 0;
     registeredFdStride = 0;
@@ -4118,6 +4137,8 @@ bool registerPosixShardOps(ushort shardId, void* ctx, const(PosixGlueOps)* ops,
     b.fdEnd = fdEnd;
     b.shardId = shardId;
     b.active = true;
+    shardTxHoldLen[shardId] = 0;
+    shardTxHoldSink[shardId] = null;
     recomputeBridgeLayout();
     return true;
 }
@@ -4141,6 +4162,8 @@ bool registerPosixShard(SocketLimits L)(ushort shardId, SocketTableT!L* table,
         b.fdEnd = 0;
         b.shardId = 0;
         b.active = false;
+        shardTxHoldLen[shardId] = 0;
+        shardTxHoldSink[shardId] = null;
         recomputeBridgeLayout();
         return true;
     }
@@ -4245,7 +4268,7 @@ void registerPosixTable(SocketLimits L)(SocketTableT!L* table, GlueFlush flush) 
 // keeps the wire order: the held frame goes first, and the stack
 // retransmits any newer byte the sink refused. Each slot is the size
 // of txScratch, so any frame the table emits fits it.
-private __gshared ubyte[2048][POSIX_MAX_SHARDS] shardTxHold;
+private __gshared ubyte[PosixShardBinding.txScratch.length][POSIX_MAX_SHARDS] shardTxHold;
 private __gshared size_t[POSIX_MAX_SHARDS] shardTxHoldLen;
 private __gshared GlueFlush[POSIX_MAX_SHARDS] shardTxHoldSink;
 
