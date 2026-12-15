@@ -119,10 +119,11 @@ def run(args):
             CLIENT_TYPE,
             v.CLIENT_PRIVATE_IP,
             "nk-smp-client",
-            user_data=(USER_DATA
-                       .replace("{ip}", v.TARGET_PRIVATE_IP)
-                       .replace("{conns}", str(args.conns))
-                       .replace("{dur}", str(args.dur))),
+            user_data=(
+                USER_DATA.replace("{ip}", v.TARGET_PRIVATE_IP)
+                .replace("{conns}", str(args.conns))
+                .replace("{dur}", str(args.dur))
+            ),
         )
         diag, result, _ = v.monitor_run(target_id, client_pub, build_dir, timeout_s=900)
         # Final console after the uklockstat dump window.
@@ -174,14 +175,18 @@ def run(args):
                 int(m.group("failed")),
             )
     if not fams:
-        failures.append("no lockstat dump in target console")
+        if args.no_lockstat:
+            print("[LOCKSTAT] skipped (--no-lockstat)")
+        else:
+            failures.append("no lockstat dump in target console")
     for name, (acq, failed) in sorted(fams.items()):
         print(f"[LOCKSTAT] {name}: acq={acq} failed={failed}")
-    b = fams.get("ukallocbbuddy b->lock")
-    if b is None:
-        failures.append("ukallocbbuddy b->lock family missing")
-    elif b[1] != 0:
-        failures.append(f"b->lock failed={b[1]} != 0")
+    if not args.no_lockstat:
+        b = fams.get("ukallocbbuddy b->lock")
+        if b is None:
+            failures.append("ukallocbbuddy b->lock family missing")
+        elif b[1] != 0:
+            failures.append(f"b->lock failed={b[1]} != 0")
 
     lrz = float(result.get("lrz", 0)) if result else 0.0
     thr_per_core = lrz / args.shards
@@ -235,6 +240,12 @@ def main():
         type=float,
         default=0.0,
         help="single-core req/s, to print and gate eff(N)",
+    )
+    ap.add_argument(
+        "--no-lockstat",
+        action="store_true",
+        help="kernel built without CONFIG_LIBUKLOCKSTAT: skip the "
+        "lockstat dump gates (checked-arithmetic A/B runs).",
     )
     ap.add_argument("--build-dir", default="workdir/smp")
     sys.exit(run(ap.parse_args()))
