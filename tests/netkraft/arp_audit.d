@@ -247,3 +247,26 @@ unittest
     assert(teRes.event == Ipv4RxEvent.icmpErrorRecv);
     assert(teRes.icmpResult.errorType == ICMP_TIME_EXCEEDED);
 }
+
+@("more-specific gateway route inside local subnet does not learn ARP")
+unittest
+{
+    // Ticket 8e943d0e69: a more-specific off-link route inside the local
+    // /24 must override config.netmask in isOnLink.
+    Ipv4Stack stack;
+    assert(initStack(stack));
+    static immutable ubyte[4] SUB_NET = [10, 0, 2, 128];
+    static immutable ubyte[4] SUB_MASK = [255, 255, 255, 128];
+    static immutable ubyte[4] SUB_HOST = [10, 0, 2, 200];
+    assert(stack.routes.addRoute(SUB_NET, SUB_MASK, GW_IP, 1));
+
+    ubyte[8] payload = [1, 2, 3, 4, 5, 6, 7, 8];
+    ubyte[1514] rx;
+    size_t rxLen = buildIpFrame(rx[], GW_MAC, SUB_HOST, LOCAL_IP, IPPROTO_UDP, payload[]);
+    assert(rxLen > 0);
+    ubyte[1514] tx;
+    stack.receiveFrame(rx[0 .. rxLen], 1000, tx[]);
+
+    ubyte[6] mac;
+    assert(!stack.arp.lookup(SUB_HOST, 1000, mac));
+}

@@ -1891,6 +1891,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.localPort != 0)
             remPortRef(s.localPort);
         clearTimerBit(tidx);
+        if (tcp_ !is null)
+            tcp_.resetSlot(cast(uint) tidx);
         releaseRings(*s);
         *s = TcpSlot.init;
         tcpFree.release(tidx);
