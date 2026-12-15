@@ -380,8 +380,8 @@ struct Ipv4Stack
     private bool isOnLink(const ref ubyte[4] ip) const pure
     {
         auto route = routes.lookup(ip);
-        if (route.found && route.onLink)
-            return true;
+        if (route.found)
+            return route.onLink;
         if (!isZeroIp(config.netmask))
             return (ipToU32(ip) & ipToU32(config.netmask)) == (
                     ipToU32(config.localIp) & ipToU32(config.netmask));
