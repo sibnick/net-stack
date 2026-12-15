@@ -2993,7 +2993,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // The SYN that opened this child is its first window image.
         // The model seeds snd_wl1 the same way (flat.d).
         c.sndWl1 = childFs.cb.rcv_nxt.raw;
-        c.sndWl2 = 0;
+        c.sndWl2 = c.iss;
         c.sndWlValid = true;
         c.sinceMs = nowMs;
         if (childFs.cb.ts_recent.open_)
@@ -3424,8 +3424,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             advanceAck(*s, th.ackNum(), nowMs);
             syncTimerBit(idx);
-            if (windowMayAdvance(*s, th.seqNum(), th.ackNum(), th.window(),
-                    (th.flags & TCP_FIN) != 0))
+            // Ticket 356480eee1: ignore window updates on segments whose
+            // sequence number falls outside the receive window or whose
+            // acknowledgement exceeds sndNxt.
+            immutable uint freeWin = cast(uint)(s.rxRing.length > s.rxCount
+                    ? s.rxRing.length - s.rxCount : 0);
+            immutable uint rcvWnd = freeWin > 65_535u ? 65_535u : freeWin;
+            immutable uint segSeqLen = cast(uint)(data.length + ((th.flags & TCP_FIN) != 0 ? 1 : 0));
+            immutable bool ackAcceptable = !SeqLocal(th.ackNum()).gt(s.sndNxt);
+            immutable bool seqAcceptable = recvAcceptable(s.rcvNxt, rcvWnd,
+                    SeqForeign(th.seqNum()), segSeqLen);
+            if (ackAcceptable && seqAcceptable
+                    && windowMayAdvance(*s, th.seqNum(), th.ackNum(), th.window(),
+                        (th.flags & TCP_FIN) != 0))
             {
                 s.sndWnd = th.window();
                 s.sndWl1 = th.seqNum();
