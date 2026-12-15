@@ -16,6 +16,9 @@ endif
 
 # The stack pump is D code. Compile it with the same flags the library
 # build uses (see the repo-root Makefile.uk).
-$(APPNGINXNK_BUILD)/runtime.o: $(APPNGINXNK_BASE)/runtime.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d') $(LIBNETKRAFT_BASE)/spec/ast/synth_data.d
+# The libnetkraft prerequisites must stay parse-guarded: core parses the
+# app before external libraries, so $(LIBNETKRAFT_BASE) is empty when this
+# file is read (same idiom as samples/ena-sharded/Makefile.uk).
+$(APPNGINXNK_BUILD)/runtime.o: $(APPNGINXNK_BASE)/runtime.d $(if $(LIBNETKRAFT_BASE),$(shell find $(LIBNETKRAFT_BASE)/src -name '*.d') $(LIBNETKRAFT_BASE)/spec/ast/synth_data.d)
 	@mkdir -p $(@D)
 	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft $(NK_DFLAGS) -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
