@@ -8,10 +8,12 @@
  * come from the same D bridge, so the socket, poll, and epoll views of
  * a descriptor agree.
  *
- * The driver data of a posix socket is the netkraft descriptor number
- * plus one, stored as the sock_data pointer. The plus-one offset keeps
- * descriptor 0, the first UDP slot, a non-NULL pointer: the posix
- * layer reads a NULL sock_data as a creation failure. */
+ * The driver data of a posix socket packs the netkraft descriptor
+ * number plus one, shifted left by one bit, with the SOCK_DGRAM flag
+ * in the low bit. The shift keeps descriptor 0, the first UDP slot, a
+ * non-NULL pointer: the posix layer reads a NULL sock_data as a
+ * creation failure. The send path reads the flag to size its message
+ * rules (ticket 75e0f99a3a). */
 #include <uk/config.h>
 
 #if defined(CONFIG_LIBPOSIX_SOCKET)
@@ -83,10 +85,27 @@ extern unsigned int uk_posix_epoll_events(int fd);
 #define F_SETFL 4
 #endif
 
+/* Pack the descriptor number and the datagram flag into one
+ * non-NULL pointer. The caller has already checked fd >= 0. */
+static void *nk_driver_data(int fd, int type)
+{
+	uintptr_t v = ((uintptr_t) (fd + 1) << 1);
+
+	if ((type & ~SOCK_FLAGS) == SOCK_DGRAM)
+		v |= 1;
+	return (void *) v;
+}
+
 /* Decode the driver data back to the netkraft descriptor number. */
 static int nk_fd(posix_sock *sock)
 {
-	return (int) (intptr_t) posix_sock_get_data(sock) - 1;
+	return (int) ((uintptr_t) posix_sock_get_data(sock) >> 1) - 1;
+}
+
+/* Nonzero when the socket was created as SOCK_DGRAM. */
+static int nk_dgram(posix_sock *sock)
+{
+	return ((uintptr_t) posix_sock_get_data(sock) & 1) != 0;
 }
 
 /* poll(2) bits as the D readiness bridge reports them. See POLL_IN,
@@ -230,7 +249,7 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 	fd = netkraft_posix_create(type);
 	if (fd < 0)
 		return ERR2PTR(fd);
-	return (void *) (intptr_t) (fd + 1);
+	return nk_driver_data(fd, type);
 }
 
 static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
@@ -263,7 +282,9 @@ static void *nk_accept4(posix_sock *sock, struct sockaddr *restrict addr,
 	if (child < 0)
 		return ERR2PTR(child);
 	nk_fill(addr, addr_len, ip, port);
-	return (void *) (intptr_t) (child + 1);
+	/* The child keeps the parent's type: an accepted stream stays a
+	 * stream under the send rules. */
+	return nk_driver_data(child, nk_dgram(sock) ? SOCK_DGRAM : SOCK_STREAM);
 }
 
 static int nk_connect(posix_sock *sock, const struct sockaddr *addr,
@@ -310,6 +331,44 @@ static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 	return n;
 }
 
+/* Outcomes of nk_iov_plan: gather into one send, or walk the buffers
+ * one send at a time. */
+#define NK_IOV_GATHER 1
+#define NK_IOV_SPLIT  0
+
+/* Decide how nk_send_iov must emit one writev/sendmsg payload.
+ *
+ * The running total never exceeds NK_UDP_MAX_DATAGRAM: an entry that
+ * no longer fits the staging block is decided on the spot, so a pair
+ * of huge lengths whose wrapped sum looks small never selects the
+ * gather branch and never overruns the staging buffer.
+ * [Ticket 75e0f99a3a]
+ *
+ * Returns NK_IOV_GATHER, NK_IOV_SPLIT, or a negative errno:
+ *   -EINVAL   iovcnt buffers with no iovec array
+ *   -EMSGSIZE a datagram message larger than one datagram
+ * A buffer with no data falls to the split path, where the sendto
+ * entry point reports it. */
+static int nk_iov_plan(const struct iovec *iov, size_t iovcnt, int dgram)
+{
+	size_t need = 0;
+	size_t i;
+
+	if (!iov)
+		return -EINVAL;
+	for (i = 0; i < iovcnt; i++) {
+		if (!iov[i].iov_base && iov[i].iov_len)
+			return NK_IOV_SPLIT; /* let sendto report it */
+		if (iov[i].iov_len > NK_UDP_MAX_DATAGRAM - need) {
+			if (dgram)
+				return -EMSGSIZE;
+			return NK_IOV_SPLIT;
+		}
+		need += iov[i].iov_len;
+	}
+	return NK_IOV_GATHER;
+}
+
 /* Sends the buffers of one writev(2)/sendmsg(2) call as one message.
  *
  * Under the gather limit, the helper copies every buffer into one
@@ -317,30 +376,29 @@ static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
  * datagram instead of one datagram per buffer, and a stream socket
  * sends the same bytes in the same order.
  *
- * Over the limit, the helper sends buffer by buffer and stops at the
- * first short write. The count it returns is what the stream took.
- * Sending the next buffer as well would push bytes the peer never
- * acknowledged past the ones it still waits for. */
+ * Over the limit, a datagram socket gets -EMSGSIZE: splitting would
+ * put several datagrams on the wire for one send call, while POSIX
+ * refuses the whole message. [Ticket 75e0f99a3a] A stream socket
+ * sends buffer by buffer and stops at the first short write. The
+ * count it returns is what the stream took. Sending the next buffer
+ * as well would push bytes the peer never acknowledged past the ones
+ * it still waits for. */
 static ssize_t nk_send_iov(posix_sock *sock, const struct iovec *iov,
                            size_t iovcnt, int flags,
                            const struct sockaddr *name, socklen_t namelen)
 {
 	unsigned char stage[NK_UDP_MAX_DATAGRAM];
-	size_t need = 0;
 	size_t off = 0;
 	size_t i;
 	ssize_t total = 0;
+	int plan;
 
 	if (iovcnt == 0)
 		return 0;
-	for (i = 0; i < iovcnt && need <= NK_UDP_MAX_DATAGRAM; i++) {
-		if (!iov[i].iov_base && iov[i].iov_len) {
-			need = NK_UDP_MAX_DATAGRAM + 1; /* let sendto report it */
-			break;
-		}
-		need += iov[i].iov_len;
-	}
-	if (need <= NK_UDP_MAX_DATAGRAM) {
+	plan = nk_iov_plan(iov, iovcnt, nk_dgram(sock));
+	if (plan < 0)
+		return plan;
+	if (plan == NK_IOV_GATHER) {
 		for (i = 0; i < iovcnt; i++) {
 			if (iov[i].iov_len) {
 				memcpy(stage + off, iov[i].iov_base, iov[i].iov_len);
