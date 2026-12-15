@@ -6,7 +6,7 @@
 /// called from main.c: init once, then poll from the pump thread.
 module nginxnk.runtime;
 
-import netkraft.meta.config : RuntimeLimits;
+import netkraft.meta.config : AppLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpointT;
 import netkraft.net.udp.endpoint : UdpEndpointT;
@@ -37,9 +37,9 @@ private enum int WAKE_POLLHUP = 0x010;
 private __gshared NetdevShim device;
 private __gshared PlatformClock clock;
 private __gshared Ipv4Stack stack;
-private __gshared UdpEndpointT!RuntimeLimits udp;
-private __gshared TcpEndpointT!RuntimeLimits tcp;
-private __gshared SocketTableT!RuntimeLimits table;
+private __gshared UdpEndpointT!AppLimits udp;
+private __gshared TcpEndpointT!AppLimits tcp;
+private __gshared SocketTableT!AppLimits table;
 private __gshared ubyte[2048] rxBuffer;
 private __gshared ubyte[2048] txBuffer;
 
@@ -77,7 +77,7 @@ extern (C) int netkraft_nginx_init() @trusted
     // Wire the posix_netsock AF_INET driver to this descriptor
     // table, so nginx socket calls reach netkraft and stack output
     // frames leave through the netdev.
-    registerPosixTable!RuntimeLimits(&table, &glueFlush);
+    registerPosixTable!AppLimits(&table, &glueFlush);
 
     // Exercise the registered driver before nginx starts. A failure
     // stops the boot.
@@ -86,9 +86,14 @@ extern (C) int netkraft_nginx_init() @trusted
     return 0;
 }
 
-/// Last readiness snapshot per descriptor, so the wake pass only
-/// reports transitions.
-private __gshared ubyte[table.NDESCRIPTORS] prevReady;
+/// Readiness bits currently latched on the socket files, per
+/// descriptor. The wake pass makes the latch equal the fresh level
+/// every round.
+private __gshared int[table.NDESCRIPTORS] published;
+
+/// Last publish stamp per descriptor, in platform ms. Drives the
+/// 1 ms steady-readiness re-arm beat. [Ticket 5a667c067c, c2bcedcfb0]
+private __gshared ulong[table.NDESCRIPTORS] lastPulse;
 
 /// Test-build policy for the ENA io-error event (net-stack ticket
 /// 57287a2053(b)): the fail-fast exit killed a healthy 74k-rps server
@@ -99,6 +104,8 @@ private extern (C) int printf(const char*, ...);
 
 extern (C) int netkraft_nginx_poll() @trusted
 {
+    int work = 0;
+
     device.pollRx();
     if (device.hasIoError() && !ioWarned)
     {
@@ -112,62 +119,73 @@ extern (C) int netkraft_nginx_poll() @trusted
     ulong nowMs = clock.monotonicMs();
     while (device.recvPacketChecked(rxBuffer[], len, tsNs, hwCsumValid))
     {
+        work = 1;
         immutable ulong pktMs = tsNs / 1_000_000;
         if (pktMs > nowMs)
             nowMs = pktMs;
         size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[], hwCsumValid);
         if (!stageOut(txLen))
-            return -6;
+            break; // staging ring full: stop producing, flush what we have
     }
 
     // Drive the shim timer clock (retransmit, persist, keep-alive)
     // from the platform clock. One call handles the first due
     // firing, so loop until the same stamp reports no more work.
     while (table.tickTimers(nowMs, txBuffer[], len) > 0)
+    {
+        work = 1;
         if (!stageOut(len))
-            return -7;
+            break; // same backpressure rule as the ingest loop
+    }
 
-    if (device.txPending() > 0 && device.flushAllTx() == 0)
-        return -6;
+    if (device.txPending() > 0)
+    {
+        work = 1;
+        device.flushAllTx(); // a refused batch stays staged and retries
+    }
 
-    deliverReadiness();
-    return 0;
+    if (deliverReadiness(nowMs))
+        work = 1;
+    return work;
 }
 
-/// Deliver the CURRENT readiness level of every descriptor to the
-/// posix files: set the bits the level holds, clear the bits it does
-/// not. Publish transitions only, and a level-triggered consumer that
-/// consumed the latch while no waiter existed never sees the data
-/// again: core posix-socket files carry no poll hook of their own
-/// (socket_file_ops has no .poll/POLLCTL), so for a POLLED driver the
-/// pump's notifications are the only event source the core wait paths
-/// can consult - select(2) cannot re-seed a level it never latched.
-/// A missed edge with an unchanged level is then a permanent stall
-/// (ticket 8a83b9795e). Assigning the level every pass is idempotent
-/// (the core notifies only on newly raised bits) and self-healing.
-private void deliverReadiness() @trusted
+/// Deliver the current readiness level to blocked waiters with the
+/// clear-then-set re-arm pulse matching samples/nginx/runtime.d.
+/// [Ticket 5a667c067c, c2bcedcfb0]
+private bool deliverReadiness(ulong nowMs) @trusted
 {
-    for (int fd; fd < prevReady.length; fd++)
+    bool pulsed = false;
+    for (int fd; fd < published.length; fd++)
     {
-        ubyte cur = table.ready(fd);
-        prevReady[fd] = cur;
-
-        int evset;
-        int evclr;
-        if (cur & READY_READABLE)
-            evset |= WAKE_POLLIN;
-        if (cur & READY_WRITABLE)
-            evset |= WAKE_POLLOUT;
-        if (cur & READY_ERROR)
-            evset |= WAKE_POLLERR;
-        if (!(cur & READY_READABLE))
-            evclr |= WAKE_POLLIN;
-        if (!(cur & READY_WRITABLE))
-            evclr |= WAKE_POLLOUT;
-        if (!(cur & READY_ERROR))
-            evclr |= WAKE_POLLERR;
-        netkraft_posix_wake(fd, evset, evclr);
+        int cur = wakeEvents(table.ready(fd));
+        int prev = published[fd];
+        bool changed = cur != prev;
+        bool rearm = cur != 0 && nowMs - lastPulse[fd] >= 1;
+        if (!changed && !rearm)
+            continue;
+        pulsed = true;
+        lastPulse[fd] = nowMs;
+        published[fd] = cur;
+        if (prev != 0)
+            netkraft_posix_wake(fd, 0, prev);
+        if (cur != 0)
+            netkraft_posix_wake(fd, cur, 0);
     }
+    return pulsed;
+}
+
+/// Maps the table ready bits to the ukfile event groups the wake
+/// bridge takes.
+private int wakeEvents(ubyte ready) @safe @nogc nothrow pure
+{
+    int ev;
+    if (ready & READY_READABLE)
+        ev |= WAKE_POLLIN;
+    if (ready & READY_WRITABLE)
+        ev |= WAKE_POLLOUT;
+    if (ready & READY_ERROR)
+        ev |= WAKE_POLLERR;
+    return ev;
 }
 
 private bool stageOut(size_t txLen) @trusted

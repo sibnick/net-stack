@@ -18,7 +18,7 @@ clone_or_update() {
 	name=$1 url=$2 rev=$3
 	if [ -d "$LIBS_DIR/$name/.git" ]; then
 		git -C "$LIBS_DIR/$name" fetch --depth 1 origin "$rev"
-		git -C "$LIBS_DIR/$name" checkout -q FETCH_HEAD
+		git -C "$LIBS_DIR/$name" checkout -q -f FETCH_HEAD
 	else
 		git clone --depth 1 -b "$rev" "$url" "$LIBS_DIR/$name"
 	fi

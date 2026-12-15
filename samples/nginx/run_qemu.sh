@@ -18,10 +18,12 @@ KERNEL=$(find "$BUILD_DIR" -maxdepth 1 -name '*x86_64' \
 [ -n "$KERNEL" ] || { echo "No kernel image in $BUILD_DIR. Run make first." >&2; exit 1; }
 
 echo "netkraft-nginx: booting $KERNEL (rootfs is embedded in the kernel)"
-exec qemu-system-x86_64 \
+set -- \
 	-kernel "$KERNEL" \
 	-m 512M \
 	-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${HOST_PORT}-:80" \
-	-device "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on,disable-legacy=off" \
-	${DUMP:+-object filter-dump,id=dump0,netdev=net0,file=$SAMPLE_DIR/workdir/dump.pcap} \
-	-nographic -no-reboot
+	-device "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on,disable-legacy=off"
+if [ -n "${DUMP:-}" ]; then
+	set -- "$@" -object "filter-dump,id=dump0,netdev=net0,file=$SAMPLE_DIR/workdir/dump.pcap"
+fi
+exec qemu-system-x86_64 "$@" -nographic -no-reboot
