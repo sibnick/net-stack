@@ -31,7 +31,7 @@ SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
 # runner.d carries the real main() of the tapnet runner; make test
 # builds it through its own target instead (ticket 729b145583).
-TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d,$(shell find tests -name '*.d' | sort))
+TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d,$(shell find tests -name '*.d' | sort))
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
@@ -51,6 +51,11 @@ HOST_BIN     := $(BUILD_DIR)/netkraft_host
 HOST_SRCS    := samples/host/main.d
 # Frame mutation fuzz session budget in seconds (ticket f399c309c6).
 FUZZ_SECS   ?= 600
+# Checked-arithmetic A/B benchmark binary (ticket f1a77ce5fa). The bench
+# module owns a main() and stays out of the test binary, like the tapnet
+# runner. Build both modes and compare: make bench-checkedint, then
+# make clean && make CHECKED_INT=off bench-checkedint.
+BENCH_BIN      := $(BUILD_DIR)/netkraft_checkedint_bench
 # QEMU tap variant (ticket 89e1009af9). The container mounts the
 # checkout read-only at /netkraft and QEMU reads the guest kernel from
 # there, so the guest image has to live inside the checkout. When
@@ -70,9 +75,15 @@ LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 LEM_SRCS    := $(wildcard spec/upstream/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host bench-checkedint clean
 
 all: $(LIB_TARGET)
+
+bench-checkedint: $(BENCH_BIN)
+
+$(BENCH_BIN): tests/netkraft/checkedint_bench.d $(SRCS)
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TAPNET_DFLAGS) -link-defaultlib-shared=false -L-static $(SRCS) $< -of=$@
 
 $(BUILD_DIR)/obj/%.o: src/%.d
 	@mkdir -p $(dir $@)
