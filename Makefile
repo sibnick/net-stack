@@ -31,7 +31,7 @@ SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
 # runner.d carries the real main() of the tapnet runner; make test
 # builds it through its own target instead (ticket 729b145583).
-TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d,$(shell find tests -name '*.d' | sort))
+TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
@@ -51,11 +51,18 @@ HOST_BIN     := $(BUILD_DIR)/netkraft_host
 HOST_SRCS    := samples/host/main.d
 # Frame mutation fuzz session budget in seconds (ticket f399c309c6).
 FUZZ_SECS   ?= 600
+# Checked-arithmetic A/B benchmark binary (ticket f1a77ce5fa). The bench
+# module owns a main() and stays out of the test binary, like the tapnet
+# runner. Build both modes and compare: make bench-checkedint, then
+# make clean && make CHECKED_INT=off bench-checkedint.
+BENCH_BIN      := $(BUILD_DIR)/netkraft_checkedint_bench
 # QEMU tap variant (ticket 89e1009af9). The container mounts the
 # checkout read-only at /netkraft and QEMU reads the guest kernel from
 # there, so the guest image has to live inside the checkout. When
 # UK_BUILD points elsewhere, the tap gate reports the missing image.
-UK_KERNEL   ?= $(UK_BUILD)/unikraft_qemu-x86_64
+# The gate app builds via kraft (tests/unikraft/Kraftfile), landing in
+# the app's .unikraft/build workspace.
+UK_KERNEL   ?= $(CURDIR)/tests/unikraft/.unikraft/build/unikraft_qemu-x86_64
 NK_KERNEL   ?= $(if $(filter $(CURDIR)/%,$(UK_KERNEL)),/netkraft/$(patsubst $(CURDIR)/%,%,$(UK_KERNEL)),$(UK_KERNEL))
 
 PARSER_SRCS := $(shell find spec/parser -name '*.d' | sort)
@@ -70,25 +77,37 @@ LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 LEM_SRCS    := $(wildcard spec/upstream/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host bench-checkedint clean
 
 all: $(LIB_TARGET)
 
-$(BUILD_DIR)/obj/%.o: src/%.d
+bench-checkedint: $(BENCH_BIN)
+
+$(BENCH_BIN): tests/netkraft/checkedint_bench.d $(SRCS)
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TAPNET_DFLAGS) -link-defaultlib-shared=false -L-static $(SRCS) $< -of=$@
+
+# Modules string-import the generated spec/ast tables through -Jspec/ast,
+# so every object depends on the regenerated artifacts (ticket 0aa4518f9f).
+$(BUILD_DIR)/obj/%.o: src/%.d $(AST_SPECS)
 	@mkdir -p $(dir $@)
 	$(LDC2) $(DFLAGS) -c $< -of=$@
 
-$(LIB_TARGET): $(OBJS) $(AST_SPECS)
+# Archive the objects only. The spec/ast artifacts are build inputs, not
+# library members, so they never join libnetkraft.a (ticket 0aa4518f9f).
+$(LIB_TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
 # Timestamp-driven regeneration: Make reruns the parser only when a Lem
 # source or parser file is newer than the artifacts. A no-op run costs
-# one parser invocation.
+# one parser invocation. One parser run writes all three files, so the
+# & groups them as one rule. Make -j runs it once and sees all three
+# outputs from the single invocation (ticket 0aa4518f9f).
 .PHONY: spec-ast
 spec-ast: $(AST_SPECS)
 
-$(AST_SPECS): $(LEM_PARSER_BIN) $(LEM_SRCS) $(PARSER_SRCS)
+$(AST_SPECS) &: $(LEM_PARSER_BIN) $(LEM_SRCS) $(PARSER_SRCS)
 	@mkdir -p $(BUILD_DIR)
 	$(LEM_PARSER_BIN) --out spec/ast/protocol_ir.json
 
@@ -299,14 +318,14 @@ test: $(LIB_TARGET) test-hygiene test-meta test-spec test-reference test-packetr
 unikraft: test-unikraft
 
 test-unikraft:
-	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) UK_BUILD=$(UK_BUILD) all
-	python3 -B tests/unikraft/check_frames.py $(UK_BUILD)/unikraft_qemu-x86_64.dbg
+	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) all
+	python3 -B tests/unikraft/check_frames.py $(UK_KERNEL).dbg
 
 test-qemu: test-unikraft
-	python3 tests/unikraft/qemu_gate.py --kernel $(UK_BUILD)/unikraft_qemu-x86_64 --log-dir $(BUILD_DIR)/qemu
+	python3 tests/unikraft/qemu_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu
 
 test-qemu-ddos: test-unikraft
-	python3 tests/unikraft/ddos_priority_gate.py --kernel $(UK_BUILD)/unikraft_qemu-x86_64 --log-dir $(BUILD_DIR)/qemu-ddos
+	python3 tests/unikraft/ddos_priority_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu-ddos
 
 clean:
 	rm -rf $(BUILD_DIR)

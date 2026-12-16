@@ -27,6 +27,9 @@ FRAME_LIMIT = 40 * 1024  # bytes; keep under the smallest thread stack
 ALLOWED = {
     # Host-only trace tools. The guest never calls them.
     "_D8netkraft3net3tcp8runTrace",  # netkraft.net.tcp.runTrace
+    # runTrace's backend: called only from tests/netkraft/trace_replay.d
+    # (host trace-replay harness); the guest never calls it.
+    "_D8netkraft3net3tcp16runTraceObserved",
     "_D8netkraft3net3tcp8fmtValue",  # netkraft.net.tcp.fmtValue
     "_D8netkraft3net3tcp3Buf1s",  # netkraft.net.tcp.Buf.s
     # Compiled-table verifier and its search helper: host test code.

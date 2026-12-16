@@ -1,0 +1,76 @@
+# Kraftfile for the NetKraft multi-queue ENA validation sample.
+#
+# Mirrors samples/ena-sharded/Makefile + defconfig.  The legacy flow
+# builds the defconfig-smp1/defconfig-smp4 variants via
+# UK_DEFCONFIG=...; the kraft equivalents are `make kraft-smp1` /
+# `make kraft-smp4` (scripts/kraft-build.sh --variant merges the
+# variant defconfig into a generated Kraftfile: kraft's -c flag is
+# lower precedence than the kconfig map below, and two qemu/x86_64
+# targets would collide on config and image names).
+spec: v0.7
+
+name: ena-sharded
+
+targets:
+  - qemu/x86_64
+
+unikraft:
+  # Spec v0.7 performs no env interpolation; override the core with
+  # scripts/kraft-build.sh --core /path/to/unikraft (the vendored
+  # default predates the SMP/pool APIs this sample uses).
+  source: ../../.unikraft/unikraft
+  kconfig:
+    # Mirrors samples/ena-sharded/defconfig (values quoted: kraft
+    # 0.13.1 drops unquoted integers from the v0.7 kconfig map).
+    CONFIG_KVM_VMM_QEMU: "y"
+    CONFIG_KVM_BOOT_PROTO_MULTIBOOT: "y"
+    CONFIG_KVM_PCI: "y"
+    CONFIG_UKPLAT_CPU_MAXCOUNT: "2"
+    CONFIG_HAVE_SMP: "y"
+    CONFIG_STACK_SIZE_PAGE_ORDER: "5"
+    CONFIG_LIBNOLIBC: "y"
+    CONFIG_LIBUKALLOC: "y"
+    CONFIG_LIBUKALLOCBBUDDY: "y"
+    CONFIG_LIBUKALLOCPOOL: "y"
+    CONFIG_LIBUKBUS: "y"
+    CONFIG_LIBUKBUS_PCI: "y"
+    CONFIG_LIBUKINTCTLR_APIC: "y"
+    CONFIG_LIBUKNETDEV: "y"
+    CONFIG_LIBUKNETDEV_MAXNBQUEUES: "2"
+    CONFIG_LIBUKSCHED: "y"
+    CONFIG_LIBUKSCHEDCOOP: "y"
+    CONFIG_LIBUKLOCK: "y"
+    CONFIG_LIBUKLOCK_SEMAPHORE: "y"
+    CONFIG_LIBUKLOCK_MUTEX: "y"
+    CONFIG_LIBUKBOOT: "y"
+    CONFIG_LIBUKBOOT_MAINTHREAD: "y"
+    CONFIG_LIBUKBOOT_INITSECONDARY: "y"
+    CONFIG_LIBUKBOOT_INITSCHEDCOOP: "y"
+    CONFIG_LIBUKBOOT_PERCORE_HEAP: "y"
+    CONFIG_LIBUKPCPUVAR: "y"
+    CONFIG_LIBNETKRAFT: "y"
+    CONFIG_LIBPOSIX_SOCKET: "y"
+    CONFIG_LIBPOSIX_SOCKET_POLLED: "y"
+    CONFIG_LIBPOSIX_POLL: "y"
+    CONFIG_LIBUKPRINT_KLVL_INFO: "y"
+    CONFIG_LIBUKVMEM: "y"
+    CONFIG_APPENASHARDED: "y"
+    # Datapath is ENA-only: virtio stays off [defconfig comments made explicit].
+    CONFIG_LIBVIRTIO_NET: "n"
+    CONFIG_LIBVIRTIO_PCI: "n"
+
+libraries:
+  netkraft:
+    source: ../..
+  ena:
+    # The Unikraft-ENA checkout (repo convention: sibling of the
+    # net-stack checkout, ENA_ROOT in the legacy Makefile; edit the
+    # path or generate an override if your layout differs).
+    source: ../../../Unikraft-ENA
+    kconfig:
+      CONFIG_LIBENA: "y"
+      CONFIG_LIBENA_LLQ: "y"
+      CONFIG_LIBENA_MAX_QUEUES: "8"
+      CONFIG_LIBENA_RSS: "y"
+      CONFIG_LIBENA_MSIX: "n"
+      CONFIG_LIBENA_VERBOSE_STATS: "n"

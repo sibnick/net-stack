@@ -115,6 +115,13 @@ private __gshared ulong[table.NDESCRIPTORS] lastPulse;
 
 extern (C) int netkraft_spring_poll() @trusted
 {
+    // TX backpressure is NOT an error (sync of the samples/nginx fix,
+    // ticket 78729e6f79): a full staging ring (stageOut false) or a
+    // driver ring that refuses the whole flush (flushAllTx 0) only ends
+    // the round early. Frames already staged stay in the ring and go
+    // out on a later round; the batch that did not fit is dropped and
+    // TCP recovers. Negative codes stay reserved for real errors.
+    // [Ticket e31f4141be]
     device.pollRx();
     if (device.hasIoError())
         return -5;
@@ -130,18 +137,23 @@ extern (C) int netkraft_spring_poll() @trusted
             nowMs = pktMs;
         size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[], hwCsumValid);
         if (!stageOut(txLen))
-            return -6;
+            break; // staging ring full: stop producing, flush what we have
     }
 
     // Drive the shim timer clock (retransmit, persist, keep-alive)
     // from the platform clock. One call handles the first due
     // firing, so loop until the same stamp reports no more work.
     while (table.tickTimers(nowMs, txBuffer[], len) > 0)
+    {
         if (!stageOut(len))
-            return -7;
+            break; // same backpressure rule as the ingest loop
+    }
 
-    if (device.txPending() > 0 && device.flushAllTx() == 0)
-        return -6;
+    if (device.txPending() > 0)
+        device.flushAllTx(); // a refused batch stays staged and retries
+
+    if (hasPosixTxHold(0))
+        flushPosixTxHold(0);
 
     deliverReadiness(nowMs);
     return 0;
@@ -203,9 +215,11 @@ private bool flush(size_t txLen) @trusted
 }
 
 /// Frame sink the posix_netsock bridge calls to emit one Ethernet
-/// frame onto the netdev. Returns 1 when the frame left the shim.
+/// frame onto the netdev. Returns 1 when the shim staged the frame.
 private int glueFlush(const ubyte* data, size_t len) @trusted
 {
-    return device.stageTxBatched(data[0 .. len], table.takeTxChecksumSeed())
-        && device.flushAllTx() >= 1 ? 1 : 0;
+    // 1 means staged, not flushed: a full driver ring keeps the frame
+    // staged for the pump. Returning 0 for a staged frame made the
+    // bridge hold a duplicate and drop newer frames. [Ticket 8d296d1753]
+    return device.stageAndKick(data[0 .. len], table.takeTxChecksumSeed()) ? 1 : 0;
 }

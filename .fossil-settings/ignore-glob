@@ -12,3 +12,9 @@ samples/nginx/workdir/
 samples/nginx/initrd.cpio
 samples/spring-boot/workdir/
 samples/spring-boot/app/target/
+# kraftbuild workspaces, kconfig caches and generated override files
+.unikraft/
+.config.*
+.Kraftfile.local
+compile_commands.json
+samples/nginx-ec2/workdir/

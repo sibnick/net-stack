@@ -323,10 +323,17 @@ private ulong computedRto(const uint[12] backoffs, uint shift, ref const(RttInf)
 /// `start_tt_rexmt_gen` with the FreeBSD backoff lists: programs the
 /// retransmit timer at `now + interval`, capped by TCPTV_REXMTMAX = 64 s
 /// (TCP1_params.lem) applied through rxtcur as in the pinned definition.
+/// Ticket b74518d85d: RFC 6298 2.1 and 5.5 require exponential backoff
+/// on SYN loss when the timer runs on the 1 s initial RTO. The fixed
+/// SYN table was shaped for the 3 s RTOBASE seed, so an unmeasured
+/// connection (no RTT sample, ticket 8da92f8137) programs the
+/// exponential table on the RFC initial base instead. With a measured
+/// sample the pinned SYN table applies, as in the Lem model.
 void startRexmtTimer(ref RexmtTimer tt, ref const(RttInf) ri, RexmtMode mode,
         uint shift, ulong nowTicks) pure @nogc nothrow
 {
-    const uint[12] backoffs = mode == RexmtMode.RexmtSyn ? BSD_TCP_SYN_BACKOFFS : BSD_TCP_BACKOFFS;
+    const uint[12] backoffs = mode == RexmtMode.RexmtSyn && ri.tf_srtt_valid
+        ? BSD_TCP_SYN_BACKOFFS : BSD_TCP_BACKOFFS;
     ulong interval = computedRto(backoffs, shift, ri);
     enum ulong TCPTV_REXMTMAX_TICKS = 64_000; // TCP1_params.lem
     ulong rxtcur = interval > TCPTV_REXMTMAX_TICKS ? TCPTV_REXMTMAX_TICKS : interval;

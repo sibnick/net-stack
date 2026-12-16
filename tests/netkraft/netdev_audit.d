@@ -351,6 +351,56 @@ unittest
     assert(dev.live() == 0);
 }
 
+@("TX -EBUSY stays retryable on queue and shim: buffers stay staged without ioError")
+unittest
+{
+    AuditDev qdev;
+    NetdevShim qshim;
+    NetdevQueueT!8 q;
+    bringUp(qdev, qshim, q);
+
+    ubyte[16] frame;
+    immutable size_t frameLen = fillFrame(0x4D, frame[]);
+
+    qdev.failRc = cast(int) NetdevStatus.errBusy;
+    qdev.failLeft = 1;
+    assert(q.stageTx(frame[0 .. frameLen]));
+    assert(q.stageTx(frame[0 .. frameLen]));
+    assert(q.flushTx(8) == 0);
+    assert(q.txPending() == 2);
+    assert(qdev.live() == 2);
+    assert(!q.hasIoError());
+
+    qdev.failRc = 0;
+    qdev.failLeft = 0;
+    assert(q.flushTx(8) == 2);
+    assert(q.txPending() == 0);
+    assert(!q.hasIoError());
+    assert(qdev.live() == 0);
+
+    AuditDev sdev;
+    auto shim = NetdevShim.create(mockOps(sdev), UkAllocator.createDefault(),
+            PlatformClock.createDefault());
+    assert(shim.init(16, 16, 1, 1));
+    assert(shim.start());
+
+    sdev.failRc = cast(int) NetdevStatus.errBusy;
+    sdev.failLeft = 1;
+    assert(shim.stageTx(frame[0 .. frameLen]));
+    assert(shim.stageTx(frame[0 .. frameLen]));
+    assert(shim.flushTx(8) == 0);
+    assert(shim.txPending() == 2);
+    assert(sdev.live() == 0);
+    assert(!shim.hasIoError());
+
+    sdev.failRc = 0;
+    sdev.failLeft = 0;
+    assert(shim.flushTx(8) == 2);
+    assert(shim.txPending() == 0);
+    assert(!shim.hasIoError());
+    assert(sdev.live() == 0);
+}
+
 @("Shim TX hard error: the byte-ring flush drains past a rejected frame")
 unittest
 {

@@ -623,10 +623,7 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
             if (pumpQueuedSegments(sh, q, w, fd, nowMs))
                 w.pendingSegs[idx] = false;
             else
-            {
-                idx += 1; // still held: retry on the next pass
-                continue;
-            }
+                return false; // [Ticket d5be86a34a] held frame owns sh.txBuf
         }
 
         if (!done)
@@ -723,8 +720,8 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                             w.reqBuf[idx][k] = w.reqBuf[idx][hdrEnd + k];
                     }
                     w.rxLen[idx] = cast(ushort) rem;
-                    if (holdStop)
-                        return false; // request consumed; the frame retries
+                    if (holdStop || sh.txHoldLen > 0)
+                        return false; // [Ticket d5be86a34a] held frame owns sh.txBuf
                 }
                 continue;
             }
@@ -752,10 +749,7 @@ private bool serviceHttpShard(S, Q)(ushort sid, uint cpuId, ref S sh, ref Q q,
                 // bytes stay queued only trades pump speed, not
                 // correctness.
                 if (!pumpQueuedSegments(sh, q, w, fd, nowMs))
-                {
-                    idx += 1; // still held: close on the next pass
-                    continue;
-                }
+                    return false; // [Ticket d5be86a34a] held frame owns sh.txBuf
                 w.pendingSegs[idx] = false;
             }
             size_t closeTx;

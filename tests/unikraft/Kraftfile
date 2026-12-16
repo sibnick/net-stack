@@ -1,0 +1,35 @@
+# Kraftfile for the NetKraft integration-gate app (tests/unikraft).
+#
+# The `name` keeps the legacy image basename (the core names images
+# after the app directory, "unikraft"), so qemu_gate.py,
+# ddos_priority_gate.py, test-qemu-tap and check_frames.py keep
+# finding `unikraft_qemu-x86_64` (.dbg) after the kraft migration.
+#
+# Spec v0.7 performs no env interpolation; scripts/kraft-build.sh
+# --core materializes a UK_ROOT override, and the core revision pin is
+# enforced by the tests/unikraft/Makefile wrapper before invoking
+# kraft (kraft has no "must be at revision X" check for local paths).
+spec: v0.7
+
+name: unikraft
+
+targets:
+  - qemu/x86_64
+
+unikraft:
+  source: ../../.unikraft/unikraft
+  kconfig:
+    # Mirrors tests/unikraft/defconfig.
+    CONFIG_LIBNETKRAFT: "y"
+    CONFIG_LIBPOSIX_SOCKET: "y"
+    CONFIG_LIBPOSIX_SOCKET_POLLED: "y"
+    CONFIG_LIBPOSIX_POLL: "y"
+    CONFIG_APPNETKRAFT_TEST: "y"
+    CONFIG_LIBVIRTIO_NET: "y"
+    CONFIG_LIBVIRTIO_PCI: "y"
+    # Pool-fed queues by default [Ticket ab883d028a].
+    CONFIG_LIBUKALLOCPOOL: "y"
+
+libraries:
+  netkraft:
+    source: ../..

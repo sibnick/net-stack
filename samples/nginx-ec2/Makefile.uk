@@ -4,8 +4,21 @@ APPNGINXNK_SRCS-y += $(APPNGINXNK_BASE)/main.c
 APPNGINXNK_SRCS-y += $(LIBNETKRAFT_BASE)/tests/unikraft/posix_selftest.c
 APPNGINXNK_OBJS-y += $(APPNGINXNK_BUILD)/runtime.o
 
+# Serve profile by default [Ticket 5a667c067c, c2bcedcfb0]: match
+# samples/nginx so 1024 worker_connections do not exhaust RuntimeLimits.
+NK_DFLAGS := -d-version=NETKRAFT_SERVE_LIMITS
+ifeq ($(NETKRAFT_SERVE),0)
+NK_DFLAGS :=
+endif
+ifeq ($(CHECKED_INT),off)
+NK_DFLAGS += -d-version=CheckedIntOff
+endif
+
 # The stack pump is D code. Compile it with the same flags the library
 # build uses (see the repo-root Makefile.uk).
-$(APPNGINXNK_BUILD)/runtime.o: $(APPNGINXNK_BASE)/runtime.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')
+# The libnetkraft prerequisites must stay parse-guarded: core parses the
+# app before external libraries, so $(LIBNETKRAFT_BASE) is empty when this
+# file is read (same idiom as samples/ena-sharded/Makefile.uk).
+$(APPNGINXNK_BUILD)/runtime.o: $(APPNGINXNK_BASE)/runtime.d $(if $(LIBNETKRAFT_BASE),$(shell find $(LIBNETKRAFT_BASE)/src -name '*.d') $(LIBNETKRAFT_BASE)/spec/ast/synth_data.d)
 	@mkdir -p $(@D)
-	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
+	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft $(NK_DFLAGS) -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@

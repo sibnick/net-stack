@@ -7,6 +7,7 @@ set -eu
 SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 LIBS_DIR="$SAMPLE_DIR/workdir/libs"
 NGINX_PATCH="$SAMPLE_DIR/patches/lib-nginx-netkraft-backend.patch"
+EPOLL_PATCH="$SAMPLE_DIR/../nginx/patches/lib-nginx-epoll-event-method.patch"
 
 NGINX_REV=stable   # lib-nginx port branch (nginx 1.15.6 sources)
 MUSL_REV=staging   # musl libc port branch
@@ -17,7 +18,7 @@ clone_or_update() {
 	name=$1 url=$2 rev=$3
 	if [ -d "$LIBS_DIR/$name/.git" ]; then
 		git -C "$LIBS_DIR/$name" fetch --depth 1 origin "$rev"
-		git -C "$LIBS_DIR/$name" checkout -q FETCH_HEAD
+		git -C "$LIBS_DIR/$name" checkout -q -f FETCH_HEAD
 	else
 		git clone --depth 1 -b "$rev" "$url" "$LIBS_DIR/$name"
 	fi
@@ -29,6 +30,12 @@ clone_or_update musl https://github.com/unikraft/lib-musl.git "$MUSL_REV"
 # Apply the NetKraft backend patch: drop the libnginx selects for
 # lwip, pthread-embedded, and uktime. nginx socket calls then land on
 # the NetKraft AF_INET posix driver registered by posix_netsock_abi.c.
-git -C "$LIBS_DIR/nginx" checkout -q -- Config.uk
+git -C "$LIBS_DIR/nginx" checkout -q -- Config.uk Makefile.uk include/ngx_auto_config.h ngx_modules.c
 git -C "$LIBS_DIR/nginx" apply "$NGINX_PATCH"
+
+# Apply the epoll event-method patch (shared with samples/nginx).
+# Set NGINX_NK_EPOLL=0 to keep the select module only. [Ticket 5a667c067c]
+if [ "${NGINX_NK_EPOLL:-1}" != 0 ]; then
+	git -C "$LIBS_DIR/nginx" apply "$EPOLL_PATCH"
+fi
 echo "netkraft-nginx: deps ready under $LIBS_DIR (nginx port patched for NetKraft)"

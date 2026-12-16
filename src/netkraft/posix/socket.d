@@ -674,6 +674,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return mark;
     }
 
+    /// Restores offload marks onto this table before retrying a held
+    /// bridge frame. [Ticket 8d296d1753]
+    void restoreTxOffload(TxOffloadMark mark)
+    {
+        txSeedPending = mark.seed;
+        txGsoPending = mark.gsoTcp4;
+        txGsoSize = mark.gsoSize;
+    }
+
     /// Reports and consumes the partial-checksum mark of the last frame
     /// this table emitted. True means the frame carries a checksum seed
     /// in its TCP or UDP checksum field, so the staging code must ask
@@ -1467,12 +1476,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int idx;
         if (resolveUdp(fd, idx))
         {
+            immutable bool attached = handle !is null && uslots[idx].osSockHandle !is handle;
             uslots[idx].osSockHandle = handle;
+            if (attached)
+                markEvent(FD_UDP_BASE + idx);
             return true;
         }
         if (resolveTcp(fd, idx))
         {
+            immutable bool attached = handle !is null && tslots[idx].osSockHandle !is handle;
             tslots[idx].osSockHandle = handle;
+            if (attached)
+                markEvent(FD_TCP_BASE + idx);
             return true;
         }
         return false;
@@ -1885,6 +1900,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.localPort != 0)
             remPortRef(s.localPort);
         clearTimerBit(tidx);
+        if (tcp_ !is null)
+            tcp_.resetSlot(cast(uint) tidx);
         releaseRings(*s);
         *s = TcpSlot.init;
         tcpFree.release(tidx);
@@ -2545,12 +2562,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, flen);
                 txLen = flen;
-                // Ticket 2b0ac86a6b: a deferred close keeps the timer
-                // as a pump while the ring still holds bytes; the
-                // pump interval stays fixed. A plain persisting slot
-                // clears it like before.
+                if (flushed)
+                    s.finPumpProbes = 0;
+                // Ticket 2b0ac86a6b / a7a4d73b85: a deferred close keeps the
+                // timer as a pump while the ring still holds bytes, bounded
+                // by POSIX_FIN_PUMP_PROBES_MAX when flushes keep failing with
+                // no rexmt timer running.
                 if (s.finPending && s.txCount > s.txSent)
                 {
+                    if (!flushed && !s.tt_rexmt.armed)
+                    {
+                        s.finPumpProbes += 1;
+                        if (s.finPumpProbes > POSIX_FIN_PUMP_PROBES_MAX)
+                        {
+                            dropTimedOut(idx);
+                            return 1;
+                        }
+                    }
                     s.persistIntvlMs = POSIX_FIN_PUMP_MS;
                     s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
                     noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
@@ -2993,7 +3021,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // The SYN that opened this child is its first window image.
         // The model seeds snd_wl1 the same way (flat.d).
         c.sndWl1 = childFs.cb.rcv_nxt.raw;
-        c.sndWl2 = 0;
+        c.sndWl2 = c.iss;
         c.sndWlValid = true;
         c.sinceMs = nowMs;
         if (childFs.cb.ts_recent.open_)
@@ -3424,8 +3452,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             advanceAck(*s, th.ackNum(), nowMs);
             syncTimerBit(idx);
-            if (windowMayAdvance(*s, th.seqNum(), th.ackNum(), th.window(),
-                    (th.flags & TCP_FIN) != 0))
+            // Ticket 356480eee1: ignore window updates on segments whose
+            // sequence number falls outside the receive window or whose
+            // acknowledgement exceeds sndNxt.
+            immutable uint freeWin = cast(uint)(s.rxRing.length > s.rxCount
+                    ? s.rxRing.length - s.rxCount : 0);
+            immutable uint rcvWnd = freeWin > 65_535u ? 65_535u : freeWin;
+            immutable uint segSeqLen = cast(uint)(data.length + ((th.flags & TCP_FIN) != 0 ? 1 : 0));
+            immutable bool ackAcceptable = !SeqLocal(th.ackNum()).gt(s.sndNxt);
+            immutable bool seqAcceptable = recvAcceptable(s.rcvNxt, rcvWnd,
+                    SeqForeign(th.seqNum()), segSeqLen);
+            if (ackAcceptable && seqAcceptable
+                    && windowMayAdvance(*s, th.seqNum(), th.ackNum(), th.window(),
+                        (th.flags & TCP_FIN) != 0))
             {
                 s.sndWnd = th.window();
                 s.sndWl1 = th.seqNum();
@@ -3729,6 +3768,8 @@ struct PosixGlueOps
     ubyte function(void* ctx, int fd) @trusted readyFn;
     bool function(void* ctx, int fd, void* handle) @trusted setOsSockHandleFn;
     void* function(void* ctx, int fd) @trusted osSockHandleOfFn;
+    TxOffloadMark function(void* ctx) @trusted takeTxOffloadFn;
+    void function(void* ctx, TxOffloadMark mark) @trusted restoreTxOffloadFn;
 }
 
 /// Returns the PosixGlueOps table for SocketTableT!L.
@@ -3773,6 +3814,10 @@ immutable(PosixGlueOps)* posixGlueOpsFor(SocketLimits L)() @trusted @nogc nothro
         return (cast(Tbl*) ctx).setOsSockHandle(fd, handle);
     }, function void* (void* ctx, int fd) @trusted {
         return (cast(Tbl*) ctx).osSockHandleOf(fd);
+    }, function TxOffloadMark(void* ctx) @trusted {
+        return (cast(Tbl*) ctx).takeTxOffload();
+    }, function void(void* ctx, TxOffloadMark mark) @trusted {
+        (cast(Tbl*) ctx).restoreTxOffload(mark);
     },);
     return &ops;
 }
@@ -3978,6 +4023,11 @@ bool socketTypeOf(int type, out SocketType kind) pure @nogc nothrow
 enum ushort POSIX_MAX_SHARDS = MAX_FLOW_SHARDS;
 
 /// Sink that stages one emitted Ethernet frame onto the netdev.
+/// Return 1 when the sink took the frame (staged or sent). Return 0
+/// only when the frame did not enter the sink: the bridge then holds
+/// its own copy and retries it. A sink must not return 0 for a frame
+/// it staged, or the frame goes out twice. NetdevShim.stageAndKick
+/// implements this contract. [Ticket 8d296d1753]
 alias GlueFlush = int function(const(ubyte)* data, size_t len) @trusted @nogc nothrow;
 
 /// Callback that delivers readiness wake events for one shard descriptor.
@@ -4078,6 +4128,9 @@ void resetPosixBridge() @trusted @nogc nothrow
         shardBindings[i].fdEnd = 0;
         shardBindings[i].shardId = 0;
         shardBindings[i].active = false;
+        shardTxHoldLen[i] = 0;
+        shardTxHoldMark[i] = TxOffloadMark.init;
+        shardTxHoldSink[i] = null;
     }
     registeredShardCount = 0;
     registeredFdStride = 0;
@@ -4107,6 +4160,9 @@ bool registerPosixShardOps(ushort shardId, void* ctx, const(PosixGlueOps)* ops,
     b.fdEnd = fdEnd;
     b.shardId = shardId;
     b.active = true;
+    shardTxHoldLen[shardId] = 0;
+    shardTxHoldMark[shardId] = TxOffloadMark.init;
+    shardTxHoldSink[shardId] = null;
     recomputeBridgeLayout();
     return true;
 }
@@ -4130,6 +4186,9 @@ bool registerPosixShard(SocketLimits L)(ushort shardId, SocketTableT!L* table,
         b.fdEnd = 0;
         b.shardId = 0;
         b.active = false;
+        shardTxHoldLen[shardId] = 0;
+        shardTxHoldMark[shardId] = TxOffloadMark.init;
+        shardTxHoldSink[shardId] = null;
         recomputeBridgeLayout();
         return true;
     }
@@ -4234,8 +4293,9 @@ void registerPosixTable(SocketLimits L)(SocketTableT!L* table, GlueFlush flush) 
 // keeps the wire order: the held frame goes first, and the stack
 // retransmits any newer byte the sink refused. Each slot is the size
 // of txScratch, so any frame the table emits fits it.
-private __gshared ubyte[2048][POSIX_MAX_SHARDS] shardTxHold;
+private __gshared ubyte[PosixShardBinding.txScratch.length][POSIX_MAX_SHARDS] shardTxHold;
 private __gshared size_t[POSIX_MAX_SHARDS] shardTxHoldLen;
+private __gshared TxOffloadMark[POSIX_MAX_SHARDS] shardTxHoldMark;
 private __gshared GlueFlush[POSIX_MAX_SHARDS] shardTxHoldSink;
 
 /// Hands the held frame of this shard to its sink before any new work.
@@ -4250,40 +4310,74 @@ private bool retryShardTxHold(PosixShardBinding* b) @trusted @nogc nothrow
     if (b.flush is null || holdSink !is b.flush)
     {
         shardTxHoldLen[sid] = 0;
+        shardTxHoldMark[sid] = TxOffloadMark.init;
         shardTxHoldSink[sid] = null;
         return true;
     }
-    if (b.flush(shardTxHold[sid].ptr, shardTxHoldLen[sid]) <= 0)
+    if (b.ops !is null && b.ops.restoreTxOffloadFn !is null)
+        b.ops.restoreTxOffloadFn(b.ctx, shardTxHoldMark[sid]);
+    immutable int rc = b.flush(shardTxHold[sid].ptr, shardTxHoldLen[sid]);
+    if (rc <= 0)
+    {
+        if (b.ops !is null && b.ops.takeTxOffloadFn !is null)
+            b.ops.takeTxOffloadFn(b.ctx);
         return false; // still saturated
+    }
     shardTxHoldLen[sid] = 0;
+    shardTxHoldMark[sid] = TxOffloadMark.init;
     shardTxHoldSink[sid] = null;
     return true;
 }
 
 /// Emits the frame the table left in this shard's scratch buffer.
-/// A sink that reports saturation (return 0) holds the frame for the
-/// next push instead of losing it (ticket 4320fdb3f7).
+/// A sink that reports saturation (return 0) holds the frame and its
+/// offload mark for the next push instead of losing either.
+/// [Ticket 4320fdb3f7, 8d296d1753]
 private void pushShard(PosixShardBinding* b, size_t txLen) @trusted @nogc nothrow
 {
     if (b is null || b.shardId >= POSIX_MAX_SHARDS)
         return;
+    immutable TxOffloadMark freshMark = (txLen > 0 && b.ops !is null
+            && b.ops.takeTxOffloadFn !is null)
+        ? b.ops.takeTxOffloadFn(b.ctx) : TxOffloadMark.init;
     if (!retryShardTxHold(b))
         return; // the older frame keeps its place on the wire
     if (txLen == 0 || b.flush is null)
         return; // nothing to emit, or the guest pump emits frames itself
     immutable size_t sid = b.shardId;
+    if (b.ops !is null && b.ops.restoreTxOffloadFn !is null)
+        b.ops.restoreTxOffloadFn(b.ctx, freshMark);
     if (txLen > shardTxHold[sid].length)
     {
         b.flush(b.txScratch.ptr, txLen); // too big to hold: one attempt only
         return;
     }
-    if (b.flush(b.txScratch.ptr, txLen) <= 0)
+    immutable int rc = b.flush(b.txScratch.ptr, txLen);
+    if (rc <= 0)
     {
-        // The sink is full: keep the frame and send it on the next push.
+        if (b.ops !is null && b.ops.takeTxOffloadFn !is null)
+            b.ops.takeTxOffloadFn(b.ctx);
+        // The sink is full: keep the frame and offload mark for retry.
         shardTxHold[sid][0 .. txLen] = b.txScratch[0 .. txLen];
         shardTxHoldLen[sid] = txLen;
+        shardTxHoldMark[sid] = freshMark;
         shardTxHoldSink[sid] = b.flush;
     }
+}
+
+/// Reports true when shardId holds a deferred TX frame. [Ticket 8d296d1753]
+bool hasPosixTxHold(ushort shardId = 0) @trusted @nogc nothrow
+{
+    return shardId < POSIX_MAX_SHARDS && shardTxHoldLen[shardId] != 0;
+}
+
+/// Retries any deferred bridge TX frame on shardId after the device
+/// ring drains. Returns true when nothing stays held. [Ticket 8d296d1753]
+bool flushPosixTxHold(ushort shardId = 0) @trusted @nogc nothrow
+{
+    if (shardId >= POSIX_MAX_SHARDS || !shardBindings[shardId].active)
+        return true;
+    return retryShardTxHold(&shardBindings[shardId]);
 }
 
 private ubyte[4] fromPtr(const(ubyte)* p) @trusted @nogc nothrow

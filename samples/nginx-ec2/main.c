@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <uk/print.h>
 #include <unistd.h>
 
 extern int netkraft_nginx_init(void);
@@ -44,7 +45,7 @@ void uk_paging_tlb_halted_set(int halted)
 	(void)halted;
 }
 
-#define PUMP_INTERVAL_US 1000
+#define PUMP_INTERVAL_US 100
 
 static void *pump_main(void *arg __attribute__((unused)))
 {
@@ -55,9 +56,15 @@ static void *pump_main(void *arg __attribute__((unused)))
 		warnx("netkraft pump: worker marking failed");
 
 	while (1) {
-		if (netkraft_nginx_poll() != 0)
+		int rv = netkraft_nginx_poll();
+		if (rv < 0) {
+			uk_pr_err("netkraft pump: poll error rv=%d, exiting\n", rv);
 			errx(1, "netkraft pump: netdev or stack error");
-		usleep(PUMP_INTERVAL_US); /* Yields to the nginx loop. */
+		}
+		if (rv == 0)
+			usleep(PUMP_INTERVAL_US); /* Yields to the nginx loop. */
+		else
+			sched_yield();
 	}
 	return NULL;
 }

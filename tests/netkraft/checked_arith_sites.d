@@ -100,3 +100,81 @@ private TcpCb cwndCb(uint cwnd, uint ssthresh) @nogc nothrow
     assert(n == 40 + 88 + 64);
     assert(r.rcvNxt == SeqForeign(192u));
 }
+
+// Ticket f01cf298b3
+
+@system unittest
+{
+    // BBR pacing after a long idle gap saturates the budget
+    // accrual instead of halting on mulExact (defect 1).
+    TcpCb cb = cwndCb(50_000u, 1_073_725_440u);
+    CcState st;
+    onAck(cb, st, CongestionAlgo.bbr, CcAck(15_000, 60_000, 45_000, 1500, 40, 1));
+    assert(st.bbr.btlBwBps == 375_000); // STARTUP rate: 1_078_125 B/s
+    // Two releases leave the idle state: the second lands at
+    // tick 2, so pacingStamp is 2 before the gap below.
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, 0) == 0);
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, 0) == 2);
+    // A 10^18-tick gap: rate * gap passes ulong.max. The old
+    // mulExact halted there. The saturating accrual clamps to the
+    // segment need, so the release lands at the call tick.
+    enum ulong far = 1_000_000_000_000_000_000UL;
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, far) == far);
+    // No banked burst: the next release keeps the paced interval.
+    assert(st.paceSegment(CongestionAlgo.bbr, 1500, far) == far + 2);
+}
+
+@system unittest
+{
+    // cubicFriendlyMss clamps at uint.max for huge RTT offsets
+    // (defect 2). A long loss-free flow grew past the old fixed-
+    // point range.
+    enum uint wmax = 4000;
+    enum ulong kFp = 14UL * CUBIC_FP; // icbrt(3 * 4000 / 4) == 14
+    // In-range sanity: at t == K the estimate is beta * W_max.
+    assert(cubicFriendlyMss(wmax, kFp) == wmax * 7 / 10);
+    // t - K = 5e12 fixed-point units: the true estimate is about
+    // 7.3e9 MSS, past uint.max. The old toExact!uint halted here.
+    assert(cubicFriendlyMss(wmax, kFp + 5_000_000_000_000UL) == uint.max);
+    // A delta that overflows 3 * delta inside signed long: the
+    // old code wrapped to a negative grow and returned the stale
+    // beta * W_max estimate.
+    assert(cubicFriendlyMss(wmax, kFp + 6_000_000_000_000_000_000UL) == uint.max);
+}
+
+@system unittest
+{
+    // cwndTarget widens the gain product and clamps the uint.max
+    // crossing instead of halting (defect 3). Put the BDP just
+    // below uint.max.
+    TcpCb cb = cwndCb(50_000u, 1_073_725_440u);
+    CcState st;
+    st.bbr.mode = BbrMode.startup;
+    st.bbr.btlBwBps = 20_000_000UL;
+    st.bbr.rtpropTicks = 214_000; // BDP = 20 MB/s * 214 s = 4.28 GB
+    foreach (ref x; st.bbr.bw)
+        x = 20_000_000UL; // keep the max-filter at 20 MB/s
+    assert(bbrBdp(st.bbr) == 4_280_000_000u);
+    // STARTUP gain 46/16 gives 1.23e10 bytes; the cap 2 * BDP +
+    // 10 * MSS gives 8.56e9. Both pass uint.max. The old 32-bit
+    // gain product wrapped to a wrong small cwnd.
+    onAck(cb, st, CongestionAlgo.bbr, CcAck(1500, 50_000, 48_500, 1500, 214_000, 1));
+    assert(st.bbr.mode == BbrMode.startup);
+    assert(cb.snd_cwnd == uint.max);
+}
+
+@system unittest
+{
+    // cubicAck at the uint bound: wMss == uint.max with mss == 1.
+    // The old addExact(wMss, 1u) halted before the mssCap clamp
+    // (defect 4).
+    TcpCb cb = cwndCb(uint.max, 1_073_725_440u);
+    CcState st;
+    st.wmaxMss = 100;
+    st.lossTick = 0;
+    // elapsed 1000 >= srtt 100: the RTT-boundary branch runs.
+    // W_cubic(10 RTTs) = 186 exceeds W_est(10) = 79, so the growth
+    // branch adds one MSS to a uint.max window.
+    onAck(cb, st, CongestionAlgo.cubic, CcAck(1, uint.max, uint.max - 1, 1, 100, 1000));
+    assert(cb.snd_cwnd == uint.max);
+}

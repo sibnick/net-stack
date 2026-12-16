@@ -37,7 +37,7 @@ module netkraft.net.tcp.congestion;
 import netkraft.meta.config : CongestionAlgo;
 import netkraft.net.tcp.seq : SeqLocal;
 import netkraft.net.tcp.tcb : TcpCb;
-import netkraft.util.checked : addExact, addSat, mulExact, subExact, toExact;
+import netkraft.util.checked : addExact, addSat, mulExact, mulSat, subExact, subSat, toExact;
 
 @safe @nogc nothrow pure:
 
@@ -296,14 +296,19 @@ uint cubicTargetMss(const uint wmaxMss, const ulong tFp) pure @nogc nothrow
 
 /// RFC 8312 5.3 (friendly mode): the Reno-equivalent estimate
 /// W_est(t) = W_max beta + 1.5 (t - K) in MSS units, fixed point.
+/// The growth term saturates and the estimate clamps at uint.max,
+/// so a long loss-free flow cannot overflow the fixed-point sum or
+/// halt on the narrowing cast (ticket f01cf298b3).
 uint cubicFriendlyMss(const uint wmaxMss, const ulong tFp) pure @nogc nothrow
 {
     immutable long k = icbrt(3L * wmaxMss / 4L);
-    immutable long base = cast(long) wmaxMss * 7L / 10L * CUBIC_FP;
-    immutable long grow = 3L * (cast(long) tFp - k * CUBIC_FP) / 2L;
-    if (grow <= 0)
-        return toExact!uint(base / CUBIC_FP);
-    return toExact!uint((base + grow) / CUBIC_FP);
+    immutable ulong kFp = cast(ulong) k * CUBIC_FP;
+    immutable ulong base = cast(ulong) wmaxMss * 7UL / 10UL * CUBIC_FP;
+    if (tFp <= kFp)
+        return toExact!uint(base / CUBIC_FP); // grow <= 0: beta * W_max
+    immutable ulong grow = mulSat(3UL, tFp - kFp) / 2UL;
+    immutable ulong est = addSat(base, grow) / CUBIC_FP;
+    return est > uint.max ? uint.max : cast(uint) est;
 }
 
 private void cubicAck(ref TcpCb cb, ref CcState st, const CcAck e) pure @nogc nothrow
@@ -329,8 +334,11 @@ private void cubicAck(ref TcpCb cb, ref CcState st, const CcAck e) pure @nogc no
     immutable uint target = cubicTargetMss(st.wmaxMss, tFp);
     immutable uint friendly = cubicFriendlyMss(st.wmaxMss, tFp);
     immutable bool friendlyRegion = target < friendly; // RFC 8312 5.3
-    uint next = friendlyRegion ? friendly > wMss ? friendly : addExact(wMss,
-            1u) : target > wMss ? target : addExact(wMss, 1u);
+    // The increment saturates at the uint bound: at snd_cwnd ==
+    // uint.max with mss == 1 the old addExact halted before the
+    // mssCap clamp (ticket f01cf298b3).
+    uint next = friendlyRegion ? friendly > wMss ? friendly : addSat(wMss,
+            1u) : target > wMss ? target : addSat(wMss, 1u);
     // The cube clamp can hand back a near-UINT_MAX target: keep the
     // byte product inside uint (ticket b8c0db3996).
     immutable uint mssCap = uint.max / e.mss;
@@ -441,7 +449,10 @@ struct Bbr
         }
         // Accrue the budget at the pacing rate; credit caps at one
         // segment so an idle sender does not bank a large burst.
-        pacingBudget = addExact(pacingBudget, mulExact(rate, t > pacingStamp ? t - pacingStamp : 0));
+        // The gap can span a long idle flow, so the accrual
+        // saturates (ticket f01cf298b3). The clamp below restores
+        // the one-segment cap.
+        pacingBudget = addSat(pacingBudget, mulSat(rate, t > pacingStamp ? t - pacingStamp : 0));
         if (pacingBudget > need)
             pacingBudget = need;
         if (pacingBudget >= need)
@@ -452,9 +463,10 @@ struct Bbr
             return t;
         }
         // Wait for the deficit: one tick credits `rate` milli-bytes.
+        // (deficit - 1) / rate + 1 avoids ulong wrap when rate is large.
         immutable ulong deficit = need - pacingBudget;
-        immutable ulong wait = (deficit + rate - 1) / rate;
-        pacingBudget = subExact(addExact(pacingBudget, mulExact(wait, rate)), need);
+        immutable ulong wait = (deficit - 1) / rate + 1;
+        pacingBudget = subSat(addSat(pacingBudget, mulSat(wait, rate)), need);
         pacingStamp = t + wait;
         pacingNextTick = t + wait;
         return t + wait;
@@ -587,17 +599,21 @@ private void bbrAck(ref TcpCb cb, ref Bbr b, const CcAck e) pure @nogc nothrow
 
 /// The mode's cwnd target in bytes: gain * BDP, capped at
 /// 2 * BDP + 10 * MSS (BBRv1 "max cwnd gain about 2 plus headroom").
+/// The gain and headroom products widen to ulong before
+/// multiplication, and a target past the uint bound clamps instead
+/// of halting on the narrowing cast (ticket f01cf298b3).
 private uint cwndTarget(const Bbr b, const uint mss) pure @nogc nothrow
 {
     immutable uint bdp = bbrBdp(b);
     if (bdp == 0)
         return mss > 0 ? mss : 1; // no model yet: one segment (ticket
     // b8c0db3996: the mode branches assign this straight to snd_cwnd)
-    immutable ulong t = bdp * bbrGain16(b) / 16;
-    immutable ulong cap = 2UL * bdp + BBR_CWND_HEADROOM_MSS * mss;
+    immutable ulong t = cast(ulong) bdp * bbrGain16(b) / 16;
+    immutable ulong cap = 2UL * bdp + cast(ulong) BBR_CWND_HEADROOM_MSS * mss;
     immutable ulong mssFloor = mss > 0 ? mss : 1;
     immutable ulong v = t < cap ? t : cap;
-    return toExact!uint(v > mssFloor ? v : mssFloor);
+    immutable ulong r = v > mssFloor ? v : mssFloor;
+    return r > uint.max ? uint.max : cast(uint) r;
 }
 
 // ---------------------------------------------------------------------------

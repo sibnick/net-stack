@@ -2,18 +2,18 @@
 // control port orders a connect toward the packetdrill peer, so
 // NetKraft sends one SYN and arms the pinned RTO: the RFC 6298
 // initial RTO of 1000 ms for the unmeasured connection (ticket
-// 8da92f8137) times the SYN multiplier 1 (speed 10: 100 ms of wall
-// time). The pinned SYN list holds the base through shift 4 (ticket
-// 74978079ca), so the repeats follow every 100 ms. The late SYN,ACK
-// completes the handshake. The connect socket carries no echo
-// service, so the script closes the exchange by sending one data
-// segment and asserting its acknowledgement.
+// 8da92f8137). RFC 6298 2.1 and 5.5 back the clock off exponentially
+// on this base (ticket b74518d85d), so the repeats land 1 s, 2 s,
+// and 4 s apart: 100, 200, 400 ms of wall time at speed 10. The late
+// SYN,ACK completes the handshake. The connect socket carries no
+// echo service, so the script closes the exchange by sending one
+// data segment and asserting its acknowledgement.
 
 +0 `/bin/bash -c 'echo -n "connect 192.0.2.55 7" > /dev/udp/10.88.0.2/9'`
 +0 > S 0:0(0) win 2048 <mss 1460>
 +.1 > S 0:0(0) win 2048 <mss 1460>
-+.1 > S 0:0(0) win 2048 <mss 1460>
-+.1 > S 0:0(0) win 2048 <mss 1460>
++.2 > S 0:0(0) win 2048 <mss 1460>
++.4 > S 0:0(0) win 2048 <mss 1460>
 +.05 < S. 0:0(0) ack 1 win 14600
 +.002 > . 1:1(0) ack 1 win 2048
 +.05 < . 1:4(3) ack 1 win 14600
