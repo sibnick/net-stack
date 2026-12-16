@@ -2587,3 +2587,164 @@ unittest
     assert(() @trusted { return e.tbl.setOsSockHandle(cli, &dummy); }());
     assert(e.tbl.anyWakeEvents());
 }
+
+// Ticket 74793f76bf: advertise receive space after the application drains it.
+private void fillReceiveRing(ref ShimEnv e, int cli, uint iss)
+{
+    ubyte[1024] payload;
+    ubyte[1514] frame, reply;
+    payload[] = 'p';
+    foreach (i; 0 .. 2)
+    {
+        size_t len = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+                8099, e.tbl.localPortOf(cli), 40001 + i * 1024, iss + 1,
+                TCP_PSH | TCP_ACK, 16384, payload[], frame[]);
+        size_t sent = e.tbl.ingest(frame[0 .. len], 2000 + i, reply[]);
+        if (i == 0)
+            assert(sent == 0);
+        else
+        {
+            assert(sent == 54);
+            assert(reply[48] == 0 && reply[49] == 0);
+        }
+    }
+}
+
+@("TCP: drained receive space schedules one window update")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    fillReceiveRing(e, cli, iss);
+    ubyte[2048] buf;
+    ubyte[1514] frame;
+    size_t n, len;
+    ShimTimers timers;
+
+    assert(e.tbl.recv(cli, buf[0 .. 100], n) == SocketError.ok && n == 100);
+    assert(e.tbl.tickTimers(2100, frame[], len) == 0 && len == 0);
+    assert(e.tbl.timersOf(cli, timers) && !timers.delackArmed);
+    assert(e.tbl.recv(cli, buf[0 .. 1360], n) == SocketError.ok && n == 1360);
+    assert(e.tbl.tickTimers(2101, frame[], len) == 0 && len == 0);
+    assert(e.tbl.timersOf(cli, timers) && timers.delackArmed && timers.delackDeadline == 2301);
+    assert(e.tbl.tickTimers(2300, frame[], len) == 0);
+    assert(e.tbl.tickTimers(2301, frame[], len) == 1 && len == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(frame[], seq, ack, flags);
+    assert(flags == TCP_ACK && ack == 40001 + 2048);
+    assert((cast(uint) frame[48] << 8 | frame[49]) == 1460);
+    assert(e.tbl.tickTimers(2301, frame[], len) == 0 && len == 0);
+}
+
+@("TCP: a fully drained ring updates a small window and piggybacks")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ubyte[1514] frame, reply;
+    ubyte[8] buf;
+    size_t n, len, wrote;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1, TCP_PSH | TCP_ACK,
+            16384, cast(const(ubyte)[]) "ABCD", frame[]);
+    assert(e.tbl.ingest(frame[0 .. flen], 2000, reply[]) == 0);
+    assert(e.tbl.tickTimers(2200, reply[], len) == 1 && len == 54);
+    assert((cast(uint) reply[48] << 8 | reply[49]) == 2044);
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 4);
+    assert(e.tbl.tickTimers(2201, reply[], len) == 0);
+    ShimTimers timers;
+    assert(e.tbl.timersOf(cli, timers) && timers.delackDeadline == 2401);
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "X", 2202, reply[], wrote, len) == SocketError.ok);
+    assert(wrote == 1 && len == 55);
+    assert((cast(uint) reply[48] << 8 | reply[49]) == 2048);
+    assert(e.tbl.tickTimers(2401, reply[], len) == 0 && len == 0);
+}
+
+@("TCP: a frame before the pump cancels the drained window update")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    fillReceiveRing(e, cli, iss);
+    ubyte[2048] buf;
+    ubyte[1514] frame;
+    size_t n, len, wrote;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 2048);
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "X", 2100, frame[], wrote, len) == SocketError.ok);
+    assert(wrote == 1 && len == 55);
+    assert((cast(uint) frame[48] << 8 | frame[49]) == 2048);
+    assert(e.tbl.tickTimers(2101, frame[], len) == 0 && len == 0);
+    ShimTimers timers;
+    assert(e.tbl.timersOf(cli, timers) && !timers.delackArmed);
+}
+
+@("TCP: a window update retries after unresolved ARP")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    fillReceiveRing(e, cli, iss);
+    ubyte[2048] buf;
+    ubyte[1514] frame;
+    size_t n, len;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.ok && n == 2048);
+    assert(e.tbl.tickTimers(2100, frame[], len) == 0);
+    e.stack.arp.markIncomplete(e.localIp, 2101);
+    assert(e.tbl.tickTimers(2300, frame[], len) == 1);
+    ShimTimers timers;
+    assert(e.tbl.timersOf(cli, timers) && timers.delackArmed && timers.delackDeadline == 2500);
+    reseed(e, 2400);
+    assert(e.tbl.tickTimers(2500, frame[], len) == 1 && len == 54);
+    assert(frame[47] == TCP_ACK && (cast(uint) frame[48] << 8 | frame[49]) == 2048);
+    assert(e.tbl.tickTimers(2500, frame[], len) == 0);
+}
+
+@("TCP: a 100 request pipeline resumes after each full receive ring")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ubyte[64] request;
+    ubyte[2048] buf;
+    ubyte[1514] frame, reply;
+    request[] = 'q';
+    size_t read, len;
+    uint peerSeq = 40001;
+    ulong nowMs = 2000;
+    foreach (i; 0 .. 100)
+    {
+        size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp,
+                e.localIp, 8099, e.tbl.localPortOf(cli), peerSeq, iss + 1,
+                TCP_PSH | TCP_ACK, 16384, request[], frame[]);
+        len = e.tbl.ingest(frame[0 .. flen], nowMs, reply[]);
+        peerSeq += 64;
+        if ((i + 1) % 32 == 0)
+        {
+            assert(len == 54 && reply[48] == 0 && reply[49] == 0);
+            assert(e.tbl.recv(cli, buf[], read) == SocketError.ok && read == 2048);
+            assert(e.tbl.tickTimers(nowMs, reply[], len) == 0);
+            nowMs += 200;
+            assert(e.tbl.tickTimers(nowMs, reply[], len) == 1 && len == 54);
+            assert(reply[47] == TCP_ACK && (cast(uint) reply[48] << 8 | reply[49]) == 2048);
+        }
+        nowMs += 1;
+    }
+    assert(e.tbl.recv(cli, buf[], read) == SocketError.ok && read == 4 * 64);
+    assert(peerSeq == 40001 + 100 * 64);
+}
