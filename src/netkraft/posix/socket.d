@@ -384,6 +384,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte[] rxRing;
         size_t rxHead;
         size_t rxCount;
+        ushort lastRxWindow; // window carried by the last emitted TCP segment
+        bool rxWindowDirty; // recv freed space since the last pump check
         int[LISTEN_BACKLOG_MAX] backlog; // listener: child slot ids
         size_t blHead;
         size_t blCount;
@@ -1097,6 +1099,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ringPeek(s.rxRing, s.rxHead, m, buf[0 .. m]);
             s.rxHead = (s.rxHead + m) & (s.rxRing.length - 1);
             s.rxCount = subExact(s.rxCount, m);
+            if (m > 0)
+            {
+                s.rxWindowDirty = true;
+                noteDeadline(0);
+                syncTimerBit(tidx);
+            }
             n = m;
             return SocketError.ok;
         }
@@ -1763,7 +1771,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return;
         const TcpSlot* s = &tslots[idx];
         immutable bool want = s.used && s.state != TcpState.CLOSED
-            && (s.tt_rexmt.armed || s.tt_persist.armed || s.tt_keep.armed || s.tt_delack.armed);
+            && (s.tt_rexmt.armed || s.tt_persist.armed || s.tt_keep.armed
+                    || s.tt_delack.armed || s.rxWindowDirty);
         immutable size_t w = cast(size_t) idx >> 6;
         immutable ulong mask = 1UL << (cast(uint) idx & 63u);
         immutable bool had = (activeTimerBits[w] & mask) != 0;
@@ -2077,12 +2086,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // Every emitted frame carries the current rcv_nxt in its ack
         // field: a sent frame discharges any delayed ACK (ticket
         // 85f7fd8cdb).
-        if (res == SegSend.sent && s.pendingAck)
+        if (res == SegSend.sent)
         {
-            s.pendingAck = false;
-            s.delackSegs = 0;
-            s.tt_delack.clear();
-            syncTimerBit(slotIndexOf(s));
+            immutable bool sync = s.rxWindowDirty || s.pendingAck;
+            s.lastRxWindow = wnd;
+            s.rxWindowDirty = false;
+            if (s.pendingAck)
+            {
+                s.pendingAck = false;
+                s.delackSegs = 0;
+                s.tt_delack.clear();
+            }
+            if (sync)
+                syncTimerBit(slotIndexOf(s));
         }
         return res;
     }
@@ -2506,6 +2522,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
         TcpSlot* s = &tslots[idx];
         if (!s.used || s.state == TcpState.CLOSED)
             return 0;
+        if (s.rxWindowDirty)
+        {
+            s.rxWindowDirty = false;
+            immutable ushort wnd = advertisedWindow(*s);
+            immutable bool canReceive = s.state == TcpState.ESTABLISHED
+                || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2;
+            if (canReceive && wnd > s.lastRxWindow
+                    && (cast(uint) wnd - s.lastRxWindow >= POSIX_TCP_MSS || s.rxCount == 0))
+            {
+                s.pendingAck = true;
+                if (!s.tt_delack.armed)
+                {
+                    s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
+                    noteDeadline(s.tt_delack.deadline);
+                }
+            }
+            syncTimerBit(idx);
+        }
         RttInf ri = shimRttInf();
         size_t flen;
 
@@ -2680,12 +2714,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // stayed silent past the deadline. Emit the held ACK now.
         if (s.tt_delack.armed && s.tt_delack.expires(nowMs))
         {
-            if (s.pendingAck && s.state == TcpState.ESTABLISHED)
-                sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
-                        false, null, nowMs, txFrameBuf, flen);
-            s.pendingAck = false;
-            s.delackSegs = 0;
-            s.tt_delack.clear();
+            immutable bool canReceive = s.state == TcpState.ESTABLISHED
+                || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2;
+            if (s.pendingAck && canReceive)
+            {
+                immutable SegSend res = sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw,
+                        s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+                if (res != SegSend.sent)
+                {
+                    s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
+                    noteDeadline(s.tt_delack.deadline);
+                }
+            }
+            else
+            {
+                s.pendingAck = false;
+                s.delackSegs = 0;
+                s.tt_delack.clear();
+            }
             txLen = flen;
             syncTimerBit(idx);
             return 1;
@@ -3462,9 +3508,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             immutable bool ackAcceptable = !SeqLocal(th.ackNum()).gt(s.sndNxt);
             immutable bool seqAcceptable = recvAcceptable(s.rcvNxt, rcvWnd,
                     SeqForeign(th.seqNum()), segSeqLen);
-            if (ackAcceptable && seqAcceptable
-                    && windowMayAdvance(*s, th.seqNum(), th.ackNum(), th.window(),
-                        (th.flags & TCP_FIN) != 0))
+            if (ackAcceptable && seqAcceptable && windowMayAdvance(*s,
+                    th.seqNum(), th.ackNum(), th.window(), (th.flags & TCP_FIN) != 0))
             {
                 s.sndWnd = th.window();
                 s.sndWl1 = th.seqNum();
@@ -4338,8 +4383,7 @@ private void pushShard(PosixShardBinding* b, size_t txLen) @trusted @nogc nothro
     if (b is null || b.shardId >= POSIX_MAX_SHARDS)
         return;
     immutable TxOffloadMark freshMark = (txLen > 0 && b.ops !is null
-            && b.ops.takeTxOffloadFn !is null)
-        ? b.ops.takeTxOffloadFn(b.ctx) : TxOffloadMark.init;
+            && b.ops.takeTxOffloadFn !is null) ? b.ops.takeTxOffloadFn(b.ctx) : TxOffloadMark.init;
     if (!retryShardTxHold(b))
         return; // the older frame keeps its place on the wire
     if (txLen == 0 || b.flush is null)

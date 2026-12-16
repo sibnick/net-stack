@@ -1,0 +1,32 @@
+menuconfig APPTFBENA
+	bool "Tech Fighters Benchmark harness app on NetKraft"
+	default y
+	select LIBNETKRAFT
+	select LIBPOSIX_SOCKET
+	select LIBPOSIX_SOCKET_POLLED
+	select LIBPOSIX_POLL
+	select LIBPOSIX_TIME
+	help
+	  One worker per vCPU serves the harness routes on the NetKraft
+	  stack. Each worker owns one socket shard, one netdev queue,
+	  and its own epoll set. The netdev driver comes from the lens
+	  defconfig: virtio-net for QEMU, lib-ena for AWS.
+
+if APPTFBENA
+
+config APPTFBENA_LISTEN_PORT
+	int "Harness listen port"
+	default 8080
+	help
+	  The harness requires a four-digit port.
+
+config APPTFBENA_CONSOLE_STATS
+	bool "Console heartbeat and response-lifetime lens"
+	default n
+	help
+	  Prints one line per worker every two seconds: loop-phase
+	  share, request and connection counts, and the response
+	  lifetime histogram. Turn it off for measured runs: each
+	  console write stalls the run-to-completion worker.
+
+endif

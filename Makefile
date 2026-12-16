@@ -49,6 +49,7 @@ TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast $(CHECKED_DFLAGS)
 # on Linux without Unikraft, through the plat/host device layer.
 HOST_BIN     := $(BUILD_DIR)/netkraft_host
 HOST_SRCS    := samples/host/main.d
+TFB_HOST_BIN := $(BUILD_DIR)/tfb_ena_host_test
 # Frame mutation fuzz session budget in seconds (ticket f399c309c6).
 FUZZ_SECS   ?= 600
 # Checked-arithmetic A/B benchmark binary (ticket f1a77ce5fa). The bench
@@ -77,7 +78,7 @@ LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 LEM_SRCS    := $(wildcard spec/upstream/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host bench-checkedint clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
 
 all: $(LIB_TARGET)
 
@@ -308,9 +309,18 @@ $(HOST_BIN): $(SRCS) $(HOST_SRCS)
 # unittests (tests/netkraft/host_smoke.d) run inside make test.
 test-host: $(HOST_BIN)
 
+# TFB sample host checks use the same HTTP and response-queue headers as
+# the Unikraft app. The queue test forces a non-blocking send retry.
+test-tfb-ena: $(TFB_HOST_BIN)
+	$(TFB_HOST_BIN)
+
+$(TFB_HOST_BIN): samples/tfb-ena/tests/host_test.c samples/tfb-ena/tfb_http.h samples/tfb-ena/tfb_respq.h
+	@mkdir -p $(dir $@)
+	$(CC) -std=c17 -O2 -Wall -Wextra -Werror $< -o $@
+
 # Ticket 41f6a196e6: the -betterC library build is a hard prerequisite of
 # make test, so a -betterC break can never pass the test gate silently.
-test: $(LIB_TARGET) test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host $(SRCS) $(TESTS)
+test: $(LIB_TARGET) test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host test-tfb-ena $(SRCS) $(TESTS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
 	$(TEST_BIN)

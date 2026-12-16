@@ -1,0 +1,34 @@
+$(eval $(call addlib,apptfbena))
+
+APPTFBENA_SRCS-y += $(APPTFBENA_BASE)/main.c
+APPTFBENA_OBJS-y += $(APPTFBENA_BUILD)/guest_tfb.o
+
+# The serve profile is the default for this app [Ticket a7d9814650]:
+# the sweep opens up to 512 connections and 16384 in the plaintext
+# stretch, and the RuntimeLimits table carries only 64 descriptors per
+# shard. Set NETKRAFT_SERVE=0 to build the smaller default profile.
+TFB_DFLAGS := -d-version=NETKRAFT_SERVE_LIMITS
+ifeq ($(NETKRAFT_SERVE),0)
+TFB_DFLAGS :=
+endif
+
+# One shard per vCPU. The count must match the CPU count and the queue
+# count of the lens. No flag compiles the library default of two.
+TFB_SHARDS ?= 1
+ifeq ($(TFB_SHARDS),1)
+TFB_DFLAGS += -d-version=NetKraftShards1
+else ifeq ($(TFB_SHARDS),4)
+TFB_DFLAGS += -d-version=NetKraftShards4
+endif
+
+# TFB_EC2=1 selects the compiled-in benchmark-subnet address. Pass
+# ip=, mask=, and gw= as boot words instead to keep one image.
+ifeq ($(TFB_EC2),1)
+TFB_DFLAGS += -d-version=TfbEc2
+endif
+
+# The guest runtime is D code. It builds with the flags the library
+# build uses (see the repo-root Makefile.uk).
+$(APPTFBENA_BUILD)/guest_tfb.o: $(APPTFBENA_BASE)/guest_tfb.d $(if $(LIBNETKRAFT_BASE),$(shell find $(LIBNETKRAFT_BASE)/src -name '*.d'))
+	@mkdir -p $(@D)
+	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O3 -w -d-version=Unikraft -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@ $(TFB_DFLAGS)
