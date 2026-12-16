@@ -178,3 +178,76 @@ private TcpCb cwndCb(uint cwnd, uint ssthresh) @nogc nothrow
     onAck(cb, st, CongestionAlgo.cubic, CcAck(1, uint.max, uint.max - 1, 1, 100, 1000));
     assert(cb.snd_cwnd == uint.max);
 }
+
+// Ticket f4a2c975cb
+
+@system unittest
+{
+    // CUBIC loss response at wmax == uint.max with mss == 1 computes
+    // beta * wmax in ulong instead of wrapping wmax * 7 in uint.
+    TcpCb cb = cwndCb(uint.max, 1_073_725_440u);
+    CcState st;
+    assert(!onDupAck(cb, st, CongestionAlgo.cubic, 1u, uint.max, 0UL));
+    assert(!onDupAck(cb, st, CongestionAlgo.cubic, 1u, uint.max, 1UL));
+    assert(onDupAck(cb, st, CongestionAlgo.cubic, 1u, uint.max, 2UL));
+    assert(st.wmaxMss == uint.max);
+    // uint.max * 7 / 10 == 3_006_477_106. Old uint math wrapped to 429_496_728.
+    assert(cb.snd_ssthresh == 3_006_477_106u);
+    assert(cb.snd_cwnd == 3_006_477_106u + 3u); // RFC 6582 3*MSS inflation
+}
+
+@system unittest
+{
+    // CUBIC loss response just above uint.max / 7 does not wrap to
+    // tiny values that hit or defeat the 2*MSS floor.
+    CcState st1;
+    TcpCb cb1 = cwndCb(613_566_757u, 1_073_725_440u);
+    onTimeout(cb1, st1, CongestionAlgo.cubic, 1u, 613_566_757u, 10UL);
+    assert(cb1.snd_ssthresh == 429_496_729u);
+    assert(cb1.snd_cwnd == 1u);
+
+    // 613_566_761 * 7 wrapped mod 2^32 to 31, giving 3 >= 2*MSS.
+    CcState st2;
+    TcpCb cb2 = cwndCb(613_566_761u, 1_073_725_440u);
+    onTimeout(cb2, st2, CongestionAlgo.cubic, 1u, 613_566_761u, 10UL);
+    assert(cb2.snd_ssthresh == 429_496_732u);
+
+    // Multi-byte MSS with wmax > uint.max / 7: mss == 4, cwnd == uint.max.
+    CcState st3;
+    TcpCb cb3 = cwndCb(uint.max, 1_073_725_440u);
+    onTimeout(cb3, st3, CongestionAlgo.cubic, 4u, uint.max, 10UL);
+    assert(st3.wmaxMss == 1_073_741_823u);
+    assert(cb3.snd_ssthresh == 3_006_477_104u);
+}
+
+@system unittest
+{
+    // CUBIC fast convergence (wMss < st.wmaxMss) at a high window
+    // computes wMss * 17 / 20 in ulong without wrapping in uint.
+    TcpCb cb = cwndCb(3_006_477_106u, 3_006_477_106u);
+    CcState st;
+    st.wmaxMss = uint.max;
+    onTimeout(cb, st, CongestionAlgo.cubic, 1u, 3_006_477_106u, 20UL);
+    // 3_006_477_106 * 17 / 20 == 2_555_505_540.
+    assert(st.wmaxMss == 2_555_505_540u);
+    // 2_555_505_540 * 7 / 10 == 1_788_853_878.
+    assert(cb.snd_ssthresh == 1_788_853_878u);
+}
+
+@system unittest
+{
+    // CUBIC loss response keeps the 2*MSS floor for small windows and
+    // clamps a 2*MSS floor that exceeds uint.max.
+    CcState stSmall;
+    TcpCb cbSmall = cwndCb(2000u, 100_000u);
+    onTimeout(cbSmall, stSmall, CongestionAlgo.cubic, 1000u, 2000u, 30UL);
+    assert(cbSmall.snd_ssthresh == 2000u);
+    assert(cbSmall.snd_cwnd == 1000u);
+
+    CcState stBigMss;
+    enum uint halfPlusOne = 0x8000_0000u;
+    TcpCb cbBigMss = cwndCb(halfPlusOne, uint.max);
+    onTimeout(cbBigMss, stBigMss, CongestionAlgo.cubic, halfPlusOne, halfPlusOne, 40UL);
+    assert(cbBigMss.snd_ssthresh == uint.max);
+    assert(cbBigMss.snd_cwnd == halfPlusOne);
+}

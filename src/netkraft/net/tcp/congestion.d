@@ -238,12 +238,18 @@ private void lossResponse(ref TcpCb cb, ref CcState st, const CongestionAlgo alg
         cb.snd_cwnd = half;
         break;
     case CongestionAlgo.cubic:
-        // RFC 8312 4.1 with beta = 0.7; fast convergence: reuse a
-        // smaller current window instead of the stale W_max.
+        // RFC 8312 4.1 with beta = 0.7. Fast convergence reuses a
+        // smaller current window instead of the stale W_max. Compute
+        // the products in ulong so high windows do not wrap in uint
+        // (ticket f4a2c975cb).
         immutable uint wMss = cb.snd_cwnd / mss;
-        immutable uint wmax = wMss < st.wmaxMss ? wMss * 17 / 20 : wMss;
+        immutable uint wmax = wMss < st.wmaxMss ? cast(uint)(mulSat(cast(ulong) wMss, 17UL) / 20UL) : wMss;
         st.wmaxMss = wmax;
-        cb.snd_ssthresh = wmax * 7 / 10 * mss < 2 * mss ? 2 * mss : wmax * 7 / 10 * mss;
+        immutable ulong betaMss = mulSat(cast(ulong) wmax, 7UL) / 10UL;
+        immutable ulong scaled = mulSat(betaMss, cast(ulong) mss);
+        immutable ulong floor = mulSat(2UL, cast(ulong) mss);
+        immutable ulong ssthresh = scaled < floor ? floor : scaled;
+        cb.snd_ssthresh = ssthresh > uint.max ? uint.max : cast(uint) ssthresh;
         cb.snd_cwnd = cb.snd_ssthresh;
         st.lossTick = nowTicks;
         break;
