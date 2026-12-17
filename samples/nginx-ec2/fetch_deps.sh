@@ -6,10 +6,11 @@ set -eu
 
 SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 LIBS_DIR="$SAMPLE_DIR/workdir/libs"
+LTS_ADAPT="$SAMPLE_DIR/../nginx/patches/lib-nginx-lts-1.28.3.patch"
 NGINX_PATCH="$SAMPLE_DIR/patches/lib-nginx-netkraft-backend.patch"
 EPOLL_PATCH="$SAMPLE_DIR/../nginx/patches/lib-nginx-epoll-event-method.patch"
 
-NGINX_REV=stable   # lib-nginx port branch (nginx 1.15.6 sources)
+NGINX_REV=stable   # lib-nginx port branch, adapted to nginx 1.28.3 below
 MUSL_REV=staging   # musl libc port branch
 
 mkdir -p "$LIBS_DIR"
@@ -27,10 +28,17 @@ clone_or_update() {
 clone_or_update nginx https://github.com/unikraft/lib-nginx.git "$NGINX_REV"
 clone_or_update musl https://github.com/unikraft/lib-musl.git "$MUSL_REV"
 
+# Reset the port working tree, so re-runs stay idempotent after the
+# patches below have been applied.
+git -C "$LIBS_DIR/nginx" checkout -qf -- .
+
+# Apply the LTS adaptation patch (shared with samples/nginx): bump the
+# port's nginx tarball to legacy LTS 1.28.3. [Ticket 123dcf1b00]
+git -C "$LIBS_DIR/nginx" apply "$LTS_ADAPT"
+
 # Apply the NetKraft backend patch: drop the libnginx selects for
 # lwip, pthread-embedded, and uktime. nginx socket calls then land on
 # the NetKraft AF_INET posix driver registered by posix_netsock_abi.c.
-git -C "$LIBS_DIR/nginx" checkout -q -- Config.uk Makefile.uk include/ngx_auto_config.h ngx_modules.c
 git -C "$LIBS_DIR/nginx" apply "$NGINX_PATCH"
 
 # Apply the epoll event-method patch (shared with samples/nginx).

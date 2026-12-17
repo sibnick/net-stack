@@ -3,14 +3,17 @@
 Sample: the nginx web server running as a Unikraft unikernel, with all
 TCP traffic served by the NetKraft D network stack. No lwip and no
 Linux network stack is involved. nginx comes from the
-[lib-nginx](https://github.com/unikraft/lib-nginx) port (nginx 1.15.6
-sources). A small patch drops the port's `select LIBLWIP` chain, so
+[lib-nginx](https://github.com/unikraft/lib-nginx) port, adapted from
+the port's EOL nginx 1.15.6 pin to legacy LTS nginx 1.28.3 by
+`samples/nginx/patches/lib-nginx-lts-1.28.3.patch` [Ticket 123dcf1b00].
+Patches drop
+the port's `select LIBLWIP` chain, so
 the only `AF_INET` driver in the image is the one NetKraft registers
 through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
 
 ```
  host                                unikernel
- curl http://127.0.0.1:8080/          nginx_main (select loop)
+ curl http://127.0.0.1:8080/          nginx_main (epoll loop)
       |                                     |
  QEMU user-net, hostfwd 8080 -> 80     musl socket syscalls
       |                                     |
@@ -24,7 +27,7 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
 
 - `main.c` brings the stack up, starts a cooperative pump thread, then
   calls `nginx_main()` from libnginx. The scheduler is cooperative, so
-  the nginx select loop and the pump thread share one CPU. The pump
+  the nginx event loop and the pump thread share one CPU. The pump
   marks itself a posix worker, like the Spring Boot sample pump:
   `execve()` cleanup spares marked threads. nginx runs natively here,
   so no `execve()` happens today; the marking future-proofs the pump
@@ -38,11 +41,14 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
   cycle it compares `SocketTable.ready` per descriptor against the
   previous pass and calls `netkraft_posix_wake()` in the glue, which
   sets or clears posix events on the socket file. That wake is what
-  lets nginx's blocked `select(2)` return when a connection or its
+  lets nginx's blocked `epoll_wait(2)` return when a connection or its
   request bytes arrive: in polled mode the driver hook is the truth
   for levels, and the event bit only needs to break the wait.
-- nginx 1.15.6 uses its `select` event module (`NGX_HAVE_EPOLL` is 0
-  in the port), so every readiness check crosses `poll` into the D
+- nginx runs its `epoll` event module: `fetch_deps.sh` applies
+  `samples/nginx/patches/lib-nginx-epoll-event-method.patch`, which
+  sets
+  `NGX_HAVE_EPOLL` [Ticket c2bcedcfb0]. Set `NGINX_NK_EPOLL=0` to keep
+  the `select` module instead. Every readiness check crosses the D
   bridge. `sendfile` stays off in `rootfs/nginx/conf/nginx.conf`;
   responses go out through `writev`.
 - The guest takes the static address `10.0.2.15`, the QEMU user-netting
@@ -53,10 +59,11 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
 
 - Linux x86-64, Git, GNU Make, a C toolchain, `ldc2` (1.36 or 1.43),
   Python 3, `cpio`, and `qemu-system-x86_64`.
-- A Unikraft checkout. The default is the sibling directory
-  `../../unikraft` (this project's staging-era working fork). The build
-  does not pin the revision for this sample; pass `UK_ROOT=` to choose
-  another tree. The fork's `ukschedcoop` calls the paging TLB fence
+- A Unikraft checkout. The default is the pinned tree under
+  `.unikraft/unikraft`, one default repo-wide [Ticket 41f6a196e6].
+  The build does not pin the revision for this sample; pass `UK_ROOT=`
+  to choose another tree. The core's `ukschedcoop` calls the paging
+  TLB fence
   hooks [Ticket 8921c68fee]; `main.c` provides single-CPU no-op
   stubs so the sample needs neither `libukpaging` nor SMP.
 
@@ -64,7 +71,9 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
 
 ```sh
 ./fetch_deps.sh        # clones lib-nginx + lib-musl into workdir/libs,
-                       # applies patches/lib-nginx-netkraft-backend.patch
+                       # applies the shared samples/nginx patches: LTS
+                       # bump to 1.28.3, NetKraft backend, epoll event
+                       # method
 make                   # packs the initrd, builds the unikernel (with the
                        # rootfs embedded) into workdir/build
 ./run_qemu.sh          # boots QEMU; host port 8080 maps to guest port 80
@@ -114,6 +123,8 @@ DUMP=1 ./run_qemu.sh   # also writes workdir/dump.pcap via QEMU filter-dump
 | `main.c` | Entry: init, pump thread, `nginx_main`. |
 | `runtime.d` | NetKraft bring-up and the RX/TX/timer pump. |
 | `patches/lib-nginx-netkraft-backend.patch` | Removes lwip/pthread-embedded/uktime selects from libnginx. |
+| `../nginx/patches/lib-nginx-lts-1.28.3.patch` | Bumps the libnginx port from nginx 1.15.6 to LTS 1.28.3 (shared). |
+| `../nginx/patches/lib-nginx-epoll-event-method.patch` | Enables the epoll event module (shared) [Ticket c2bcedcfb0]. |
 | `rootfs/nginx/` | conf, html, and logs served from the initrd. |
 | `fetch_deps.sh`, `build_initrd.sh`, `run_qemu.sh` | Setup, packaging, and launch helpers. |
 | `workdir/` | Cloned ports, kernel build, and initrd. Not tracked. |
