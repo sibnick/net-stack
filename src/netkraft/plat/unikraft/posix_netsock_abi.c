@@ -26,13 +26,18 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <uk/file.h>
 #include <uk/socket_driver.h>
 #include <uk/errptr.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
+
+/* The unikraft libc here has no netinet/tcp.h. The value is the
+ * Linux x86-64 ABI constant that guest applications expect. */
+#ifndef TCP_NODELAY
+#define TCP_NODELAY 1
+#endif
 
 /* Host-endian to network byte order for a 16-bit port. The unikraft
  * libc here has no arpa/inet.h, and the guest is little-endian. */
