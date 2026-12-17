@@ -19,7 +19,7 @@ import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, I
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.net.udp.endpoint : UDP_MAX_DATAGRAM;
 import netkraft.posix.shard : SocketShard, WAKE_POLLOUT, WAKE_POLLIN;
-import netkraft.posix.socket : E_INVAL, READY_READABLE, SocketError, bridgeAccept, bridgeBind,
+import netkraft.posix.socket : E_INVAL, POSIX_TX_RING_BYTES, READY_READABLE, SocketError, bridgeAccept, bridgeBind,
     bridgeCreate, bridgeListen, bridgeSendTo, bridgeSetSockHandle, resetPosixBridge;
 
 @safe @nogc nothrow
@@ -583,6 +583,164 @@ import netkraft.posix.socket : E_INVAL, READY_READABLE, SocketError, bridgeAccep
         assert(w !is null);
         assert((w.evclr & WAKE_POLLOUT) != 0);
         assert(w.evset == 0);
+    }
+
+    // Ticket 1289ad1f34: the level may drop and rise again between two
+    // wake passes. The snapshot then reports no transition, and a
+    // parked consumer sleeps forever. These three cases replay the
+    // edge the latched dip records.
+
+    @("posix ABI: a TX ring bound between passes replays the writable edge")
+    @trusted unittest
+    {
+        auto sh = armedShard();
+        scope (exit)
+            free(sh);
+
+        int srv = bridgeCreate(1);
+        assert(srv >= 0);
+        assert(bridgeBind(srv, GUEST_IP.ptr, SERVE_PORT) == 0);
+        assert(bridgeListen(srv, 4) == 0);
+
+        ubyte[2048] txOut;
+        uint sisn = 0;
+        int child = wireChild(sh, srv, 30040, 5000, sisn, 10, txOut[]);
+        bridgeSetSockHandle(child, &handleTagA);
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1); // snapshot holds the writable level
+
+        // The app fills the ring to its bound. No wake pass runs in
+        // this window: this models the worker parked on EPOLLOUT.
+        ubyte[1024] chunk;
+        chunk[] = 0x42;
+        size_t filled;
+        for (int tries = 0; tries < 16; ++tries)
+        {
+            const long w = bridgeSendTo(child, PEER_IP.ptr, PEER_PORT,
+                    chunk.ptr, chunk.length, 20);
+            if (w <= 0)
+                break;
+            filled += cast(size_t) w;
+            if (w < chunk.length)
+                break;
+        }
+        assert(filled == POSIX_TX_RING_BYTES);
+
+        // The peer acknowledgement of the emitted bytes arrives
+        // before the next pass runs. The ring empties, the level
+        // rises, and the snapshot never saw it drop.
+        immutable uint emitted = POSIX_TX_RING_BYTES < 4096 ? POSIX_TX_RING_BYTES : 4096;
+        ubyte[512] rx;
+        immutable size_t n = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP,
+                30040, SERVE_PORT, 5001, sisn + 1 + emitted, TCP_ACK, 4096, null, rx[]);
+        assert(n > 0);
+        assert(sh.ingest(rx[0 .. n], 30, txOut[]) >= 0);
+
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1);
+        const(WakeRec)* w = lastWake(child);
+        assert(w !is null);
+        assert((w.evset & WAKE_POLLOUT) != 0); // replayed rising edge
+        assert(w.evclr == 0);
+
+        // The replay happens once: the next pass sees no transition.
+        resetWakeLog();
+        assert(sh.deliverReadiness() == 0);
+        assert(lastWake(child) is null);
+    }
+
+    @("posix ABI: an RX drain between passes replays the readable edge")
+    @trusted unittest
+    {
+        auto sh = armedShard();
+        scope (exit)
+            free(sh);
+
+        int srv = bridgeCreate(1);
+        assert(srv >= 0);
+        assert(bridgeBind(srv, GUEST_IP.ptr, SERVE_PORT) == 0);
+        assert(bridgeListen(srv, 4) == 0);
+
+        ubyte[2048] txOut;
+        uint sisn = 0;
+        int child = wireChild(sh, srv, 30050, 6000, sisn, 10, txOut[]);
+        bridgeSetSockHandle(child, &handleTagA);
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1);
+
+        ubyte[512] rx;
+        ubyte[1] d1 = ['A'];
+        immutable size_t n1 = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP,
+                30050, SERVE_PORT, 6001, sisn + 1, TCP_ACK | TCP_PSH, 4096, d1[], rx[]);
+        assert(n1 > 0);
+        assert(sh.ingest(rx[0 .. n1], 20, txOut[]) >= 0);
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1);
+        assert(sawWake(child, WAKE_POLLIN)); // snapshot holds the readable level
+
+        // The app drains the one byte. No wake pass runs in this
+        // window: this models the reader parked on EPOLLIN.
+        ubyte[8] buf;
+        size_t rn;
+        assert(sh.table.recv(child, buf[], rn) == SocketError.ok);
+        assert(rn == 1);
+
+        // The next segment arrives before the next pass runs. The
+        // level rises, and the snapshot never saw it drop.
+        ubyte[1] d2 = ['B'];
+        immutable size_t n2 = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP,
+                30050, SERVE_PORT, 6002, sisn + 1, TCP_ACK | TCP_PSH, 4096, d2[], rx[]);
+        assert(n2 > 0);
+        assert(sh.ingest(rx[0 .. n2], 30, txOut[]) >= 0);
+
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1);
+        const(WakeRec)* w = lastWake(child);
+        assert(w !is null);
+        assert((w.evset & WAKE_POLLIN) != 0); // replayed rising edge
+    }
+
+    @("posix ABI: a drained UDP queue between passes replays the readable edge")
+    @trusted unittest
+    {
+        auto sh = armedShard();
+        scope (exit)
+            free(sh);
+
+        int ufd = bridgeCreate(2);
+        assert(ufd >= 0);
+        assert(bridgeBind(ufd, GUEST_IP.ptr, UDP_PORT) == 0);
+
+        ubyte[2048] rx, txOut;
+        ubyte[4] m1 = ['o', 'n', 'e', '!'];
+        immutable size_t n1 = buildUdpWire(GUEST_MAC, PEER_MAC, PEER_IP,
+                GUEST_IP, PEER_PORT, UDP_PORT, m1[], rx[]);
+        assert(n1 > 0);
+        sh.ingest(rx[0 .. n1], 30, txOut[]);
+        bridgeSetSockHandle(ufd, &handleTagA);
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1);
+
+        // The app takes the only datagram. No wake pass runs in this
+        // window.
+        ubyte[16] buf;
+        size_t rn;
+        ubyte[4] sip;
+        ushort uport;
+        assert(sh.table.recvFrom(ufd, buf[], rn, sip, uport) == SocketError.ok);
+        assert(rn == 4);
+
+        ubyte[4] m2 = ['t', 'w', 'o', '!'];
+        immutable size_t n2 = buildUdpWire(GUEST_MAC, PEER_MAC, PEER_IP,
+                GUEST_IP, PEER_PORT, UDP_PORT, m2[], rx[]);
+        assert(n2 > 0);
+        sh.ingest(rx[0 .. n2], 40, txOut[]);
+
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1);
+        const(WakeRec)* w = lastWake(ufd);
+        assert(w !is null);
+        assert((w.evset & WAKE_POLLIN) != 0); // replayed rising edge
     }
 
     @("posix ABI: index reuse still resets the wake snapshot")
