@@ -1,0 +1,16 @@
+# Variant: compile the posix-process runtime (execve worker threads),
+# signals, the elfloader, posix threads, and four-CPU SMP. Used to
+# gate core changes that only compile when CONFIG_LIBPOSIX_PROCESS=y,
+# and the owner-handoff SMP stress boot.
+CONFIG_LIBPOSIX_PROCESS=y
+CONFIG_LIBPOSIX_PROCESS_SIGNAL=y
+CONFIG_LIBPOSIX_THREAD=y
+CONFIG_LIBUKBINFMT=y
+CONFIG_LIBUKVMEM=y
+CONFIG_UKPLAT_CPU_MAXCOUNT=4
+# Boot gates under qemu must not use 1 GiB direct mappings: TCG and
+# this host config raise EOPNOTSUPP at paging init.
+CONFIG_LIBUKPAGING_DIRECTMAP=n
+# Boot gates under qemu must not use 1 GiB direct mappings: TCG and
+# this host config raise EOPNOTSUPP at paging init.
+CONFIG_LIBUKPAGING_DIRECTMAP=n

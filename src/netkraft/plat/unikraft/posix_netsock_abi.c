@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -80,6 +81,7 @@ extern void netkraft_posix_set_sock_handle(int fd, void *handle);
 extern void *netkraft_posix_get_sock_handle(int fd);
 extern int netkraft_posix_fd_shard(int fd);
 extern int netkraft_posix_shard_count(void);
+extern int netkraft_posix_thread_shard(void);
 extern void *netkraft_posix_get_sock_handle_on_shard(int shard_id, int fd);
 void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr);
 void netkraft_posix_lock(void);
@@ -87,6 +89,9 @@ void netkraft_posix_unlock(void);
 void *netkraft_posix_wake_acquire(int fd);
 void netkraft_posix_wake_commit(void *handle, int evset, int evclr);
 
+/* Fallback regime: while no executor is bound for a shard, entry
+ * stays serialized by the global lock (the regime apps that do not
+ * wire a pump executor still run today). */
 static volatile int nk_lock = 0;
 
 void netkraft_posix_lock(void)
@@ -113,6 +118,127 @@ void netkraft_posix_lock(void)
 void netkraft_posix_unlock(void)
 {
 	__atomic_store_n(&nk_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* ---- owner-handoff executor (ticket 2f7914f4ecb prototype) ----
+ *
+ * Each shard names one executor thread, its pump, bound with
+ * netkraft_posix_pump_bind(). Calls that enter this file on another
+ * thread post a request to the shard's ring and wait for completion.
+ * The pump drains the ring every round with netkraft_posix_drain().
+ * With an executor bound, the D core and the descriptor bridge are
+ * entered by exactly one thread per shard, so that path needs no
+ * lock: single-owner routing replaces the global lock.
+ *
+ * Request storage lives on the caller stack and the caller blocks
+ * until the result is written, so argument and result buffers need
+ * no extra lifetimes.
+ */
+#define NK_MAX_SHARDS 8
+#define NK_DRAIN_BUDGET 64
+#define NK_RING_CAP 64u /* power of two, far above max in-flight */
+#define NK_RING_MASK (NK_RING_CAP - 1u)
+
+typedef long (*nk_op_fn)(void *args);
+
+struct nk_req {
+	nk_op_fn fn;
+	void *args;
+	long result;
+	volatile int done;
+};
+
+static struct uk_thread *nk_executor[NK_MAX_SHARDS];
+/* Slot-claim MPSC ring. Producers claim an index (fetch-add), then
+ * fill only their own slot. Request storage is the routed caller's
+ * stack frame, valid until done; the ring holds no node data and
+ * never writes another thread's memory. */
+static struct nk_req *volatile nk_slot[NK_MAX_SHARDS][NK_RING_CAP];
+static volatile unsigned int nk_rhead[NK_MAX_SHARDS]; /* claim next */
+static volatile unsigned int nk_rtail[NK_MAX_SHARDS]; /* consume next */
+
+int netkraft_posix_pump_bind(int shard)
+{
+	if (shard < 0 || shard >= NK_MAX_SHARDS)
+		return -EINVAL;
+	if (!uk_thread_current())
+		return -ESRCH;
+	/* The ring arrays are zero-initialized at load; bind runs
+	 * before any routed caller exists. */
+	__atomic_store_n(&nk_executor[shard], uk_thread_current(),
+			 __ATOMIC_RELEASE);
+	return 0;
+}
+
+static long nk_shard_run(int shard, nk_op_fn fn, void *args)
+{
+	struct uk_thread *exec;
+	unsigned int claim;
+	struct nk_req req;
+	unsigned int spins = 0;
+
+	if (shard < 0 || shard >= NK_MAX_SHARDS)
+		shard = 0;
+	exec = __atomic_load_n(&nk_executor[shard], __ATOMIC_ACQUIRE);
+	if (!exec) {
+		/* No executor wired for this shard: today's regime. */
+		long rc;
+
+		netkraft_posix_lock();
+		rc = fn(args);
+		netkraft_posix_unlock();
+		return rc;
+	}
+	if (exec == uk_thread_current())
+		return fn(args);
+	req.fn = fn;
+	req.args = args;
+	req.result = 0;
+	req.done = 0;
+	claim = __atomic_fetch_add(&nk_rhead[shard], 1, __ATOMIC_ACQ_REL);
+	while (__atomic_load_n(&nk_slot[shard][claim & NK_RING_MASK],
+	                       __ATOMIC_ACQUIRE) != NULL)
+		__asm__ __volatile__("pause" ::: "memory");
+	__atomic_store_n(&nk_slot[shard][claim & NK_RING_MASK], &req,
+	                 __ATOMIC_RELEASE);
+	while (!__atomic_load_n(&req.done, __ATOMIC_ACQUIRE)) {
+		if (++spins < 64) {
+			__asm__ __volatile__("pause" ::: "memory");
+		} else {
+			spins = 0;
+			if (uk_thread_current() != NULL &&
+			    !uk_lcpu_irqs_disabled())
+				uk_sched_yield();
+			else
+				__asm__ __volatile__("pause" ::: "memory");
+		}
+	}
+	return req.result;
+}
+
+int netkraft_posix_drain(int shard)
+{
+	struct nk_req *r;
+	unsigned int tail;
+	int n = 0;
+
+	if (shard < 0 || shard >= NK_MAX_SHARDS)
+		return 0;
+	tail = nk_rtail[shard]; /* the executor is the only consumer */
+	while (n < NK_DRAIN_BUDGET) {
+		r = __atomic_load_n(&nk_slot[shard][tail & NK_RING_MASK],
+		                    __ATOMIC_ACQUIRE);
+		if (!r)
+			break; /* next claim not published yet, or empty */
+		__atomic_store_n(&nk_slot[shard][tail & NK_RING_MASK], NULL,
+		                 __ATOMIC_RELAXED);
+		tail++;
+		nk_rtail[shard] = tail;
+		r->result = r->fn(r->args);
+		__atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
+		n++;
+	}
+	return n;
 }
 
 /* D readiness entry points from the epoll/poll/fcntl bridge. */
@@ -241,10 +367,16 @@ void netkraft_posix_wake_commit(void *handle, int evset, int evclr)
 void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr)
 {
 	posix_sock *f = NULL;
+	int routed;
 
 	if (shard_id < 0 || fd < 0)
 		return;
-	netkraft_posix_lock();
+	/* With an executor bound, wakes run on that executor while it
+	 * drains or ingests, so the bridge needs no lock there. */
+	routed = shard_id < NK_MAX_SHARDS &&
+		 __atomic_load_n(&nk_executor[shard_id], __ATOMIC_ACQUIRE) != NULL;
+	if (!routed)
+		netkraft_posix_lock();
 	if (netkraft_posix_fd_shard(fd) == shard_id) {
 		posix_sock *cand = (posix_sock *) netkraft_posix_get_sock_handle_on_shard(shard_id, fd);
 		if (cand) {
@@ -252,7 +384,8 @@ void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr)
 			f = cand;
 		}
 	}
-	netkraft_posix_unlock();
+	if (!routed)
+		netkraft_posix_unlock();
 	if (f)
 		netkraft_posix_wake_commit((void *) f, evset, evclr);
 }
@@ -260,10 +393,17 @@ void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr)
 void netkraft_posix_wake(int fd, int evset, int evclr)
 {
 	posix_sock *f;
+	int shard = netkraft_posix_fd_shard(fd);
+	int routed;
 
-	netkraft_posix_lock();
+	/* Same rule as wake_shard: the executor thread needs no lock. */
+	routed = shard >= 0 && shard < NK_MAX_SHARDS &&
+		 __atomic_load_n(&nk_executor[shard], __ATOMIC_ACQUIRE) != NULL;
+	if (!routed)
+		netkraft_posix_lock();
 	f = (posix_sock *) netkraft_posix_wake_acquire(fd);
-	netkraft_posix_unlock();
+	if (!routed)
+		netkraft_posix_unlock();
 	if (f)
 		netkraft_posix_wake_commit((void *) f, evset, evclr);
 }
@@ -306,89 +446,179 @@ static void nk_fill(struct sockaddr *addr, socklen_t *len,
 	*len = sizeof(sin);
 }
 
+/* Shard of a tracked socket; untracked sockets live on shard 0. */
+static int nk_shard(posix_sock *sock)
+{
+	int fd = nk_fd(sock);
+
+	return fd < 0 ? 0 : netkraft_posix_fd_shard(fd);
+}
+
+/* Track + core op + publish as one unit that may run on either the
+ * caller (executor) or the executor thread (routed). Each op_args
+ * struct lives on the routed caller's stack for the whole wait. */
+struct nk_track_args {
+	posix_sock *sock;
+};
+
+/* Track now, publish after: readiness is sampled before the core op
+ * and delivered when the op completes. Safe to repeat. */
+static void nk_touch(posix_sock *sock)
+{
+	nk_publish_unlocked(sock, nk_track_locked(sock));
+}
+
+static long op_track_publish(void *p)
+{
+	struct nk_track_args *a = p;
+
+	nk_touch(a->sock);
+	return 0;
+}
+
+struct nk_create_args {
+	int type;
+	int fd;
+};
+
+static long op_create(void *p)
+{
+	struct nk_create_args *a = p;
+
+	a->fd = netkraft_posix_create(a->type);
+	return 0;
+}
+
 static void *nk_create(struct posix_socket_driver *d __unused, int family,
                        int type, int protocol __unused)
 {
-	int fd;
+	struct nk_create_args a;
+	int shard;
 
 	if (family != AF_INET)
 		return ERR2PTR(-EAFNOSUPPORT);
-	netkraft_posix_lock();
-	fd = netkraft_posix_create(type);
-	netkraft_posix_unlock();
-	if (fd < 0)
-		return ERR2PTR(fd);
-	return nk_driver_data(fd, type);
+	a.type = type;
+	a.fd = -EINVAL;
+	/* The descriptor lands on the caller's bound shard (D-side
+	 * rule), so route to that shard's executor. */
+	shard = netkraft_posix_thread_shard();
+	nk_shard_run(shard < 0 ? 0 : shard, op_create, &a);
+	if (a.fd < 0)
+		return ERR2PTR(a.fd);
+	return nk_driver_data(a.fd, type);
+}
+
+struct nk_bind_args {
+	posix_sock *sock;
+	unsigned char ip[4];
+	int port;
+};
+
+static long op_bind(void *p)
+{
+	struct nk_bind_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = netkraft_posix_bind(nk_fd(a->sock), a->ip, a->port);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
 }
 
 static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
                    socklen_t len)
 {
-	unsigned char ip[4];
-	int port;
-	int rc = nk_ipv4(addr, len, ip, &port);
-	uk_pollevent ev;
+	struct nk_bind_args a;
+	int rc;
 
+	a.sock = sock;
+	rc = nk_ipv4(addr, len, a.ip, &a.port);
 	if (rc)
 		return rc;
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	rc = netkraft_posix_bind(nk_fd(sock), ip, port);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
+	return (int) nk_shard_run(nk_shard(sock), op_bind, &a);
+}
+
+struct nk_listen_args {
+	posix_sock *sock;
+	int backlog;
+};
+
+static long op_listen(void *p)
+{
+	struct nk_listen_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = netkraft_posix_listen(nk_fd(a->sock), a->backlog);
+
+	nk_publish_unlocked(a->sock, ev);
 	return rc;
 }
 
 static int nk_listen(posix_sock *sock, int backlog)
 {
-	uk_pollevent ev;
-	int rc;
+	struct nk_listen_args a = { sock, backlog };
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	rc = netkraft_posix_listen(nk_fd(sock), backlog);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	return rc;
+	return (int) nk_shard_run(nk_shard(sock), op_listen, &a);
+}
+
+struct nk_accept_args {
+	posix_sock *sock;
+	unsigned char ip[4];
+	int port;
+	int child;
+};
+
+static long op_accept(void *p)
+{
+	struct nk_accept_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+
+	a->port = 0;
+	memset(a->ip, 0, sizeof(a->ip));
+	a->child = netkraft_posix_accept(nk_fd(a->sock), a->ip, &a->port);
+	nk_publish_unlocked(a->sock, ev);
+	return 0;
 }
 
 static void *nk_accept4(posix_sock *sock, struct sockaddr *restrict addr,
                         socklen_t *restrict addr_len, int flags __unused)
 {
-	unsigned char ip[4] = { 0, 0, 0, 0 };
-	int port = 0;
+	struct nk_accept_args a;
 	int is_dgram = nk_dgram(sock);
-	uk_pollevent ev;
-	int child;
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	child = netkraft_posix_accept(nk_fd(sock), ip, &port);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
+	a.sock = sock;
+	nk_shard_run(nk_shard(sock), op_accept, &a);
+	if (a.child < 0)
+		return ERR2PTR(a.child);
+	nk_fill(addr, addr_len, a.ip, a.port);
+	return nk_driver_data(a.child, is_dgram ? SOCK_DGRAM : SOCK_STREAM);
+}
 
-	if (child < 0)
-		return ERR2PTR(child);
-	nk_fill(addr, addr_len, ip, port);
-	return nk_driver_data(child, is_dgram ? SOCK_DGRAM : SOCK_STREAM);
+struct nk_connect_args {
+	posix_sock *sock;
+	unsigned char ip[4];
+	int port;
+};
+
+static long op_connect(void *p)
+{
+	struct nk_connect_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = netkraft_posix_connect(nk_fd(a->sock), a->ip, a->port);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
 }
 
 static int nk_connect(posix_sock *sock, const struct sockaddr *addr,
                       socklen_t len)
 {
-	unsigned char ip[4];
-	int port;
-	int rc = nk_ipv4(addr, len, ip, &port);
-	uk_pollevent ev;
+	struct nk_connect_args a;
+	int rc;
 
+	a.sock = sock;
+	rc = nk_ipv4(addr, len, a.ip, &a.port);
 	if (rc)
 		return rc;
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	rc = netkraft_posix_connect(nk_fd(sock), ip, port);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	return rc;
+	return (int) nk_shard_run(nk_shard(sock), op_connect, &a);
 }
 
 static ssize_t nk_sendto_locked(posix_sock *sock, const void *buf, size_t len,
@@ -407,19 +637,33 @@ static ssize_t nk_sendto_locked(posix_sock *sock, const void *buf, size_t len,
 	return netkraft_posix_sendto(nk_fd(sock), ip, port, buf, len);
 }
 
+struct nk_sendto_args {
+	posix_sock *sock;
+	const void *buf;
+	size_t len;
+	int flags;
+	const struct sockaddr *addr;
+	socklen_t addrlen;
+};
+
+static long op_sendto(void *p)
+{
+	struct nk_sendto_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = nk_sendto_locked(a->sock, a->buf, a->len, a->flags,
+	                           a->addr, a->addrlen);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
+}
+
 static ssize_t nk_sendto(posix_sock *sock, const void *buf, size_t len,
                          int flags, const struct sockaddr *addr,
                          socklen_t addrlen)
 {
-	uk_pollevent ev;
-	ssize_t n;
+	struct nk_sendto_args a = { sock, buf, len, flags, addr, addrlen };
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	n = nk_sendto_locked(sock, buf, len, flags, addr, addrlen);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	return n;
+	return (ssize_t) nk_shard_run(nk_shard(sock), op_sendto, &a);
 }
 
 static ssize_t nk_recvfrom_locked(posix_sock *sock, void *restrict buf,
@@ -436,19 +680,33 @@ static ssize_t nk_recvfrom_locked(posix_sock *sock, void *restrict buf,
 	return n;
 }
 
+struct nk_recvfrom_args {
+	posix_sock *sock;
+	void *buf;
+	size_t len;
+	struct sockaddr *from;
+	socklen_t *fromlen;
+};
+
+static long op_recvfrom(void *p)
+{
+	struct nk_recvfrom_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = nk_recvfrom_locked(a->sock, a->buf, a->len, 0, a->from,
+	                             a->fromlen);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
+}
+
 static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
                            int flags, struct sockaddr *restrict from,
                            socklen_t *restrict fromlen)
 {
-	uk_pollevent ev;
-	ssize_t n;
+	struct nk_recvfrom_args a = { sock, buf, len, from, fromlen };
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	n = nk_recvfrom_locked(sock, buf, len, flags, from, fromlen);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	return n;
+	(void) flags; /* nk_recvfrom_locked ignores flags, as before */
+	return (ssize_t) nk_shard_run(nk_shard(sock), op_recvfrom, &a);
 }
 
 #define NK_IOV_GATHER 1
@@ -516,37 +774,62 @@ static ssize_t nk_send_iov_locked(posix_sock *sock, const struct iovec *iov,
 	return total;
 }
 
+struct nk_sendmsg_args {
+	posix_sock *sock;
+	const struct iovec *iov;
+	size_t iovcnt;
+	int flags;
+	const struct sockaddr *name;
+	socklen_t namelen;
+};
+
+static long op_sendmsg(void *p)
+{
+	struct nk_sendmsg_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = nk_send_iov_locked(a->sock, a->iov, a->iovcnt, a->flags,
+	                             a->name, a->namelen);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
+}
+
 static ssize_t nk_sendmsg(posix_sock *sock, const struct msghdr *msg,
                           int flags)
 {
-	uk_pollevent ev;
-	ssize_t n;
+	struct nk_sendmsg_args a;
 
 	if (msg->msg_iovlen == 0)
 		return 0;
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	n = nk_send_iov_locked(sock, msg->msg_iov, msg->msg_iovlen, flags,
-	                       msg->msg_name, msg->msg_namelen);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	return n;
+	a.sock = sock;
+	a.iov = msg->msg_iov;
+	a.iovcnt = msg->msg_iovlen;
+	a.flags = flags;
+	a.name = msg->msg_name;
+	a.namelen = msg->msg_namelen;
+	return (ssize_t) nk_shard_run(nk_shard(sock), op_sendmsg, &a);
 }
 
-static ssize_t nk_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
+struct nk_recvmsg_args {
+	posix_sock *sock;
+	struct msghdr *msg;
+	int flags;
+};
+
+static long op_recvmsg(void *p)
 {
+	struct nk_recvmsg_args *a = p;
+	struct msghdr *msg = a->msg;
 	const struct iovec *iov = msg->msg_iov;
 	ssize_t total = 0;
+	uk_pollevent ev = nk_track_locked(a->sock);
 	size_t i;
-	uk_pollevent ev;
 
-	if (msg->msg_iovlen == 0)
-		return 0;
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
 	for (i = 0; i < msg->msg_iovlen; i++) {
-		ssize_t n = nk_recvfrom_locked(sock, iov[i].iov_base, iov[i].iov_len,
-		                               flags, msg->msg_name, &msg->msg_namelen);
+		ssize_t n = nk_recvfrom_locked(a->sock, iov[i].iov_base,
+		                               iov[i].iov_len, a->flags,
+		                               msg->msg_name,
+		                               &msg->msg_namelen);
 
 		if (n < 0) {
 			if (!total)
@@ -557,37 +840,61 @@ static ssize_t nk_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
 		if ((size_t) n < iov[i].iov_len)
 			break;
 	}
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
+	nk_publish_unlocked(a->sock, ev);
 	return total;
+}
+
+static ssize_t nk_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
+{
+	struct nk_recvmsg_args a = { sock, msg, flags };
+
+	if (msg->msg_iovlen == 0)
+		return 0;
+	return (ssize_t) nk_shard_run(nk_shard(sock), op_recvmsg, &a);
+}
+
+struct nk_write_args {
+	posix_sock *sock;
+	const struct iovec *iov;
+	size_t iovcnt;
+};
+
+static long op_write(void *p)
+{
+	struct nk_write_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = nk_send_iov_locked(a->sock, a->iov, a->iovcnt, 0, NULL, 0);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
 }
 
 static ssize_t nk_write(posix_sock *sock, const struct iovec *iov,
                         size_t iovcnt)
 {
-	uk_pollevent ev;
-	ssize_t n;
+	struct nk_write_args a = { sock, iov, iovcnt };
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	n = nk_send_iov_locked(sock, iov, iovcnt, 0, NULL, 0);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	return n;
+	return (ssize_t) nk_shard_run(nk_shard(sock), op_write, &a);
 }
 
-static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
-                       size_t iovcnt)
-{
-	ssize_t total = 0;
-	size_t i;
-	uk_pollevent ev;
+struct nk_read_args {
+	posix_sock *sock;
+	const struct iovec *iov;
+	size_t iovcnt;
+};
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	for (i = 0; i < iovcnt; i++) {
-		ssize_t n = netkraft_posix_recvfrom(nk_fd(sock), iov[i].iov_base,
-		                                    iov[i].iov_len, NULL, NULL);
+static long op_read(void *p)
+{
+	struct nk_read_args *a = p;
+	ssize_t total = 0;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	size_t i;
+
+	for (i = 0; i < a->iovcnt; i++) {
+		ssize_t n = netkraft_posix_recvfrom(nk_fd(a->sock),
+		                                   a->iov[i].iov_base,
+		                                   a->iov[i].iov_len,
+		                                   NULL, NULL);
 
 		if (n < 0) {
 			if (!total)
@@ -595,229 +902,276 @@ static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
 			break;
 		}
 		total += n;
-		if ((size_t) n < iov[i].iov_len)
+		if ((size_t) n < a->iov[i].iov_len)
 			break;
 	}
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
+	nk_publish_unlocked(a->sock, ev);
 	return total;
+}
+
+static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
+                       size_t iovcnt)
+{
+	struct nk_read_args a = { sock, iov, iovcnt };
+
+	return (ssize_t) nk_shard_run(nk_shard(sock), op_read, &a);
+}
+
+struct nk_close_args {
+	posix_sock *sock;
+};
+
+static long op_close(void *p)
+{
+	struct nk_close_args *a = p;
+	int fd = nk_fd(a->sock);
+	void *old = NULL;
+	long rc;
+
+	if (fd >= 0) {
+		old = netkraft_posix_get_sock_handle(fd);
+		if (old == a->sock)
+			netkraft_posix_set_sock_handle(fd, NULL);
+	}
+	rc = netkraft_posix_close(fd);
+	/* Detach and drop the weak reference on the executor, at the
+	 * point the bridge slot is cleared. */
+	if (old == a->sock)
+		uk_file_release_weak(a->sock);
+	return rc;
 }
 
 static int nk_close(posix_sock *sock)
 {
-	int fd = nk_fd(sock);
-	void *old = NULL;
-	int rc;
+	struct nk_close_args a = { sock };
 
-	netkraft_posix_lock();
-	if (fd >= 0) {
-		old = netkraft_posix_get_sock_handle(fd);
-		if (old == sock)
-			netkraft_posix_set_sock_handle(fd, NULL);
-	}
-	rc = netkraft_posix_close(fd);
-	netkraft_posix_unlock();
-	if (old == sock)
-		uk_file_release_weak(sock);
-	return rc;
+	return (int) nk_shard_run(nk_shard(sock), op_close, &a);
 }
 
 static int nk_shutdown(posix_sock *sock, int how __unused)
 {
-	uk_pollevent ev;
+	struct nk_track_args a = { sock };
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
+	(void) how;
+	nk_shard_run(nk_shard(sock), op_track_publish, &a);
 	return 0;
+}
+
+struct nk_name_args {
+	posix_sock *sock;
+	unsigned char ip[4];
+	int port;
+};
+
+static long op_getpeername(void *p)
+{
+	struct nk_name_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = netkraft_posix_getpeername(nk_fd(a->sock), a->ip, &a->port);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
 }
 
 static int nk_getpeername(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
-	unsigned char ip[4];
-	int port;
-	uk_pollevent ev;
+	struct nk_name_args a;
 	int rc;
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	rc = netkraft_posix_getpeername(nk_fd(sock), ip, &port);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-
+	a.sock = sock;
+	memset(a.ip, 0, sizeof(a.ip));
+	a.port = 0;
+	rc = (int) nk_shard_run(nk_shard(sock), op_getpeername, &a);
 	if (rc)
 		return rc;
-	nk_fill(addr, addr_len, ip, port);
+	nk_fill(addr, addr_len, a.ip, a.port);
 	return 0;
+}
+
+static long op_getsockname(void *p)
+{
+	struct nk_name_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = netkraft_posix_getsockname(nk_fd(a->sock), a->ip, &a->port);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
 }
 
 static int nk_getsockname(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
-	unsigned char ip[4];
-	int port;
-	uk_pollevent ev;
+	struct nk_name_args a;
 	int rc;
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	rc = netkraft_posix_getsockname(nk_fd(sock), ip, &port);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-
+	a.sock = sock;
+	memset(a.ip, 0, sizeof(a.ip));
+	a.port = 0;
+	rc = (int) nk_shard_run(nk_shard(sock), op_getsockname, &a);
 	if (rc)
 		return rc;
-	nk_fill(addr, addr_len, ip, port);
+	nk_fill(addr, addr_len, a.ip, a.port);
 	return 0;
+}
+
+struct nk_gso_args {
+	posix_sock *sock;
+	int level;
+	int optname;
+	void *optval;
+	socklen_t *optlen;
+};
+
+/* Whole query runs on the executor: track once, compute, publish
+ * once. Return values match the old per-branch track/publish shape. */
+static long op_getsockopt(void *p)
+{
+	struct nk_gso_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	int value = 0;
+	long rc = 0;
+
+	if (!a->optval || !a->optlen) {
+		rc = -EFAULT;
+		goto out;
+	}
+	if (a->level == SOL_SOCKET) {
+		if (a->optname == SO_LINGER) {
+			struct linger lg = { 0, 0 };
+
+			if (*a->optlen < sizeof(lg)) {
+				rc = -EINVAL;
+				goto out;
+			}
+			memcpy(a->optval, &lg, sizeof(lg));
+			*a->optlen = sizeof(lg);
+			goto out;
+		}
+		switch (a->optname) {
+		case SO_ERROR:
+			value = netkraft_posix_getsockopt_error(nk_fd(a->sock));
+			if (value < 0) {
+				rc = value;
+				goto out;
+			}
+			break;
+		case SO_SNDBUF:
+		case SO_RCVBUF:
+			value = 4096;
+			break;
+		case SO_TYPE:
+			value = nk_dgram(a->sock) ? SOCK_DGRAM : SOCK_STREAM;
+			break;
+		case SO_REUSEADDR:
+			value = 1;
+			break;
+		case SO_KEEPALIVE:
+		case SO_OOBINLINE:
+			value = 0;
+			break;
+		default:
+			rc = -EINVAL;
+			goto out;
+		}
+	} else if (a->level == IPPROTO_TCP && a->optname == TCP_NODELAY) {
+		value = 1;
+	} else {
+		rc = -EINVAL;
+		goto out;
+	}
+	if (*a->optlen < sizeof(int)) {
+		rc = -EINVAL;
+		goto out;
+	}
+	memcpy(a->optval, &value, sizeof(int));
+	*a->optlen = sizeof(int);
+out:
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
 }
 
 static int nk_getsockopt(posix_sock *sock, int level, int optname,
                          void *optval, socklen_t *optlen)
 {
-	uk_pollevent ev;
-	int value;
-	int rc = 0;
+	struct nk_gso_args a = { sock, level, optname, optval, optlen };
 
-	if (!optval || !optlen) {
-		netkraft_posix_lock();
-		ev = nk_track_locked(sock);
-		netkraft_posix_unlock();
-		nk_publish_unlocked(sock, ev);
-		return -EFAULT;
-	}
-
-	if (level == SOL_SOCKET) {
-		if (optname == SO_LINGER) {
-			struct linger lg = { 0, 0 };
-
-			netkraft_posix_lock();
-			ev = nk_track_locked(sock);
-			netkraft_posix_unlock();
-			nk_publish_unlocked(sock, ev);
-			if (*optlen < sizeof(lg))
-				return -EINVAL;
-			memcpy(optval, &lg, sizeof(lg));
-			*optlen = sizeof(lg);
-			return 0;
-		}
-		switch (optname) {
-		case SO_ERROR:
-			netkraft_posix_lock();
-			ev = nk_track_locked(sock);
-			value = netkraft_posix_getsockopt_error(nk_fd(sock));
-			netkraft_posix_unlock();
-			nk_publish_unlocked(sock, ev);
-			if (value < 0)
-				return value;
-			break;
-		case SO_SNDBUF:
-		case SO_RCVBUF:
-			rc = 4096;
-			goto out_unlocked;
-		case SO_TYPE:
-			rc = nk_dgram(sock) ? SOCK_DGRAM : SOCK_STREAM;
-			goto out_unlocked;
-		case SO_REUSEADDR:
-			rc = 1;
-			goto out_unlocked;
-		case SO_KEEPALIVE:
-		case SO_OOBINLINE:
-			rc = 0;
-			goto out_unlocked;
-		default:
-			netkraft_posix_lock();
-			ev = nk_track_locked(sock);
-			netkraft_posix_unlock();
-			nk_publish_unlocked(sock, ev);
-			return -EINVAL;
-		}
-		if (*optlen < sizeof(int))
-			return -EINVAL;
-		memcpy(optval, &value, sizeof(int));
-		*optlen = sizeof(int);
-		return 0;
-	}
-	if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
-		rc = 1;
-		goto out_unlocked;
-	}
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	return -EINVAL;
-
-out_unlocked:
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	value = rc;
-	if (*optlen < sizeof(int))
-		return -EINVAL;
-	memcpy(optval, &value, sizeof(int));
-	*optlen = sizeof(int);
-	return 0;
+	return (int) nk_shard_run(nk_shard(sock), op_getsockopt, &a);
 }
 
 static int nk_setsockopt(posix_sock *sock, int level __unused,
                          int optname __unused, const void *optval __unused,
                          socklen_t optlen __unused)
 {
-	uk_pollevent ev;
+	struct nk_track_args a = { sock };
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
+	nk_shard_run(nk_shard(sock), op_track_publish, &a);
 	return 0;
+}
+
+struct nk_ioctl_args {
+	posix_sock *sock;
+	int request;
+	void *argp;
+};
+
+static long op_ioctl(void *p)
+{
+	struct nk_ioctl_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	int rc = -EINVAL;
+
+	if (a->request == F_SETFL) {
+		rc = uk_posix_fcntl_setfl(nk_fd(a->sock),
+		                          (int) (intptr_t) a->argp);
+	}
+#if defined(FIONBIO)
+	else if (a->request == FIONBIO && a->argp) {
+		int *on = a->argp;
+
+		rc = uk_posix_fcntl_setfl(nk_fd(a->sock),
+		                         *on ? O_NONBLOCK : 0);
+	}
+#endif
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
 }
 
 static int nk_ioctl(posix_sock *sock, int request, void *argp)
 {
-	uk_pollevent ev;
-	int rc = -EINVAL;
+	struct nk_ioctl_args a = { sock, request, argp };
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	if (request == F_SETFL) {
-		rc = uk_posix_fcntl_setfl(nk_fd(sock), (int) (intptr_t) argp);
-	}
-#if defined(FIONBIO)
-	else if (request == FIONBIO && argp) {
-		int *on = argp;
+	return (int) nk_shard_run(nk_shard(sock), op_ioctl, &a);
+}
 
-		rc = uk_posix_fcntl_setfl(nk_fd(sock), *on ? O_NONBLOCK : 0);
-	}
-#endif
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
-	return rc;
+struct nk_poll_args {
+	posix_sock *sock;
+	unsigned int mask;
+};
+
+static long op_poll_masked(void *p)
+{
+	struct nk_poll_args *a = p;
+
+	(void) nk_track_locked(a->sock);
+	return (long) ((unsigned int) uk_posix_poll_one(nk_fd(a->sock)) &
+	               a->mask);
 }
 
 #if CONFIG_LIBPOSIX_SOCKET_POLLED
 static unsigned int nk_poll(posix_sock *sock, unsigned int mask)
 {
-	unsigned int ev;
+	struct nk_poll_args a = { sock, mask };
 
-	netkraft_posix_lock();
-	(void) nk_track_locked(sock);
-	ev = (unsigned int) uk_posix_poll_one(nk_fd(sock)) & mask;
-	netkraft_posix_unlock();
-	return ev;
+	return (unsigned int) nk_shard_run(nk_shard(sock), op_poll_masked, &a);
 }
 #endif
 
 static void nk_poll_setup(posix_sock *sock)
 {
-	uk_pollevent ev;
+	struct nk_track_args a = { sock };
 
-	netkraft_posix_lock();
-	ev = nk_track_locked(sock);
-	netkraft_posix_unlock();
-	nk_publish_unlocked(sock, ev);
+	nk_shard_run(nk_shard(sock), op_track_publish, &a);
 }
 
 static const struct posix_socket_ops netkraft_socket_ops = {
@@ -845,26 +1199,28 @@ static const struct posix_socket_ops netkraft_socket_ops = {
 	.poll_setup = nk_poll_setup,
 };
 
+static long op_epoll_events(void *p)
+{
+	struct nk_poll_args *a = p;
+
+	(void) nk_track_locked(a->sock);
+	return (long) uk_posix_epoll_events(nk_fd(a->sock));
+}
+
 unsigned int uk_posix_netkraft_epoll_events(posix_sock *sock)
 {
-	unsigned int ev;
+	struct nk_poll_args a = { sock, ~0u };
 
-	netkraft_posix_lock();
-	(void) nk_track_locked(sock);
-	ev = uk_posix_epoll_events(nk_fd(sock));
-	netkraft_posix_unlock();
-	return ev;
+	(void) a.mask; /* epoll returns the full level, unmasked */
+	return (unsigned int) nk_shard_run(nk_shard(sock), op_epoll_events,
+	                                   &a);
 }
 
 short uk_posix_netkraft_poll_one(posix_sock *sock)
 {
-	short ev;
+	struct nk_poll_args a = { sock, 0xFFFFu };
 
-	netkraft_posix_lock();
-	(void) nk_track_locked(sock);
-	ev = uk_posix_poll_one(nk_fd(sock));
-	netkraft_posix_unlock();
-	return ev;
+	return (short) nk_shard_run(nk_shard(sock), op_poll_masked, &a);
 }
 
 POSIX_SOCKET_FAMILY_REGISTER(AF_INET, &netkraft_socket_ops);
