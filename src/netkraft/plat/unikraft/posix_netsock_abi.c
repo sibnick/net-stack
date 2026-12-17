@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <uk/file.h>
 #include <uk/socket_driver.h>
 #include <uk/errptr.h>
@@ -540,18 +541,58 @@ static int nk_getsockopt(posix_sock *sock, int level, int optname,
 	nk_track(sock);
 	int value;
 
-	if (level == SOL_SOCKET && optname == SO_ERROR) {
-		/* The bridge returns the SO_ERROR value as a positive
-		 * errno, or a negative errno when the descriptor is
-		 * gone. SO_ERROR itself must never read as negative. */
-		value = netkraft_posix_getsockopt_error(nk_fd(sock));
-		if (value < 0)
-			return value;
-		if (optval && optlen && *optlen >= sizeof(int)) {
-			memcpy(optval, &value, sizeof(int));
-			*optlen = sizeof(int);
+	if (!optval || !optlen)
+		return -EFAULT;
+
+	if (level == SOL_SOCKET) {
+		if (optname == SO_LINGER) {
+			struct linger lg = { 0, 0 };
+
+			if (*optlen < sizeof(lg))
+				return -EINVAL;
+			memcpy(optval, &lg, sizeof(lg));
+			*optlen = sizeof(lg);
 			return 0;
 		}
+		switch (optname) {
+		case SO_ERROR:
+			/* The bridge returns the SO_ERROR value as a positive
+			 * errno, or a negative errno when the descriptor is
+			 * gone. SO_ERROR itself must never read as negative. */
+			value = netkraft_posix_getsockopt_error(nk_fd(sock));
+			if (value < 0)
+				return value;
+			break;
+		case SO_SNDBUF:
+		case SO_RCVBUF:
+			value = 4096;
+			break;
+		case SO_TYPE:
+			value = nk_dgram(sock) ? SOCK_DGRAM : SOCK_STREAM;
+			break;
+		case SO_REUSEADDR:
+			value = 1;
+			break;
+		case SO_KEEPALIVE:
+		case SO_OOBINLINE:
+			value = 0;
+			break;
+		default:
+			return -EINVAL;
+		}
+		if (*optlen < sizeof(int))
+			return -EINVAL;
+		memcpy(optval, &value, sizeof(int));
+		*optlen = sizeof(int);
+		return 0;
+	}
+	if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
+		value = 1;
+		if (*optlen < sizeof(int))
+			return -EINVAL;
+		memcpy(optval, &value, sizeof(int));
+		*optlen = sizeof(int);
+		return 0;
 	}
 	return -EINVAL;
 }
