@@ -2,6 +2,7 @@ $(eval $(call addlib,appnetkraft_test))
 
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/main.c
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/posix_selftest.c
+APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/posix_smp_stress.c
 APPNETKRAFT_TEST_OBJS-y += $(APPNETKRAFT_TEST_BUILD)/guest.o
 
 # Per-queue ukallocpool binding is the DEFAULT [Ticket ab883d028a]: the
