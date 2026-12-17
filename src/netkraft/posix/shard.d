@@ -387,12 +387,26 @@ struct SocketShardT(SocketLimits L = TestLimits)
             prevHandle[i] = handle;
             table.clearWakeEvent(i);
             prevReady[i] = cur;
-            if (cur == prev)
-                continue;
+            bool dipTx, dipRx;
+            table.takeWakeDip(fd, dipTx, dipRx);
 
             int evset;
             int evclr;
             computeWakeDelta(prev, cur, evset, evclr);
+            // Ticket 1289ad1f34: an operation can drop the level and a
+            // segment can raise it again before this pass runs. The
+            // snapshot never saw the dip, so the delta above reports
+            // nothing and a parked writer or reader sleeps forever.
+            // The latched dip replays the rising edge.
+            // Ticket 1289ad1f34: an operation can drop the level and a
+            // segment can raise it again before this pass runs. The
+            // snapshot never saw the dip, so the delta above reports
+            // nothing and a parked writer or reader sleeps forever.
+            // The latched dip replays the rising edge.
+            if (dipTx && (cur & READY_WRITABLE) != 0)
+                evset |= WAKE_POLLOUT;
+            if (dipRx && (cur & READY_READABLE) != 0)
+                evset |= WAKE_POLLIN;
             if (evset == 0 && evclr == 0)
                 continue;
 

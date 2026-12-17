@@ -204,6 +204,7 @@ private struct UdpSlot
     ubyte[4] peerIp;
     ushort peerPort;
     bool hasPeer;
+    bool wakeDipRx; // recv drained the queue since the last wake pass
     void* osSockHandle;
 }
 
@@ -386,6 +387,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         size_t rxCount;
         ushort lastRxWindow; // window carried by the last emitted TCP segment
         bool rxWindowDirty; // recv freed space since the last pump check
+        bool wakeDipTx; // send hit the TX ring bound since the last wake pass
+        bool wakeDipRx; // recv drained the RX ring since the last wake pass
         int[LISTEN_BACKLOG_MAX] backlog; // listener: child slot ids
         size_t blHead;
         size_t blCount;
@@ -1039,10 +1042,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.closed;
         immutable size_t space = s.txRing.length - s.txCount;
         if (space == 0)
+        {
+            // Ticket 1289ad1f34: the ring sits at its bound. A writer
+            // parks on the writable edge now, so the pass that next
+            // sees the edge must report it even if the snapshot never
+            // saw the bound.
+            s.wakeDipTx = true;
             return SocketError.wouldBlock; // ring full, nothing consumed
+        }
         immutable size_t n = data.length < space ? data.length : space;
         ringPush(s.txRing, s.txHead, s.txCount, data[0 .. n]);
         written = n;
+        if (s.txCount == s.txRing.length)
+            s.wakeDipTx = true; // copy filled the ring to its bound
         size_t flen;
         flushSegment(tidx, nowMs, txFrameBuf, flen);
         txLen = flen;
@@ -1084,6 +1096,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             srcIp = pkt.srcIp;
             srcPort = pkt.srcPort;
             n = m;
+            if (u.endpointSlot >= 0 && udp_.queued(u.endpointSlot) == 0)
+                u.wakeDipRx = true; // drained: replay the next rise [Ticket 1289ad1f34]
             return SocketError.ok;
         }
         int tidx;
@@ -1104,6 +1118,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.rxWindowDirty = true;
                 noteDeadline(0);
                 syncTimerBit(tidx);
+                if (s.rxCount == 0)
+                    s.wakeDipRx = true; // drained: replay the next rise [Ticket 1289ad1f34]
             }
             n = m;
             return SocketError.ok;
@@ -1245,6 +1261,33 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.state == TcpState.LISTEN && s.blCount > 0)
             bits |= READY_READABLE;
         return bits;
+    }
+
+    /// Consume the unobserved readiness dips of one descriptor
+    /// (ticket 1289ad1f34). send sets the TX dip when the ring sits at
+    /// its bound. recv sets the RX dip when it drains the data. A
+    /// wake pass takes both bits whether or not it replays: the pass
+    /// either reports the edge or commits a snapshot that the next
+    /// rise moves on its own.
+    void takeWakeDip(int fd, out bool dipTx, out bool dipRx) @nogc nothrow
+    {
+        dipTx = false;
+        dipRx = false;
+        int uidx;
+        if (resolveUdp(fd, uidx))
+        {
+            dipRx = uslots[uidx].wakeDipRx;
+            uslots[uidx].wakeDipRx = false;
+            return;
+        }
+        int tidx;
+        if (resolveTcp(fd, tidx))
+        {
+            dipTx = tslots[tidx].wakeDipTx;
+            tslots[tidx].wakeDipTx = false;
+            dipRx = tslots[tidx].wakeDipRx;
+            tslots[tidx].wakeDipRx = false;
+        }
     }
 
     /// True when any descriptor carries an unconsumed wake transition.
