@@ -30,6 +30,9 @@
 #include <uk/file.h>
 #include <uk/socket_driver.h>
 #include <uk/errptr.h>
+#include <uk/lcpu.h>
+#include <uk/sched.h>
+#include <uk/thread.h>
 
 /* Host-endian to network byte order for a 16-bit port. The unikraft
  * libc here has no arpa/inet.h, and the guest is little-endian. */
@@ -74,6 +77,38 @@ extern int netkraft_posix_fd_shard(int fd);
 extern int netkraft_posix_shard_count(void);
 extern void *netkraft_posix_get_sock_handle_on_shard(int shard_id, int fd);
 void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr);
+void netkraft_posix_lock(void);
+void netkraft_posix_unlock(void);
+void *netkraft_posix_wake_acquire(int fd);
+void netkraft_posix_wake_commit(void *handle, int evset, int evclr);
+
+static volatile int nk_lock = 0;
+
+void netkraft_posix_lock(void)
+{
+	unsigned int spins = 0;
+
+	for (;;) {
+		if (!__atomic_load_n(&nk_lock, __ATOMIC_RELAXED) &&
+		    !__atomic_exchange_n(&nk_lock, 1, __ATOMIC_ACQUIRE))
+			return;
+		if (++spins < 64) {
+			__asm__ __volatile__("pause" ::: "memory");
+		} else {
+			spins = 0;
+			if (uk_thread_current() != NULL &&
+			    !uk_lcpu_irqs_disabled())
+				uk_sched_yield();
+			else
+				__asm__ __volatile__("pause" ::: "memory");
+		}
+	}
+}
+
+void netkraft_posix_unlock(void)
+{
+	__atomic_store_n(&nk_lock, 0, __ATOMIC_RELEASE);
+}
 
 /* D readiness entry points from the epoll/poll/fcntl bridge. */
 extern int uk_posix_fcntl_setfl(int fd, int flags);
@@ -141,65 +176,91 @@ static uk_pollevent nk_level_events(short level)
 	return ev;
 }
 
-/* Raises the current readiness level on the socket file. */
-static void nk_publish_level(posix_sock *sock, int fd)
-{
-	uk_pollevent ev = nk_level_events(uk_posix_poll_one(fd));
-
-	if (ev)
-		uk_file_event_set(sock, ev);
-}
-
-/* Track the posix_sock* inside the D descriptor slot so wakeups work
- * for any SocketLimits capacity without a fixed C array.
- *
- * A descriptor that becomes tracked here may already hold readiness
- * the D side reported while no file existed: that wake had nowhere to
- * go, and the D wake pass has since committed the level. Publish the
- * fresh level on attach so a waiter cannot sleep through it. The
- * polled hook stays the truth; these bits only break the wait. */
-static void nk_track(posix_sock *sock)
+/* Track the posix_sock* inside the D descriptor slot under nk_lock.
+ * Takes a weak reference on the uk_file so the descriptor memory stays
+ * valid until nk_close detaches and drops it outside nk_lock.
+ * Returns initial readiness bits to publish AFTER releasing nk_lock. */
+static uk_pollevent nk_track_locked(posix_sock *sock)
 {
 	int fd = nk_fd(sock);
 	void *old;
 
 	if (fd < 0)
-		return;
+		return 0;
 	old = netkraft_posix_get_sock_handle(fd);
 	if (old == sock)
-		return;
-	netkraft_posix_set_sock_handle(fd, sock);
+		return 0;
+	uk_file_acquire_weak(sock);
+	netkraft_posix_set_sock_handle(fd, (void *) sock);
 	if (!old)
-		nk_publish_level(sock, fd);
+		return nk_level_events(uk_posix_poll_one(fd));
+	return 0;
+}
+
+static inline void nk_publish_unlocked(posix_sock *sock, uk_pollevent ev)
+{
+	if (ev)
+		uk_file_event_set(sock, ev);
+}
+
+/* Acquires a weak reference on the tracked posix_sock under nk_lock.
+ * Using weak refs keeps struct socket_alloc live across wake_commit
+ * without touching uk_file_release() (avoids uk/file.h:443 finalize bug). */
+void *netkraft_posix_wake_acquire(int fd)
+{
+	posix_sock *f;
+
+	if (fd < 0)
+		return NULL;
+	f = (posix_sock *) netkraft_posix_get_sock_handle(fd);
+	if (!f)
+		return NULL;
+	uk_file_acquire_weak(f);
+	return (void *) f;
+}
+
+/* Publishes readiness changes and drops the weak reference outside nk_lock. */
+void netkraft_posix_wake_commit(void *handle, int evset, int evclr)
+{
+	posix_sock *f = (posix_sock *) handle;
+
+	if (!f)
+		return;
+	if (evclr)
+		uk_file_event_clear(f, (uk_pollevent) evclr);
+	if (evset)
+		uk_file_event_set(f, (uk_pollevent) evset);
+	uk_file_release_weak(f);
 }
 
 void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr)
 {
-	posix_sock *f;
+	posix_sock *f = NULL;
 
 	if (shard_id < 0 || fd < 0)
 		return;
-	if (netkraft_posix_fd_shard(fd) != shard_id)
-		return;
-	f = (posix_sock *) netkraft_posix_get_sock_handle_on_shard(shard_id, fd);
-	if (!f)
-		return;
-	if (evset)
-		uk_file_event_set(f, (uk_pollevent) evset);
-	if (evclr)
-		uk_file_event_clear(f, (uk_pollevent) evclr);
+	netkraft_posix_lock();
+	if (netkraft_posix_fd_shard(fd) == shard_id) {
+		posix_sock *cand = (posix_sock *) netkraft_posix_get_sock_handle_on_shard(shard_id, fd);
+		if (cand) {
+			uk_file_acquire_weak(cand);
+			f = cand;
+		}
+	}
+	netkraft_posix_unlock();
+	if (f)
+		netkraft_posix_wake_commit((void *) f, evset, evclr);
 }
 
 void netkraft_posix_wake(int fd, int evset, int evclr)
 {
-	int shard_id;
+	posix_sock *f;
 
-	if (fd < 0)
-		return;
-	shard_id = netkraft_posix_fd_shard(fd);
-	if (shard_id < 0)
-		return;
-	netkraft_posix_wake_shard(shard_id, fd, evset, evclr);
+	netkraft_posix_lock();
+	f = (posix_sock *) netkraft_posix_wake_acquire(fd);
+	netkraft_posix_unlock();
+	if (f)
+		netkraft_posix_wake_commit((void *) f, evset, evclr);
 }
 
 static int nk_ipv4(const struct sockaddr *addr, socklen_t len,
@@ -247,7 +308,9 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 
 	if (family != AF_INET)
 		return ERR2PTR(-EAFNOSUPPORT);
+	netkraft_posix_lock();
 	fd = netkraft_posix_create(type);
+	netkraft_posix_unlock();
 	if (fd < 0)
 		return ERR2PTR(fd);
 	return nk_driver_data(fd, type);
@@ -256,56 +319,77 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
                    socklen_t len)
 {
-	nk_track(sock);
 	unsigned char ip[4];
 	int port;
 	int rc = nk_ipv4(addr, len, ip, &port);
+	uk_pollevent ev;
 
 	if (rc)
 		return rc;
-	return netkraft_posix_bind(nk_fd(sock), ip, port);
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	rc = netkraft_posix_bind(nk_fd(sock), ip, port);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	return rc;
 }
 
 static int nk_listen(posix_sock *sock, int backlog)
 {
-	nk_track(sock);
-	return netkraft_posix_listen(nk_fd(sock), backlog);
+	uk_pollevent ev;
+	int rc;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	rc = netkraft_posix_listen(nk_fd(sock), backlog);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	return rc;
 }
 
 static void *nk_accept4(posix_sock *sock, struct sockaddr *restrict addr,
                         socklen_t *restrict addr_len, int flags __unused)
 {
-	nk_track(sock);
 	unsigned char ip[4] = { 0, 0, 0, 0 };
 	int port = 0;
-	int child = netkraft_posix_accept(nk_fd(sock), ip, &port);
+	int is_dgram = nk_dgram(sock);
+	uk_pollevent ev;
+	int child;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	child = netkraft_posix_accept(nk_fd(sock), ip, &port);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 
 	if (child < 0)
 		return ERR2PTR(child);
 	nk_fill(addr, addr_len, ip, port);
-	/* The child keeps the parent's type: an accepted stream stays a
-	 * stream under the send rules. */
-	return nk_driver_data(child, nk_dgram(sock) ? SOCK_DGRAM : SOCK_STREAM);
+	return nk_driver_data(child, is_dgram ? SOCK_DGRAM : SOCK_STREAM);
 }
 
 static int nk_connect(posix_sock *sock, const struct sockaddr *addr,
                       socklen_t len)
 {
-	nk_track(sock);
 	unsigned char ip[4];
 	int port;
 	int rc = nk_ipv4(addr, len, ip, &port);
+	uk_pollevent ev;
 
 	if (rc)
 		return rc;
-	return netkraft_posix_connect(nk_fd(sock), ip, port);
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	rc = netkraft_posix_connect(nk_fd(sock), ip, port);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	return rc;
 }
 
-static ssize_t nk_sendto(posix_sock *sock, const void *buf, size_t len,
-                         int flags __unused, const struct sockaddr *addr,
-                         socklen_t addrlen)
+static ssize_t nk_sendto_locked(posix_sock *sock, const void *buf, size_t len,
+                                int flags __unused, const struct sockaddr *addr,
+                                socklen_t addrlen)
 {
-	nk_track(sock);
 	unsigned char ip[4] = { 0, 0, 0, 0 };
 	int port = 0;
 
@@ -318,11 +402,26 @@ static ssize_t nk_sendto(posix_sock *sock, const void *buf, size_t len,
 	return netkraft_posix_sendto(nk_fd(sock), ip, port, buf, len);
 }
 
-static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
-                           int flags __unused, struct sockaddr *restrict from,
-                           socklen_t *restrict fromlen)
+static ssize_t nk_sendto(posix_sock *sock, const void *buf, size_t len,
+                         int flags, const struct sockaddr *addr,
+                         socklen_t addrlen)
 {
-	nk_track(sock);
+	uk_pollevent ev;
+	ssize_t n;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	n = nk_sendto_locked(sock, buf, len, flags, addr, addrlen);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	return n;
+}
+
+static ssize_t nk_recvfrom_locked(posix_sock *sock, void *restrict buf,
+                                  size_t len, int flags __unused,
+                                  struct sockaddr *restrict from,
+                                  socklen_t *restrict fromlen)
+{
 	unsigned char ip[4] = { 0, 0, 0, 0 };
 	int port = 0;
 	long n = netkraft_posix_recvfrom(nk_fd(sock), buf, len, ip, &port);
@@ -332,24 +431,24 @@ static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 	return n;
 }
 
-/* Outcomes of nk_iov_plan: gather into one send, or walk the buffers
- * one send at a time. */
+static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
+                           int flags, struct sockaddr *restrict from,
+                           socklen_t *restrict fromlen)
+{
+	uk_pollevent ev;
+	ssize_t n;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	n = nk_recvfrom_locked(sock, buf, len, flags, from, fromlen);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	return n;
+}
+
 #define NK_IOV_GATHER 1
 #define NK_IOV_SPLIT  0
 
-/* Decide how nk_send_iov must emit one writev/sendmsg payload.
- *
- * The running total never exceeds NK_UDP_MAX_DATAGRAM: an entry that
- * no longer fits the staging block is decided on the spot, so a pair
- * of huge lengths whose wrapped sum looks small never selects the
- * gather branch and never overruns the staging buffer.
- * [Ticket 75e0f99a3a]
- *
- * Returns NK_IOV_GATHER, NK_IOV_SPLIT, or a negative errno:
- *   -EINVAL   iovcnt buffers with no iovec array
- *   -EMSGSIZE a datagram message larger than one datagram
- * A buffer with no data falls to the split path, where the sendto
- * entry point reports it. */
 static int nk_iov_plan(const struct iovec *iov, size_t iovcnt, int dgram)
 {
 	size_t need = 0;
@@ -361,7 +460,7 @@ static int nk_iov_plan(const struct iovec *iov, size_t iovcnt, int dgram)
 		if (!iov[i].iov_base && iov[i].iov_len) {
 			if (dgram)
 				return -EFAULT;
-			return NK_IOV_SPLIT; /* let sendto report it */
+			return NK_IOV_SPLIT;
 		}
 		if (iov[i].iov_len > NK_UDP_MAX_DATAGRAM - need) {
 			if (dgram)
@@ -373,23 +472,9 @@ static int nk_iov_plan(const struct iovec *iov, size_t iovcnt, int dgram)
 	return NK_IOV_GATHER;
 }
 
-/* Sends the buffers of one writev(2)/sendmsg(2) call as one message.
- *
- * Under the gather limit, the helper copies every buffer into one
- * staging block and sends it once. A datagram socket then keeps one
- * datagram instead of one datagram per buffer, and a stream socket
- * sends the same bytes in the same order.
- *
- * Over the limit, a datagram socket gets -EMSGSIZE: splitting would
- * put several datagrams on the wire for one send call, while POSIX
- * refuses the whole message. [Ticket 75e0f99a3a] A stream socket
- * sends buffer by buffer and stops at the first short write. The
- * count it returns is what the stream took. Sending the next buffer
- * as well would push bytes the peer never acknowledged past the ones
- * it still waits for. */
-static ssize_t nk_send_iov(posix_sock *sock, const struct iovec *iov,
-                           size_t iovcnt, int flags,
-                           const struct sockaddr *name, socklen_t namelen)
+static ssize_t nk_send_iov_locked(posix_sock *sock, const struct iovec *iov,
+                                  size_t iovcnt, int flags,
+                                  const struct sockaddr *name, socklen_t namelen)
 {
 	unsigned char stage[NK_UDP_MAX_DATAGRAM];
 	size_t off = 0;
@@ -409,19 +494,19 @@ static ssize_t nk_send_iov(posix_sock *sock, const struct iovec *iov,
 				off += iov[i].iov_len;
 			}
 		}
-		return nk_sendto(sock, stage, off, flags, name, namelen);
+		return nk_sendto_locked(sock, stage, off, flags, name, namelen);
 	}
 	for (i = 0; i < iovcnt; i++) {
 		if (iov[i].iov_len == 0)
 			continue;
-		ssize_t n = nk_sendto(sock, iov[i].iov_base, iov[i].iov_len,
-		                      flags, name, namelen);
+		ssize_t n = nk_sendto_locked(sock, iov[i].iov_base, iov[i].iov_len,
+		                             flags, name, namelen);
 
 		if (n < 0)
 			return total ? total : n;
 		total += n;
 		if ((size_t) n < iov[i].iov_len)
-			break; /* short write: report the partial count */
+			break;
 	}
 	return total;
 }
@@ -429,91 +514,133 @@ static ssize_t nk_send_iov(posix_sock *sock, const struct iovec *iov,
 static ssize_t nk_sendmsg(posix_sock *sock, const struct msghdr *msg,
                           int flags)
 {
-	nk_track(sock);
+	uk_pollevent ev;
+	ssize_t n;
 
 	if (msg->msg_iovlen == 0)
 		return 0;
-	return nk_send_iov(sock, msg->msg_iov, msg->msg_iovlen, flags,
-	                   msg->msg_name, msg->msg_namelen);
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	n = nk_send_iov_locked(sock, msg->msg_iov, msg->msg_iovlen, flags,
+	                       msg->msg_name, msg->msg_namelen);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	return n;
 }
 
 static ssize_t nk_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
 {
-	nk_track(sock);
 	const struct iovec *iov = msg->msg_iov;
 	ssize_t total = 0;
 	size_t i;
+	uk_pollevent ev;
 
 	if (msg->msg_iovlen == 0)
 		return 0;
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
 	for (i = 0; i < msg->msg_iovlen; i++) {
-		ssize_t n = nk_recvfrom(sock, iov[i].iov_base, iov[i].iov_len,
-		                        flags, msg->msg_name, &msg->msg_namelen);
+		ssize_t n = nk_recvfrom_locked(sock, iov[i].iov_base, iov[i].iov_len,
+		                               flags, msg->msg_name, &msg->msg_namelen);
 
-		if (n < 0)
-			return total ? total : n;
+		if (n < 0) {
+			if (!total)
+				total = n;
+			break;
+		}
 		total += n;
 		if ((size_t) n < iov[i].iov_len)
 			break;
 	}
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 	return total;
 }
 
 static ssize_t nk_write(posix_sock *sock, const struct iovec *iov,
                         size_t iovcnt)
 {
-	nk_track(sock);
-	return nk_send_iov(sock, iov, iovcnt, 0, NULL, 0);
+	uk_pollevent ev;
+	ssize_t n;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	n = nk_send_iov_locked(sock, iov, iovcnt, 0, NULL, 0);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	return n;
 }
 
 static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
                        size_t iovcnt)
 {
-	nk_track(sock);
 	ssize_t total = 0;
 	size_t i;
+	uk_pollevent ev;
 
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
 	for (i = 0; i < iovcnt; i++) {
 		ssize_t n = netkraft_posix_recvfrom(nk_fd(sock), iov[i].iov_base,
 		                                    iov[i].iov_len, NULL, NULL);
 
-		if (n < 0)
-			return total ? total : n;
+		if (n < 0) {
+			if (!total)
+				total = n;
+			break;
+		}
 		total += n;
-		/* A short read or EOF (0) drains the stream: stop here so
-		 * read(2) reports what arrived instead of spinning over
-		 * the remaining buffers. */
 		if ((size_t) n < iov[i].iov_len)
 			break;
 	}
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 	return total;
 }
 
 static int nk_close(posix_sock *sock)
 {
 	int fd = nk_fd(sock);
+	void *old = NULL;
 	int rc;
 
-	if (fd >= 0)
-		netkraft_posix_set_sock_handle(fd, NULL);
+	netkraft_posix_lock();
+	if (fd >= 0) {
+		old = netkraft_posix_get_sock_handle(fd);
+		if (old == sock)
+			netkraft_posix_set_sock_handle(fd, NULL);
+	}
 	rc = netkraft_posix_close(fd);
+	netkraft_posix_unlock();
+	if (old == sock)
+		uk_file_release_weak(sock);
 	return rc;
 }
 
-static int nk_shutdown(posix_sock *sock __unused, int how __unused)
+static int nk_shutdown(posix_sock *sock, int how __unused)
 {
-	nk_track(sock);
-	/* The shim is non-blocking; a close releases the connection. */
+	uk_pollevent ev;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 	return 0;
 }
 
 static int nk_getpeername(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
-	nk_track(sock);
 	unsigned char ip[4];
 	int port;
-	int rc = netkraft_posix_getpeername(nk_fd(sock), ip, &port);
+	uk_pollevent ev;
+	int rc;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	rc = netkraft_posix_getpeername(nk_fd(sock), ip, &port);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 
 	if (rc)
 		return rc;
@@ -524,10 +651,16 @@ static int nk_getpeername(posix_sock *sock, struct sockaddr *restrict addr,
 static int nk_getsockname(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
-	nk_track(sock);
 	unsigned char ip[4];
 	int port;
-	int rc = netkraft_posix_getsockname(nk_fd(sock), ip, &port);
+	uk_pollevent ev;
+	int rc;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	rc = netkraft_posix_getsockname(nk_fd(sock), ip, &port);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 
 	if (rc)
 		return rc;
@@ -538,16 +671,26 @@ static int nk_getsockname(posix_sock *sock, struct sockaddr *restrict addr,
 static int nk_getsockopt(posix_sock *sock, int level, int optname,
                          void *optval, socklen_t *optlen)
 {
-	nk_track(sock);
+	uk_pollevent ev;
 	int value;
+	int rc = 0;
 
-	if (!optval || !optlen)
+	if (!optval || !optlen) {
+		netkraft_posix_lock();
+		ev = nk_track_locked(sock);
+		netkraft_posix_unlock();
+		nk_publish_unlocked(sock, ev);
 		return -EFAULT;
+	}
 
 	if (level == SOL_SOCKET) {
 		if (optname == SO_LINGER) {
 			struct linger lg = { 0, 0 };
 
+			netkraft_posix_lock();
+			ev = nk_track_locked(sock);
+			netkraft_posix_unlock();
+			nk_publish_unlocked(sock, ev);
 			if (*optlen < sizeof(lg))
 				return -EINVAL;
 			memcpy(optval, &lg, sizeof(lg));
@@ -556,28 +699,33 @@ static int nk_getsockopt(posix_sock *sock, int level, int optname,
 		}
 		switch (optname) {
 		case SO_ERROR:
-			/* The bridge returns the SO_ERROR value as a positive
-			 * errno, or a negative errno when the descriptor is
-			 * gone. SO_ERROR itself must never read as negative. */
+			netkraft_posix_lock();
+			ev = nk_track_locked(sock);
 			value = netkraft_posix_getsockopt_error(nk_fd(sock));
+			netkraft_posix_unlock();
+			nk_publish_unlocked(sock, ev);
 			if (value < 0)
 				return value;
 			break;
 		case SO_SNDBUF:
 		case SO_RCVBUF:
-			value = 4096;
-			break;
+			rc = 4096;
+			goto out_unlocked;
 		case SO_TYPE:
-			value = nk_dgram(sock) ? SOCK_DGRAM : SOCK_STREAM;
-			break;
+			rc = nk_dgram(sock) ? SOCK_DGRAM : SOCK_STREAM;
+			goto out_unlocked;
 		case SO_REUSEADDR:
-			value = 1;
-			break;
+			rc = 1;
+			goto out_unlocked;
 		case SO_KEEPALIVE:
 		case SO_OOBINLINE:
-			value = 0;
-			break;
+			rc = 0;
+			goto out_unlocked;
 		default:
+			netkraft_posix_lock();
+			ev = nk_track_locked(sock);
+			netkraft_posix_unlock();
+			nk_publish_unlocked(sock, ev);
 			return -EINVAL;
 		}
 		if (*optlen < sizeof(int))
@@ -587,64 +735,84 @@ static int nk_getsockopt(posix_sock *sock, int level, int optname,
 		return 0;
 	}
 	if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
-		value = 1;
-		if (*optlen < sizeof(int))
-			return -EINVAL;
-		memcpy(optval, &value, sizeof(int));
-		*optlen = sizeof(int);
-		return 0;
+		rc = 1;
+		goto out_unlocked;
 	}
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 	return -EINVAL;
+
+out_unlocked:
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	value = rc;
+	if (*optlen < sizeof(int))
+		return -EINVAL;
+	memcpy(optval, &value, sizeof(int));
+	*optlen = sizeof(int);
+	return 0;
 }
 
-static int nk_setsockopt(posix_sock *sock __unused, int level __unused,
+static int nk_setsockopt(posix_sock *sock, int level __unused,
                          int optname __unused, const void *optval __unused,
                          socklen_t optlen __unused)
 {
-	nk_track(sock);
+	uk_pollevent ev;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 	return 0;
 }
 
 static int nk_ioctl(posix_sock *sock, int request, void *argp)
 {
-	nk_track(sock);
-	if (request == F_SETFL)
-		return uk_posix_fcntl_setfl(nk_fd(sock),
-		                            (int) (intptr_t) argp);
+	uk_pollevent ev;
+	int rc = -EINVAL;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	if (request == F_SETFL) {
+		rc = uk_posix_fcntl_setfl(nk_fd(sock), (int) (intptr_t) argp);
+	}
 #if defined(FIONBIO)
-	if (request == FIONBIO && argp) {
-		/* ioctl(FIONBIO, &on) is how nginx puts a socket in
-		 * non-blocking mode. The shim is always non-blocking,
-		 * so the request is accepted exactly like
-		 * fcntl(F_SETFL, O_NONBLOCK). Returning EINVAL here
-		 * makes nginx drop the whole listener with
-		 * "listen() ... failed, ignored (22)". */
+	else if (request == FIONBIO && argp) {
 		int *on = argp;
 
-		return uk_posix_fcntl_setfl(nk_fd(sock),
-		                            *on ? O_NONBLOCK : 0);
+		rc = uk_posix_fcntl_setfl(nk_fd(sock), *on ? O_NONBLOCK : 0);
 	}
 #endif
-	return -EINVAL;
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
+	return rc;
 }
 
 #if CONFIG_LIBPOSIX_SOCKET_POLLED
 static unsigned int nk_poll(posix_sock *sock, unsigned int mask)
 {
-	nk_track(sock);
-	return (unsigned int) uk_posix_poll_one(nk_fd(sock)) & mask;
+	unsigned int ev;
+
+	netkraft_posix_lock();
+	(void) nk_track_locked(sock);
+	ev = (unsigned int) uk_posix_poll_one(nk_fd(sock)) & mask;
+	netkraft_posix_unlock();
+	return ev;
 }
 #endif
 
-/* Registers the descriptor for polling. Track it here: the readiness
- * wake pass already committed its snapshot for this descriptor, so a
- * wake that fired before this call had nowhere to go. Tracking makes
- * the D side replay that edge (see setOsSockHandle in
- * src/netkraft/posix/socket.d), and the polled hook below reports the
- * fresh level, so the wait cannot miss the event either. */
 static void nk_poll_setup(posix_sock *sock)
 {
-	nk_track(sock);
+	uk_pollevent ev;
+
+	netkraft_posix_lock();
+	ev = nk_track_locked(sock);
+	netkraft_posix_unlock();
+	nk_publish_unlocked(sock, ev);
 }
 
 static const struct posix_socket_ops netkraft_socket_ops = {
@@ -672,21 +840,26 @@ static const struct posix_socket_ops netkraft_socket_ops = {
 	.poll_setup = nk_poll_setup,
 };
 
-/* Expose the epoll readiness view for one netkraft socket file so the
-   posix epoll shim can call it. The mapping lives in the D bridge.
-   Track the descriptor first: epoll_ctl(ADD) can be the first call on
-   a socket file, and an untracked descriptor receives no wake. */
 unsigned int uk_posix_netkraft_epoll_events(posix_sock *sock)
 {
-	nk_track(sock);
-	return uk_posix_epoll_events(nk_fd(sock));
+	unsigned int ev;
+
+	netkraft_posix_lock();
+	(void) nk_track_locked(sock);
+	ev = uk_posix_epoll_events(nk_fd(sock));
+	netkraft_posix_unlock();
+	return ev;
 }
 
-/* Expose the poll(2) readiness view for one netkraft socket file. */
 short uk_posix_netkraft_poll_one(posix_sock *sock)
 {
-	nk_track(sock);
-	return uk_posix_poll_one(nk_fd(sock));
+	short ev;
+
+	netkraft_posix_lock();
+	(void) nk_track_locked(sock);
+	ev = uk_posix_poll_one(nk_fd(sock));
+	netkraft_posix_unlock();
+	return ev;
 }
 
 POSIX_SOCKET_FAMILY_REGISTER(AF_INET, &netkraft_socket_ops);
