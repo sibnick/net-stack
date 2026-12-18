@@ -25,6 +25,13 @@
  *     use. The getsockname port is re-checked on the same socket;
  *   - binding is periodically cleared and re-checked, so the map
  *     handles churn, not just a fixed setup.
+ * Auto-assignment phase (ticket b121c32b13): before the main loop,
+ * every worker unbinds and creates 32 sockets unbound. Creates must
+ * succeed and spread round-robin over both shards, proven through the
+ * same port namespaces. Workers 0 and 1 then run the SO_REUSEPORT
+ * proof: both set the option (getsockopt round-trip), and each binds
+ * and listens on port 46600 on its own shard, holding both listeners
+ * open simultaneously across a barrier.
  * A routed PASS also proves per-shard service: a request posted to a
  * ring no pump drains would never complete, and the worker would hang.
  *
@@ -82,6 +89,103 @@ static void nk_st_htons_set(struct sockaddr_in *sin, int port, uint32_t addr)
 	sin->sin_addr.s_addr = addr;
 }
 
+/* Auto-assignment + SO_REUSEPORT proofs [Ticket b121c32b13].
+ *
+ * Auto-assign: with the thread unbound, every create must succeed and
+ * land on some registered shard. With two shards the placement is
+ * fully determined by the port namespaces: port 7 is held on shard 0
+ * by the guest echo service, and markerPort is held on shard 0 by
+ * this worker's marker socket. A bind of port 7 that fails plus a
+ * bind of markerPort that succeeds proves shard 1; the reverse proves
+ * shard 0. Round-robin must give both shards hits.
+ *
+ * REUSEPORT: worker 0 and worker 1 each enable SO_REUSEPORT, check
+ * the getsockopt round-trip, and bind plus listen port 46600 while
+ * bound to their own shard. Both listens must succeed, which is the
+ * fan-out placement the option promises: same port, live listeners,
+ * different shards, held open simultaneously across a barrier. */
+static volatile int nk_st_reuse_ready;
+
+static void nk_st_reuse_check(int id, int markerPort, int *errors)
+{
+	struct sockaddr_in a;
+	int fd = -1, v, vl = sizeof(v);
+	int shard = id; /* worker 0 -> shard 0, worker 1 -> shard 1 */
+
+	(void) markerPort;
+	if (netkraft_posix_bind_thread_shard(shard) == 0) {
+		fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0)
+			(*errors)++;
+	}
+	if (fd >= 0) {
+		v = 1;
+		if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &v, sizeof(v)) !=
+		    0)
+			(*errors)++;
+		v = 0;
+		if (getsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &v, &vl) != 0 ||
+		    v != 1)
+			(*errors)++;
+		nk_st_htons_set(&a, 46600, 0);
+		if (bind(fd, (struct sockaddr *) &a, sizeof(a)) != 0)
+			(*errors)++;
+		if (listen(fd, 4) != 0)
+			(*errors)++;
+		v = 0;
+		if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &v,
+		              sizeof(v)) != 0)
+			(*errors)++;
+		if (getsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &v, &vl) != 0 ||
+		    v != 0)
+			(*errors)++;
+	}
+	/* Hold listeners until both exist; both workers always arrive.
+	 * Yield so the partner runs when both share a CPU. */
+	__atomic_fetch_add(&nk_st_reuse_ready, 1, __ATOMIC_RELEASE);
+	while (__atomic_load_n(&nk_st_reuse_ready, __ATOMIC_ACQUIRE) < 2)
+		uk_sched_yield();
+	if (fd >= 0)
+		close(fd);
+}
+
+static void nk_st_autobind_check(int id, int markerPort, int *errors)
+{
+	struct sockaddr_in a;
+	int shard0Hits = 0, shard1Hits = 0;
+	int round;
+
+	if (netkraft_posix_bind_thread_shard(-1) != 0)
+		(*errors)++;
+	for (round = 0; round < 32; round++) {
+		int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+		if (fd < 0) { /* auto-assignment must not fail creates */
+			(*errors)++;
+			break;
+		}
+		nk_st_htons_set(&a, markerPort, 0);
+		if (bind(fd, (struct sockaddr *) &a, sizeof(a)) == 0) {
+			/* Port held on shard 0: this socket is on
+			 * shard 1. */
+			shard1Hits++;
+		} else {
+			nk_st_htons_set(&a, 7, 0);
+			if (bind(fd, (struct sockaddr *) &a,
+			          sizeof(a)) == 0)
+				shard1Hits++; /* echo only on 0 */
+			else
+				shard0Hits++; /* port 7 taken: shard 0 */
+		}
+		close(fd);
+	}
+	if (shard0Hits + shard1Hits != 32 || shard0Hits == 0 ||
+	    shard1Hits == 0)
+		(*errors)++;
+	if (id == 0 || id == 1)
+		nk_st_reuse_check(id, markerPort, errors);
+}
+
 static void nk_st_run(int id)
 {
 	int errors = 0;
@@ -119,6 +223,10 @@ static void nk_st_run(int id)
 		if (marker < 0 || bind(marker, (struct sockaddr *) &m,
 		                        sizeof(m)) != 0)
 			errors++;
+		/* Unbound creates must still work and spread over both
+		 * shards; workers 0 and 1 also run the REUSEPORT
+		 * listener proof. [Ticket b121c32b13] */
+		nk_st_autobind_check(id, markerPort, &errors);
 	}
 
 	for (round = 0; round < NK_ST_ROUNDS; round++) {

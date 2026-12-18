@@ -8,9 +8,10 @@ CONFIG_LIBPOSIX_THREAD=y
 CONFIG_LIBUKBINFMT=y
 CONFIG_LIBUKVMEM=y
 CONFIG_UKPLAT_CPU_MAXCOUNT=4
-# Boot gates under qemu must not use 1 GiB direct mappings: TCG and
-# this host config raise EOPNOTSUPP at paging init.
-CONFIG_LIBUKPAGING_DIRECTMAP=n
+# The pinned core's posix-process fault path calls uk_paging_sd_stats,
+# so the variant must enable ukpaging explicitly: a base config
+# without it links libposix_process.o with an undefined reference.
+CONFIG_LIBUKPAGING=y
 # Boot gates under qemu must not use 1 GiB direct mappings: TCG and
 # this host config raise EOPNOTSUPP at paging init.
 CONFIG_LIBUKPAGING_DIRECTMAP=n

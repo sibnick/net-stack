@@ -4168,6 +4168,17 @@ private __gshared struct ThreadShardEntry
 // __gshared: one map for the process, probed by every shard thread.
 private __gshared ThreadShardEntry[POSIX_THREAD_BIND_SLOTS] threadShardBindings;
 
+// Round-robin cursor for unbound creates (ticket b121c32b13). Policy:
+// an unbound caller's socket is assigned to the (cursor mod active
+// count)-th active shard, then the cursor bumps. Round-robin spreads
+// one-thread-per-connection clients (JVM pools, thread-per-request
+// servers) across all pumps without client changes. Explicit thread
+// binding always beats auto-assignment, and auto-assignment never
+// binds the caller thread. The cursor is a plain aligned word: a race
+// may repeat one shard for two callers, a policy blip, not a safety
+// issue.
+private __gshared uint autoBindCursor;
+
 version (Unikraft)
 {
     // C wrapper over the uk_thread_current() inline (posix_netsock_abi.c):
@@ -4194,6 +4205,10 @@ else
 
 /// Binds the calling thread exclusively to shardId, or unbinds when shardId < 0.
 /// Returns false when shardId names no active shard or the map is full.
+/// Two passes: first find and update this thread's entry, then claim a
+/// free slot. A one-pass loop would let a thread claim an early slot
+/// that a finished thread just freed while its own older entry sits
+/// in a later slot, duplicating the binding [Ticket b121c32b13].
 bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
 {
     if (shardId >= POSIX_MAX_SHARDS)
@@ -4217,6 +4232,12 @@ bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
                 e.shardPlusOne = shardId + 1;
             return true;
         }
+    }
+    if (shardId < 0)
+        return true; // unbind with no entry: no-op success
+    foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
+    {
+        ThreadShardEntry* e = &threadShardBindings[i];
         if (e.threadKey is null && cas(&e.threadKey, cast(void*) null, key))
         {
             e.shardPlusOne = shardId + 1;
@@ -4225,7 +4246,7 @@ bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
         // A lost claim means another thread took the slot first: keep
         // probing.
     }
-    return shardId < 0; // no entry found: unbind is a no-op success
+    return false; // map full
 }
 
 /// Returns the calling thread's bound shard id, or -1 when unbound.
@@ -4296,6 +4317,7 @@ void resetPosixBridge() @trusted @nogc nothrow
     }
     registeredShardCount = 0;
     registeredFdStride = 0;
+    autoBindCursor = 0;
     foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
     {
         threadShardBindings[i].shardPlusOne = 0;
@@ -4574,8 +4596,28 @@ int bridgeCreateOnShard(int shardId, int type) @trusted @nogc nothrow
     return fd < 0 ? -E_NOBUFS : fd;
 }
 
-/// Creates a socket descriptor on the bound thread shard or the sole active shard.
-/// Returns -E_INVAL when multiple shards are registered and the thread is unbound.
+/// Bridge entry for SO_REUSEPORT policy on a shard-served descriptor
+/// (ticket b121c32b13). The option state lives in the posix driver
+/// shim: on Unikraft setsockopt(2) on the driver descriptor records
+/// the flag in the shim table, and getsockopt(2) reads it back. This
+/// entry keeps the bridge surface complete: it accepts the toggle for
+/// descriptors the bridge owns and rejects closed or foreign ones.
+/// The shard tables carry no reuse bit of their own.
+bool bridgeSetReusePort(int fd, bool enabled) @trusted @nogc nothrow
+{
+    PosixShardBinding* owner = bindingForFd(fd);
+    if (owner is null || !owner.active || owner.ops is null || owner.ops.isOpenFn is null)
+        return false;
+    return owner.ops.isOpenFn(owner.ctx, fd);
+}
+
+/// Creates a socket descriptor for the calling thread (ticket
+/// b121c32b13). A bound thread lands on its shard. An unbound thread
+/// on one shard uses that shard. On multi-shard systems the socket is
+/// auto-assigned round-robin over the active shards; the caller
+/// thread itself stays unbound, so a later bind still wins. Returns
+/// -E_AFNOSUPPORT with no bridge, and -E_NOBUFS when the shard table
+/// is exhausted.
 int bridgeCreate(int type) @trusted @nogc nothrow
 {
     if (registeredShardCount == 0)
@@ -4595,7 +4637,33 @@ int bridgeCreate(int type) @trusted @nogc nothrow
         }
         return -E_AFNOSUPPORT;
     }
-    return -E_INVAL;
+    // Unbound on multi-shard: assign an active shard round-robin.
+    // The caller runs this scan, so the chosen shard's own executor
+    // performs the table-touching create.
+    return bridgeCreateOnShard(pickAutoShard(), type);
+}
+
+/// Picks the (cursor mod count)-th active shard and bumps the cursor
+/// (ticket b121c32b13). Pure bookkeeping over the binding table: no
+/// shard table is touched, so any thread may call it. Returns -1 when
+/// fewer than two shards are registered or none is active.
+private int pickAutoShard() @trusted @nogc nothrow
+{
+    if (registeredShardCount < 2)
+        return -1;
+    uint seen = 0;
+    foreach (i; 0 .. POSIX_MAX_SHARDS)
+    {
+        if (!shardBindings[i].active)
+            continue;
+        if (seen == autoBindCursor % registeredShardCount)
+        {
+            autoBindCursor += 1;
+            return cast(int) i;
+        }
+        seen += 1;
+    }
+    return -1;
 }
 
 /// Binds descriptor fd through its owning shard.
@@ -4843,6 +4911,15 @@ version (Unikraft)
     extern (C) int netkraft_posix_create_on_shard(int shardId, int type) @trusted
     {
         return bridgeCreateOnShard(shardId, type);
+    }
+
+    /// Chooses the next auto-assignment shard for an unbound caller
+    /// (ticket b121c32b13). Bookkeeping only: the driver shim calls
+    /// this on the caller thread before routing, so the chosen shard's
+    /// own executor runs the create. -1 = auto-assignment off.
+    extern (C) int netkraft_posix_autobind_shard() @trusted @nogc nothrow
+    {
+        return pickAutoShard();
     }
 
     extern (C) int netkraft_posix_bind_thread_shard(int shardId) @trusted

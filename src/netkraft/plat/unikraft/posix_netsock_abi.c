@@ -69,6 +69,79 @@ static inline uint16_t nk_swap16(uint16_t v)
 /* D bridge entry points. */
 extern int netkraft_posix_create(int type);
 extern int netkraft_posix_create_on_shard(int shard_id, int type);
+extern int netkraft_posix_autobind_shard(void);
+
+/* SO_REUSEPORT support [Ticket b121c32b13].
+ *
+ * NetKraft delivers every inbound flow to one shard through the RSS
+ * hash, so listener fan-out is placement: unbound creates round-robin
+ * over the registered shards, and each shard table has its own port
+ * namespace. N workers that set SO_REUSEPORT and bind the same port
+ * land on N shards, and each listener receives the traffic its shard
+ * owns. This table records the option so setsockopt and getsockopt
+ * round-trip, and remembers each listener's port and state for
+ * inspection. Every entry stays caller-side bookkeeping under the
+ * global lock: no shard table is touched here.
+ *
+ * Two SO_REUSEPORT listeners for one port inside one shard table are
+ * not supported: the bind table holds one owner per port, so the
+ * second bind reports EADDRINUSE like Linux without SO_REUSEPORT. */
+#define NK_REUSE_MAX 32
+
+struct nk_reuse_entry {
+	int nkfd; /* netkraft descriptor, -1 = free slot */
+	int port; /* bound port, 0 = bound not seen yet */
+	int stream; /* protocol flavor recorded at set time */
+	int listening; /* set after a successful listen(2) */
+};
+
+static struct nk_reuse_entry nk_reuse[NK_REUSE_MAX];
+static int nk_reuse_ready; /* table zero-init guard */
+
+static struct nk_reuse_entry *nk_reuse_find(int nkfd)
+{
+	unsigned i;
+
+	for (i = 0; i < NK_REUSE_MAX; i++)
+		if (nk_reuse[i].nkfd == nkfd)
+			return &nk_reuse[i];
+	return NULL;
+}
+
+/* Returns the entry for nkfd. Creates one when create is nonzero and
+ * the option turns on. Caller holds netkraft_posix_lock(). */
+static struct nk_reuse_entry *nk_reuse_get(int nkfd, int create, int stream)
+{
+	struct nk_reuse_entry *e = nk_reuse_find(nkfd);
+	unsigned i;
+
+	if (!nk_reuse_ready) {
+		for (i = 0; i < NK_REUSE_MAX; i++)
+			nk_reuse[i].nkfd = -1;
+		nk_reuse_ready = 1;
+	}
+	if (e)
+		return e;
+	if (!create)
+		return NULL;
+	for (i = 0; i < NK_REUSE_MAX; i++) {
+		if (nk_reuse[i].nkfd < 0) {
+			nk_reuse[i] = (struct nk_reuse_entry) {
+				nkfd, 0, stream, 0
+			};
+			return &nk_reuse[i];
+		}
+	}
+	return NULL;
+}
+
+static void nk_reuse_drop(int nkfd)
+{
+	struct nk_reuse_entry *e = nk_reuse_find(nkfd);
+
+	if (e)
+		e->nkfd = -1;
+}
 
 /* Wake helper exported to the guest pump (see samples/nginx): raises
  * or clears readiness events on the posix socket file so a thread
@@ -592,9 +665,13 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 	/* Read the caller thread's D-side binding here, before the
 	 * request can move to another thread. A bound caller routes to
 	 * its shard's pump and names the shard for the create, so each
-	 * shard's pump serves its own create traffic. [Ticket
-	 * 493b573ae0] */
+	 * shard's pump serves its own create traffic. An unbound caller
+	 * gets an auto-assignment shard, picked here on the caller
+	 * thread: only the chosen shard's executor may touch that
+	 * shard's table. [Ticket 493b573ae0, b121c32b13] */
 	shard = netkraft_posix_thread_shard();
+	if (shard < 0)
+		shard = netkraft_posix_autobind_shard();
 	a.shard = shard;
 	nk_shard_run(shard < 0 ? 0 : shard, op_create, &a);
 	if (a.fd < 0)
@@ -629,7 +706,18 @@ static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
 	rc = nk_ipv4(addr, len, a.ip, &a.port);
 	if (rc)
 		return rc;
-	return (int) nk_shard_run(nk_shard(sock), op_bind, &a);
+	rc = (int) nk_shard_run(nk_shard(sock), op_bind, &a);
+	if (rc == 0) { /* record the port for a reuse listener */
+		netkraft_posix_lock();
+		{
+			struct nk_reuse_entry *e = nk_reuse_find(nk_fd(sock));
+
+			if (e)
+				e->port = a.port;
+		}
+		netkraft_posix_unlock();
+	}
+	return rc;
 }
 
 struct nk_listen_args {
@@ -650,8 +738,19 @@ static long op_listen(void *p)
 static int nk_listen(posix_sock *sock, int backlog)
 {
 	struct nk_listen_args a = { sock, backlog };
+	int rc = (int) nk_shard_run(nk_shard(sock), op_listen, &a);
 
-	return (int) nk_shard_run(nk_shard(sock), op_listen, &a);
+	if (rc == 0) { /* mark the reuse-group member active */
+		netkraft_posix_lock();
+		{
+			struct nk_reuse_entry *e = nk_reuse_find(nk_fd(sock));
+
+			if (e)
+				e->listening = 1;
+		}
+		netkraft_posix_unlock();
+	}
+	return rc;
 }
 
 struct nk_accept_args {
@@ -1041,9 +1140,15 @@ static long op_close(void *p)
 static int nk_close(posix_sock *sock)
 {
 	struct nk_close_args a = { sock };
-
-	return (int) nk_shard_run_io(nk_shard(sock), nk_fd(sock),
+	int rc = (int) nk_shard_run_io(nk_shard(sock), nk_fd(sock),
 				op_close, &a);
+
+	if (rc == 0) { /* forget any reuse entry for this fd */
+		netkraft_posix_lock();
+		nk_reuse_drop(nk_fd(sock));
+		netkraft_posix_unlock();
+	}
+	return rc;
 }
 
 static int nk_shutdown(posix_sock *sock, int how __unused)
@@ -1194,15 +1299,47 @@ static int nk_getsockopt(posix_sock *sock, int level, int optname,
 {
 	struct nk_gso_args a = { sock, level, optname, optval, optlen };
 
+	if (level == SOL_SOCKET && optname == SO_REUSEPORT &&
+	    optval != NULL && optlen != NULL &&
+	    *optlen >= (socklen_t) sizeof(int)) {
+		/* Option state lives in the shim table. [Ticket
+		 * b121c32b13] */
+		int on = 0;
+
+		netkraft_posix_lock();
+		on = nk_reuse_find(nk_fd(sock)) != NULL;
+		netkraft_posix_unlock();
+		*(int *) optval = on;
+		*optlen = (socklen_t) sizeof(int);
+		return 0;
+	}
 	return (int) nk_shard_run(nk_shard(sock), op_getsockopt, &a);
 }
 
-static int nk_setsockopt(posix_sock *sock, int level __unused,
-                         int optname __unused, const void *optval __unused,
-                         socklen_t optlen __unused)
+static int nk_setsockopt(posix_sock *sock, int level, int optname,
+                         const void *optval, socklen_t optlen)
 {
 	struct nk_track_args a = { sock };
 
+	if (level == SOL_SOCKET && optname == SO_REUSEPORT &&
+	    optval != NULL && optlen >= (socklen_t) sizeof(int)) {
+		/* Table bookkeeping only, safe on the caller thread.
+		 * [Ticket b121c32b13] */
+		const int *on = optval;
+		struct nk_reuse_entry *e;
+		int rc = 0;
+
+		netkraft_posix_lock();
+		if (*on == 0)
+			nk_reuse_drop(nk_fd(sock)); /* disable: forget it */
+		else
+			e = nk_reuse_get(nk_fd(sock), 1, !nk_dgram(sock));
+		if (!e && *on != 0)
+			rc = -ENOSPC; /* table full: option not recorded */
+		netkraft_posix_unlock();
+		if (rc)
+			return rc;
+	}
 	nk_shard_run(nk_shard(sock), op_track_publish, &a);
 	return 0;
 }

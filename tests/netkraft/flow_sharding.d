@@ -41,9 +41,10 @@ import netkraft.posix.socket : E_BADF, E_INVAL, READY_READABLE, SocketError,
     bridgeCreate, bridgeCreateOnShard, bridgeGetPeerName,
     bridgeGetSockHandle, bridgeGetSockHandleOnShard, bridgeGetSockName,
     bridgeGetSockOptError,
-    bridgeListen, bridgeRecvFrom, bridgeSendTo,
-    bridgeSetSockHandle, bridgeSetSockHandleOnShard, currentThreadPosixShard, posixShardCount, posixShardForFd,
-    registerPosixShard, resetPosixBridge, routePosixWake, routePosixWakeOnShard;
+    bridgeListen, bridgeRecvFrom, bridgeSendTo, bridgeSetSockHandle,
+    bridgeSetSockHandleOnShard, bridgeSetReusePort, currentThreadPosixShard,
+    posixShardCount, posixShardForFd, registerPosixShard, resetPosixBridge,
+    routePosixWake, routePosixWakeOnShard;
 
 @safe @nogc nothrow
 {
@@ -1609,9 +1610,15 @@ private class AffinityBridgeThread : Thread
     scope (exit)
         resetPosixBridge();
 
-    // Multi-shard bridge rejects unbound socket creation.
+    // Multi-shard bridge auto-assigns an unbound socket creation to
+    // one registered shard instead of rejecting it. [Ticket b121c32b13]
     assert(currentThreadPosixShard() == -1);
-    assert(bridgeCreate(2) == -E_INVAL);
+    int autobind = bridgeCreate(2); // SOCK_DGRAM
+    assert(autobind >= 0);
+    assert(posixShardForFd(autobind) >= 0 && posixShardForFd(autobind) < NUM_QUEUES);
+    assert(bridgeClose(autobind, 50) == 0);
+    // Auto-assignment must not bind the calling thread.
+    assert(currentThreadPosixShard() == -1);
 
     AffinityBridgeArgs[NUM_QUEUES] wargs;
     foreach (ushort q; 0 .. NUM_QUEUES)
@@ -1732,6 +1739,55 @@ private class PerThreadBindThread : Thread
     foreach (ushort q; 0 .. NUM_QUEUES)
         assert(wargs[q].passed);
     assert(currentThreadPosixShard() == -1);
+}
+
+// Test 7c: auto-assignment and SO_REUSEPORT bridge entry [Ticket b121c32b13]
+// ---------------------------------------------------------------------------
+
+@("sharding: unbound creates round-robin, explicit binding wins, REUSEPORT accepts")
+@system unittest
+{
+    auto set = allocInit!(ShardSet!NUM_QUEUES)();
+    scope (exit)
+        freePtr(set);
+    auto cfg = defaultGuestCfg();
+    assert((*set).init(NUM_QUEUES, cfg));
+    static immutable flushes = [
+        &flushShard0, &flushShard1, &flushShard2, &flushShard3,
+    ];
+    assert(set.registerAllWithBridge(flushes[], &recordWake, null));
+    scope (exit)
+        resetPosixBridge();
+
+    assert(currentThreadPosixShard() == -1);
+
+    // Explicit binding beats auto-assignment.
+    assert(bindThreadToPosixShard(2));
+    int bound = bridgeCreate(2); // SOCK_DGRAM
+    assert(bound >= 0 && posixShardForFd(bound) == 2);
+    assert(bridgeSetReusePort(bound, true));
+    assert(bridgeSetReusePort(bound, false));
+    assert(bridgeClose(bound, 50) == 0);
+    assert(bindThreadToPosixShard(-1));
+    // The reused fd no longer exists: the call must fail.
+    assert(!bridgeSetReusePort(bound, true));
+
+    // Unbound creates spread round-robin: eight creates give each of
+    // the four shards exactly two listeners.
+    int[8] fds;
+    ushort[NUM_QUEUES] hits;
+    foreach (ref f; fds)
+    {
+        f = bridgeCreate(2);
+        assert(f >= 0);
+        immutable int s = posixShardForFd(f);
+        assert(s >= 0 && s < NUM_QUEUES);
+        hits[s] += 1;
+    }
+    foreach (h; hits)
+        assert(h == 2);
+    foreach (f; fds)
+        assert(bridgeClose(f, 50) == 0);
 }
 
 // ---------------------------------------------------------------------------
