@@ -42,6 +42,7 @@
 /// ingest.
 module netkraft.posix.socket;
 
+import core.atomic : cas;
 import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits,
     RuntimeLimits, isValidSocketLimits, defaultPolicy, shouldAckImmediately;
 import netkraft.net.classify : ClassifyVerdict, PolicyState, generateSynCookie, verifySynCookie;
@@ -4145,27 +4146,100 @@ private __gshared PosixShardBinding[POSIX_MAX_SHARDS] shardBindings;
 private __gshared ushort registeredShardCount;
 private __gshared int registeredFdStride;
 
-// Thread-local shard affinity (0 = unbound, shardId + 1 = bound shard).
-private int threadBoundShardPlusOne = 0;
+// Per-thread shard affinity (ticket 493b573ae0). The old binding was
+// one process-wide cell, so with more than one pump the create-routing
+// decision could not tell which shard a caller targeted. betterC TLS
+// is unproven on this target, so the map keys the calling thread's
+// identity directly: the uk_thread pointer on Unikraft, the pthread
+// handle on the host platform. A thread claims a slot with a CAS, so
+// concurrent binds never share one. The shard value lands after the
+// claim: a racing reader sees the slot unbound or bound, never a
+// mixed pair. A thread that exits without unbinding leaves a stale
+// entry, and a recycled thread pointer can inherit it: long-lived
+// runtimes should unbind before thread exit.
+enum int POSIX_THREAD_BIND_SLOTS = 128;
+
+private __gshared struct ThreadShardEntry
+{
+    void* threadKey; // null = free slot
+    int shardPlusOne; // 0 = unbound, shardId + 1 = bound shard
+}
+
+// __gshared: one map for the process, probed by every shard thread.
+private __gshared ThreadShardEntry[POSIX_THREAD_BIND_SLOTS] threadShardBindings;
+
+version (Unikraft)
+{
+    // C wrapper over the uk_thread_current() inline (posix_netsock_abi.c):
+    // the inline reads a per-CPU variable, so D cannot call it directly.
+    extern (C) void* netkraft_posix_current_thread();
+
+    /// Identity of the calling thread: the uk_thread pointer.
+    private void* callingThreadKey() @trusted @nogc nothrow
+    {
+        return netkraft_posix_current_thread();
+    }
+}
+else
+{
+    extern (C) ulong pthread_self();
+
+    /// Identity of the calling thread: the pthread handle. Glibc
+    /// returns pthread_t as an unsigned long on every supported host.
+    private void* callingThreadKey() @trusted @nogc nothrow
+    {
+        return cast(void*) pthread_self();
+    }
+}
 
 /// Binds the calling thread exclusively to shardId, or unbinds when shardId < 0.
+/// Returns false when shardId names no active shard or the map is full.
 bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
 {
-    if (shardId < 0)
-    {
-        threadBoundShardPlusOne = 0;
-        return true;
-    }
-    if (shardId >= POSIX_MAX_SHARDS || !shardBindings[shardId].active)
+    if (shardId >= POSIX_MAX_SHARDS)
         return false;
-    threadBoundShardPlusOne = shardId + 1;
-    return true;
+    if (shardId >= 0 && !shardBindings[shardId].active)
+        return false;
+    void* key = callingThreadKey();
+    if (key is null)
+        return shardId < 0; // no thread identity: nothing to bind
+    foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
+    {
+        ThreadShardEntry* e = &threadShardBindings[i];
+        if (e.threadKey is key)
+        {
+            if (shardId < 0)
+            {
+                e.shardPlusOne = 0;
+                cas(&e.threadKey, key, cast(void*) null); // free the slot
+            }
+            else
+                e.shardPlusOne = shardId + 1;
+            return true;
+        }
+        if (e.threadKey is null && cas(&e.threadKey, cast(void*) null, key))
+        {
+            e.shardPlusOne = shardId + 1;
+            return true;
+        }
+        // A lost claim means another thread took the slot first: keep
+        // probing.
+    }
+    return shardId < 0; // no entry found: unbind is a no-op success
 }
 
 /// Returns the calling thread's bound shard id, or -1 when unbound.
 int currentThreadPosixShard() @trusted @nogc nothrow
 {
-    return threadBoundShardPlusOne - 1;
+    void* key = callingThreadKey();
+    if (key is null)
+        return -1;
+    foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
+    {
+        if (threadShardBindings[i].threadKey is key)
+            return threadShardBindings[i].shardPlusOne - 1;
+    }
+    return -1;
 }
 
 private void recomputeBridgeLayout() @trusted @nogc nothrow
@@ -4222,7 +4296,11 @@ void resetPosixBridge() @trusted @nogc nothrow
     }
     registeredShardCount = 0;
     registeredFdStride = 0;
-    threadBoundShardPlusOne = 0;
+    foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
+    {
+        threadShardBindings[i].shardPlusOne = 0;
+        threadShardBindings[i].threadKey = null;
+    }
 }
 
 /// Registers type-erased operations for shardId over descriptor range [fdBase, fdEnd).

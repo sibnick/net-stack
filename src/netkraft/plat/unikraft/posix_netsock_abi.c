@@ -15,6 +15,16 @@
  * creation failure. The send path reads the flag to size its message
  * rules (ticket 75e0f99a3a). */
 #include <uk/config.h>
+#include <uk/thread.h>
+
+/* Current caller thread pointer for the D bridge's per-thread shard
+ * binding map [Ticket 493b573ae0]. uk_thread_current() is a static
+ * inline over a per-CPU variable, so D cannot reference it directly;
+ * this wrapper gives the D side the same value. */
+void *netkraft_posix_current_thread(void)
+{
+	return uk_thread_current();
+}
 
 #if defined(CONFIG_LIBPOSIX_SOCKET)
 
@@ -58,6 +68,7 @@ static inline uint16_t nk_swap16(uint16_t v)
 
 /* D bridge entry points. */
 extern int netkraft_posix_create(int type);
+extern int netkraft_posix_create_on_shard(int shard_id, int type);
 
 /* Wake helper exported to the guest pump (see samples/nginx): raises
  * or clears readiness events on the posix socket file so a thread
@@ -541,14 +552,30 @@ static long op_track_publish(void *p)
 
 struct nk_create_args {
 	int type;
+	int shard; /* caller-bound shard, -1 = unbound */
 	int fd;
 };
 
+/* The executor runs this for its shard. A caller-bound create names
+ * the shard explicitly: the executor's own thread binding is not the
+ * caller's, so resolving through the caller rule here would pick the
+ * wrong shard. An unbound create keeps the D-side fallback: the sole
+ * active shard, else -EINVAL. [Ticket 493b573ae0] */
 static long op_create(void *p)
 {
 	struct nk_create_args *a = p;
 
-	a->fd = netkraft_posix_create(a->type);
+	if (a->shard >= 0) {
+		a->fd = netkraft_posix_create_on_shard(a->shard, a->type);
+		/* The request named its shard: the returned descriptor
+		 * must resolve to that shard's range. A miss is a
+		 * routing defect, not a guest error. [Ticket
+		 * 493b573ae0] */
+		if (a->fd >= 0 && netkraft_posix_fd_shard(a->fd) != a->shard)
+			a->fd = -EINVAL;
+	} else {
+		a->fd = netkraft_posix_create(a->type);
+	}
 	return 0;
 }
 
@@ -562,9 +589,13 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 		return ERR2PTR(-EAFNOSUPPORT);
 	a.type = type;
 	a.fd = -EINVAL;
-	/* The descriptor lands on the caller's bound shard (D-side
-	 * rule), so route to that shard's executor. */
+	/* Read the caller thread's D-side binding here, before the
+	 * request can move to another thread. A bound caller routes to
+	 * its shard's pump and names the shard for the create, so each
+	 * shard's pump serves its own create traffic. [Ticket
+	 * 493b573ae0] */
 	shard = netkraft_posix_thread_shard();
+	a.shard = shard;
 	nk_shard_run(shard < 0 ? 0 : shard, op_create, &a);
 	if (a.fd < 0)
 		return ERR2PTR(a.fd);

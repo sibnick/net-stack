@@ -5,6 +5,7 @@
 /// steered ephemeral ports, and concurrent four-thread shard execution.
 module netkraft.flow_sharding;
 
+import core.atomic : atomicLoad, cas;
 import core.stdc.stdlib : free, malloc;
 import core.stdc.string : memcpy;
 import core.thread : Thread;
@@ -1633,6 +1634,104 @@ private class AffinityBridgeThread : Thread
         assert(wargs[q].passed);
         assert(testFlushCounts[q] == 1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7b: per-thread shard binding independence [Ticket 493b573ae0]
+// ---------------------------------------------------------------------------
+
+private __gshared int bindBarrierReady;
+
+private struct PerThreadBindArgs
+{
+    ushort shardId;
+    bool passed;
+}
+
+private class PerThreadBindThread : Thread
+{
+    PerThreadBindArgs* arg;
+
+    this(PerThreadBindArgs* a)
+    {
+        super(&run, 128 * 1024 * 1024);
+        arg = a;
+    }
+
+    private void waitAllBound() @trusted @nogc nothrow
+    {
+        while (atomicLoad(bindBarrierReady) < NUM_QUEUES)
+            Thread.sleep(dur!"msecs"(1));
+    }
+
+    private void markBound() @trusted @nogc nothrow
+    {
+        for (;;)
+        {
+            immutable int seen = atomicLoad(bindBarrierReady);
+            if (cas(&bindBarrierReady, seen, seen + 1))
+                return;
+        }
+    }
+
+    private void run()
+    {
+        if (!bindThreadToPosixShard(arg.shardId))
+            return;
+        scope (exit)
+            bindThreadToPosixShard(-1);
+        // Hold every thread at the barrier until all four are bound.
+        // A process-wide binding cell would show the last bind for
+        // all threads; a per-thread map keeps the four shards apart.
+        markBound();
+        waitAllBound();
+        if (currentThreadPosixShard() != arg.shardId)
+            return;
+
+        int fd = bridgeCreate(2); // SOCK_DGRAM
+        if (fd < 0 || posixShardForFd(fd) != arg.shardId)
+            return;
+        if (bridgeClose(fd, 50) != 0)
+            return;
+        arg.passed = true;
+    }
+}
+
+@("sharding: thread-to-shard binding is per-thread, not process-wide")
+@system unittest
+{
+    resetWakeLogs();
+    auto set = allocInit!(ShardSet!NUM_QUEUES)();
+    scope (exit)
+        freePtr(set);
+    auto cfg = defaultGuestCfg();
+    assert((*set).init(NUM_QUEUES, cfg));
+    static immutable flushes = [
+        &flushShard0, &flushShard1, &flushShard2, &flushShard3,
+    ];
+    assert(set.registerAllWithBridge(flushes[], &recordWake, null));
+    scope (exit)
+        resetPosixBridge();
+
+    bindBarrierReady = 0;
+    PerThreadBindArgs[NUM_QUEUES] wargs;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        wargs[q].shardId = q;
+        wargs[q].passed = false;
+    }
+
+    Thread[NUM_QUEUES] threads;
+    foreach (ushort q; 0 .. NUM_QUEUES)
+    {
+        threads[q] = new PerThreadBindThread(&wargs[q]);
+        threads[q].start();
+    }
+    foreach (ushort q; 0 .. NUM_QUEUES)
+        threads[q].join();
+    foreach (ushort q; 0 .. NUM_QUEUES)
+        assert(wargs[q].passed);
+    assert(currentThreadPosixShard() == -1);
 }
 
 // ---------------------------------------------------------------------------

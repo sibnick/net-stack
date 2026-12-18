@@ -18,7 +18,9 @@ extern int netkraft_posix_pump_bind(int shard);
 extern int netkraft_posix_drain(int shard);
 
 #if defined(CONFIG_HAVE_SMP)
-void netkraft_posix_smp_stress_start(void);
+/* Two-shard mode for the per-thread binding gate [Ticket 493b573ae0]. */
+extern int netkraft_guest_add_second_shard(void);
+void netkraft_posix_smp_stress_start(int executors);
 int netkraft_posix_smp_stress_result(void);
 int netkraft_posix_smp_stress_work(void);
 #endif
@@ -63,8 +65,15 @@ int main(int argc, char *argv[])
 		printf("NETKRAFT REGIME routed\n");
 	}
 #if defined(CONFIG_HAVE_SMP)
+	/* Two-shard mode: the stress binds workers to different shards
+	 * and verifies each shard's pump serves its own traffic.
+	 * [Ticket 493b573ae0] */
+	if (netkraft_guest_add_second_shard() != 0) {
+		printf("NETKRAFT FAIL second shard\n");
+		return 1;
+	}
 	t0 = nk_now_ms();
-	netkraft_posix_smp_stress_start();
+	netkraft_posix_smp_stress_start(locked ? 0 : 1);
 #endif
 	printf("NETKRAFT READY\n");
 	printf("NETKRAFT ECHO udp:7 tcp:7\n");

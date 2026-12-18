@@ -8,6 +8,26 @@
  * a worker thread therefore exercises the routed path: post to the
  * ring, wait, result returned by the executor.
  *
+ * Two-shard mode (ticket 493b573ae0): when the app registered a second
+ * POSIX shard (netkraft_guest_add_second_shard), each worker binds
+ * itself to the round's shard through the per-thread binding API,
+ * alternately shard 0 and shard 1. A second pump thread owns shard 1
+ * and drains its ring, so each shard's executor serves its own create
+ * traffic. Per-round verification:
+ *   - the thread reads its own binding back (per-thread map, not a
+ *     process-wide cell, because four threads hold four different
+ *     bindings at once);
+ *   - every worker pins UDP port 44400+id on shard 0 for the whole
+ *     run, and every shard-1 round binds that same port on the new
+ *     socket and must succeed. Port namespaces are per shard table,
+ *     so a bind success proves the socket was created and served by
+ *     shard 1, and a misroute to shard 0 would fail with the port in
+ *     use. The getsockname port is re-checked on the same socket;
+ *   - binding is periodically cleared and re-checked, so the map
+ *     handles churn, not just a fixed setup.
+ * A routed PASS also proves per-shard service: a request posted to a
+ * ring no pump drains would never complete, and the worker would hang.
+ *
  * The fork's nolibc has no pthread.h, so workers are uk_threads given
  * a posix context by uk_posix_process_create_pthread() called from
  * the main thread: the call registers the child with the calling
@@ -27,14 +47,23 @@
 #include <poll.h>
 #include <netinet/in.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <uk/alloc.h>
+#include <uk/lcpu.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
 #include <unistd.h>
 
 extern int uk_posix_process_create_pthread(struct uk_thread *thread);
+
+/* Shard binding, routing, and executor entries (D bridge + ABI). */
+extern int netkraft_posix_pump_bind(int shard);
+extern int netkraft_posix_drain(int shard);
+extern int netkraft_posix_bind_thread_shard(int shard_id);
+extern int netkraft_posix_thread_shard(void);
+extern int netkraft_posix_shard_count(void);
 
 #define NK_ST_THREADS 4
 #define NK_ST_ROUNDS  200
@@ -43,6 +72,7 @@ extern int uk_posix_process_create_pthread(struct uk_thread *thread);
 /* nolibc has no stdatomic.h: use the compiler builtins directly. */
 static volatile int nk_st_done;
 static volatile int nk_st_errors;
+static volatile int nk_st_multi; /* 1 = two-shard mode active */
 
 static void nk_st_htons_set(struct sockaddr_in *sin, int port, uint32_t addr)
 {
@@ -56,22 +86,89 @@ static void nk_st_run(int id)
 {
 	int errors = 0;
 	int round;
+	int multi = __atomic_load_n(&nk_st_multi, __ATOMIC_ACQUIRE);
+	int marker = -1;
+	int markerPort = 44400 + id;
+
+	if (multi) {
+		/* Placement proof, part 1: the guest's echo listeners hold
+		 * UDP and TCP port 7 on shard 0 only. While bound to shard
+		 * 0, a socket that binds port 7 and fails is proven to sit
+		 * in shard 0's table. Pin UDP port 44400+id there as the
+		 * run's marker.
+		 *
+		 * Placement proof, part 2: every shard-1 round binds that
+		 * marker port and must succeed, which is only true when
+		 * the socket really lives in shard 1's table; a misroute
+		 * to shard 0 fails with the port in use.
+		 * [Ticket 493b573ae0] */
+		struct sockaddr_in m;
+		int tmp;
+
+		if (netkraft_posix_bind_thread_shard(0) != 0)
+			errors++;
+		tmp = socket(AF_INET, SOCK_DGRAM, 0);
+		nk_st_htons_set(&m, 7, 0);
+		if (tmp < 0 || bind(tmp, (struct sockaddr *) &m,
+		                    sizeof(m)) == 0)
+			errors++; /* create left shard 0 */
+		if (tmp >= 0)
+			close(tmp);
+		nk_st_htons_set(&m, markerPort, 0);
+		marker = socket(AF_INET, SOCK_DGRAM, 0);
+		if (marker < 0 || bind(marker, (struct sockaddr *) &m,
+		                        sizeof(m)) != 0)
+			errors++;
+	}
 
 	for (round = 0; round < NK_ST_ROUNDS; round++) {
 		struct sockaddr_in a, n, peer;
 		socklen_t nl = sizeof(n), pl = sizeof(peer);
 		int want = (round & 1) ? SOCK_DGRAM : SOCK_STREAM;
+		int shard = multi ? (round & 1) : 0;
 		int fd, v, vl = sizeof(v);
 
+		if (multi) {
+			/* Per-thread binding: bind this thread to the
+			 * round's shard; the create and bind below must
+			 * land on that shard. [Ticket 493b573ae0] */
+			if (netkraft_posix_bind_thread_shard(shard) != 0)
+				errors++;
+			if (netkraft_posix_thread_shard() != shard)
+				errors++;
+		}
 		fd = socket(AF_INET, want, 0);
 		if (fd < 0) {
 			errors++;
 			continue;
 		}
-		nk_st_htons_set(&a, 41000 + (id * 2) + (round & 1), 0);
-		bind(fd, (struct sockaddr *) &a, sizeof(a));
-		if (getsockname(fd, (struct sockaddr *) &n, &nl) != 0)
+		if (multi && shard == 1) {
+			nk_st_htons_set(&a, markerPort, 0);
+			if (bind(fd, (struct sockaddr *) &a, sizeof(a)) != 0) {
+				/* Port free on shard 1, held on shard 0: a
+				 * failure means a foreign shard served this
+				 * socket. */
+				errors++;
+			}
+		} else {
+			/* Shard 0 round: port 7 is held there, so the bind
+			 * must fail. A success would mean a foreign shard
+			 * answered. */
+			nk_st_htons_set(&a, 7, 0);
+			if (multi && bind(fd, (struct sockaddr *) &a,
+			                  sizeof(a)) == 0)
+				errors++;
+			nk_st_htons_set(&a, 41000 + (id * 2) + (multi ? shard : (round & 1)), 0);
+			bind(fd, (struct sockaddr *) &a, sizeof(a));
+		}
+		if (getsockname(fd, (struct sockaddr *) &n, &nl) != 0) {
 			errors++;
+		} else if (multi && shard == 1) {
+			uint16_t got = (uint16_t) ((n.sin_port >> 8) |
+			                            (n.sin_port << 8));
+			if (got != markerPort)
+				errors++;
+		}
 		if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &vl) != 0)
 			errors++;
 		else if (v != want)
@@ -116,7 +213,22 @@ static void nk_st_run(int id)
 			(void) listen(fd, 4);
 		}
 		close(fd);
+		if (multi && (round & 15) == 15) {
+			/* Binding churn: clear the entry and check the
+			 * thread reads as unbound again. */
+			if (netkraft_posix_bind_thread_shard(-1) != 0)
+				errors++;
+			if (netkraft_posix_thread_shard() != -1)
+				errors++;
+		}
 	}
+	if (multi) {
+		if (marker >= 0)
+			close(marker);
+		netkraft_posix_bind_thread_shard(-1);
+	}
+	if (errors != 0)
+		printf("NKST t%d errors=%d\n", id, errors);
 	__atomic_fetch_add(&nk_st_errors, errors, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&nk_st_done, 1, __ATOMIC_RELAXED);
 }
@@ -135,10 +247,50 @@ static void nk_st_entry(void *arg)
 	uk_thread_exit();
 }
 
-void netkraft_posix_smp_stress_start(void)
+/* Shard-1 pump: the executor that drains shard 1's ring, so routed
+ * traffic bound to shard 1 is served by shard 1's own thread. It
+ * stops once every worker finished; the final drains clear anything
+ * posted before the last done stamp. [Ticket 493b573ae0] */
+static void nk_st_pump1_entry(void *arg) __attribute__((noreturn));
+
+static void nk_st_pump1_entry(void *arg)
+{
+	(void) arg;
+	if (netkraft_posix_pump_bind(1) == 0) {
+		while (__atomic_load_n(&nk_st_done, __ATOMIC_ACQUIRE) <
+		       NK_ST_THREADS) {
+			netkraft_posix_drain(1);
+			if (uk_thread_current() != NULL &&
+			    !uk_lcpu_irqs_disabled())
+				uk_sched_yield();
+		}
+		while (netkraft_posix_drain(1) > 0)
+			;
+	}
+	uk_thread_exit();
+}
+
+/* executors: 1 = the app may bind pump executors (routed regime),
+ * 0 = nk_locked boot, every call must take the global-lock fallback
+ * and no shard-1 pump is started. */
+void netkraft_posix_smp_stress_start(int executors)
 {
 	struct uk_alloc *a = uk_alloc_get_default();
+	int multi = netkraft_posix_shard_count() > 1;
 	int i;
+
+	__atomic_store_n(&nk_st_multi, multi ? 1 : 0, __ATOMIC_RELEASE);
+	if (multi && executors) {
+		struct uk_thread *p = uk_thread_create_container(
+		    a, a, NK_ST_STACK, a, 0, a, false, "nkpump1", NULL,
+		    NULL);
+
+		if (p) {
+			uk_thread_container_init_fn1(p, nk_st_pump1_entry,
+			                               NULL);
+			uk_sched_thread_add(uk_sched_current(), p);
+		}
+	}
 
 	for (i = 0; i < NK_ST_THREADS; i++) {
 		struct nk_st_desc *d = uk_malloc(a, sizeof(*d));
