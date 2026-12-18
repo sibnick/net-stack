@@ -1,0 +1,20 @@
+diff --git a/__uk_init_tls.c b/__uk_init_tls.c
+index 0cddb83..dc53142 100644
+--- a/__uk_init_tls.c
++++ b/__uk_init_tls.c
+@@ -234,8 +234,13 @@ void uk_thread_uktcb_fini(struct uk_thread *thread, void *tcb)
+ {
+ 	struct pthread *td = (struct pthread *) tcb;
+ 
+-	uk_pr_debug("%s uk_thread %p, tcb %p\n", __func__, thread, tcb);
+-	uk_free(uk_alloc_get_default(), td->tsd);
++	/* musl's first pthread_create() inside a process points the
++	 * calling thread's tsd at the static main tsd array (the
++	 * libc.threaded path in pthread_create.c). That array is not
++	 * ours: uktcb_init allocated td->tsd and musl overwrote the
++	 * field. Free only the block we own. [Ticket e7c1f0fea0] */
++	if (td->tsd && (void **) td->tsd != (void **) __pthread_tsd_main)
++		uk_free(uk_alloc_get_default(), td->tsd);
+ }
+ 
+ /*

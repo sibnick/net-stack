@@ -145,6 +145,8 @@ struct nk_req {
 	nk_op_fn fn;
 	void *args;
 	long result;
+	int err;            /* executor errno: the op sets errno in the
+	                     * executor's TLS, the caller reads its own */
 	volatile int done;
 };
 
@@ -157,6 +159,14 @@ static struct nk_req *volatile nk_slot[NK_MAX_SHARDS][NK_RING_CAP];
 static volatile unsigned int nk_rhead[NK_MAX_SHARDS]; /* claim next */
 static volatile unsigned int nk_rtail[NK_MAX_SHARDS]; /* consume next */
 
+/* Bind the calling thread as the shard executor. Scope note, measured
+ * on ticket e7c1f0fea0: this is for clients whose socket calls are
+ * already netkraft-native (the integration gate). Do NOT bind a pump
+ * that serves clients of the core posix layer (the samples' JVM and
+ * nginx): the core posix layer binds per-file and per-thread state
+ * (fdmap critical bits, wait-queue parks, errno in caller TLS) to the
+ * calling thread, so its descriptor operations must run on the caller.
+ * Those clients stay in the locked regime. */
 int netkraft_posix_pump_bind(int shard)
 {
 	if (shard < 0 || shard >= NK_MAX_SHARDS)
@@ -194,6 +204,7 @@ static long nk_shard_run(int shard, nk_op_fn fn, void *args)
 	req.fn = fn;
 	req.args = args;
 	req.result = 0;
+	req.err = 0;
 	req.done = 0;
 	claim = __atomic_fetch_add(&nk_rhead[shard], 1, __ATOMIC_ACQ_REL);
 	while (__atomic_load_n(&nk_slot[shard][claim & NK_RING_MASK],
@@ -213,7 +224,48 @@ static long nk_shard_run(int shard, nk_op_fn fn, void *args)
 				__asm__ __volatile__("pause" ::: "memory");
 		}
 	}
+	errno = req.err; /* the op ran on the executor: carry its
+	                  * errno back [Ticket e7c1f0fea0] */
 	return req.result;
+}
+
+/* Per-descriptor non-blocking flag, maintained by the ABI entry
+ * points. The core posix layer wait-loops a blocking-mode fd by
+ * calling the driver op under the file lock and parking this
+ * thread; that wait must stay on the caller side, so I/O ops on a
+ * blocking fd run inline under the global lock. A non-blocking fd
+ * op always completes at once, so it can run on the shard
+ * executor. Out-of-range descriptors default to blocking, the
+ * safe side. [Ticket e7c1f0fea0] */
+#define NK_FD_MAX 16384
+#define NK_FL_NB 1u
+static volatile unsigned int nk_fdfl[NK_FD_MAX];
+
+static void nk_set_nonblock(int fd, int on)
+{
+	if (fd >= 0 && fd < NK_FD_MAX)
+		__atomic_store_n(&nk_fdfl[fd], on ? NK_FL_NB : 0u,
+		                 __ATOMIC_RELAXED);
+}
+
+static int nk_blocking(int fd)
+{
+	return fd < 0 || fd >= NK_FD_MAX ||
+	       (__atomic_load_n(&nk_fdfl[fd], __ATOMIC_RELAXED) & NK_FL_NB) == 0;
+}
+
+/* Run a socket I/O op. Non-blocking descriptors route to the
+ * shard executor. Blocking-mode descriptors run inline under the
+ * global lock: the caller may wait on the core readiness path
+ * across calls, and only the caller thread may park. */
+static long nk_shard_run_io(int shard, int fd, nk_op_fn fn, void *args)
+{
+	if (!nk_blocking(fd))
+		return nk_shard_run(shard, fn, args);
+	netkraft_posix_lock();
+	long res = fn(args);
+	netkraft_posix_unlock();
+	return res;
 }
 
 int netkraft_posix_drain(int shard)
@@ -235,6 +287,9 @@ int netkraft_posix_drain(int shard)
 		tail++;
 		nk_rtail[shard] = tail;
 		r->result = r->fn(r->args);
+		/* The op set errno in this thread's TLS: hand it to the
+		 * caller, whose wrapper reads its own TLS. */
+		r->err = errno;
 		__atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
 		n++;
 	}
@@ -250,6 +305,12 @@ extern unsigned int uk_posix_epoll_events(int fd);
  * fcntl.h defines it; the fallback only covers a header-less libc. */
 #ifndef F_SETFL
 #define F_SETFL 4
+#endif
+
+/* musl sys/socket.h defines it; the fallback matches the Linux
+ * x86-64 ABI, like the F_SETFL fallback above. */
+#ifndef SOCK_NONBLOCK
+#define SOCK_NONBLOCK 0x800
 #endif
 
 /* Pack the descriptor number and the datagram flag into one
@@ -274,6 +335,8 @@ static int nk_dgram(posix_sock *sock)
 {
 	return ((uintptr_t) posix_sock_get_data(sock) & 1) != 0;
 }
+
+
 
 /* poll(2) bits as the D readiness bridge reports them. See POLL_IN,
  * POLL_OUT, POLL_ERR and POLL_HUP in src/netkraft/posix/epoll.d. */
@@ -505,6 +568,7 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 	nk_shard_run(shard < 0 ? 0 : shard, op_create, &a);
 	if (a.fd < 0)
 		return ERR2PTR(a.fd);
+	nk_set_nonblock(a.fd, (type & SOCK_NONBLOCK) != 0);
 	return nk_driver_data(a.fd, type);
 }
 
@@ -579,15 +643,17 @@ static long op_accept(void *p)
 }
 
 static void *nk_accept4(posix_sock *sock, struct sockaddr *restrict addr,
-                        socklen_t *restrict addr_len, int flags __unused)
+                        socklen_t *restrict addr_len, int flags)
 {
 	struct nk_accept_args a;
 	int is_dgram = nk_dgram(sock);
 
 	a.sock = sock;
-	nk_shard_run(nk_shard(sock), op_accept, &a);
+	nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_accept, &a);
 	if (a.child < 0)
 		return ERR2PTR(a.child);
+	nk_set_nonblock(a.child, !nk_blocking(nk_fd(sock)) ||
+	                          (flags & SOCK_NONBLOCK) != 0);
 	nk_fill(addr, addr_len, a.ip, a.port);
 	return nk_driver_data(a.child, is_dgram ? SOCK_DGRAM : SOCK_STREAM);
 }
@@ -618,7 +684,7 @@ static int nk_connect(posix_sock *sock, const struct sockaddr *addr,
 	rc = nk_ipv4(addr, len, a.ip, &a.port);
 	if (rc)
 		return rc;
-	return (int) nk_shard_run(nk_shard(sock), op_connect, &a);
+	return (int) nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_connect, &a);
 }
 
 static ssize_t nk_sendto_locked(posix_sock *sock, const void *buf, size_t len,
@@ -663,7 +729,7 @@ static ssize_t nk_sendto(posix_sock *sock, const void *buf, size_t len,
 {
 	struct nk_sendto_args a = { sock, buf, len, flags, addr, addrlen };
 
-	return (ssize_t) nk_shard_run(nk_shard(sock), op_sendto, &a);
+	return (ssize_t) nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_sendto, &a);
 }
 
 static ssize_t nk_recvfrom_locked(posix_sock *sock, void *restrict buf,
@@ -706,7 +772,7 @@ static ssize_t nk_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 	struct nk_recvfrom_args a = { sock, buf, len, from, fromlen };
 
 	(void) flags; /* nk_recvfrom_locked ignores flags, as before */
-	return (ssize_t) nk_shard_run(nk_shard(sock), op_recvfrom, &a);
+	return (ssize_t) nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_recvfrom, &a);
 }
 
 #define NK_IOV_GATHER 1
@@ -807,7 +873,7 @@ static ssize_t nk_sendmsg(posix_sock *sock, const struct msghdr *msg,
 	a.flags = flags;
 	a.name = msg->msg_name;
 	a.namelen = msg->msg_namelen;
-	return (ssize_t) nk_shard_run(nk_shard(sock), op_sendmsg, &a);
+	return (ssize_t) nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_sendmsg, &a);
 }
 
 struct nk_recvmsg_args {
@@ -850,7 +916,7 @@ static ssize_t nk_recvmsg(posix_sock *sock, struct msghdr *msg, int flags)
 
 	if (msg->msg_iovlen == 0)
 		return 0;
-	return (ssize_t) nk_shard_run(nk_shard(sock), op_recvmsg, &a);
+	return (ssize_t) nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_recvmsg, &a);
 }
 
 struct nk_write_args {
@@ -874,7 +940,7 @@ static ssize_t nk_write(posix_sock *sock, const struct iovec *iov,
 {
 	struct nk_write_args a = { sock, iov, iovcnt };
 
-	return (ssize_t) nk_shard_run(nk_shard(sock), op_write, &a);
+	return (ssize_t) nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_write, &a);
 }
 
 struct nk_read_args {
@@ -914,7 +980,7 @@ static ssize_t nk_read(posix_sock *sock, const struct iovec *iov,
 {
 	struct nk_read_args a = { sock, iov, iovcnt };
 
-	return (ssize_t) nk_shard_run(nk_shard(sock), op_read, &a);
+	return (ssize_t) nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_read, &a);
 }
 
 struct nk_close_args {
@@ -945,7 +1011,8 @@ static int nk_close(posix_sock *sock)
 {
 	struct nk_close_args a = { sock };
 
-	return (int) nk_shard_run(nk_shard(sock), op_close, &a);
+	return (int) nk_shard_run_io(nk_shard(sock), nk_fd(sock),
+				op_close, &a);
 }
 
 static int nk_shutdown(posix_sock *sock, int how __unused)
@@ -1124,6 +1191,10 @@ static long op_ioctl(void *p)
 	if (a->request == F_SETFL) {
 		rc = uk_posix_fcntl_setfl(nk_fd(a->sock),
 		                          (int) (intptr_t) a->argp);
+		if (rc == 0)
+			nk_set_nonblock(nk_fd(a->sock),
+			                ((int) (intptr_t) a->argp &
+			                 O_NONBLOCK) != 0);
 	}
 #if defined(FIONBIO)
 	else if (a->request == FIONBIO && a->argp) {
@@ -1131,6 +1202,8 @@ static long op_ioctl(void *p)
 
 		rc = uk_posix_fcntl_setfl(nk_fd(a->sock),
 		                         *on ? O_NONBLOCK : 0);
+		if (rc == 0)
+			nk_set_nonblock(nk_fd(a->sock), *on != 0);
 	}
 #endif
 	nk_publish_unlocked(a->sock, ev);
@@ -1163,7 +1236,17 @@ static unsigned int nk_poll(posix_sock *sock, unsigned int mask)
 {
 	struct nk_poll_args a = { sock, mask };
 
-	return (unsigned int) nk_shard_run(nk_shard(sock), op_poll_masked, &a);
+	{
+		long rr;
+
+		/* Readiness checks park the caller (poll timeout), so
+		 * they run on the caller thread: an executor must never
+		 * park for a caller. [Ticket e7c1f0fea0] */
+		netkraft_posix_lock();
+		rr = op_poll_masked(&a);
+		netkraft_posix_unlock();
+		return (unsigned int) rr;
+	}
 }
 #endif
 
@@ -1220,7 +1303,15 @@ short uk_posix_netkraft_poll_one(posix_sock *sock)
 {
 	struct nk_poll_args a = { sock, 0xFFFFu };
 
-	return (short) nk_shard_run(nk_shard(sock), op_poll_masked, &a);
+	{
+		long rr;
+
+		/* Same rule as the masked-poll entry above. */
+		netkraft_posix_lock();
+		rr = op_poll_masked(&a);
+		netkraft_posix_unlock();
+		return (short) rr;
+	}
 }
 
 POSIX_SOCKET_FAMILY_REGISTER(AF_INET, &netkraft_socket_ops);

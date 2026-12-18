@@ -10,6 +10,7 @@ set -eu
 SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 LIBS_DIR="$SAMPLE_DIR/workdir/libs"
 NK_PATCH="$SAMPLE_DIR/patches/app-elfloader-netkraft.patch"
+MUSL_PATCH="$SAMPLE_DIR/patches/musl-uktsd-guard.patch"
 
 ELFLOADER_REV=0cd7a2b2c4d5ece85647c0c9903b50426e849420  # unikraft/app-elfloader staging
 LIBELF_REV=c03d4ceb22a2b9e9799238f9c277a14284d313ad     # unikraft/lib-libelf staging
@@ -77,9 +78,20 @@ clone_or_update elfloader https://github.com/unikraft/app-elfloader.git "$ELFLOA
 clone_or_update libelf   https://github.com/unikraft/lib-libelf.git    "$LIBELF_REV"
 clone_or_update musl     https://github.com/unikraft/lib-musl.git      "$MUSL_REV"
 
+# musl glue guard: the pump's pthread_create() makes the app main
+# thread adopt musl's static main tsd array; uktsd fini must not free
+# that block. Idempotent: skip when already applied.
+if git -C "$LIBS_DIR/musl" apply -R --check "$MUSL_PATCH" 2>/dev/null; then
+	echo "netkraft-spring: musl uktsd guard already applied"
+else
+	git -C "$LIBS_DIR/musl" checkout -q -- .
+	git -C "$LIBS_DIR/musl" apply "$MUSL_PATCH"
+	echo "netkraft-spring: applied musl uktsd guard"
+fi
+
 # Apply the NetKraft wiring: stack pump in main(), the D runtime module
 # rule, and the LIBNETKRAFT / LIBPOSIX_SOCKET_POLLED selects.
 git -C "$LIBS_DIR/elfloader" checkout -q -- .
-git -C "$LIBS_DIR/elfloader" clean -qfd netkraft_glue.c
+git -C "$LIBS_DIR/elfloader" clean -qfd
 git -C "$LIBS_DIR/elfloader" apply "$NK_PATCH"
 echo "netkraft-spring: deps ready under $LIBS_DIR (app-elfloader patched for NetKraft)"

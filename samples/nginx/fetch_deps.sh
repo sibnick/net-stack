@@ -31,6 +31,9 @@ clone_or_update musl https://github.com/unikraft/lib-musl.git "$MUSL_REV"
 # Reset the port working tree, so re-runs stay idempotent after the
 # patches below have been applied.
 git -C "$LIBS_DIR/nginx" checkout -qf -- .
+# The patches add new files (untracked): drop them too, so a
+# re-run re-applies cleanly. [Ticket e7c1f0fea0]
+git -C "$LIBS_DIR/nginx" clean -qfd
 
 # Apply the LTS adaptation patch: bump the port's nginx tarball from
 # the EOL 1.15.6 to legacy LTS 1.28.3 (version pin and source list).
