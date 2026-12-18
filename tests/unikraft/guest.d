@@ -32,6 +32,10 @@ private __gshared Ipv4Stack stack;
 private __gshared UdpEndpointT!RuntimeLimits udp;
 private __gshared TcpEndpointT!RuntimeLimits tcp;
 private __gshared SocketTableT!RuntimeLimits table;
+private __gshared Ipv4Stack stack2;
+private __gshared UdpEndpointT!RuntimeLimits udp2;
+private __gshared TcpEndpointT!RuntimeLimits tcp2;
+private __gshared SocketTableT!RuntimeLimits table2;
 private __gshared ubyte[2048] rxBuffer;
 private __gshared ubyte[2048] txBuffer;
 private __gshared ubyte[2048] echoBuffer;
@@ -209,6 +213,40 @@ extern (C) int netkraft_guest_init() @trusted
         return -6;
     if (table.listen(tcpListenFd, cast(int) table.LISTEN_BACKLOG_MAX) != SocketError.ok)
         return -7;
+    return 0;
+}
+
+/// Gate-only frame sink for shard 1. It reports the frame as taken
+/// and does not touch the netdev: the main pump owns the device
+/// queue, and shard-1 bridge ops run on the shard-1 pump thread.
+/// The stress verifies routed per-shard ownership through descriptor
+/// bands and metadata ops, not wire bytes. [Ticket 493b573ae0]
+private int glueFlush2(const ubyte* data, size_t len) @trusted
+{
+    return 1;
+}
+
+/// Registers a second POSIX shard for the two-shard SMP stress gate.
+/// The table owns descriptor band [NDESCRIPTORS, 2*NDESCRIPTORS) and
+/// its own IPv4 stack; the guest never feeds RX to it, the stress
+/// only exercises routed operations against it. [Ticket 493b573ae0]
+extern (C) int netkraft_guest_add_second_shard() @trusted
+{
+    Ipv4Config cfg;
+    cfg.localIp = [10, 0, 2, 15];
+    cfg.netmask = [255, 255, 255, 0];
+    cfg.localMac = device.macAddress();
+    cfg.mtu = device.mtu();
+    cfg.txChecksumOffload = device.supportsChecksumOffload();
+    cfg.txSegmentOffload = false;
+    if (!stack2.init(cfg))
+        return -1;
+    if (!table2.configureShard(1, 2))
+        return -2;
+    if (!table2.link(&stack2, &udp2, &tcp2))
+        return -3;
+    if (!registerPosixShard!RuntimeLimits(1, &table2, &glueFlush2))
+        return -4;
     return 0;
 }
 
