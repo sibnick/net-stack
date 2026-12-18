@@ -24,6 +24,7 @@
 #if defined(CONFIG_LIBNETKRAFT) && defined(CONFIG_HAVE_SMP)
 
 #include <fcntl.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <string.h>
@@ -80,8 +81,29 @@ static void nk_st_run(int id)
 			errors++;
 		v = 1;
 		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &v, sizeof(v));
+		/* Every stress socket is non-blocking: a blocking
+		 * connect or read waits inside the core op, and an
+		 * operation that waits cannot run on the executor or
+		 * under the global lock. The ABI io rule keeps
+		 * blocking-mode I/O caller-inline for exactly this
+		 * reason; the gate exercises the routed, non-blocking
+		 * path only. [Ticket e7c1f0fea0] */
 		if (fcntl(fd, F_SETFL, O_NONBLOCK) != 0)
 			errors++;
+		if ((round & 7) == 0) {
+			/* Waiter stress (ticket e7c1f0fea0): park this
+			 * thread in poll(2) while the executor keeps
+			 * pumping, the Tomcat-NIO poller pattern. */
+			struct pollfd pfd;
+			int prc;
+
+			pfd.fd = fd;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			prc = poll(&pfd, 1, 2);
+			if (prc < 0)
+				errors++;
+		}
 		if (round & 1) {
 			nk_st_htons_set(&a, 9, 0x7F000001);
 			(void) sendto(fd, "x", 1, 0, (struct sockaddr *) &a,
@@ -142,6 +164,14 @@ void netkraft_posix_smp_stress_start(void)
 }
 
 /* 0 while workers run, 1 on clean completion, -1 on any failure. */
+/* Total worker rounds the stress runs: the A/B harness (ticket
+ * e7c1f0fea0) divides this by the measured wall time for the
+ * throughput line. */
+int netkraft_posix_smp_stress_work(void)
+{
+	return NK_ST_THREADS * NK_ST_ROUNDS;
+}
+
 int netkraft_posix_smp_stress_result(void)
 {
 	if (__atomic_load_n(&nk_st_done, __ATOMIC_ACQUIRE) < NK_ST_THREADS)

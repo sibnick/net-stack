@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <string.h>
+#include <time.h>
 #include <uk/config.h>
 #if defined(CONFIG_HAVE_SMP)
 #include <uk/lcpu.h>
@@ -18,21 +20,50 @@ extern int netkraft_posix_drain(int shard);
 #if defined(CONFIG_HAVE_SMP)
 void netkraft_posix_smp_stress_start(void);
 int netkraft_posix_smp_stress_result(void);
+int netkraft_posix_smp_stress_work(void);
 #endif
 
-int main(void)
+static long long nk_now_ms(void)
 {
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+int main(int argc, char *argv[])
+{
+	int locked = 0;
+	int i;
+	long long t0 = 0;
+
+	for (i = 1; i < argc; i++) {
+		/* Boot arg "nk_locked": do not bind an executor, so
+		 * every ABI call takes the global lock fallback.
+		 * A/B harness for ticket e7c1f0fea0: boot the same
+		 * kernel with and without this word and compare the
+		 * stress throughput lines. */
+		if (strcmp(argv[i], "nk_locked") == 0)
+			locked = 1;
+	}
+
 	int rc = netkraft_guest_init();
 
 	if (rc) {
 		printf("NETKRAFT FAIL init %d\n", rc);
 		return 1;
 	}
-	if (netkraft_posix_pump_bind(0) != 0) {
+	if (locked) {
+		printf("NETKRAFT REGIME locked\n");
+	} else if (netkraft_posix_pump_bind(0) != 0) {
 		printf("NETKRAFT FAIL pump bind\n");
 		return 1;
+	} else {
+		printf("NETKRAFT REGIME routed\n");
 	}
 #if defined(CONFIG_HAVE_SMP)
+	t0 = nk_now_ms();
 	netkraft_posix_smp_stress_start();
 #endif
 	printf("NETKRAFT READY\n");
@@ -42,8 +73,17 @@ int main(void)
 #if defined(CONFIG_HAVE_SMP)
 		rc = netkraft_posix_smp_stress_result();
 		if (rc != 0) {
+			long long ms = nk_now_ms() - t0;
+			int rounds = netkraft_posix_smp_stress_work();
+
 			printf("NETKRAFT SMP STRESS %s\n",
 			       rc > 0 ? "PASS" : "FAIL");
+			if (ms > 0)
+				printf("NETKRAFT STRESS %s rounds=%d ms=%lld r/s=%lld\n",
+				       locked ? "locked" : "routed",
+				       rounds, ms,
+				       ms ? (long long) rounds * 1000 / ms
+				          : 0);
 			return rc > 0 ? 0 : 1;
 		}
 		/* Cooperative scheduling: the stress workers share the
