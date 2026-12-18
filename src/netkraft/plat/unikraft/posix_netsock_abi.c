@@ -178,14 +178,47 @@ void netkraft_posix_wake_commit(void *handle, int evset, int evclr);
  * wire a pump executor still run today). */
 static volatile int nk_lock = 0;
 
+/* LOCK-ORDER INVARIANT [Ticket 1562c5c180]: the shim lock (nk_lock) is
+ * terminal. No publisher path may hold nk_lock while it acquires a ukfile
+ * poll-queue proplock, and no proplock holder may enter nk_lock except at
+ * the one allowed point, the poll hook nk_poll (proplock -> nk_lock). Keep
+ * it that way: any new code that publishes readiness must do so AFTER it
+ * drops nk_lock, and any new code that runs under proplock must not take
+ * nk_lock outside nk_poll. Violating either direction reintroduces the
+ * proplock <-> nk_lock deadlock this ticket removed. */
+
+/* Lock-order rule [Ticket 1562c5c180]: with CONFIG_LIBPOSIX_SOCKET_POLLED=y,
+ * ukfile calls the driver poll hook with the file's poll-queue proplock held
+ * (pollqueue.h _uk_pollq_poll_locked), and nk_poll takes this shim lock
+ * inside that hook. So ukfile threads establish proplock -> nk_lock. An op
+ * that publishes readiness with uk_file_event_set while holding nk_lock
+ * takes the reverse order on the same queue: a poller holding proplock spins
+ * for nk_lock while the publisher holds nk_lock spins for proplock, and the
+ * guest hangs. To keep the one legal order, an op running inline under
+ * nk_lock does not publish: it hands (sock, events) to the TLS pending ring
+ * below, and netkraft_posix_unlock() publishes after it drops the lock.
+ * Routed ops run on the executor with no nk_lock held and publish directly;
+ * executor poll-waits for callers are impossible here because poll runs
+ * inline on the caller [Ticket e7c1f0fea0]. */
+#define NK_PUBLISH_PENDING_MAX 4
+struct nk_publish_pending {
+	posix_sock *sock; /* pinned with a weak ref while queued */
+	uk_pollevent ev;
+};
+static __thread int nk_lock_held;
+static __thread struct nk_publish_pending nk_publish_pending[NK_PUBLISH_PENDING_MAX];
+static __thread int nk_publish_pending_n;
+
 void netkraft_posix_lock(void)
 {
 	unsigned int spins = 0;
 
 	for (;;) {
 		if (!__atomic_load_n(&nk_lock, __ATOMIC_RELAXED) &&
-		    !__atomic_exchange_n(&nk_lock, 1, __ATOMIC_ACQUIRE))
+		    !__atomic_exchange_n(&nk_lock, 1, __ATOMIC_ACQUIRE)) {
+			nk_lock_held = 1;
 			return;
+		}
 		if (++spins < 64) {
 			__asm__ __volatile__("pause" ::: "memory");
 		} else {
@@ -201,7 +234,22 @@ void netkraft_posix_lock(void)
 
 void netkraft_posix_unlock(void)
 {
+	int i;
+
+	nk_lock_held = 0;
 	__atomic_store_n(&nk_lock, 0, __ATOMIC_RELEASE);
+	/* Publish outside the lock: the proplock wait here must never
+	 * block a thread that holds nk_lock [Ticket 1562c5c180]. The
+	 * weak refs queued at defer time keep the sockets alive. */
+	for (i = 0; i < nk_publish_pending_n; i++) {
+		posix_sock *sock = nk_publish_pending[i].sock;
+		uk_pollevent ev = nk_publish_pending[i].ev;
+
+		nk_publish_pending[i] = (struct nk_publish_pending){ NULL, 0 };
+		uk_file_event_set(sock, ev);
+		uk_file_release_weak(sock);
+	}
+	nk_publish_pending_n = 0;
 }
 
 /* ---- owner-handoff executor (ticket 2f7914f4ecb prototype) ----
@@ -475,10 +523,38 @@ static uk_pollevent nk_track_locked(posix_sock *sock)
 	return 0;
 }
 
+/* Publish per the lock-order rule above: direct when the caller holds no
+ * nk_lock (routed executor, or the caller-side wake path that already
+ * dropped nk_lock), deferred to the pending ring when it does. The queued
+ * weak ref pins the socket until the unlock publishes it. [Ticket
+ * 1562c5c180] */
 static inline void nk_publish_unlocked(posix_sock *sock, uk_pollevent ev)
 {
-	if (ev)
+	int i;
+
+	if (!ev)
+		return;
+	if (!nk_lock_held) {
 		uk_file_event_set(sock, ev);
+		return;
+	}
+	for (i = 0; i < nk_publish_pending_n; i++) {
+		if (nk_publish_pending[i].sock == sock) {
+			nk_publish_pending[i].ev |= ev;
+			return;
+		}
+	}
+	uk_file_acquire_weak(sock);
+	if (nk_publish_pending_n < NK_PUBLISH_PENDING_MAX) {
+		nk_publish_pending[nk_publish_pending_n].sock = sock;
+		nk_publish_pending[nk_publish_pending_n].ev = ev;
+		nk_publish_pending_n++;
+		return;
+	}
+	/* Never reached in practice: one inline op publishes one socket
+	 * per lock region. Deliver rather than drop if it ever is. */
+	uk_file_event_set(sock, ev);
+	uk_file_release_weak(sock);
 }
 
 /* Acquires a weak reference on the tracked posix_sock under nk_lock.
@@ -1409,7 +1485,16 @@ static unsigned int nk_poll(posix_sock *sock, unsigned int mask)
 
 		/* Readiness checks park the caller (poll timeout), so
 		 * they run on the caller thread: an executor must never
-		 * park for a caller. [Ticket e7c1f0fea0] */
+		 * park for a caller. [Ticket e7c1f0fea0]
+		 *
+		 * ukfile calls this hook from uk_pollq_poll_register
+		 * with the descriptor proplock held, so this path fixes
+		 * the one legal lock order: proplock -> nk_lock. No
+		 * publisher may hold nk_lock while it takes a proplock,
+		 * so an inline op defers its readiness publish to after
+		 * netkraft_posix_unlock(); see the lock-order rule. That
+		 * makes nk_lock terminal and the order acyclic. [Ticket
+		 * 1562c5c180] */
 		netkraft_posix_lock();
 		rr = op_poll_masked(&a);
 		netkraft_posix_unlock();
