@@ -109,7 +109,8 @@ static struct nk_reuse_entry *nk_reuse_find(int nkfd)
 }
 
 /* Returns the entry for nkfd. Creates one when create is nonzero and
- * the option turns on. Caller holds netkraft_posix_lock(). */
+ * the option turns on. Caller holds the shim-table lock (see
+ * nk_meta_lock_acquire). */
 static struct nk_reuse_entry *nk_reuse_get(int nkfd, int create, int stream)
 {
 	struct nk_reuse_entry *e = nk_reuse_find(nkfd);
@@ -173,19 +174,35 @@ void netkraft_posix_unlock(void);
 void *netkraft_posix_wake_acquire(int fd);
 void netkraft_posix_wake_commit(void *handle, int evset, int evclr);
 
-/* Fallback regime: while no executor is bound for a shard, entry
- * stays serialized by the global lock (the regime apps that do not
- * wire a pump executor still run today). */
-static volatile int nk_lock = 0;
+/* Shard sizing. The owner-handoff executor section below reuses it. */
+#define NK_MAX_SHARDS 8
 
-/* LOCK-ORDER INVARIANT [Ticket 1562c5c180]: the shim lock (nk_lock) is
- * terminal. No publisher path may hold nk_lock while it acquires a ukfile
- * poll-queue proplock, and no proplock holder may enter nk_lock except at
- * the one allowed point, the poll hook nk_poll (proplock -> nk_lock). Keep
- * it that way: any new code that publishes readiness must do so AFTER it
- * drops nk_lock, and any new code that runs under proplock must not take
- * nk_lock outside nk_poll. Violating either direction reintroduces the
- * proplock <-> nk_lock deadlock this ticket removed. */
+/* Fallback regime: while no executor is bound for a shard, that
+ * shard's entry points stay serialized by its lock (the regime apps
+ * that do not wire a pump executor still run today). One lock per
+ * shard [Ticket a4a4939931]: threads serving distinct shards never
+ * touch the same cache line, so a multi-shard POSIX guest no longer
+ * serializes on one global word. The D core state an op under one
+ * shard lock touches is shard-private (disjoint descriptor ranges,
+ * per-shard tables); the process-wide bridge globals are atomics or
+ * boot-time registrations, so per-shard locks cover this regime. */
+struct nk_shard_lock {
+	volatile int v;
+	char pad[64 - sizeof(int)]; /* one lock per cache line */
+} __attribute__((aligned(64)));
+static struct nk_shard_lock nk_locks[NK_MAX_SHARDS];
+
+/* LOCK-ORDER INVARIANT [Ticket 1562c5c180, sharded by a4a4939931]: the
+ * shim lock (nk_locks[shard]) is terminal. No publisher path may hold a
+ * shim lock while it acquires a ukfile poll-queue proplock, and no
+ * proplock holder may enter a shim lock except at the one allowed point,
+ * the poll hook nk_poll (proplock -> nk_locks[shard]). Keep it that way:
+ * any new code that publishes readiness must do so AFTER it drops the
+ * lock, and any new code that runs under proplock must not take a shim
+ * lock outside nk_poll. Violating either direction reintroduces the
+ * proplock <-> nk_lock deadlock ticket 1562c5c180 removed. A thread
+ * holds at most one shard lock at a time, so the shard locks themselves
+ * never form a cycle. */
 
 /* Lock-order rule [Ticket 1562c5c180]: with CONFIG_LIBPOSIX_SOCKET_POLLED=y,
  * ukfile calls the driver poll hook with the file's poll-queue proplock held
@@ -196,7 +213,8 @@ static volatile int nk_lock = 0;
  * for nk_lock while the publisher holds nk_lock spins for proplock, and the
  * guest hangs. To keep the one legal order, an op running inline under
  * nk_lock does not publish: it hands (sock, events) to the TLS pending ring
- * below, and netkraft_posix_unlock() publishes after it drops the lock.
+ * below, and the shard-lock release (nk_unlock_shard) publishes after
+ * it drops the lock.
  * Routed ops run on the executor with no nk_lock held and publish directly;
  * executor poll-waits for callers are impossible here because poll runs
  * inline on the caller [Ticket e7c1f0fea0]. */
@@ -209,16 +227,16 @@ static __thread int nk_lock_held;
 static __thread struct nk_publish_pending nk_publish_pending[NK_PUBLISH_PENDING_MAX];
 static __thread int nk_publish_pending_n;
 
-void netkraft_posix_lock(void)
+/* Test-and-set spin with a yield backoff, the same shape the global
+ * lock used before ticket a4a4939931. */
+static void nk_spin_lock(volatile int *v)
 {
 	unsigned int spins = 0;
 
 	for (;;) {
-		if (!__atomic_load_n(&nk_lock, __ATOMIC_RELAXED) &&
-		    !__atomic_exchange_n(&nk_lock, 1, __ATOMIC_ACQUIRE)) {
-			nk_lock_held = 1;
+		if (!__atomic_load_n(v, __ATOMIC_RELAXED) &&
+		    !__atomic_exchange_n(v, 1, __ATOMIC_ACQUIRE))
 			return;
-		}
 		if (++spins < 64) {
 			__asm__ __volatile__("pause" ::: "memory");
 		} else {
@@ -232,15 +250,22 @@ void netkraft_posix_lock(void)
 	}
 }
 
-void netkraft_posix_unlock(void)
+/* Take one shard lock. Out-of-range shards clamp to 0: the D bridge
+ * already resolves untracked descriptors to shard 0, and a routed op
+ * clamps the same way in nk_shard_run(). */
+static void nk_lock_shard(int shard)
+{
+	if (shard < 0 || shard >= NK_MAX_SHARDS)
+		shard = 0;
+	nk_spin_lock(&nk_locks[shard].v);
+	nk_lock_held = 1;
+}
+
+/* Deliver the publishes queued while this thread held a shim lock. */
+static void nk_flush_pending_publish(void)
 {
 	int i;
 
-	nk_lock_held = 0;
-	__atomic_store_n(&nk_lock, 0, __ATOMIC_RELEASE);
-	/* Publish outside the lock: the proplock wait here must never
-	 * block a thread that holds nk_lock [Ticket 1562c5c180]. The
-	 * weak refs queued at defer time keep the sockets alive. */
 	for (i = 0; i < nk_publish_pending_n; i++) {
 		posix_sock *sock = nk_publish_pending[i].sock;
 		uk_pollevent ev = nk_publish_pending[i].ev;
@@ -252,6 +277,48 @@ void netkraft_posix_unlock(void)
 	nk_publish_pending_n = 0;
 }
 
+/* Drop one shard lock, then publish. Publish outside the lock: the
+ * proplock wait here must never block a thread that holds a shim lock
+ * [Ticket 1562c5c180]. The weak refs queued at defer time keep the
+ * sockets alive. */
+static void nk_unlock_shard(int shard)
+{
+	if (shard < 0 || shard >= NK_MAX_SHARDS)
+		shard = 0;
+	nk_lock_held = 0;
+	__atomic_store_n(&nk_locks[shard].v, 0, __ATOMIC_RELEASE);
+	nk_flush_pending_publish();
+}
+
+/* Shard-free wrappers kept for callers that carry no shard context.
+ * Every entry point in this file now names the socket's shard; these
+ * stay the shard-0 form of the old global ABI. */
+void netkraft_posix_lock(void)
+{
+	nk_lock_shard(0);
+}
+
+void netkraft_posix_unlock(void)
+{
+	nk_unlock_shard(0);
+}
+
+/* Cold-path lock for the caller-side shim tables (SO_REUSEPORT
+ * bookkeeping). It guards plain caller-side arrays only, never the D
+ * core, so it stays one global word off the hot path [Ticket
+ * a4a4939931]. */
+static volatile int nk_meta_lock;
+
+static void nk_meta_lock_acquire(void)
+{
+	nk_spin_lock(&nk_meta_lock);
+}
+
+static void nk_meta_lock_release(void)
+{
+	__atomic_store_n(&nk_meta_lock, 0, __ATOMIC_RELEASE);
+}
+
 /* ---- owner-handoff executor (ticket 2f7914f4ecb prototype) ----
  *
  * Each shard names one executor thread, its pump, bound with
@@ -260,13 +327,12 @@ void netkraft_posix_unlock(void)
  * The pump drains the ring every round with netkraft_posix_drain().
  * With an executor bound, the D core and the descriptor bridge are
  * entered by exactly one thread per shard, so that path needs no
- * lock: single-owner routing replaces the global lock.
+ * lock: single-owner routing replaces the shard locks.
  *
  * Request storage lives on the caller stack and the caller blocks
  * until the result is written, so argument and result buffers need
  * no extra lifetimes.
  */
-#define NK_MAX_SHARDS 8
 #define NK_DRAIN_BUDGET 64
 #define NK_RING_CAP 64u /* power of two, far above max in-flight */
 #define NK_RING_MASK (NK_RING_CAP - 1u)
@@ -323,12 +389,13 @@ static long nk_shard_run(int shard, nk_op_fn fn, void *args)
 		shard = 0;
 	exec = __atomic_load_n(&nk_executor[shard], __ATOMIC_ACQUIRE);
 	if (!exec) {
-		/* No executor wired for this shard: today's regime. */
+		/* No executor wired for this shard: today's regime,
+		 * serialized by that shard's lock. */
 		long rc;
 
-		netkraft_posix_lock();
+		nk_lock_shard(shard);
 		rc = fn(args);
-		netkraft_posix_unlock();
+		nk_unlock_shard(shard);
 		return rc;
 	}
 	if (exec == uk_thread_current())
@@ -394,9 +461,9 @@ static long nk_shard_run_io(int shard, int fd, nk_op_fn fn, void *args)
 {
 	if (!nk_blocking(fd))
 		return nk_shard_run(shard, fn, args);
-	netkraft_posix_lock();
+	nk_lock_shard(shard);
 	long res = fn(args);
-	netkraft_posix_unlock();
+	nk_unlock_shard(shard);
 	return res;
 }
 
@@ -599,7 +666,7 @@ void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr)
 	routed = shard_id < NK_MAX_SHARDS &&
 		 __atomic_load_n(&nk_executor[shard_id], __ATOMIC_ACQUIRE) != NULL;
 	if (!routed)
-		netkraft_posix_lock();
+		nk_lock_shard(shard_id);
 	if (netkraft_posix_fd_shard(fd) == shard_id) {
 		posix_sock *cand = (posix_sock *) netkraft_posix_get_sock_handle_on_shard(shard_id, fd);
 		if (cand) {
@@ -608,7 +675,7 @@ void netkraft_posix_wake_shard(int shard_id, int fd, int evset, int evclr)
 		}
 	}
 	if (!routed)
-		netkraft_posix_unlock();
+		nk_unlock_shard(shard_id);
 	if (f)
 		netkraft_posix_wake_commit((void *) f, evset, evclr);
 }
@@ -623,10 +690,10 @@ void netkraft_posix_wake(int fd, int evset, int evclr)
 	routed = shard >= 0 && shard < NK_MAX_SHARDS &&
 		 __atomic_load_n(&nk_executor[shard], __ATOMIC_ACQUIRE) != NULL;
 	if (!routed)
-		netkraft_posix_lock();
+		nk_lock_shard(shard);
 	f = (posix_sock *) netkraft_posix_wake_acquire(fd);
 	if (!routed)
-		netkraft_posix_unlock();
+		nk_unlock_shard(shard);
 	if (f)
 		netkraft_posix_wake_commit((void *) f, evset, evclr);
 }
@@ -784,14 +851,14 @@ static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
 		return rc;
 	rc = (int) nk_shard_run(nk_shard(sock), op_bind, &a);
 	if (rc == 0) { /* record the port for a reuse listener */
-		netkraft_posix_lock();
+		nk_meta_lock_acquire();
 		{
 			struct nk_reuse_entry *e = nk_reuse_find(nk_fd(sock));
 
 			if (e)
 				e->port = a.port;
 		}
-		netkraft_posix_unlock();
+		nk_meta_lock_release();
 	}
 	return rc;
 }
@@ -817,14 +884,14 @@ static int nk_listen(posix_sock *sock, int backlog)
 	int rc = (int) nk_shard_run(nk_shard(sock), op_listen, &a);
 
 	if (rc == 0) { /* mark the reuse-group member active */
-		netkraft_posix_lock();
+		nk_meta_lock_acquire();
 		{
 			struct nk_reuse_entry *e = nk_reuse_find(nk_fd(sock));
 
 			if (e)
 				e->listening = 1;
 		}
-		netkraft_posix_unlock();
+		nk_meta_lock_release();
 	}
 	return rc;
 }
@@ -1023,6 +1090,15 @@ static ssize_t nk_send_iov_locked(posix_sock *sock, const struct iovec *iov,
 	if (plan < 0)
 		return plan;
 	if (plan == NK_IOV_GATHER) {
+		/* One segment already matches the sink's shape: pass
+		 * the caller buffer straight through. Copying it into
+		 * stage[] first cost a full payload copy on the hottest
+		 * write path (write(2), single-iov sendmsg) for no
+		 * gathering benefit. [Ticket a4a4939931] */
+		if (iovcnt == 1)
+			return nk_sendto_locked(sock, iov[0].iov_base,
+			                        iov[0].iov_len, flags, name,
+			                        namelen);
 		for (i = 0; i < iovcnt; i++) {
 			if (iov[i].iov_len) {
 				memcpy(stage + off, iov[i].iov_base, iov[i].iov_len);
@@ -1220,9 +1296,9 @@ static int nk_close(posix_sock *sock)
 				op_close, &a);
 
 	if (rc == 0) { /* forget any reuse entry for this fd */
-		netkraft_posix_lock();
+		nk_meta_lock_acquire();
 		nk_reuse_drop(nk_fd(sock));
-		netkraft_posix_unlock();
+		nk_meta_lock_release();
 	}
 	return rc;
 }
@@ -1382,9 +1458,9 @@ static int nk_getsockopt(posix_sock *sock, int level, int optname,
 		 * b121c32b13] */
 		int on = 0;
 
-		netkraft_posix_lock();
+		nk_meta_lock_acquire();
 		on = nk_reuse_find(nk_fd(sock)) != NULL;
-		netkraft_posix_unlock();
+		nk_meta_lock_release();
 		*(int *) optval = on;
 		*optlen = (socklen_t) sizeof(int);
 		return 0;
@@ -1405,14 +1481,14 @@ static int nk_setsockopt(posix_sock *sock, int level, int optname,
 		struct nk_reuse_entry *e;
 		int rc = 0;
 
-		netkraft_posix_lock();
+		nk_meta_lock_acquire();
 		if (*on == 0)
 			nk_reuse_drop(nk_fd(sock)); /* disable: forget it */
 		else
 			e = nk_reuse_get(nk_fd(sock), 1, !nk_dgram(sock));
 		if (!e && *on != 0)
 			rc = -ENOSPC; /* table full: option not recorded */
-		netkraft_posix_unlock();
+		nk_meta_lock_release();
 		if (rc)
 			return rc;
 	}
@@ -1482,6 +1558,7 @@ static unsigned int nk_poll(posix_sock *sock, unsigned int mask)
 
 	{
 		long rr;
+		int shard = nk_shard(sock);
 
 		/* Readiness checks park the caller (poll timeout), so
 		 * they run on the caller thread: an executor must never
@@ -1489,15 +1566,15 @@ static unsigned int nk_poll(posix_sock *sock, unsigned int mask)
 		 *
 		 * ukfile calls this hook from uk_pollq_poll_register
 		 * with the descriptor proplock held, so this path fixes
-		 * the one legal lock order: proplock -> nk_lock. No
-		 * publisher may hold nk_lock while it takes a proplock,
-		 * so an inline op defers its readiness publish to after
-		 * netkraft_posix_unlock(); see the lock-order rule. That
-		 * makes nk_lock terminal and the order acyclic. [Ticket
-		 * 1562c5c180] */
-		netkraft_posix_lock();
+		 * the one legal lock order: proplock -> nk_locks[shard].
+		 * No publisher may hold a shim lock while it takes a
+		 * proplock, so an inline op defers its readiness publish
+		 * to after the shard-lock release; see the lock-order
+		 * rule. That keeps the shim locks terminal and the order
+		 * acyclic. [Tickets 1562c5c180, a4a4939931] */
+		nk_lock_shard(shard);
 		rr = op_poll_masked(&a);
-		netkraft_posix_unlock();
+		nk_unlock_shard(shard);
 		return (unsigned int) rr;
 	}
 }
@@ -1558,11 +1635,12 @@ short uk_posix_netkraft_poll_one(posix_sock *sock)
 
 	{
 		long rr;
+		int shard = nk_shard(sock);
 
 		/* Same rule as the masked-poll entry above. */
-		netkraft_posix_lock();
+		nk_lock_shard(shard);
 		rr = op_poll_masked(&a);
-		netkraft_posix_unlock();
+		nk_unlock_shard(shard);
 		return (short) rr;
 	}
 }
