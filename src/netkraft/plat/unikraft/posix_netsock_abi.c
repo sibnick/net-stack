@@ -698,6 +698,75 @@ void netkraft_posix_wake(int fd, int evset, int evclr)
 		netkraft_posix_wake_commit((void *) f, evset, evclr);
 }
 
+/* ---- caller-inline poll hook [Ticket aee47b1377] ----
+ *
+ * A pinned event-loop thread can drain its own shard from epoll_wait
+ * instead of ping-ponging with a pump thread through yields and
+ * sleeps. The shim exposes two pieces.
+ * netkraft_posix_set_poll_hook registers a shard's drain round, one
+ * per pinned core, set once at bring-up.
+ * netkraft_posix_epoll_inline_poll is the strong definition of the
+ * symbol that a patched posix-poll epoll calls weakly on the wait
+ * path when a round finds no ready events. See
+ * samples/nginx/patches/core-epoll-inline-poll.patch.
+ *
+ * The hook runs on the caller thread and outside every core
+ * proplock: epoll calls it before parking, never from the driver poll
+ * hook, so it cannot reopen the 1562c5c180 lock order. The round it
+ * runs is the same D pump round a pump thread runs today, so the
+ * single-owner rule carries over: a shard with a bound pump executor
+ * never drains inline, and one inline drain runs per shard at a
+ * time. Routing follows the caller thread: a bound thread drains its
+ * shard, an unbound caller drains shard 0, the same default the D
+ * bridge uses for untracked descriptors, so a single-pinned-core
+ * guest needs no binding calls. */
+typedef void (*nk_poll_hook_fn)(int shard, void *ctx);
+
+static nk_poll_hook_fn nk_poll_hook[NK_MAX_SHARDS];
+static void *nk_poll_hook_ctx[NK_MAX_SHARDS];
+static volatile int nk_draining[NK_MAX_SHARDS];
+static __thread int nk_inline_draining;
+
+/* Register the inline drain round for a shard, or clear it with fn
+ * NULL. Call at bring-up, before any wait. */
+int netkraft_posix_set_poll_hook(int shard, nk_poll_hook_fn fn, void *ctx)
+{
+	if (shard < 0 || shard >= NK_MAX_SHARDS)
+		return -EINVAL;
+	__atomic_store_n(&nk_poll_hook_ctx[shard], ctx, __ATOMIC_RELAXED);
+	__atomic_store_n(&nk_poll_hook[shard], fn, __ATOMIC_RELEASE);
+	return 0;
+}
+
+/* The epoll wait-path entry. Cheap when unregistered: one TLS read
+ * and one load, so guests that never register pay nothing beyond the
+ * weak call site in epoll. */
+void netkraft_posix_epoll_inline_poll(void)
+{
+	nk_poll_hook_fn hook;
+	int shard;
+
+	if (nk_inline_draining)
+		return; /* nested epoll_wait: the outer drain owns this thread */
+	shard = netkraft_posix_thread_shard();
+	if (shard < 0)
+		shard = 0; /* unbound caller: the bridge default */
+	if (shard >= NK_MAX_SHARDS)
+		return;
+	if (__atomic_load_n(&nk_executor[shard], __ATOMIC_ACQUIRE) != NULL)
+		return; /* the pump executor owns this shard's core entry */
+	hook = __atomic_load_n(&nk_poll_hook[shard], __ATOMIC_ACQUIRE);
+	if (!hook)
+		return;
+	if (__atomic_exchange_n(&nk_draining[shard], 1, __ATOMIC_ACQUIRE))
+		return; /* another drain is in flight on this shard */
+	nk_inline_draining = 1;
+	hook(shard, __atomic_load_n(&nk_poll_hook_ctx[shard],
+	                            __ATOMIC_ACQUIRE));
+	nk_inline_draining = 0;
+	__atomic_store_n(&nk_draining[shard], 0, __ATOMIC_RELEASE);
+}
+
 static int nk_ipv4(const struct sockaddr *addr, socklen_t len,
                    unsigned char *ip, int *port)
 {

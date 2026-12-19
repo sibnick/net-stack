@@ -1,9 +1,11 @@
-/// NetKraft pump for the nginx sample.
+/// NetKraft bring-up and drain round for the nginx sample.
 ///
 /// This mirrors the bring-up and poll cycle of tests/unikraft/guest.d
 /// without the echo listeners: nginx owns the socket descriptors
 /// through the posix_netsock AF_INET driver. The C entry points are
-/// called from main.c: init once, then poll from the pump thread.
+/// called from main.c: init once. The drain round runs inline from
+/// the nginx event loop inside epoll_wait through the caller-inline
+/// poll hook [Ticket aee47b1377]; no pump thread exists.
 module nginxnk.runtime;
 
 import netkraft.meta.config : AppLimits;
@@ -33,6 +35,12 @@ private enum int WAKE_POLLIN = 0x141;
 private enum int WAKE_POLLOUT = 0x304;
 private enum int WAKE_POLLERR = 0x008;
 private enum int WAKE_POLLHUP = 0x010;
+
+// Caller-inline poll hook registration (posix_netsock_abi.c)
+// [Ticket aee47b1377]: one drain round per shard, called by a core
+// posix-poll epoll (see patches/core-epoll-inline-poll.patch) from
+// its wait path when no ready events are pending.
+extern (C) int netkraft_posix_set_poll_hook(int shard, void function(int, void*) fn, void* ctx);
 
 private __gshared NetdevShim device;
 private __gshared PlatformClock clock;
@@ -82,8 +90,40 @@ extern (C) int netkraft_nginx_init() @trusted
     // stops the boot.
     if (netkraft_posix_selftest() != 0)
         return -5;
+
+    // Register shard 0's inline drain round [Ticket aee47b1377].
+    // From here the nginx event loop moves the stack itself inside
+    // epoll_wait; main.c starts no pump thread.
+    if (netkraft_posix_set_poll_hook(0, &nk_inline_poll, null) != 0)
+        return -6;
     return 0;
 }
+
+/// The inline drain round [Ticket aee47b1377]: one pump round for the
+/// calling thread's shard, run by the nginx event-loop thread from
+/// the epoll wait path. The shard and ctx arguments match the shim's
+/// hook type; this sample registers one shard and needs no context.
+/// A round error is the same fatal device fault the old pump thread
+/// reported; report it once, the stack cannot recover from it. The
+/// report needs the C printer and the shared flag, so this function
+/// runs in its own @trusted section and the file returns to
+/// @safe @nogc nothrow right after it.
+@trusted:
+
+private __gshared bool inlinePollReported;
+
+extern (C) void nk_inline_poll(int shard, void* ctx)
+{
+    import core.stdc.stdio : printf;
+
+    if (netkraft_nginx_poll() < 0 && !inlinePollReported)
+    {
+        inlinePollReported = true;
+        printf("netkraft-nginx: inline poll error: netdev or stack fault\n");
+    }
+}
+
+@safe @nogc nothrow:
 
 /// Readiness bits currently latched on the socket files, per
 /// descriptor. The wake pass makes the latch equal the fresh level

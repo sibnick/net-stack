@@ -19,21 +19,24 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
       |                                     |
  virtio-net-pci  <-------------->  posix-socket -> netkraft AF_INET driver
                                           |
-                              runtime.d pump thread: RX ingest,
-                              timer tick, TX flush (netkraft stack)
+                              inline drain in the epoll wait path:
+                              RX ingest, timer tick, TX flush
+                              (runtime.d round, netkraft stack)
 ```
 
 ## How it fits together
 
-- `main.c` brings the stack up, starts a cooperative pump thread, then
-  calls `nginx_main()` from libnginx. The scheduler is cooperative, so
-  the nginx event loop and the pump thread share one CPU. The pump
-  marks itself a posix worker, like the Spring Boot sample pump:
-  `execve()` cleanup spares marked threads. nginx runs natively here,
-  so no `execve()` happens today; the marking future-proofs the pump
-  and the symbol links weak, so the sample builds on cores without
-  the worker patch (`patches/core-netkraft-worker.patch` under
-  `samples/spring-boot/`).
+- `main.c` brings the stack up, then calls `nginx_main()` from
+  libnginx. No pump thread runs [Ticket aee47b1377]: the nginx epoll
+  loop moves the stack itself. `patches/core-epoll-inline-poll.patch`
+  adds a weak hook call site to the pinned core's posix-poll epoll,
+  and `runtime.d` registers shard 0's drain round with
+  `netkraft_posix_set_poll_hook()`. `epoll_wait` runs that round
+  whenever a round finds no ready events, and parks in 100 us slices
+  while the hook is present, so timers and retransmits keep beating.
+  `fetch_deps.sh` applies the core patch to the shared core store,
+  like the Spring Boot sample applies its worker patch there. The
+  Spring Boot sample keeps its own pump thread.
 - `runtime.d` mirrors the poll cycle of `tests/unikraft/guest.d`:
   drain the netdev RX ring into `SocketTable.ingest`, run
   `tickTimers`, and flush output frames. It registers the descriptor
@@ -101,7 +104,8 @@ DUMP=1 ./run_qemu.sh   # also writes workdir/dump.pcap via QEMU filter-dump
 ## Known limits
 
 - The sample proves request serving over NetKraft TCP. It is not a
-  performance build: the pump polls once per millisecond.
+  performance build: the inline drain parks in 100 us slices and
+  re-arms steady readiness once per millisecond.
 - ICMP echo from the host through QEMU user-netting does not answer:
   SLIRP does not deliver the guest echo reply back to `ping`. ARP and
   ICMP are covered byte-exact by the QEMU integration gate with a raw
@@ -120,8 +124,8 @@ DUMP=1 ./run_qemu.sh   # also writes workdir/dump.pcap via QEMU filter-dump
 | :-- | :-- |
 | `Makefile` | Drives the Unikraft build against `UK_ROOT`. |
 | `Makefile.uk`, `Config.uk`, `defconfig` | App library registration and kernel config. |
-| `main.c` | Entry: init, pump thread, `nginx_main`. |
-| `runtime.d` | NetKraft bring-up and the RX/TX/timer pump. |
+| `main.c` | Entry: init, `nginx_main`. |
+| `runtime.d` | NetKraft bring-up, the RX/TX/timer drain round, and its hook registration. |
 | `patches/lib-nginx-netkraft-backend.patch` | Removes lwip/pthread-embedded/uktime selects from libnginx. |
 | `../nginx/patches/lib-nginx-lts-1.28.3.patch` | Bumps the libnginx port from nginx 1.15.6 to LTS 1.28.3 (shared). |
 | `../nginx/patches/lib-nginx-epoll-event-method.patch` | Enables the epoll event module (shared) [Ticket c2bcedcfb0]. |

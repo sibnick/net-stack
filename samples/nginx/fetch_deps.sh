@@ -48,9 +48,26 @@ git -C "$LIBS_DIR/nginx" apply "$NGINX_PATCH"
 # Apply the epoll event-method patch: set NGX_HAVE_EPOLL, compile
 # ngx_epoll_module.c, and register the module in ngx_modules.c. The
 # epoll method replaces the select path, which pays an O(N) epoll set
-# rebuild per call on this core. Set NGINX_NK_EPOLL=0 to keep the
-# select module only. [Ticket c2bcedcfb0]
+# rebuild per call on this core. The sample drains the stack inline
+# from the epoll wait path [Ticket aee47b1377], so the select
+# fallback (NGINX_NK_EPOLL=0) is no longer supported: with no pump
+# thread, a select-only nginx never moves the stack. [Ticket c2bcedcfb0]
 if [ "${NGINX_NK_EPOLL:-1}" != 0 ]; then
 	git -C "$LIBS_DIR/nginx" apply "$EPOLL_PATCH"
+fi
+
+# Apply the core inline-poll patch [Ticket aee47b1377]: the pinned
+# core's posix-poll epoll gains a weak call site for the NetKraft
+# inline drain, so the nginx event loop moves the stack itself inside
+# epoll_wait and the sample needs no pump thread. It edits the shared
+# core store at <repo>/.unikraft/unikraft, the same flow and pin the
+# Spring Boot sample uses for its core worker patch.
+CORE_DIR=$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)/.unikraft/unikraft
+CORE_PATCH="$SAMPLE_DIR/patches/core-epoll-inline-poll.patch"
+if git -C "$CORE_DIR" apply --reverse --check "$CORE_PATCH" 2>/dev/null; then
+	echo "netkraft-nginx: core inline-poll patch already applied"
+else
+	git -C "$CORE_DIR" apply "$CORE_PATCH"
+	echo "netkraft-nginx: applied core inline-poll patch"
 fi
 echo "netkraft-nginx: deps ready under $LIBS_DIR (nginx port patched for NetKraft)"
