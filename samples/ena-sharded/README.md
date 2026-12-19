@@ -13,13 +13,28 @@ Each CPU polls one ENA queue pair and owns one `SocketShardT` instance.
 
 ## Build
 
-Build the Unikraft image against the pinned Unikraft tree under
-`.unikraft/unikraft` (the repo-wide `UK_ROOT` default) and the sibling
-`Unikraft-ENA` tree (`ENA_ROOT`):
+This sample needs a Unikraft checkout that carries both API families it
+uses. `main.c` includes `uk/cpumask.h` (the smp lineage) and calls
+`uk_allocpool_alloc_aligned`, `UK_ALLOCPOOL_ARENA_ALIGN_2MB`, and
+`uk_allocpool_set_owner` (the per-queue pool lineage). One tree has
+both: the `integration/smp-scalability` branch, proven at tip
+`300539d0`. The repo-wide `UK_ROOT` default (the pinned tree under
+`.unikraft/unikraft`, revision `65fe4316`) lacks the pool API. Fork
+main tip `1ab7cac8` lacks `uk/cpumask.h`. Neither default builds this
+sample (ticket 7db8e4a5a6).
+
+Build against the smp-scalability tree with a `UK_ROOT` override. The
+`ENA_ROOT` sibling tree stays as before:
 
 ```bash
-make -C samples/ena-sharded all
+git -C path/to/unikraft-fetch worktree add /tmp/uk-smp-scalability 300539d0
+make -C samples/ena-sharded all UK_ROOT=/tmp/uk-smp-scalability
 ```
+
+Proven 2026-12-14: the kernel builds clean at exit 0 against a
+detached worktree at `300539d0` and passed the full EC2 gate below.
+`UK_ROOT` is the dedicated variable for this; CI jobs for this sample
+must set it to the smp-scalability tree.
 
 ## Validate on AWS EC2
 

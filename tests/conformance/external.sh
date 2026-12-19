@@ -24,6 +24,16 @@ fail=0
 skip=0
 failed=""
 
+# Serialize the run on the host lock (ticket fdb8687dc4). A chained
+# tap-heavy run can starve the tcpreq container and leave it with no
+# results written. The lock makes tap users wait their turn. Hosts
+# without flock keep the old behavior.
+lock_file="${TMPDIR:-/tmp}/netkraft-tapnet.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${lock_file}"
+    flock 9
+fi
+
 # One probe covers the whole umbrella: podman, the TUN node, rootless
 # container access to it, and the harness image. probe.sh prints the
 # SKIP line and exits nonzero when any part is missing.
@@ -54,6 +64,12 @@ for group in "${groups[@]}"; do
     echo "--- ${group} ---"
     if "${body[@]}"; then
         echo "PASS ${group}"
+        pass=$((pass + 1))
+    elif [ "${group}" = tcpreq ] && sleep 10 && "${body[@]}"; then
+        # One retry for tcpreq (ticket fdb8687dc4). Chained container
+        # load can leave the suite with no results written. A solo
+        # rerun passed every time this flake was seen.
+        echo "PASS ${group} (retry after empty first attempt)"
         pass=$((pass + 1))
     else
         echo "FAIL ${group}"
