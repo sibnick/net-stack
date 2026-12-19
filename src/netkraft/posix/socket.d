@@ -42,7 +42,7 @@
 /// ingest.
 module netkraft.posix.socket;
 
-import core.atomic : cas;
+import core.atomic : MemoryOrder, atomicFetchAdd, atomicLoad, atomicStore, cas;
 import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits,
     RuntimeLimits, isValidSocketLimits, defaultPolicy, shouldAckImmediately;
 import netkraft.net.classify : ClassifyVerdict, PolicyState, generateSynCookie, verifySynCookie;
@@ -4142,6 +4142,11 @@ align(64) private struct PosixShardBinding
 
 // __gshared: process-wide shard table read by the POSIX C driver across threads.
 // Each shard slot maps to a disjoint descriptor range and uses its own txScratch.
+// Gate: registration-phase ownership. registerPosixShardOps, setPosixShardWake,
+// and resetPosixBridge are the only mutators, and callers run them in the
+// bring-up phase before any pump or application thread starts. Bridge entries
+// only read the table afterwards, so the fields are read-only for thread
+// callers. Recorded in the Shared-State-Gate-Map wiki. [Ticket 3089b8760a]
 private __gshared PosixShardBinding[POSIX_MAX_SHARDS] shardBindings;
 private __gshared ushort registeredShardCount;
 private __gshared int registeredFdStride;
@@ -4152,11 +4157,13 @@ private __gshared int registeredFdStride;
 // is unproven on this target, so the map keys the calling thread's
 // identity directly: the uk_thread pointer on Unikraft, the pthread
 // handle on the host platform. A thread claims a slot with a CAS, so
-// concurrent binds never share one. The shard value lands after the
-// claim: a racing reader sees the slot unbound or bound, never a
-// mixed pair. A thread that exits without unbinding leaves a stale
-// entry, and a recycled thread pointer can inherit it: long-lived
-// runtimes should unbind before thread exit.
+// concurrent binds never share one. Every probe of this table is a
+// relaxed atomic load and every slot write is a relaxed store or a
+// CAS, so no scan can race a claim [Ticket 3089b8760a]. The shard
+// value lands after the claim: a racing reader sees the slot unbound
+// or bound, never a mixed pair. A thread that exits without unbinding
+// leaves a stale entry, and a recycled thread pointer can inherit it:
+// long-lived runtimes should unbind before thread exit.
 enum int POSIX_THREAD_BIND_SLOTS = 128;
 
 private __gshared struct ThreadShardEntry
@@ -4174,9 +4181,10 @@ private __gshared ThreadShardEntry[POSIX_THREAD_BIND_SLOTS] threadShardBindings;
 // one-thread-per-connection clients (JVM pools, thread-per-request
 // servers) across all pumps without client changes. Explicit thread
 // binding always beats auto-assignment, and auto-assignment never
-// binds the caller thread. The cursor is a plain aligned word: a race
-// may repeat one shard for two callers, a policy blip, not a safety
-// issue.
+// binds the caller thread. The cursor is a relaxed atomic word: a
+// fetch-add bumps it without a lock. Racing bumps can still repeat
+// one shard for two callers, a policy blip, not a safety issue.
+// [Ticket 3089b8760a]
 private __gshared uint autoBindCursor;
 
 version (Unikraft)
@@ -4209,6 +4217,9 @@ else
 /// free slot. A one-pass loop would let a thread claim an early slot
 /// that a finished thread just freed while its own older entry sits
 /// in a later slot, duplicating the binding [Ticket b121c32b13].
+/// Gate: lock-free CAS-claimed slots. Scan probes are relaxed atomic
+/// loads, so they cannot race with the claim CAS on the same field.
+/// [Ticket 3089b8760a]
 bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
 {
     if (shardId >= POSIX_MAX_SHARDS)
@@ -4221,15 +4232,15 @@ bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
     foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
     {
         ThreadShardEntry* e = &threadShardBindings[i];
-        if (e.threadKey is key)
+        if (atomicLoad!(MemoryOrder.raw)(e.threadKey) is key)
         {
             if (shardId < 0)
             {
-                e.shardPlusOne = 0;
+                atomicStore!(MemoryOrder.raw)(e.shardPlusOne, 0);
                 cas(&e.threadKey, key, cast(void*) null); // free the slot
             }
             else
-                e.shardPlusOne = shardId + 1;
+                atomicStore!(MemoryOrder.raw)(e.shardPlusOne, shardId + 1);
             return true;
         }
     }
@@ -4238,9 +4249,10 @@ bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
     foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
     {
         ThreadShardEntry* e = &threadShardBindings[i];
-        if (e.threadKey is null && cas(&e.threadKey, cast(void*) null, key))
+        if (atomicLoad!(MemoryOrder.raw)(e.threadKey) is null
+                && cas(&e.threadKey, cast(void*) null, key))
         {
-            e.shardPlusOne = shardId + 1;
+            atomicStore!(MemoryOrder.raw)(e.shardPlusOne, shardId + 1);
             return true;
         }
         // A lost claim means another thread took the slot first: keep
@@ -4250,6 +4262,8 @@ bool bindThreadToPosixShard(int shardId) @trusted @nogc nothrow
 }
 
 /// Returns the calling thread's bound shard id, or -1 when unbound.
+/// Probes with relaxed atomic loads, matching the CAS-claimed slots
+/// of bindThreadToPosixShard. [Ticket 3089b8760a]
 int currentThreadPosixShard() @trusted @nogc nothrow
 {
     void* key = callingThreadKey();
@@ -4257,8 +4271,8 @@ int currentThreadPosixShard() @trusted @nogc nothrow
         return -1;
     foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
     {
-        if (threadShardBindings[i].threadKey is key)
-            return threadShardBindings[i].shardPlusOne - 1;
+        if (atomicLoad!(MemoryOrder.raw)(threadShardBindings[i].threadKey) is key)
+            return atomicLoad!(MemoryOrder.raw)(threadShardBindings[i].shardPlusOne) - 1;
     }
     return -1;
 }
@@ -4317,11 +4331,13 @@ void resetPosixBridge() @trusted @nogc nothrow
     }
     registeredShardCount = 0;
     registeredFdStride = 0;
-    autoBindCursor = 0;
+    atomicStore!(MemoryOrder.raw)(autoBindCursor, 0u);
+    // Relaxed stores: every access to the thread-bind table is atomic,
+    // so a reset cannot tear against a live probe. [Ticket 3089b8760a]
     foreach (i; 0 .. POSIX_THREAD_BIND_SLOTS)
     {
-        threadShardBindings[i].shardPlusOne = 0;
-        threadShardBindings[i].threadKey = null;
+        atomicStore!(MemoryOrder.raw)(threadShardBindings[i].shardPlusOne, 0);
+        atomicStore!(MemoryOrder.raw)(threadShardBindings[i].threadKey, null);
     }
 }
 
@@ -4481,6 +4497,10 @@ void registerPosixTable(SocketLimits L)(SocketTableT!L* table, GlueFlush flush) 
 // keeps the wire order: the held frame goes first, and the stack
 // retransmits any newer byte the sink refused. Each slot is the size
 // of txScratch, so any frame the table emits fits it.
+// Gate: single-owner slots. Slot sid is touched only by callers
+// running that shard's bridge path, so cross-shard threads never
+// share one. resetPosixBridge and registerPosixShardOps clear slots
+// in the registration phase before threads start. [Ticket 3089b8760a]
 private __gshared ubyte[PosixShardBinding.txScratch.length][POSIX_MAX_SHARDS] shardTxHold;
 private __gshared size_t[POSIX_MAX_SHARDS] shardTxHoldLen;
 private __gshared TxOffloadMark[POSIX_MAX_SHARDS] shardTxHoldMark;
@@ -4651,14 +4671,15 @@ private int pickAutoShard() @trusted @nogc nothrow
 {
     if (registeredShardCount < 2)
         return -1;
+    immutable uint cursor = atomicLoad!(MemoryOrder.raw)(autoBindCursor);
     uint seen = 0;
     foreach (i; 0 .. POSIX_MAX_SHARDS)
     {
         if (!shardBindings[i].active)
             continue;
-        if (seen == autoBindCursor % registeredShardCount)
+        if (seen == cursor % registeredShardCount)
         {
-            autoBindCursor += 1;
+            atomicFetchAdd!(MemoryOrder.raw)(autoBindCursor, 1u);
             return cast(int) i;
         }
         seen += 1;

@@ -78,7 +78,7 @@ LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 LEM_SRCS    := $(wildcard spec/upstream/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-tsan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
 
 all: $(LIB_TARGET)
 
@@ -174,10 +174,20 @@ test-sharding:
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/flow_sharding.d -of=$(BUILD_DIR)/netkraft_sharding
 	$(BUILD_DIR)/netkraft_sharding
 
-test-sharding-tsan:
+# ThreadSanitizer gate for the threaded host suite (ticket 3089b8760a).
+# Builds the multi-threaded sharding suite under -fsanitize=thread and runs
+# it with halt_on_error=0, so every race is reported and the run exits 66
+# when any warning was printed. Host-only: this needs the glibc host build
+# plus the sanitizer runtime shipped with LDC. The unikraft target cannot
+# be sanitized: the guest has no sanitizer runtime.
+test-tsan:
 	@mkdir -p $(BUILD_DIR)
-	$(LDC2) $(TEST_DFLAGS) -fsanitize=thread -main $(SRCS) tests/netkraft/flow_sharding.d -of=$(BUILD_DIR)/netkraft_sharding_tsan
-	$(BUILD_DIR)/netkraft_sharding_tsan
+	$(LDC2) $(TEST_DFLAGS) -fsanitize=thread -main $(SRCS) tests/netkraft/flow_sharding.d -of=$(BUILD_DIR)/netkraft_tsan
+	TSAN_OPTIONS=halt_on_error=0 $(BUILD_DIR)/netkraft_tsan
+
+# Legacy name for the same gate (ticket 14d9afcff4).
+test-sharding-tsan: test-tsan
+	@:
 
 # Single conformance-suite entry point: one PASS/FAIL line per group.
 conformance:
