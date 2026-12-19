@@ -268,13 +268,20 @@ import netkraft.posix.socket : E_INVAL, POSIX_TX_RING_BYTES, READY_READABLE, Soc
     private int wireChild(SocketShard* sh, int srv, ushort sport, uint cisn,
             out uint sisn, ulong nowMs, ubyte[] txOut)
     {
+        cast(void) txOut; // with the sink wired, frames arrive at sinkFrames
+        resetSink();
         ubyte[256] f;
         size_t n = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, sport,
                 SERVE_PORT, cisn, 0, TCP_SYN, 4096, null, f[]);
         assert(n > 0);
         immutable size_t txLen = sh.ingest(f[0 .. n], nowMs, txOut);
-        assert(txLen >= ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN);
-        PacketSlice ps = PacketSlice(txOut[ETH_HLEN + IPV4_HLEN_MIN .. txLen]);
+        // Ticket c2c1669fc1: the wired sink owns emitted frames, so the
+        // buffer-return contract is empty and the SYN,ACK was delivered.
+        assert(txLen == 0);
+        assert(sinkDelivered == 1);
+        immutable size_t flen = sinkFrameLen[0];
+        assert(flen >= ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN);
+        PacketSlice ps = PacketSlice(sinkFrames[0][ETH_HLEN + IPV4_HLEN_MIN .. flen]);
         TcpHeader synAck;
         assert(parseTcpHeader(ps, synAck) && synAck.isSyn() && synAck.isAck());
         assert(synAck.ackNum() == cisn + 1);

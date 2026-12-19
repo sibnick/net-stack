@@ -142,6 +142,14 @@ enum uint POSIX_FIN_PUMP_PROBES_MAX = 300;
 /// [Ticket b2f72f1c7e]
 enum ulong POSIX_TX_RETRY_MS = 1_000;
 
+/// Retry interval for a flush the shard sink refused while busy
+/// (ticket c2c1669fc1). A busy sink clears within milliseconds under
+/// a delayed-completion datapath, and the pump drives the timer clock
+/// every round, so one clock tick is enough to retry the same bytes
+/// without waiting for any RTO. The persist timer carries it, like
+/// the longer TX retry above.
+enum ulong POSIX_TX_BUSY_RETRY_MS = 1;
+
 /// Persist probe backoff cap: TCPTV_REXMTMAX = 64 s (TCP1_params.lem,
 /// pinned in netkraft.net.tcp.tcb).
 enum ulong POSIX_PERSIST_MAX_MS = 64_000;
@@ -308,6 +316,23 @@ private enum SegSend : ubyte
     sent, // frame written to txFrameBuf
     arpPending, // ARP request frame written; retry after resolve
     failed, // no route or over MTU; no frame written
+    sinkBusy, // the shard sink refused the built frame: nothing was
+    // committed and nothing stays in txFrameBuf (ticket c2c1669fc1)
+}
+
+/// Shard frame sink the table calls for commit-after-accept (ticket
+/// c2c1669fc1). ctx is the table. Return 1 when the sink took the
+/// frame: it staged at the device or the sink holds it for retry.
+/// Return 0 when the sink is busy: the frame did not leave, and the
+/// table must keep its sequence space where it was. The sink runs on
+/// the calling shard path under the same serialization as the bridge
+/// entry that emitted the frame.
+alias PosixEmitSink = int function(void* ctx, const(ubyte)* data, size_t len) @trusted @nogc nothrow;
+
+/// Pointer bridge for the sink call inside @safe table code.
+private int callEmitSink(PosixEmitSink sink, void* ctx, const(ubyte)[] frame) @trusted @nogc nothrow
+{
+    return sink(ctx, frame.ptr, frame.length);
 }
 
 /// Fixed-capacity descriptor table over one IPv4 stack, one UDP
@@ -489,6 +514,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// mark. [Ticket 81e97e63fb]
     private bool txGsoPending;
     private ushort txGsoSize;
+    /// Commit-after-accept shard sink (ticket c2c1669fc1). When set,
+    /// sendSlotSegment hands every built frame to this sink before it
+    /// reports the frame sent, so a busy sink defers the commit
+    /// instead of stranding bytes that already advanced snd_nxt. The
+    /// registration phase sets it through setEmitSink; thread callers
+    /// only read it. Without a sink (host tests, trace replay) the
+    /// table keeps the buffer-return contract: the frame rides
+    /// txFrameBuf and the caller stages it.
+    private PosixEmitSink emitSink;
     private PolicyState* policy_;
     private int fdBase_ = 0;
     private ushort shardId_ = 0;
@@ -576,6 +610,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
         steerSeed_ = cfg.seed;
         steerCfg_ = cfg;
         return true;
+    }
+
+    /// Installs the commit-after-accept shard sink (ticket
+    /// c2c1669fc1). Registration-phase call, before any pump or app
+    /// thread starts: the bridge entry and the pump both read the
+    /// sink afterwards. Passing null restores the buffer-return
+    /// contract. The sink contract lives on PosixEmitSink.
+    void setEmitSink(PosixEmitSink sink) @trusted @nogc nothrow
+    {
+        emitSink = sink;
     }
 
     /// Updates the steering configuration used for outbound ephemeral port picks.
@@ -1057,8 +1101,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.txCount == s.txRing.length)
             s.wakeDipTx = true; // copy filled the ring to its bound
         size_t flen;
-        flushSegment(tidx, nowMs, txFrameBuf, flen);
-        txLen = flen;
+        bool busy;
+        flushSegment(tidx, nowMs, txFrameBuf, flen, busy);
+        txLen = flen; // 0 when the flush emitted nothing [c2c1669fc1]
         if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
         {
             armPersist(*s, nowMs); // window closed: schedule a persist probe
@@ -2127,6 +2172,29 @@ struct SocketTableT(SocketLimits L = TestLimits)
         SegSend res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
                 seq, ack, flags, wnd, withOpts, data, gsoSize, nowMs,
                 txFrameBuf, frameLen, &tslots[slotIndexOf(s)]); // the cache lives in the table slot
+        // Ticket c2c1669fc1: commit-after-accept. With a shard sink
+        // installed the table owns frame delivery: hand the built
+        // frame to the sink before any state discharges. A busy sink
+        // (driver ring full under delayed TX completion) reports 0,
+        // and the frame is neither staged nor held: report sinkBusy
+        // with an empty buffer so the caller keeps snd_nxt, the
+        // delayed-ACK state, and the ring exactly where they were.
+        // The bytes then re-enter the flush path on the busy-retry
+        // clock, so a refused frame cannot wait for the 1 s RTO and
+        // cannot go out twice.
+        if (res == SegSend.sent && emitSink !is null)
+        {
+            immutable int accepted = callEmitSink(emitSink, cast(void*)&this,
+                    txFrameBuf[0 .. frameLen]);
+            if (accepted <= 0)
+            {
+                frameLen = 0;
+                return SegSend.sinkBusy;
+            }
+            // The sink took ownership: the frame is staged or held.
+            // Report an empty buffer so no caller re-pushes it.
+            frameLen = 0;
+        }
         // Every emitted frame carries the current rcv_nxt in its ack
         // field: a sent frame discharges any delayed ACK (ticket
         // 85f7fd8cdb).
@@ -2274,9 +2342,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// out as one GSO frame of up to POSIX_TCP_GSO_MAX_SEGS segments.
     /// Window or ARP exhaustion leaves the bytes queued for the next
     /// call.
-    private bool flushSegment(int tidx, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    private bool flushSegment(int tidx, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t frameLen, out bool sinkBusy)
     {
         frameLen = 0;
+        sinkBusy = false;
         TcpSlot* s = &tslots[tidx];
         if (s.txCount == s.txSent)
             return false;
@@ -2432,7 +2502,17 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // instead of discarding it. Queue a short retry while the
             // un-started bytes have no other clock.
             frameLen = segRes == SegSend.arpPending ? flen : 0;
-            if (!s.tt_rexmt.armed && !s.tt_persist.armed)
+            if (segRes == SegSend.sinkBusy)
+            {
+                // Ticket c2c1669fc1: the shard sink is busy, nothing
+                // was committed. Arm the 1 ms busy clock even when a
+                // rexmt clock runs, so the retry rides the next pump
+                // round instead of waiting for the RTO floor.
+                sinkBusy = true;
+                armTxBusyRetry(*s, nowMs);
+                syncTimerBit(tidx);
+            }
+            else if (!s.tt_rexmt.armed && !s.tt_persist.armed)
             {
                 armTxRetry(*s, nowMs);
                 syncTimerBit(tidx);
@@ -2486,6 +2566,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         s.persistIntvlMs = POSIX_TX_RETRY_MS;
         s.tt_persist.arm(nowMs + POSIX_TX_RETRY_MS);
+        noteDeadline(s.tt_persist.deadline);
+    }
+
+    /// Re-drive a flush the shard sink refused, one clock tick later
+    /// (ticket c2c1669fc1). The persist timer carries it, like the
+    /// longer TX retry above.
+    private void armTxBusyRetry(ref TcpSlot s, ulong nowMs) pure @nogc nothrow
+    {
+        s.persistIntvlMs = POSIX_TX_BUSY_RETRY_MS;
+        s.tt_persist.arm(nowMs + POSIX_TX_BUSY_RETRY_MS);
         noteDeadline(s.tt_persist.deadline);
     }
 
@@ -2638,16 +2728,26 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             if (s.sndWnd > 0)
             {
-                immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, flen);
-                txLen = flen;
+                size_t busyFlen;
+                bool busy;
+                immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, busyFlen, busy);
+                txLen = busyFlen;
                 if (flushed)
                     s.finPumpProbes = 0;
-                // Ticket 2b0ac86a6b / a7a4d73b85: a deferred close keeps the
-                // timer as a pump while the ring still holds bytes, bounded
-                // by POSIX_FIN_PUMP_PROBES_MAX when flushes keep failing with
-                // no rexmt timer running.
-                if (s.finPending && s.txCount > s.txSent)
+                if (busy)
                 {
+                    // Ticket c2c1669fc1: the shard sink refused the
+                    // frame and flushSegment re-armed the 1 ms busy
+                    // clock. A busy pump spends no FIN probe budget:
+                    // the peer never saw the bytes, so saturation
+                    // cannot starve a closing slot through the cap.
+                }
+                else if (s.finPending && s.txCount > s.txSent)
+                {
+                    // Ticket 2b0ac86a6b / a7a4d73b85: a deferred close keeps
+                    // the timer as a pump while the ring still holds bytes,
+                    // bounded by POSIX_FIN_PUMP_PROBES_MAX when flushes keep
+                    // failing with no rexmt timer running.
                     if (!flushed && !s.tt_rexmt.armed)
                     {
                         s.finPumpProbes += 1;
@@ -3445,10 +3545,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
                             if (s.txCount > s.txSent && s.sndWnd > 0)
                             {
                                 size_t flenFast;
+                                bool fastBusy;
                                 // Ticket b2f72f1c7e: the call also hands
                                 // out an ARP request frame; check the
                                 // length, not the flush result.
-                                flushSegment(idx, nowMs, txFrameBuf, flenFast);
+                                flushSegment(idx, nowMs, txFrameBuf, flenFast, fastBusy);
                                 if (flenFast > 0)
                                     return flenFast;
                             }
@@ -3462,9 +3563,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     if (s.txCount > s.txSent && s.sndWnd > 0)
                     {
                         size_t flenFast;
+                        bool fastBusy;
                         // Ticket b2f72f1c7e: an ARP request frame from
                         // the call also counts as output.
-                        flushSegment(idx, nowMs, txFrameBuf, flenFast);
+                        flushSegment(idx, nowMs, txFrameBuf, flenFast, fastBusy);
                         if (flenFast > 0)
                             return flenFast;
                     }
@@ -3646,7 +3748,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (ackFlush)
         {
             size_t flenAck;
-            flushSegment(idx, nowMs, txFrameBuf, flenAck);
+            bool ackBusy;
+            flushSegment(idx, nowMs, txFrameBuf, flenAck, ackBusy);
             if (flenAck > 0)
                 return flenAck;
         }
@@ -3909,6 +4012,14 @@ immutable(PosixGlueOps)* posixGlueOpsFor(SocketLimits L)() @trusted @nogc nothro
         (cast(Tbl*) ctx).restoreTxOffload(mark);
     },);
     return &ops;
+}
+
+/// Type-erased commit-after-accept sink for SocketTableT!L (ticket
+/// c2c1669fc1). The table passes itself as ctx; delivery runs on the
+/// table's shard.
+private int emitSinkFor(SocketLimits L)(void* ctx, const(ubyte)* data, size_t len) @trusted @nogc nothrow
+{
+    return emitPosixFrameOnShard(cast(int)(cast(SocketTableT!L*) ctx).shardId(), data, len);
 }
 
 // ---------------------------------------------------------------------------
@@ -4402,6 +4513,11 @@ bool registerPosixShard(SocketLimits L)(ushort shardId, SocketTableT!L* table,
         if (effWake is null)
             effWake = &ukDefaultWake;
     }
+    // Install the commit-after-accept sink when the shard has a frame
+    // sink wired (ticket c2c1669fc1). A shard with flush null keeps
+    // the buffer-return contract: its pump emits frames itself. This
+    // runs in the registration phase, before pump or app threads.
+    table.setEmitSink(flush is null ? null : &emitSinkFor!L);
     return registerPosixShardOps(shardId, cast(void*) table, posixGlueOpsFor!L(),
             table.descriptorBase(), table.descriptorEnd(), flush, effWake, wakeCtx);
 }
@@ -4537,39 +4653,75 @@ private bool retryShardTxHold(PosixShardBinding* b) @trusted @nogc nothrow
     return true;
 }
 
-/// Emits the frame the table left in this shard's scratch buffer.
-/// A sink that reports saturation (return 0) holds the frame and its
-/// offload mark for the next push instead of losing either.
+/// Emits the frame in data through this shard's sink. Reports 1 when
+/// the frame entered the sink: staged at the device, or held in the
+/// shard hold slot for the next push. Reports 0 when the sink is
+/// busy: the held frame keeps its place, the offload marks go back to
+/// the table, and the frame stays untouched so the caller can keep
+/// its sequence space where it was. A busy hold never drops a frame
+/// it refused (ticket c2c1669fc1). A sink that reports saturation
+/// (return 0) holds the frame and its offload mark for retry.
 /// [Ticket 4320fdb3f7, 8d296d1753]
-private void pushShard(PosixShardBinding* b, size_t txLen) @trusted @nogc nothrow
+private int emitShardFrame(PosixShardBinding* b, const(ubyte)* data, size_t txLen) @trusted @nogc nothrow
 {
     if (b is null || b.shardId >= POSIX_MAX_SHARDS)
-        return;
+        return 0;
     immutable TxOffloadMark freshMark = (txLen > 0 && b.ops !is null
             && b.ops.takeTxOffloadFn !is null) ? b.ops.takeTxOffloadFn(b.ctx) : TxOffloadMark.init;
     if (!retryShardTxHold(b))
-        return; // the older frame keeps its place on the wire
+    {
+        // Busy: hand the mark back so a later rebuild of this frame
+        // carries the same offload state. [Ticket c2c1669fc1]
+        if (txLen > 0 && b.ops !is null && b.ops.restoreTxOffloadFn !is null)
+            b.ops.restoreTxOffloadFn(b.ctx, freshMark);
+        return 0; // the older frame keeps its place on the wire
+    }
     if (txLen == 0 || b.flush is null)
-        return; // nothing to emit, or the guest pump emits frames itself
+        return 1; // nothing to emit, or the guest pump emits frames itself
     immutable size_t sid = b.shardId;
     if (b.ops !is null && b.ops.restoreTxOffloadFn !is null)
         b.ops.restoreTxOffloadFn(b.ctx, freshMark);
-    if (txLen > shardTxHold[sid].length)
-    {
-        b.flush(b.txScratch.ptr, txLen); // too big to hold: one attempt only
-        return;
-    }
-    immutable int rc = b.flush(b.txScratch.ptr, txLen);
+    immutable int rc = b.flush(data, txLen);
     if (rc <= 0)
     {
         if (b.ops !is null && b.ops.takeTxOffloadFn !is null)
             b.ops.takeTxOffloadFn(b.ctx);
+        if (txLen > shardTxHold[sid].length)
+            return 0; // too big to hold: refused, caller defers
         // The sink is full: keep the frame and offload mark for retry.
-        shardTxHold[sid][0 .. txLen] = b.txScratch[0 .. txLen];
+        shardTxHold[sid][0 .. txLen] = data[0 .. txLen];
         shardTxHoldLen[sid] = txLen;
         shardTxHoldMark[sid] = freshMark;
         shardTxHoldSink[sid] = b.flush;
     }
+    return 1;
+}
+
+/// Emits the frame the table left in this shard's scratch buffer.
+/// UDP frames and bridge entries without a TCP commit ride this
+/// path; a refused frame keeps the pre-existing hold and drop rule
+/// for datagrams. TCP data frames go through emitSinkFor!L, the
+/// commit-after-accept sink of the table itself.
+/// [Ticket 4320fdb3f7, 8d296d1753, c2c1669fc1]
+private void pushShard(PosixShardBinding* b, size_t txLen) @trusted @nogc nothrow
+{
+    emitShardFrame(b, b.txScratch.ptr, txLen);
+}
+
+/// Commit-after-accept sink for the shard that owns a table (ticket
+/// c2c1669fc1). The table calls this for every built TCP segment
+/// before it reports the segment sent. Delivery runs the same
+/// hold-first sequence as a bridge push, so the wire order does not
+/// change. Returns 1 when the frame was staged or held, 0 when the
+/// sink is busy.
+int emitPosixFrameOnShard(int shardId, const(ubyte)* data, size_t len) @trusted @nogc nothrow
+{
+    if (shardId < 0 || shardId >= POSIX_MAX_SHARDS)
+        return 0;
+    PosixShardBinding* b = &shardBindings[shardId];
+    if (!b.active || b.ctx is null || b.ops is null || b.flush is null)
+        return 0; // no wired sink: report busy, the caller defers
+    return emitShardFrame(b, data, len);
 }
 
 /// Reports true when shardId holds a deferred TX frame. [Ticket 8d296d1753]
