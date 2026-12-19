@@ -3,6 +3,8 @@
 #include <uk/alloc.h>
 #include <uk/netbuf.h>
 #include <uk/netdev.h>
+#include <uk/sched.h>
+#include <uk/thread.h>
 
 struct netkraft_rx_context {
   struct uk_alloc *allocator;
@@ -151,6 +153,17 @@ int netkraft_uk_netdev_rx_one(void *dev, uint16_t qid, void **pkt) {
 
 int netkraft_uk_netdev_tx_one(void *dev, uint16_t qid, void *pkt) {
   return uk_netdev_tx_one(dev, qid, pkt);
+}
+
+/* Yield for the D TX-gate spin [Ticket d9e9369b56]. uk_sched_yield()
+ * is a C static inline, so the D netdev shim cannot call it directly;
+ * this thin wrapper exposes it. On a cooperative scheduler it hands
+ * the CPU to the queue's other owner, the pump or the syscall thread,
+ * so a contended flush cannot spin a peer off its core. A no-op before
+ * the scheduler binds the calling thread. */
+void netkraft_uk_sched_yield(void) {
+  if (uk_thread_current() != NULL)
+    uk_sched_yield();
 }
 
 /* One frame pulled by the burst poll: the buffer, its data pointer,

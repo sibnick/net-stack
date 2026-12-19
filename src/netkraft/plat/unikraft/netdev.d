@@ -13,6 +13,13 @@ import netkraft.plat.unikraft.ring : DEFAULT_RING_CAPACITY, MAX_PACKET_LEN,
 
 @safe @nogc nothrow:
 
+// Yield hooks for the bounded spin in NetdevQueueT's TX gate.
+// [Ticket d9e9369b56]
+version (Unikraft)
+    extern (C) void netkraft_uk_sched_yield(); // netdev_abi.c: uk_sched_yield wrapper
+else
+    extern (C) int sched_yield();
+
 /// Status codes matching Unikraft uk_netdev return conventions.
 enum NetdevStatus : int
 {
@@ -76,6 +83,23 @@ private void logRxIoError(int rc) @trusted @nogc nothrow
         import core.stdc.stdio : printf;
 
         printf("netkraft netdev: RX hard status rc=%d\n", rc);
+    }
+}
+
+/// Prints one diagnostic line for the first TX gate invariant trip:
+/// an occupied TX slot with no buffer behind it. Reported once per
+/// handle. Same serial-console rule as logRxIoError. [Ticket
+/// d9e9369b56]
+private void logTxNullTrip(ushort qid) @trusted @nogc nothrow
+{
+    version (Unikraft)
+        _uk_printk(3, 0, "netkraft", 0,
+                "netkraft netdev: TX gate invariant trip on qid %d, slot empty\n", qid);
+    else
+    {
+        import core.stdc.stdio : printf;
+
+        printf("netkraft netdev: TX gate invariant trip on qid %d, slot empty\n", qid);
     }
 }
 
@@ -736,7 +760,9 @@ struct NetdevShim
         return true;
     }
 
-    /// Binds one single-owner queue handle to queueId in place.
+    /// Binds one queue handle to queueId in place. The handle's TX side
+    /// serializes on the internal TX gate [Ticket d9e9369b56]; the RX
+    /// poll side expects one driving thread per handle.
     /// Multi-queue shims require a private PolicyState per queue instead of sharing one.
     bool bindQueue(size_t RingCap = DEFAULT_RING_CAPACITY)(ushort queueId,
             ref NetdevQueueT!RingCap outQueue, PolicyState* queuePolicy = null) @trusted
@@ -1261,8 +1287,12 @@ private bool pushClassifiedRx(size_t RingCap)(ref TieredRxRings!RingCap rxRings,
     return false;
 }
 
-/// Single-owner per-queue RX/TX shim pinned to one device queue id.
-/// Zero shared mutable state exists between instances on distinct queues.
+/// Queue handle pinned to one device queue id. TX staging, flush,
+/// immediate send, and teardown serialize on a per-handle gate
+/// (txGate), so more than one thread may drive the TX side of one
+/// handle: a pump round and a syscall thread, or several shards that
+/// share a queue. [Ticket d9e9369b56] RX polling stays single-owner:
+/// one thread drives pollRxDirect per handle, as before.
 struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
 {
 @safe @nogc nothrow:
@@ -1277,6 +1307,12 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     private UkNetbuf*[RingCap] txQ;
     private size_t txHead;
     private size_t txCount;
+    // Ticket d9e9369b56: TX gate. Without it two threads could pop
+    // the same head slot: the first read a null the second's pop
+    // left behind and handed NULL to the driver, tripping its
+    // non-null assert. One lock word, 0 free / 1 held.
+    private size_t txGate;
+    private bool txNullTripReported;
     private PolicyState* policy;
     private size_t maxInspectPerPoll;
     private NetdevClassifierStats classifierStats;
@@ -1299,7 +1335,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         rxRings.reset();
         txQ[] = null;
         txHead = 0;
-        txCount = 0;
+        txCountPut(0);
         policy = p;
         maxInspectPerPoll = inspectLimit;
         classifierStats = NetdevClassifierStats.init;
@@ -1320,7 +1356,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         rxRings.reset();
         txQ[] = null;
         txHead = 0;
-        txCount = 0;
+        txCountPut(0);
         classifierStats = NetdevClassifierStats.init;
         lastRxTsNs = 0;
         ioError = false;
@@ -1442,8 +1478,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             if (end.bad != 0)
             {
                 immutable bool badFatal = end.rc < 0 ? end.pkt !is null
-                    || !rxStatusTransient(end.rc) : (
-                            ((end.rc & UK_NETDEV_STATUS_SUCCESS) != 0) != (end.pkt !is null)
+                    || !rxStatusTransient(end.rc) : (((end.rc & UK_NETDEV_STATUS_SUCCESS) != 0) != (end.pkt !is null)
                             || (end.pkt is null && end.rc != 0 && !rxStatusTransient(end.rc)));
                 if (badFatal)
                     latchIoError(end.rc);
@@ -1787,7 +1822,11 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         if (nb is null)
             return false;
 
+        // One submitter at a time on this queue, same rule as the
+        // flush loop. [Ticket d9e9369b56]
+        lockTx();
         int rc = ops.txOneFn(ops.devHandle, qid, nb);
+        unlockTx();
         if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
             return true;
 
@@ -1843,20 +1882,31 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         }
         else if (pkt.length > MAX_PACKET_LEN)
             return false;
-        if (txCount >= RingCap)
+        if (txCountGet() >= RingCap)
             return false;
         UkNetbuf* nb = buildNetbuf(pkt, offload);
         if (nb is null)
             return false;
+        // Stage under the TX gate: the tail slot and the count move
+        // together, so a concurrent flush never sees a counted slot
+        // without its buffer. [Ticket d9e9369b56]
+        lockTx();
+        if (txCount >= RingCap)
+        {
+            unlockTx();
+            freeNetbuf(nb);
+            return false;
+        }
         txQ[(txHead + txCount) % RingCap] = nb;
-        txCount++;
+        txCountPut(txCount + 1);
+        unlockTx();
         return true;
     }
 
     /// Stages an outgoing packet slice, flushing a full queue first.
     bool stageTxBatched(const(ubyte)[] pkt, const bool csumSeed = false) @trusted
     {
-        if (txCount >= RingCap)
+        if (txCountGet() >= RingCap)
         {
             if (flushTx(RingCap) == 0)
                 return false;
@@ -1868,7 +1918,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     /// first. [Ticket 81e97e63fb]
     bool stageTxBatched(const(ubyte)[] pkt, const TxOffload offload) @trusted
     {
-        if (txCount >= RingCap)
+        if (txCountGet() >= RingCap)
         {
             if (flushTx(RingCap) == 0)
                 return false;
@@ -1893,9 +1943,77 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     /// Flushes every staged TX packet on qid in one batch.
     size_t flushAllTx() @trusted
     {
-        if (txCount == 0)
+        immutable size_t pending = txCountGet();
+        if (pending == 0)
             return 0;
-        return flushTx(txCount);
+        return flushTx(pending);
+    }
+
+    /// Takes the per-handle TX gate. [Ticket d9e9369b56] Terminal
+    /// lock: no netkraft lock is ever taken while the gate is held,
+    /// so it cannot extend any lock order. It serializes staging,
+    /// flush, immediate send, and teardown, and every driver submit:
+    /// one device queue takes one submitter at a time.
+    private void lockTx() @trusted
+    {
+        import core.atomic : cas;
+
+        size_t spins = 0;
+        while (!cas(&txGate, 0UL, 1UL))
+        {
+            if (++spins >= 64)
+            {
+                spins = 0;
+                version (Unikraft)
+                    netkraft_uk_sched_yield();
+                else
+                    sched_yield();
+            }
+        }
+    }
+
+    private void unlockTx() @trusted
+    {
+        import core.atomic : MemoryOrder, atomicStore;
+
+        atomicStore!(MemoryOrder.rel)(txGate, 0UL);
+    }
+
+    // txCount is mutated only under the TX gate, but advisory reads
+    // run before the gate (fullness checks, flush sizing), so every
+    // access crosses the gate boundary atomically. [Ticket
+    // d9e9369b56]
+    private size_t txCountGet() @trusted
+    {
+        import core.atomic : MemoryOrder, atomicLoad;
+
+        return atomicLoad!(MemoryOrder.raw)(txCount);
+    }
+
+    private void txCountPut(size_t v) @trusted
+    {
+        import core.atomic : MemoryOrder, atomicStore;
+
+        atomicStore!(MemoryOrder.raw)(txCount, v);
+    }
+
+    /// Checks the TX ring invariant: every slot inside the occupied
+    /// window holds a buffer, every slot outside it is null. Debug
+    /// tripwire for tests and bring-up checks. [Ticket d9e9369b56]
+    bool checkTxInvariants() const
+    {
+        foreach (i; 0 .. RingCap)
+        {
+            const size_t slot = (txHead + i) % RingCap;
+            if (i < txCount)
+            {
+                if (txQ[slot] is null)
+                    return false;
+            }
+            else if (txQ[slot]!is null)
+                return false;
+        }
+        return true;
     }
 
     /// Flushes up to maxBurst staged TX packets on qid. A staged
@@ -1914,9 +2032,26 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
 
         size_t sent = 0;
         size_t tried = 0;
+        lockTx();
         while (tried < maxBurst && txCount > 0)
         {
             UkNetbuf* nb = txQ[txHead];
+            if (nb is null)
+            {
+                // Tripwire for the invariant this ticket guards: an
+                // occupied slot with no buffer behind it. Skip the
+                // slot instead of handing NULL to the driver, and
+                // report once so the abort cannot mask the
+                // diagnosis. [Ticket d9e9369b56]
+                if (!txNullTripReported)
+                {
+                    txNullTripReported = true;
+                    logTxNullTrip(qid);
+                }
+                popTxHead();
+                tried++;
+                continue;
+            }
             immutable int rc = ops.txOneFn(ops.devHandle, qid, nb);
             tried++;
             if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
@@ -1934,6 +2069,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             popTxHead();
             freeNetbuf(nb);
         }
+        unlockTx();
         return sent;
     }
 
@@ -1950,7 +2086,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     {
         txQ[txHead] = null;
         txHead = (txHead + 1) % RingCap;
-        txCount--;
+        txCountPut(txCount - 1);
     }
 
     /// Drains txQ and frees every staged buffer the driver never took.
@@ -1958,16 +2094,20 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     /// a later pass cannot hand the same buffer out twice.
     private void drainTxQueue() @trusted
     {
+        lockTx();
         while (txCount > 0)
         {
             UkNetbuf* nb = txQ[txHead];
             popTxHead();
             freeNetbuf(nb);
         }
+        unlockTx();
     }
 }
 
-/// Default single-owner queue handle with DEFAULT_RING_CAPACITY slots.
+/// Queue handle with the TX gate from [Ticket d9e9369b56]: several
+/// threads may stage, flush, and tear down one handle; RX polling
+/// stays single-owner.
 alias NetdevQueue = NetdevQueueT!DEFAULT_RING_CAPACITY;
 
 unittest
@@ -2840,5 +2980,186 @@ unittest
     assert(() @trusted { return q.pollRxDirect(&bSink, &rec, 8); }() == 0 && !q.hasIoError());
     assert(q.pollRx(8) == 0 && !q.hasIoError());
     assert(dev.burstCalls > 0);
+    shim.stop();
+}
+
+// Ticket d9e9369b56: two threads drive ONE queue handle, the way a
+// pump round and a syscall thread do. Before the TX gate, the second
+// thread could pop the head slot between the first thread's count
+// check and its slot read, and NULL reached the driver assert. The
+// mock records every submit pointer: it must never see null, every
+// staged buffer must be accounted exactly once, and alloc/free must
+// balance at the end.
+unittest
+{
+    import core.stdc.stdlib : free, malloc;
+    import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
+    import ldc.intrinsics : llvm_atomic_rmw_add;
+
+    struct RBuf
+    {
+        void* data;
+        void* allocPtr;
+        ushort len;
+    }
+
+    struct RDev
+    {
+        bool started;
+        size_t accepted; // under the TX gate: plain update is safe
+        size_t nullPkts; // under the TX gate: plain update is safe
+        size_t allocs; // atomic: staging builds buffers outside the gate
+        size_t frees; // atomic: some frees run outside the gate
+    }
+
+    static void bump(size_t* counter) @trusted
+    {
+        llvm_atomic_rmw_add(cast(shared size_t*) counter, 1UL);
+    }
+
+    static int rInfo(void* dev, UkNetdevInfo* info) @system @nogc nothrow
+    {
+        info.maxRxQueues = 1;
+        info.maxTxQueues = 1;
+        info.maxMtu = 1500;
+        info.ioAlign = 8;
+        return 0;
+    }
+
+    static int rConf(void* dev, const(UkNetdevConf)* conf) @system @nogc nothrow
+    {
+        return (conf.nbRxQueues == 1 && conf.nbTxQueues == 1) ? 0 : NetdevStatus.errInvalid;
+    }
+
+    static int rStart(void* dev) @system @nogc nothrow
+    {
+        (cast(RDev*) dev).started = true;
+        return 0;
+    }
+
+    static UkNetbuf* rAlloc(void* dev, void* pool, size_t len, ushort head, ushort align_) @trusted @nogc nothrow
+    {
+        auto b = cast(RBuf*) malloc(RBuf.sizeof);
+        void* raw = malloc(len + head);
+        if (b is null || raw is null)
+            return null;
+        b.data = (cast(ubyte*) raw) + head;
+        b.allocPtr = raw;
+        b.len = 0;
+        bump(&(cast(RDev*) dev).allocs);
+        return cast(UkNetbuf*) b;
+    }
+
+    static void* rData(UkNetbuf* p) @system @nogc nothrow
+    {
+        return (cast(RBuf*) p).data;
+    }
+
+    static ushort rLen(UkNetbuf* p) @system @nogc nothrow
+    {
+        return (cast(RBuf*) p).len;
+    }
+
+    static void rSetLen(UkNetbuf* p, ushort len) @system @nogc nothrow
+    {
+        (cast(RBuf*) p).len = len;
+    }
+
+    static void rFree(void* dev, UkNetbuf* p) @trusted @nogc nothrow
+    {
+        if (p !is null)
+        {
+            free((cast(RBuf*) p).allocPtr);
+            free(cast(RBuf*) p);
+            bump(&(cast(RDev*) dev).frees);
+        }
+    }
+
+    static int rTxOne(void* dev, ushort qid, UkNetbuf* p) @trusted @nogc nothrow
+    {
+        auto d = cast(RDev*) dev;
+        if (p is null)
+        {
+            d.nullPkts++; // runs under the gate: plain update is safe
+            return NetdevStatus.errInvalid;
+        }
+        d.accepted++;
+        rFree(dev, p); // the mock driver owns the accepted buffer
+        return UK_NETDEV_STATUS_SUCCESS;
+    }
+
+    struct WorkerCtx
+    {
+        NetdevQueueT!16* q;
+        size_t iters;
+        size_t staged;
+    }
+
+    extern (C) static void* raceWorker(void* arg) @trusted @nogc nothrow
+    {
+        auto c = cast(WorkerCtx*) arg;
+        ubyte[6] frame = [0xAA, 0, 0, 0, 0, 0];
+        foreach (i; 0 .. c.iters)
+        {
+            frame[1] = cast(ubyte) i;
+            if (c.q.stageTxBatched(frame[]))
+                c.staged++;
+            c.q.flushAllTx();
+        }
+        return null;
+    }
+
+    RDev dev;
+    UkNetdevOps ops;
+    () @trusted {
+        ops.devHandle = &dev;
+        ops.infoGetFn = &rInfo;
+        ops.configureFn = &rConf;
+        ops.startFn = &rStart;
+        ops.txOneFn = &rTxOne;
+        ops.allocNetbufFn = &rAlloc;
+        ops.netbufDataFn = &rData;
+        ops.netbufLengthFn = &rLen;
+        ops.netbufSetLengthFn = &rSetLen;
+        ops.freeNetbufFn = &rFree;
+    }();
+
+    auto shim = () @trusted {
+        auto p = cast(NetdevShim*) malloc(NetdevShim.sizeof);
+        assert(p !is null);
+        static immutable NetdevShim proto;
+        import core.stdc.string : memcpy;
+
+        memcpy(p, &proto, NetdevShim.sizeof);
+        return p;
+    }();
+    scope (exit)
+        () @trusted { free(shim); }();
+    shim.setDriver(ops, UkAllocator.createDefault(), PlatformClock.createDefault());
+    assert((*shim).init(32, 32, 1, 1));
+    assert(shim.start());
+
+    NetdevQueueT!16 q;
+    assert(shim.bindQueue(0, q));
+    assert(q.checkTxInvariants()); // empty window: all slots null
+
+    WorkerCtx[2] ctx;
+    pthread_t[2] th;
+    () @trusted {
+        foreach (i; 0 .. 2)
+            ctx[i] = WorkerCtx(&q, 3000, 0);
+        foreach (i; 0 .. 2)
+            assert(pthread_create(&th[i], null, &raceWorker, &ctx[i]) == 0);
+        foreach (i; 0 .. 2)
+            assert(pthread_join(th[i], null) == 0);
+    }();
+
+    q.flushAllTx(); // drain what the last round left behind
+    const size_t stagedOk = ctx[0].staged + ctx[1].staged;
+    assert(() @trusted { return dev.nullPkts; }() == 0); // the core of the ticket
+    assert(() @trusted { return dev.accepted; }() == stagedOk); // once each, none lost
+    assert(() @trusted { return dev.allocs == dev.frees; }()); // buffers balance
+    assert(q.checkTxInvariants()); // ring is consistent after the race
+    q.reset();
     shim.stop();
 }
