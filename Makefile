@@ -78,7 +78,7 @@ LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 LEM_SRCS    := $(wildcard spec/upstream/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-tsan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
 
 all: $(LIB_TARGET)
 
@@ -188,6 +188,32 @@ test-tsan:
 # Legacy name for the same gate (ticket 14d9afcff4).
 test-sharding-tsan: test-tsan
 	@:
+
+# AddressSanitizer gate for the full unittest binary (ticket d2f94caea6).
+# Builds the same binary make test runs, with -fsanitize=address, so
+# overruns through pointer arithmetic in @trusted blocks are caught
+# where D slice bounds checks stay silent. Host-only: the guest has no
+# sanitizer runtime. LDC has no UBSan: -fsanitize=undefined is rejected
+# by the driver. Leak detection is off: the druntime GC heap trips
+# LeakSanitizer false positives, and leak tracking is not in scope.
+test-asan:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -fsanitize=address -main $(SRCS) $(TESTS) -of=$(BUILD_DIR)/netkraft_tests_asan
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD_DIR)/netkraft_tests_asan
+
+# Frame mutation fuzz against an AddressSanitizer-built runner (ticket
+# d2f94caea6). Same session budget as test-fuzz (FUZZ_SECS), but the
+# runner carries ASan, so the wire path is sanitizer-checked end to
+# end. The runner is a PIE with the static ASan runtime: fully static
+# ASan linking fails on _DYNAMIC, and the pinned Debian container runs
+# the PIE against the image glibc. The ASan runner is removed on exit
+# so the next plain target rebuilds the static runner (ticket
+# 729b145583 harness contract).
+test-fuzz-asan:
+	@mkdir -p $(dir $(TAPNET_BIN)) $(BUILD_DIR)/conformance/artifacts/fuzz
+	$(LDC2) $(TAPNET_DFLAGS) -g -fsanitize=address -link-defaultlib-shared=false $(SRCS) $(TAPNET_SRCS) -of=$(TAPNET_BIN)
+	@touch $(BUILD_DIR)/conformance/artifacts/fuzz/.run-start
+	@FUZZ_SECS=$(FUZZ_SECS) bash tests/conformance/suite.sh fuzz; rc=$$?; rm -f $(TAPNET_BIN); exit $$rc
 
 # Single conformance-suite entry point: one PASS/FAIL line per group.
 conformance:

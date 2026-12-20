@@ -73,6 +73,14 @@ exits nonzero on an incident. The `FUZZ_SECS` knob sizes the budget:
 
     FUZZ_SECS=1800 bash tests/conformance/suites/fuzz/soak.sh
 
+`make test-fuzz-asan` runs the same session against a tapnet runner
+built with AddressSanitizer, so the wire path is sanitizer-checked end
+to end (ticket d2f94caea6). It rebuilds the runner, runs one
+`FUZZ_SECS` session, and removes the ASan runner on exit so the next
+plain target rebuilds the static one:
+
+    make test-fuzz-asan FUZZ_SECS=600
+
 ## Artifacts
 
 Everything lands in `build/conformance/artifacts/fuzz/`:
