@@ -103,10 +103,12 @@ clone_or_update musl     https://github.com/unikraft/lib-musl.git      "$MUSL_RE
 # The Go app source, pinned to the release tag build_app.sh compiles.
 clone_or_update go-httpbin https://github.com/mccutchen/go-httpbin.git "$HTTPBIN_REV"
 
-# musl glue guard: the loader creates a pthread before execve, which
-# makes the app main thread adopt musl's static main tsd array; uktsd
-# fini must not free that block. Shared with samples/spring-boot.
-# Idempotent: skip when already applied.
+# musl tsd ownership [ticket c767807b0a, supersedes e7c1f0fea0]: a
+# thread's tsd is normally musl-owned (the static main tsd array the
+# main thread adopts on its first pthread_create(), and a child's tsd
+# inside its own pthread block). uktsd fini must free only the page
+# uk_thread_uktcb_init() allocated, which the patch tags in reserved
+# uKTLS slots. Idempotent: skip when already applied.
 if git -C "$LIBS_DIR/musl" apply -R --check "$MUSL_PATCH" 2>/dev/null; then
 	echo "netkraft-go: musl uktsd guard already applied"
 else

@@ -78,9 +78,12 @@ clone_or_update elfloader https://github.com/unikraft/app-elfloader.git "$ELFLOA
 clone_or_update libelf   https://github.com/unikraft/lib-libelf.git    "$LIBELF_REV"
 clone_or_update musl     https://github.com/unikraft/lib-musl.git      "$MUSL_REV"
 
-# musl glue guard: the pump's pthread_create() makes the app main
-# thread adopt musl's static main tsd array; uktsd fini must not free
-# that block. Idempotent: skip when already applied.
+# musl tsd ownership [ticket c767807b0a, supersedes e7c1f0fea0]: a
+# thread's tsd is normally musl-owned (the static main tsd array the
+# main thread adopts on its first pthread_create(), and a child's tsd
+# inside its own pthread block). uktsd fini must free only the page
+# uk_thread_uktcb_init() allocated, which the patch tags in reserved
+# uKTLS slots. Idempotent: skip when already applied.
 if git -C "$LIBS_DIR/musl" apply -R --check "$MUSL_PATCH" 2>/dev/null; then
 	echo "netkraft-spring: musl uktsd guard already applied"
 else
