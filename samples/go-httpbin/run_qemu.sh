@@ -1,7 +1,8 @@
 #!/bin/sh
 # Boot the Go httpbin on NetKraft unikernel: a static Go ELF guest on
 # the Unikraft Linux compatibility layer, served by the NetKraft D
-# stack, with httpbin on host port 9101 (guest port 9101).
+# stack, with httpbin on host port 9101 (guest port 8080, the v2.9.2
+# default listen port).
 #
 # Test with:
 #   curl -sS 'http://127.0.0.1:9101/get?foo=bar'
@@ -17,7 +18,11 @@ set -eu
 SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BUILD_DIR="${UK_BUILD_DIR:-$SAMPLE_DIR/workdir/build}"
 HOST_PORT="${HOST_PORT:-9101}"
-GUEST_PORT="${GUEST_PORT:-9101}"
+# Pin the ports: the v2.9.2 go-httpbin default -listen flag is :8080,
+# confirmed on the guest console ("go-httpbin listening on
+# http://0.0.0.0:8080"). The host side keeps the httpbingo-idiomatic
+# 9101 as the local default.
+GUEST_PORT="${GUEST_PORT:-8080}"
 MEM="${MEM:-1024}"
 
 APP_ARGS="${APP_ARGS:-go-httpbin}"

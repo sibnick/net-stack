@@ -8,8 +8,8 @@ lwIP and no Linux kernel is involved.
 ```
  host                                   unikernel
  curl http://127.0.0.1:9101/get           elfloader: loads /usr/bin/go-httpbin
-      |                                   (static Go ELF, no loader)
- QEMU user-net, hostfwd 9101 -> 9101        |
+      |                                   (static Go ELF + ld.so relocator)
+ QEMU user-net, hostfwd 9101 -> 8080        |
       |                                   Go server goroutines + netpoll
  virtio-net-pci  <--------------->     syscall shim (Linux ABI)
                                             |
@@ -59,7 +59,10 @@ crash surface the JVM cells carry is out of scope.
   frames, and push readiness pulses with `netkraft_posix_wake()` so Go
   threads blocked in `epoll_wait(2)` wake when the stack state changes.
 - The guest takes the static address `10.0.2.15`, the QEMU user-netting
-  default. The Go server listens on `:9101` (the go-httpbin default).
+  default. Ports are pinned: the guest listens on `:8080` (the real
+  go-httpbin v2.9.2 default, confirmed on the guest console; the
+  ticket's opening guess of 9101 does not match this release), and the
+  host side forwards `9101` to it.
 
 ## Requirements
 
@@ -83,7 +86,7 @@ crash surface the JVM cells carry is out of scope.
 ./build_rootfs.sh   # assembles workdir/rootfs: just the binary + dirs
 ./build_initrd.sh   # packs workdir/initrd.cpio (~4 MB)
 make                # builds the unikernel into workdir/build
-./run_qemu.sh       # boots QEMU; host 9101 -> guest 9101
+./run_qemu.sh       # boots QEMU; host 9101 -> guest 8080
 ```
 
 `make` seeds the kernel configuration once with `defconfig` on a clean
@@ -115,7 +118,7 @@ Useful overrides:
 make UK_ROOT=/path/to/unikraft
 GO=/path/to/go ./build_app.sh
 HOST_PORT=19101 MEM=2048 ./run_qemu.sh
-APP_ARGS="go-httpbin -listen :8080" GUEST_PORT=8080 ./run_qemu.sh
+APP_ARGS="go-httpbin -listen :9101" GUEST_PORT=9101 ./run_qemu.sh
 ```
 
 ## Kernel configuration notes
@@ -144,6 +147,10 @@ debugging time in this sample family:
   descriptor plus every connection open; the default 64 hits ENFILE.
 - `CONFIG_LIBUKTEST_ALL=n` and `UK_CFLAGS=-std=gnu17` keep the build
   warning-free.
+- The boot log carries one `rt_sigaction.c: ks_flags: SA_RESTART not
+  supported, ignoring` warn per Go `signal.Notify` registration. The
+  fork's posix-process does not implement `SA_RESTART`; Go retries the
+  interrupted syscall itself, so the noise is benign.
 - The sample boots one vCPU against the pinned core. SMP works on this
   fork but the shared-heap crashes are owned on the Unikraft-SMP
   tracker (`dfd7bc97f0`, `279f08bafe`, `d331cdc842`, `6cbd4d0fce`);
