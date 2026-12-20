@@ -10,8 +10,10 @@
 /// static Linux ELF on the binary-compatibility layer) opens them
 /// through raw socket syscalls, the syscall shim, and the AF_INET
 /// driver that posix_netsock_abi.c registers on this table. Go's
-/// netpoll parks its loop in epoll_wait(2); the wake pulses below are
-/// the only wake source in polled mode.
+/// netpoll parks its loop in epoll_wait(2), and the patched posix-poll
+/// epoll runs the round registered below inline from that wait: this
+/// sample has no pump thread [Ticket dc1f97d471]. The wake pulses
+/// below are the only wake source in polled mode.
 module gonk.runtime;
 
 import netkraft.meta.config : RuntimeLimits;
@@ -38,6 +40,24 @@ extern (C) int netkraft_posix_selftest();
 // EPOLLERR, and EPOLLHUP from the Unikraft posix-fd and ukfile
 // headers.
 extern (C) void netkraft_posix_wake(int fd, int evset, int evclr);
+
+// Shard-0 shim lock (posix_netsock_abi.c: netkraft_posix_lock/unlock).
+// The guest Go server is a core posix-layer client, so this app runs
+// the LOCKED regime: no pump executor is bound, and every socket call
+// enters the D core inline under this lock. The drain round below is
+// the same D core entry - it drives the same SocketTable, the same RX
+// staging rings and the same TX staging ring and virtqueue - so it
+// holds the same lock. [Ticket d331cdc842]
+extern (C) void netkraft_posix_lock();
+extern (C) void netkraft_posix_unlock();
+
+// Caller-inline poll hook registration (posix_netsock_abi.c): one
+// drain round per pinned core, set once at bring-up. The patched
+// posix-poll epoll (patches/core-epoll-inline-poll.patch) calls the
+// registered round when a wait finds no ready events, and bounds each
+// park to a 100 us slice while the hook is present.
+// [Ticket aee47b1377, sample switch dc1f97d471]
+extern (C) int netkraft_posix_set_poll_hook(int shard, void function(int, void*) fn, void* ctx);
 
 private enum int WAKE_POLLIN = 0x141;
 private enum int WAKE_POLLOUT = 0x304;
@@ -102,6 +122,12 @@ extern (C) int netkraft_go_init() @trusted
     // Exercise the registered driver before the Go server starts.
     if (netkraft_posix_selftest() != 0)
         return -5;
+
+    // Register shard 0's inline drain round: the guest's epoll_wait
+    // downcalls then move the stack themselves [Ticket aee47b1377,
+    // sample switch dc1f97d471].
+    if (netkraft_posix_set_poll_hook(0, &nk_inline_poll, null) != 0)
+        return -6;
     return 0;
 }
 
@@ -117,6 +143,11 @@ private __gshared int[table.NDESCRIPTORS] published;
 /// 1 ms steady-readiness re-arm beat. [Ticket 8a83b9795e]
 private __gshared ulong[table.NDESCRIPTORS] lastPulse;
 
+/// Readiness snapshot the round fills under the shim lock and
+/// publishes after dropping it. The drain round is its only user.
+/// [Ticket d331cdc842]
+private __gshared int[table.NDESCRIPTORS] levelSnap;
+
 extern (C) int netkraft_go_poll() @trusted
 {
     // TX backpressure is NOT an error (sync of the samples/nginx fix,
@@ -126,9 +157,17 @@ extern (C) int netkraft_go_poll() @trusted
     // out on a later round; the batch that did not fit is dropped and
     // TCP recovers. Negative codes stay reserved for real errors.
     // [Ticket e31f4141be]
+    // The whole core round runs under shard 0's shim lock, exactly
+    // like an inline socket call from the Go server: the table, both
+    // staging rings and the driver queues have one owner at a time.
+    // [Ticket d331cdc842]
+    netkraft_posix_lock();
     device.pollRx();
     if (device.hasIoError())
+    {
+        netkraft_posix_unlock();
         return -5;
+    }
 
     size_t len;
     ulong tsNs;
@@ -159,8 +198,25 @@ extern (C) int netkraft_go_poll() @trusted
     if (hasPosixTxHold(0))
         flushPosixTxHold(0);
 
+    // Snapshot every descriptor's readiness level while the lock is
+    // held, then drop the lock and publish. A publish takes the
+    // ukfile poll-queue proplock, and the shim lock order forbids a
+    // proplock under nk_lock (ticket 1562c5c180), so the wake calls
+    // must run outside the round. [Ticket d331cdc842]
+    foreach (int fd; 0 .. levelSnap.length)
+        levelSnap[fd] = wakeEvents(table.ready(fd));
+    netkraft_posix_unlock();
+
     deliverReadiness(nowMs);
     return 0;
+}
+
+/// The inline drain round [Ticket aee47b1377]: the same round a pump
+/// thread would run, driven instead by the thread that waits in
+/// epoll_wait. Sample switch dc1f97d471.
+extern (C) void nk_inline_poll(int shard, void* ctx)
+{
+    netkraft_go_poll();
 }
 
 /// Deliver the CURRENT readiness level of every descriptor to the
@@ -170,11 +226,15 @@ extern (C) int netkraft_go_poll() @trusted
 /// between two rounds still emits a set transition for edge and
 /// latched waiters. The cooperative scheduler prevents waiters
 /// observing the clear/set interleave. [Ticket 8a83b9795e]
+/// The levels come from the round's locked snapshot, never from the
+/// table here: this loop runs after the round dropped the shim lock,
+/// so reading the table here would race Go's inline ops.
+/// [Ticket d331cdc842]
 private void deliverReadiness(ulong nowMs) @trusted
 {
     for (int fd; fd < published.length; fd++)
     {
-        int cur = wakeEvents(table.ready(fd));
+        int cur = levelSnap[fd];
         int prev = published[fd];
         bool changed = cur != prev;
         bool rearm = cur != 0 && nowMs - lastPulse[fd] >= 1;

@@ -13,8 +13,9 @@ lwIP and no Linux kernel is involved.
       |                                   Go server goroutines + netpoll
  virtio-net-pci  <--------------->     syscall shim (Linux ABI)
                                             |
-                                runtime.d pump thread: RX ingest,
-                                timer tick, TX flush (netkraft stack)
+                                runtime.d drain round, inline from
+                                epoll_wait: RX ingest, timer tick, TX
+                                flush (netkraft stack)
 ```
 
 This extends the sample set that already runs a foreign runtime on
@@ -44,20 +45,27 @@ crash surface the JVM cells carry is out of scope.
 - The app is the external [app-elfloader](https://github.com/unikraft/app-elfloader)
   template, pinned and patched by `fetch_deps.sh`
   (`patches/app-elfloader-netkraft.patch`). The patch starts the
-  NetKraft stack and a pump thread in `main()` before the Go ELF is
-  loaded, and compiles `runtime.d` (the D pump) into the app. It is a
-  copy of the `samples/spring-boot` patch with the hook symbols renamed
-  to `netkraft_go_*`.
+  NetKraft stack in `main()` before the Go ELF is loaded, and compiles
+  `runtime.d` (the D stack module) into the app. It is derived from the
+  `samples/spring-boot` patch with the hook symbols renamed to
+  `netkraft_go_*` and the pump pthread dropped [Ticket dc1f97d471].
 - The Go binary is an unmodified Linux x86-64 ELF. `newproc` threads
   become `clone(CLONE_VM)` on the posix-process layer, goroutine
   preemption arrives as `SIGURG` via `rt_sigaction`, channel and mutex
   waits become `futex`, and the netpoll becomes `epoll_*` syscalls.
 - Every socket syscall ends in `src/netkraft/plat/unikraft/posix_netsock_abi.c`:
   the AF_INET driver NetKraft registers with the posix-socket layer.
-  `runtime.d` mirrors the pump of `samples/nginx/runtime.d`: drain the
-  netdev RX ring into `SocketTable`, run `tickTimers`, flush output
-  frames, and push readiness pulses with `netkraft_posix_wake()` so Go
-  threads blocked in `epoll_wait(2)` wake when the stack state changes.
+  `runtime.d` runs the `samples/nginx` inline shape [Ticket
+  aee47b1377, switch dc1f97d471]: it registers the drain round with
+  `netkraft_posix_set_poll_hook()`, and the patched posix-poll epoll
+  (`patches/core-epoll-inline-poll.patch`) runs that round from Go's
+  `epoll_wait(2)` downcalls, bounding each park to a 100 us slice. The
+  round drains the netdev RX ring into `SocketTable`, runs
+  `tickTimers`, flushes output frames, and pushes readiness pulses with
+  `netkraft_posix_wake()` so Go threads blocked in `epoll_wait(2)` wake
+  when the stack state changes. The round holds the shard-0 shim lock,
+  snapshots readiness under it, and publishes after dropping it
+  [Ticket d331cdc842]. There is no pump thread.
 - The guest takes the static address `10.0.2.15`, the QEMU user-netting
   default. Ports are pinned: the guest listens on `:8080` (the real
   go-httpbin v2.9.2 default, confirmed on the guest console; the
@@ -108,9 +116,10 @@ curl -sS -X POST --data 'netkraft' \
      http://127.0.0.1:9101/post                       # 200, JSON echoes the body
 ```
 
-The guest console shows the boot banner and `netkraft-go: pump
-running`, then nothing until requests arrive: the Go server prints its
-startup line and then serves silently. `Ctrl-A X` exits QEMU.
+The guest console shows the boot banner and `netkraft-go: stack up,
+drain runs inline from epoll_wait`, then nothing until requests
+arrive: the Go server prints its startup line and then serves
+silently. `Ctrl-A X` exits QEMU.
 
 Useful overrides:
 
@@ -160,8 +169,12 @@ debugging time in this sample family:
 ## Known limits
 
 - Single vCPU, cooperative scheduler: functional sample only, no
-  throughput target. Go threads time-share through the pump's 1 ms
-  yield.
+  throughput target. Go threads time-share on the cooperative
+  scheduler; the inline drain round runs on 100 us epoll park slices.
+  The msi A/B (msi `~/projects/task/ab-go-inline-poll`) measured this
+  shape at +3.8% req/s versus the earlier pump-thread shape at wrk c1
+  under TCG, and it removed the 56 ms echo-RTT outliers. [Ticket
+  dc1f97d471]
 - No `/proc` filesystem in the guest. Go falls back where it can; the
   runtime does not need it for these endpoints.
 - `fork()` into a new address space is not supported by this fork's
@@ -192,7 +205,7 @@ Measured on the msi rig with the stripped build (`STRIP=1`) at
 | After 100 GET + echo POST attempts | 218 MiB |
 
 The RSS includes the QEMU device model; the guest's own touched RAM
-is what the pump, musl, the loader, the Go heap arena, and the ring
+is what the drain round, musl, the loader, the Go heap arena, and the ring
 buffers fault in during that run. On-disk: kernel 28 MiB (embeds the
 8.3 MiB initrd). The Go server itself stays small: httpbin keeps no
 state between requests.
@@ -203,9 +216,9 @@ state between requests.
 | :-- | :-- |
 | `Makefile` | Drives the Unikraft build against `UK_ROOT`, app = patched app-elfloader. |
 | `defconfig` | Kernel config: Linux ABI + paging + ukvmem + NetKraft, no lwip. |
-| `runtime.d` | NetKraft bring-up and the RX/TX/timer pump (D). |
-| `patches/app-elfloader-netkraft.patch` | Stack + pump start hook in `main()`, build rules, LIBNETKRAFT selects. |
-| `patches/core-netkraft-worker.patch` | Core fix: `execve()` spares posix threads marked with `uk_posix_pthread_set_worker()`, so the pump survives the guest image swap. Applied by `fetch_deps.sh`. |
+| `runtime.d` | NetKraft bring-up and the inline RX/TX/timer drain round (D). |
+| `patches/app-elfloader-netkraft.patch` | Stack bring-up hook in `main()`, build rules, LIBNETKRAFT selects. |
+| `patches/core-epoll-inline-poll.patch` | Core patch, shared with `samples/nginx`: posix-poll epoll gains the weak inline-drain call site [Ticket aee47b1377]. Applied by `fetch_deps.sh`. |
 | `patches/musl-uktsd-guard.patch` | musl glue guard shared with `samples/spring-boot`. |
 | `fetch_deps.sh`, `build_app.sh`, `build_rootfs.sh`, `build_initrd.sh`, `run_qemu.sh` | Setup, Go build, packaging, launch. |
 | `workdir/` | Cloned ports, Go binary, rootfs, initrd, kernel build. Not tracked. |
