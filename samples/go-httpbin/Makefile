@@ -45,7 +45,7 @@ all: initrd appfiles
 initrd:
 	@test -f "$(CUR_DIR)/workdir/initrd.cpio" || { echo "Run ./build_rootfs.sh && ./build_initrd.sh first" >&2; exit 1; }
 
-# The D pump module and the embedded initrd live with the sample but
+# The D stack module and the embedded initrd live with the sample but
 # build inside the app. Copy them in so the patched app Makefile.uk and
 # the vfscore EINITRD rule find them.
 appfiles:

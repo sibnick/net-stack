@@ -25,7 +25,7 @@ HTTPBIN_REV=499044e10c54d01bda9918c7fe004a96c7d077d0
 # working fork tree that may carry debug instrumentation.
 UK_REV=65fe431698a9a266ba00d801b73ad71f41d5d5c1   # Ijiraq 0.21.0 (spring-boot sample pin)
 UK_DIR=$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)/.unikraft/unikraft
-CORE_PATCH="$SAMPLE_DIR/patches/core-netkraft-worker.patch"
+CORE_EPOLL_PATCH="$SAMPLE_DIR/patches/core-epoll-inline-poll.patch"
 
 mkdir -p "$LIBS_DIR"
 
@@ -56,15 +56,18 @@ if [ ! -d "$UK_DIR/.git" ] || [ "$(git -C "$UK_DIR" rev-parse HEAD 2>/dev/null)"
 fi
 echo "netkraft-go: unikraft core at $UK_DIR ($(git -C "$UK_DIR" rev-parse --short HEAD))"
 
-# Core worker patch: execve() spares posix threads marked with
-# uk_posix_pthread_set_worker(), so the NetKraft pump survives the
-# guest image swap. Idempotent: skip when already applied.
-if git -C "$UK_DIR" apply -R --check "$CORE_PATCH" 2>/dev/null; then
-	echo "netkraft-go: core worker patch already applied"
+# Core inline-poll patch [Ticket aee47b1377, sample switch dc1f97d471]:
+# the pinned core's posix-poll epoll gains a weak call site for the
+# NetKraft inline drain, so the guest's epoll_wait downcalls move the
+# stack themselves and the sample needs no pump thread. The sample
+# once drove the round from a pump pthread and applied the core worker
+# patch for that thread's execve survival; the pump is gone, so that
+# patch is no longer applied here. Idempotent: skip when applied.
+if git -C "$UK_DIR" apply -R --check "$CORE_EPOLL_PATCH" 2>/dev/null; then
+	echo "netkraft-go: core inline-poll patch already applied"
 else
-	git -C "$UK_DIR" checkout -q -- lib/posix-process
-	git -C "$UK_DIR" apply "$CORE_PATCH"
-	echo "netkraft-go: applied core worker patch"
+	git -C "$UK_DIR" apply "$CORE_EPOLL_PATCH"
+	echo "netkraft-go: applied core inline-poll patch"
 fi
 
 clone_or_update() {
@@ -86,9 +89,10 @@ clone_or_update musl     https://github.com/unikraft/lib-musl.git      "$MUSL_RE
 # The Go app source, pinned to the release tag build_app.sh compiles.
 clone_or_update go-httpbin https://github.com/mccutchen/go-httpbin.git "$HTTPBIN_REV"
 
-# musl glue guard: the pump's pthread_create() makes the app main
-# thread adopt musl's static main tsd array; uktsd fini must not free
-# that block. Idempotent: skip when already applied.
+# musl glue guard: the loader creates a pthread before execve, which
+# makes the app main thread adopt musl's static main tsd array; uktsd
+# fini must not free that block. Shared with samples/spring-boot.
+# Idempotent: skip when already applied.
 if git -C "$LIBS_DIR/musl" apply -R --check "$MUSL_PATCH" 2>/dev/null; then
 	echo "netkraft-go: musl uktsd guard already applied"
 else
@@ -97,7 +101,7 @@ else
 	echo "netkraft-go: applied musl uktsd guard"
 fi
 
-# Apply the NetKraft wiring: stack pump in main(), the D runtime module
+# Apply the NetKraft wiring: stack bring-up in main(), the D runtime module
 # rule, and the LIBNETKRAFT / LIBPOSIX_SOCKET_POLLED selects.
 git -C "$LIBS_DIR/elfloader" checkout -q -- .
 git -C "$LIBS_DIR/elfloader" clean -qfd
