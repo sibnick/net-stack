@@ -6,6 +6,13 @@
 /// called from main.c: init once. The drain round runs inline from
 /// the nginx event loop inside epoll_wait through the caller-inline
 /// poll hook [Ticket aee47b1377]; no pump thread exists.
+///
+/// Regime: LOCKED. The nginx guest is a core posix-layer client, so
+/// every socket call enters the NetKraft D core inline under shard
+/// 0's shim lock (netkraft_posix_lock, taken by nk_shard_run /
+/// nk_shard_run_io in posix_netsock_abi.c). The drain round below is
+/// the same D core entry, so it holds the same lock for the whole
+/// round [Ticket ddb1d0caf0, shape d331cdc842].
 module nginxnk.runtime;
 
 import netkraft.meta.config : AppLimits;
@@ -41,6 +48,14 @@ private enum int WAKE_POLLHUP = 0x010;
 // posix-poll epoll (see patches/core-epoll-inline-poll.patch) from
 // its wait path when no ready events are pending.
 extern (C) int netkraft_posix_set_poll_hook(int shard, void function(int, void*) fn, void* ctx);
+
+// Shard-0 shim lock (posix_netsock_abi.c: netkraft_posix_lock/unlock).
+// See the regime note in the header: the round below and the guest's
+// inline ops share one SocketTable, both staging rings, and one
+// driver TX queue, so they take turns under this lock.
+// [Ticket ddb1d0caf0]
+extern (C) void netkraft_posix_lock();
+extern (C) void netkraft_posix_unlock();
 
 private __gshared NetdevShim device;
 private __gshared PlatformClock clock;
@@ -135,6 +150,11 @@ private __gshared int[table.NDESCRIPTORS] published;
 /// 1 ms steady-readiness re-arm beat. [Ticket 5a667c067c, c2bcedcfb0]
 private __gshared ulong[table.NDESCRIPTORS] lastPulse;
 
+/// Readiness snapshot the round fills under the shim lock and
+/// publishes after dropping it. The drain round is its only user.
+/// [Ticket ddb1d0caf0]
+private __gshared int[table.NDESCRIPTORS] levelSnap;
+
 /// Test-build policy for the ENA io-error event (net-stack ticket
 /// 57287a2053(b)): the fail-fast exit killed a healthy 74k-rps server
 /// after ONE transient RX error at t+110s. Log once, keep serving;
@@ -144,13 +164,21 @@ private extern (C) int printf(const char*, ...);
 
 extern (C) int netkraft_nginx_poll() @trusted
 {
+    // The whole core round runs under shard 0's shim lock, exactly
+    // like an inline socket call from nginx: the table, both staging
+    // rings and the driver queues have one owner at a time. The
+    // io-error warn prints after the unlock: printk calls take locks
+    // of their own and the shim lock is terminal [Ticket 1562c5c180].
+    // [Ticket ddb1d0caf0]
     int work = 0;
+    bool ioJust = false;
+    netkraft_posix_lock();
 
     device.pollRx();
     if (device.hasIoError() && !ioWarned)
     {
         ioWarned = true;
-        printf("NETKRAFT WARN: device io-error latched; continuing (test policy)\n");
+        ioJust = true;
     }
 
     size_t len;
@@ -190,6 +218,17 @@ extern (C) int netkraft_nginx_poll() @trusted
         flushPosixTxHold(0);
     }
 
+    // Snapshot every descriptor's readiness level while the lock is
+    // held, then drop the lock and publish. A publish takes the
+    // ukfile poll-queue proplock, and the shim lock order forbids a
+    // proplock under nk_lock (ticket 1562c5c180), so the wake calls
+    // must run outside the round. [Ticket ddb1d0caf0]
+    foreach (int fd; 0 .. levelSnap.length)
+        levelSnap[fd] = wakeEvents(table.ready(fd));
+    netkraft_posix_unlock();
+
+    if (ioJust)
+        printf("NETKRAFT WARN: device io-error latched; continuing (test policy)\n");
     if (deliverReadiness(nowMs))
         work = 1;
     return work;
@@ -201,9 +240,13 @@ extern (C) int netkraft_nginx_poll() @trusted
 private bool deliverReadiness(ulong nowMs) @trusted
 {
     bool pulsed = false;
+    // The levels come from the round's locked snapshot, never from
+    // the table here: this pass runs after the round dropped the
+    // shim lock, so reading the table here would race nginx's inline
+    // ops. [Ticket ddb1d0caf0]
     for (int fd; fd < published.length; fd++)
     {
-        int cur = wakeEvents(table.ready(fd));
+        int cur = levelSnap[fd];
         int prev = published[fd];
         bool changed = cur != prev;
         bool rearm = cur != 0 && nowMs - lastPulse[fd] >= 1;
