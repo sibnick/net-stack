@@ -28,12 +28,19 @@ crash surface the JVM cells carry is out of scope.
 - The app is the upstream [mccutchen/go-httpbin](https://github.com/mccutchen/go-httpbin)
   at the pinned tag (v2.9.2). Nothing in it knows about Unikraft.
 - `build_app.sh` compiles `./cmd/go-httpbin` with `CGO_ENABLED=0
-  GOOS=linux GOARCH=amd64`: a pure static binary. The script fails the
-  build if the ELF carries a program interpreter.
-- The guest root filesystem (`build_rootfs.sh`) is just that binary at
-  `/usr/bin/go-httpbin` plus empty `/tmp`, `/etc`, and `/root`.
-  `build_initrd.sh` packs it as cpio; the kernel build embeds it
-  (vfscore EINITRD), so QEMU boots with `-kernel` alone.
+  GOOS=linux GOARCH=amd64 -buildmode=pie`. `-buildmode=pie` is
+  required, not optional: app-elfloader's loader rejects
+  non-position-independent images ("ELF executable is not
+  position-independent!"). Go answers with a static `ET_DYN` that
+  carries the standard `PT_INTERP` hint but zero `DT_NEEDED` entries,
+  so the script checks those two facts instead of PT_INTERP absence.
+- The guest root filesystem (`build_rootfs.sh`) is the binary at
+  `/usr/bin/go-httpbin`, the glibc `ld.so` at
+  `/lib64/ld-linux-x86-64.so.2` (it relocates the self-contained
+  image and jumps; nothing else is ever loaded), plus empty `/tmp`,
+  `/etc`, and `/root`. `build_initrd.sh` packs it as cpio; the kernel
+  build embeds it (vfscore EINITRD), so QEMU boots with `-kernel`
+  alone.
 - The app is the external [app-elfloader](https://github.com/unikraft/app-elfloader)
   template, pinned and patched by `fetch_deps.sh`
   (`patches/app-elfloader-netkraft.patch`). The patch starts the

@@ -30,14 +30,25 @@ fi
 mkdir -p "$OUT_DIR"
 export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 export GOFLAGS=-trimpath GOPATH="${GOPATH:-$SAMPLE_DIR/workdir/gopath}"
-"$go_bin" -C "$SRC_DIR" build -o "$OUT" ./cmd/go-httpbin
+# -buildmode=pie: app-elfloader's loader rejects non-position-
+# independent images ("ELF executable is not position-independent").
+# Go answers with an ET_DYN static binary: still no libc, still no
+# program interpreter; the runtime relocates itself.
+"$go_bin" -C "$SRC_DIR" build -buildmode=pie -o "$OUT" ./cmd/go-httpbin
 
-# Confirm the ticket's static-ELF contract: no ELF interpreter means
-# nothing is loaded at exec time. A dynamic build here is a build bug,
-# not a runtime surprise to debug inside the guest.
-if readelf -l "$OUT" 2>/dev/null | grep -q INTERP; then
-	echo "netkraft-go: $OUT has a program interpreter: not static" >&2
+# Confirm the ticket's static contract a different way than PT_INTERP:
+# a Go PIE always carries the ld.so hint, but with zero DT_NEEDED
+# entries the loader has no library to resolve; it only relocates the
+# image and jumps. A DT_NEEDED here means a dynamic build crept in -
+# a build bug, not a runtime surprise to debug inside the guest.
+if readelf -d "$OUT" 2>/dev/null | grep -q NEEDED; then
+	echo "netkraft-go: $OUT has DT_NEEDED entries: not static" >&2
 	file "$OUT" >&2
+	exit 1
+fi
+# The loader requires ET_DYN: fail fast, not as a guest boot error.
+if ! readelf -h "$OUT" 2>/dev/null | grep -q "Type:[[:space:]]*DYN"; then
+	echo "netkraft-go: $OUT is not ET_DYN: app-elfloader would reject it" >&2
 	exit 1
 fi
 echo "netkraft-go: static binary at $OUT"
