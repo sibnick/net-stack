@@ -251,6 +251,13 @@ struct UkNetdevOps
     ushort function(void* dev) mtuGetFn;
     int function(void* dev, ushort qid, UkNetbuf** pkt) rxOneFn;
     int function(void* dev, ushort qid, UkNetbuf* pkt) txOneFn;
+    /// Rings the device TX doorbell once: delivers every frame an
+    /// accepted txOneFn call enqueued but did not notify. The pinned
+    /// core exports it only when the deferred-kick patch is applied
+    /// (samples/go-httpbin/patches/core-virtio-deferred-kick.patch,
+    /// ticket 9708d7c1cd); without the patch the wrapper answers
+    /// -ENOSYS on first use and the shim keeps per-frame notifies.
+    int function(void* dev) txKickFn;
     /// Batch RX pop: one call delivers up to max frame slots and the
     /// stop status. Null on mock ops; poll paths then use rxOneFn.
     /// [Ticket 8544104a75]
@@ -284,6 +291,7 @@ version (Unikraft)
         ushort netkraft_uk_netdev_mtu_get(void* dev);
         int netkraft_uk_netdev_rx_one(void* dev, ushort qid, void** pkt);
         int netkraft_uk_netdev_tx_one(void* dev, ushort qid, void* pkt);
+        int netkraft_uk_netdev_tx_kick(void* dev);
         int netkraft_uk_netdev_rx_burst(void* dev, ushort qid,
                 UkRxSlot* slots, int max, UkRxEnd* end);
         void* netkraft_uk_netbuf_alloc(void* allocator, size_t len,
@@ -347,6 +355,11 @@ version (Unikraft)
         return netkraft_uk_netdev_tx_one(dev, qid, cast(void*) pkt);
     }
 
+    private int ukTxKick(void* dev) @system @nogc nothrow
+    {
+        return netkraft_uk_netdev_tx_kick(dev);
+    }
+
     private int ukRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) @system @nogc nothrow
     {
         return netkraft_uk_netdev_rx_burst(dev, qid, slots, max, end);
@@ -396,6 +409,7 @@ version (Unikraft)
         ops.mtuGetFn = &ukMtuGet;
         ops.rxOneFn = &ukRxOne;
         ops.txOneFn = &ukTxOne;
+        ops.txKickFn = &ukTxKick;
         ops.rxBurstFn = &ukRxBurst;
         ops.allocNetbufFn = &ukAllocNetbuf;
         ops.netbufDataFn = &ukNetbufData;
@@ -473,6 +487,13 @@ struct NetdevClassifierStats
     ulong quicRetryTxImmediate;
 }
 
+/// The process's primary TX shim. The posix ABI opens one TX batch
+/// window per inline op on this shim, so a send op that emits many
+/// frames stages them all and leaves with one flush and one doorbell
+/// [Ticket 9708d7c1cd]. setDriver registers the shim it configures;
+/// a process with several shims keeps the last one registered.
+private __gshared NetdevShim* nkPrimaryShim;
+
 /// Safe driver shim isolating raw pointers and staging packets in ring buffers.
 struct NetdevShim
 {
@@ -500,6 +521,8 @@ struct NetdevShim
     private bool initialized;
     private bool started;
     private bool ioError;
+    private bool kickUnsupported; // txKickFn answered an error once
+    private int txBatchDepth; // open TX batch windows, ticket 9708d7c1cd
     private ulong lastRxTsNs;
 
     /// Creates a shim from driver ops, allocator, and platform clock.
@@ -524,6 +547,7 @@ struct NetdevShim
         rxPoolBound = false;
         txPoolBound = false;
         rxPolicies = (PolicyState*[MAX_QUEUE_SLOTS]).init;
+        nkPrimaryShim = &this;
     }
 
     /// Binds a dedicated allocator pool to RX queue qid for the next init().
@@ -1068,6 +1092,11 @@ struct NetdevShim
             classifierStats.txImmediateFailed++;
             return false;
         }
+        // The immediate path submits one frame with no batch behind
+        // it: ring the doorbell for it on a deferred-notify driver,
+        // or it sits in the virtqueue until the next flush.
+        // [Ticket 9708d7c1cd]
+        kickTx();
         classifierStats.txImmediateSent++;
         return true;
     }
@@ -1114,8 +1143,53 @@ struct NetdevShim
     {
         if (!stageTxBatched(pkt, csumSeed))
             return false;
-        flushAllTx(); // a refused batch stays staged for the pump
+        // An open batch window defers the flush: the frame stays in
+        // the ring, and endTxBatch sends the batch with one doorbell.
+        // [Ticket 9708d7c1cd]
+        if (txBatchDepth == 0)
+            flushAllTx(); // a refused batch stays staged for the pump
         return true;
+    }
+
+    /// Opens a TX batch window. While any window is open,
+    /// stageAndKick stages frames without flushing. The paired
+    /// endTxBatch closes the window and sends the batch as one flush.
+    /// The caller must be the sole owner of the device for the whole
+    /// window: callers hold shard 0's shim lock, the same lock that
+    /// serializes every other submit path [Ticket 9708d7c1cd].
+    /// Windows nest; every close sends what the ring holds.
+    void beginTxBatch() @trusted
+    {
+        txBatchDepth++;
+    }
+
+    /// Closes one batch window and sends whatever the staging ring
+    /// holds: a close with frames pending flushes them in one batch, so
+    /// the window costs one driver flush call and, on a deferred-notify
+    /// driver, one doorbell. A close never loses or reorders frames: the
+    /// staging ring is FIFO and every frame it hands over was already
+    /// accepted by the sink contract. Reports whether it submitted any
+    /// frame. [Ticket 9708d7c1cd]
+    bool endTxBatch() @trusted
+    {
+        if (txBatchDepth > 0)
+            txBatchDepth--;
+        if (txRing.count() > 0)
+            return flushAllTx() > 0;
+        return false;
+    }
+
+    /// Rings the driver doorbell once, after a batch of accepted
+    /// submits. Drivers that notify per submit inside txOneFn leave
+    /// txKickFn null (or answer an error once); for those the shim
+    /// changes nothing, and this call records that and stops trying.
+    /// [Ticket 9708d7c1cd]
+    private void kickTx() @trusted
+    {
+        if (ops.txKickFn is null || kickUnsupported)
+            return;
+        if (ops.txKickFn(ops.devHandle) != 0)
+            kickUnsupported = true;
     }
 
     /// Flushes every currently staged TX packet to the driver in one batch.
@@ -1160,8 +1234,29 @@ struct NetdevShim
             ioError = true;
             txRing.releaseRead();
         }
+        // One doorbell per submitted batch: a deferred-notify driver
+        // held the ring back to this point. [Ticket 9708d7c1cd]
+        if (sent > 0)
+            kickTx();
         return sent;
     }
+}
+
+/// TX batch window entries for the posix ABI. nk_shard_run brackets
+/// each inline op with these, so all frames one op emits share one
+/// flush and one doorbell [Ticket 9708d7c1cd]. No-op until a sample
+/// registers its device shim through setDriver.
+extern (C) void netkraft_netdev_tx_begin() @trusted @nogc nothrow
+{
+    if (nkPrimaryShim !is null)
+        nkPrimaryShim.beginTxBatch();
+}
+
+/// Closes the window above; the last close flushes the batch.
+extern (C) void netkraft_netdev_tx_end() @trusted @nogc nothrow
+{
+    if (nkPrimaryShim !is null)
+        nkPrimaryShim.endTxBatch();
 }
 
 private void emitStatelessDropReply(ref PolicyState policy, const(ubyte)[] headView,
@@ -1320,6 +1415,18 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     private ulong lastRxTsNs;
     private bool ioError;
     private bool bound;
+    private bool kickUnsupported; // txKickFn answered an error once
+
+    /// Rings the queue's doorbell once after a submitted batch, on a
+    /// deferred-notify driver; no-ops when the driver notifies per
+    /// submit (null txKickFn or one error answer). [Ticket 9708d7c1cd]
+    private void kickTx() @trusted
+    {
+        if (ops.txKickFn is null || kickUnsupported)
+            return;
+        if (ops.txKickFn(ops.devHandle) != 0)
+            kickUnsupported = true;
+    }
 
     private void bindFromShim(UkNetdevOps driverOps, UkNetdevInfo info, UkAllocator txAllocator,
             PlatformClock clk, ushort queueId, PolicyState* p, size_t inspectLimit) @trusted
@@ -1848,6 +1955,9 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             classifierStats.txImmediateFailed++;
             return false;
         }
+        // Ring the doorbell for this one-frame submit on a
+        // deferred-notify driver. [Ticket 9708d7c1cd]
+        kickTx();
         classifierStats.txImmediateSent++;
         return true;
     }
@@ -2070,6 +2180,10 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             freeNetbuf(nb);
         }
         unlockTx();
+        // One doorbell per submitted batch on a deferred-notify
+        // driver. [Ticket 9708d7c1cd]
+        if (sent > 0)
+            kickTx();
         return sent;
     }
 

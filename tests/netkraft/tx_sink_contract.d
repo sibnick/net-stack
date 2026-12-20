@@ -24,9 +24,8 @@ import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.net.wire.headers : ETH_HLEN, IPV4_HLEN_MIN, UDP_HLEN;
 import netkraft.plat.unikraft.alloc : UkAllocator;
 import netkraft.plat.unikraft.clock : PlatformClock;
-import netkraft.plat.unikraft.netdev : NetdevShim, NetdevStatus,
-    UK_NETDEV_F_PARTIAL_CSUM, UK_NETDEV_STATUS_SUCCESS, UkHwAddr, UkNetbuf,
-    UkNetdevConf, UkNetdevInfo, UkNetdevOps;
+import netkraft.plat.unikraft.netdev : NetdevShim, NetdevStatus, UK_NETDEV_F_PARTIAL_CSUM,
+    UK_NETDEV_STATUS_SUCCESS, UkHwAddr, UkNetbuf, UkNetdevConf, UkNetdevInfo, UkNetdevOps;
 import netkraft.plat.unikraft.ring : DEFAULT_RING_CAPACITY;
 import netkraft.posix.shard : SocketShard;
 import netkraft.posix.socket : bridgeBind, bridgeCreate, bridgeSendTo,
@@ -66,6 +65,9 @@ private struct SinkDev
     size_t allocs;
     size_t frees;
     size_t accepted;
+    size_t kicks; /// accepted batch doorbells (deferred-notify driver)
+    size_t kickTries; /// every txKickFn call, working or not
+    bool kickSupported; /// false models a core without the kick patch
     ubyte[128] firstPayloadByte; /// payload tag of each accepted UDP frame
     bool[128] partialCsumSeen; /// whether each accepted frame carried partial checksum
 
@@ -213,6 +215,24 @@ static int sTxOne(void* d, ushort qid, UkNetbuf* pkt) @system @nogc nothrow
     return UK_NETDEV_STATUS_SUCCESS;
 }
 
+// ---------------------------------------------------------------------------
+// TX doorbell contract [Ticket 9708d7c1cd]: a deferred-notify driver
+// (kickSupported) gets exactly one virtqueue_host_notify per submitted
+// batch, one batch window costs one doorbell for all its frames, and a
+// core without the deferred-kick patch (kickSupported false, the weak
+// symbol null in production) is probed once and never called again.
+// ---------------------------------------------------------------------------
+
+static int sTxKick(void* d) @system @nogc nothrow
+{
+    auto m = cast(SinkDev*) d;
+    m.kickTries += 1;
+    if (!m.kickSupported)
+        return -38; // -ENOSYS: no deferred doorbell on this driver
+    m.kicks += 1;
+    return 0;
+}
+
 private UkNetdevOps sinkOps() @trusted
 {
     UkNetdevOps ops;
@@ -226,6 +246,7 @@ private UkNetdevOps sinkOps() @trusted
     ops.mtuGetFn = &sMtuGet;
     ops.rxOneFn = &sRxOne;
     ops.txOneFn = &sTxOne;
+    ops.txKickFn = &sTxKick;
     ops.allocNetbufFn = &sAllocNetbuf;
     ops.netbufDataFn = &sNetbufData;
     ops.netbufLengthFn = &sNetbufLength;
@@ -264,8 +285,8 @@ private int offloadSink(const(ubyte)* data, size_t len) @trusted @nogc nothrow
 // Fixtures
 // ---------------------------------------------------------------------------
 
-private SocketShard* bringUp(int function(const(ubyte)*, size_t) @trusted @nogc nothrow sink,
-        bool offload = false) @trusted
+private SocketShard* bringUp(int function(const(ubyte)*,
+        size_t) @trusted @nogc nothrow sink, bool offload = false) @trusted
 {
     dev = SinkDev.init;
     dev.offloadEnabled = offload;
@@ -304,8 +325,8 @@ private void sendTagged(int fd, ubyte tag, ulong nowMs) @trusted
 {
     ubyte[16] payload;
     payload[] = tag;
-    assert(bridgeSendTo(fd, PEER_IP.ptr, PEER_PORT, payload.ptr, payload.length, nowMs)
-            == payload.length);
+    assert(bridgeSendTo(fd, PEER_IP.ptr, PEER_PORT, payload.ptr,
+            payload.length, nowMs) == payload.length);
 }
 
 // ---------------------------------------------------------------------------
@@ -471,5 +492,189 @@ private void sendTagged(int fd, ubyte tag, ulong nowMs) @trusted
     assert(dev.firstPayloadByte[DEFAULT_RING_CAPACITY + 1] == 0xB2);
     assert(dev.partialCsumSeen[DEFAULT_RING_CAPACITY + 1]);
     assert(!shim.hasIoError());
+    assert(dev.live() == 0);
+}
+
+@("tx kick: one doorbell per submitted batch; none on a driver without the deferred-kick patch")
+@trusted unittest
+{
+    auto sh = bringUp(&fixedSink);
+    scope (exit)
+    {
+        resetPosixBridge();
+        activeShard = null;
+        free(sh);
+    }
+    immutable int fd = udpSocket();
+
+    // Deferred-notify driver (the kick patch is applied): each flush
+    // that submits frames rings the doorbell exactly once.
+    dev.kickSupported = true;
+    sendTagged(fd, 0xA1, 10);
+    sendTagged(fd, 0xB2, 11);
+    sendTagged(fd, 0xC3, 12);
+    assert(dev.accepted == 3);
+    assert(dev.kicks == 3); // no window: one single-frame flush per send
+
+    // Core without the patch (weak symbol null): the shim probes the
+    // kick once, sees the failure answer, and stops calling it. The
+    // driver notifies per frame inside txOneFn, so correctness stands.
+    auto sh2 = bringUp(&fixedSink);
+    scope (exit)
+    {
+        resetPosixBridge();
+        activeShard = null;
+        free(sh2);
+    }
+    immutable int fd2 = udpSocket();
+    sendTagged(fd2, 0xA1, 10);
+    sendTagged(fd2, 0xB2, 11);
+    assert(dev.accepted == 2);
+    assert(dev.kicks == 0);
+    assert(dev.kickTries == 1); // probed once on the first batch, then remembered
+}
+
+@("tx kick: one batch window stages without notifying and closes with one flush and one doorbell")
+@trusted unittest
+{
+    auto sh = bringUp(&fixedSink);
+    scope (exit)
+    {
+        resetPosixBridge();
+        activeShard = null;
+        free(sh);
+    }
+    immutable int fd = udpSocket();
+    dev.kickSupported = true;
+
+    // The posix ABI brackets one inline op like this: the sink accepts
+    // every frame (commit-after-accept holds), nothing reaches the
+    // driver, and the doorbell stays silent until the window closes.
+    shim.beginTxBatch();
+    sendTagged(fd, 0xA1, 10);
+    sendTagged(fd, 0xB2, 11);
+    sendTagged(fd, 0xC3, 12);
+    assert(shim.txPending() == 3);
+    assert(dev.accepted == 0);
+    assert(dev.kicks == 0);
+    assert(!hasPosixTxHold(0)); // each frame was accepted at staging
+    assert(shim.endTxBatch());
+    assert(shim.txPending() == 0);
+    assert(dev.accepted == 3);
+    assert(dev.firstPayloadByte[0 .. 3] == [0xA1, 0xB2, 0xC3]); // FIFO kept
+    assert(dev.kicks == 1); // the whole window cost one doorbell
+    assert(dev.live() == 0);
+}
+
+@("tx kick: windows nest; every close sends what the ring holds, once and in order")
+@trusted unittest
+{
+    auto sh = bringUp(&fixedSink);
+    scope (exit)
+    {
+        resetPosixBridge();
+        activeShard = null;
+        free(sh);
+    }
+    immutable int fd = udpSocket();
+    dev.kickSupported = true;
+
+    shim.beginTxBatch();
+    sendTagged(fd, 0xA1, 10);
+    shim.beginTxBatch(); // a nested bracket (a blocked op overlapping a peer's)
+    sendTagged(fd, 0xB2, 11);
+    // A close sends the ring unconditionally: frames A1 and B2 were
+    // already accepted by the table, so sending them at the inner
+    // close is early, never lost, and keeps FIFO order.
+    assert(shim.endTxBatch());
+    assert(dev.accepted == 2);
+    assert(dev.firstPayloadByte[0 .. 2] == [0xA1, 0xB2]);
+    assert(dev.kicks == 1);
+    assert(!shim.endTxBatch()); // outer close: nothing left to send
+    assert(dev.kicks == 1);
+    assert(dev.live() == 0);
+}
+
+@("tx kick: a refused end-of-batch flush keeps frames staged and retries with one doorbell")
+@trusted unittest
+{
+    auto sh = bringUp(&fixedSink);
+    scope (exit)
+    {
+        resetPosixBridge();
+        activeShard = null;
+        free(sh);
+    }
+    immutable int fd = udpSocket();
+    dev.kickSupported = true;
+
+    shim.beginTxBatch();
+    sendTagged(fd, 0xA1, 10);
+    sendTagged(fd, 0xB2, 11);
+    dev.ringFull = true; // the driver refuses the whole closing batch
+    assert(!shim.endTxBatch());
+    assert(shim.txPending() == 2); // frames stay in the ring, once each
+    assert(dev.accepted == 0);
+    assert(dev.kicks == 0); // nothing submitted: no doorbell
+
+    dev.ringFull = false;
+    assert(shim.flushAllTx() == 2);
+    assert(dev.accepted == 2);
+    assert(dev.firstPayloadByte[0 .. 2] == [0xA1, 0xB2]);
+    assert(dev.kicks == 1);
+    assert(dev.live() == 0);
+}
+
+@("tx kick: a full staging ring inside a window flushes under pressure and keeps order")
+@trusted unittest
+{
+    auto sh = bringUp(&fixedSink);
+    scope (exit)
+    {
+        resetPosixBridge();
+        activeShard = null;
+        free(sh);
+    }
+    immutable int fd = udpSocket();
+    dev.kickSupported = true;
+
+    // The window defers flushes, but a staging ring that fills forces
+    // one: stageTxBatched drains the backlog before pushing, so no
+    // frame is ever dropped and the doorbell rings per real batch.
+    shim.beginTxBatch();
+    foreach (i; 0 .. DEFAULT_RING_CAPACITY + 2)
+        sendTagged(fd, cast(ubyte)(0x10 + i % 0xEF), 10 + i);
+    assert(dev.accepted == DEFAULT_RING_CAPACITY); // the forced batch already left
+    assert(dev.kicks == 1);
+    assert(shim.txPending() == 2);
+    assert(shim.endTxBatch());
+    assert(dev.accepted == DEFAULT_RING_CAPACITY + 2);
+    assert(dev.kicks == 2); // forced batch + closing batch
+    bool ordered = true;
+    foreach (i; 0 .. DEFAULT_RING_CAPACITY + 2)
+        ordered &= dev.firstPayloadByte[i] == cast(ubyte)(0x10 + i % 0xEF);
+    assert(ordered);
+    assert(dev.live() == 0);
+}
+
+@("tx kick: txImmediate rings the doorbell for its single frame")
+@trusted unittest
+{
+    auto sh = bringUp(&fixedSink);
+    scope (exit)
+    {
+        resetPosixBridge();
+        activeShard = null;
+        free(sh);
+    }
+    dev.kickSupported = true;
+
+    // Control frames bypass the staging ring; on a deferred-notify
+    // driver they must ring their own doorbell or sit unseen.
+    ubyte[64] frame;
+    frame[] = 0x33;
+    assert(shim.txImmediate(frame[]));
+    assert(dev.accepted == 1);
+    assert(dev.kicks == 1);
     assert(dev.live() == 0);
 }

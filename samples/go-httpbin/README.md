@@ -66,6 +66,12 @@ crash surface the JVM cells carry is out of scope.
   when the stack state changes. The round holds the shard-0 shim lock,
   snapshots readiness under it, and publishes after dropping it
   [Ticket d331cdc842]. There is no pump thread.
+- The ABI bracket batches TX [Ticket 9708d7c1cd]. `nk_shard_run` and
+  `nk_shard_run_io` open a batch window around each inline op under
+  the shard lock, so every frame one send op emits stages without a
+  flush and leaves with one flush and one host notify at op end. With
+  the deferred-kick core patch applied (`fetch_deps.sh`), a round or a
+  multi-segment send costs one doorbell instead of one per frame.
 - The guest takes the static address `10.0.2.15`, the QEMU user-netting
   default. Ports are pinned: the guest listens on `:8080` (the real
   go-httpbin v2.9.2 default, confirmed on the guest console; the
@@ -89,7 +95,7 @@ crash surface the JVM cells carry is out of scope.
 ```sh
 ./fetch_deps.sh     # clones app-elfloader + libelf + musl + go-httpbin
                     # into workdir/libs, pins the Unikraft core,
-                    # applies both NetKraft patches
+                    # applies the three NetKraft core patches
 ./build_app.sh      # static Go build -> workdir/bin/go-httpbin
 ./build_rootfs.sh   # assembles workdir/rootfs: just the binary + dirs
 ./build_initrd.sh   # packs workdir/initrd.cpio (~4 MB)
@@ -219,6 +225,7 @@ state between requests.
 | `runtime.d` | NetKraft bring-up and the inline RX/TX/timer drain round (D). |
 | `patches/app-elfloader-netkraft.patch` | Stack bring-up hook in `main()`, build rules, LIBNETKRAFT selects. |
 | `patches/core-epoll-inline-poll.patch` | Core patch, shared with `samples/nginx`: posix-poll epoll gains the weak inline-drain call site [Ticket aee47b1377]. Applied by `fetch_deps.sh`. |
+| `patches/core-virtio-deferred-kick.patch` | Core patch, shared with `samples/nginx`: the virtio driver defers its doorbell to `virtio_netdev_tx_flush`, so one flush or one batched op costs one host notify instead of one per frame [Ticket 9708d7c1cd]. Applied by `fetch_deps.sh`; the shim falls back to per-frame notifies when the patch is absent. |
 | `patches/musl-uktsd-guard.patch` | musl glue guard shared with `samples/spring-boot`. |
 | `fetch_deps.sh`, `build_app.sh`, `build_rootfs.sh`, `build_initrd.sh`, `run_qemu.sh` | Setup, Go build, packaging, launch. |
 | `workdir/` | Cloned ports, Go binary, rootfs, initrd, kernel build. Not tracked. |

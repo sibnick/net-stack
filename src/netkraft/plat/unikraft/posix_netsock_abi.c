@@ -378,6 +378,15 @@ int netkraft_posix_pump_bind(int shard)
 	return 0;
 }
 
+/* TX batch window entries from the net-stack netdev shim (D): a
+ * bracketed op stages every frame it emits and flushes the batch
+ * once, at op end [Ticket 9708d7c1cd]. They are called only on the
+ * paths below, inline under the shard lock, the same lock that
+ * serializes every other submitter; netdev.d keeps the window depth
+ * there. No-op until a sample registers its device shim. */
+extern void netkraft_netdev_tx_begin(void);
+extern void netkraft_netdev_tx_end(void);
+
 static long nk_shard_run(int shard, nk_op_fn fn, void *args)
 {
 	struct uk_thread *exec;
@@ -394,7 +403,9 @@ static long nk_shard_run(int shard, nk_op_fn fn, void *args)
 		long rc;
 
 		nk_lock_shard(shard);
+		netkraft_netdev_tx_begin();
 		rc = fn(args);
+		netkraft_netdev_tx_end();
 		nk_unlock_shard(shard);
 		return rc;
 	}
@@ -462,7 +473,9 @@ static long nk_shard_run_io(int shard, int fd, nk_op_fn fn, void *args)
 	if (!nk_blocking(fd))
 		return nk_shard_run(shard, fn, args);
 	nk_lock_shard(shard);
+	netkraft_netdev_tx_begin();
 	long res = fn(args);
+	netkraft_netdev_tx_end();
 	nk_unlock_shard(shard);
 	return res;
 }

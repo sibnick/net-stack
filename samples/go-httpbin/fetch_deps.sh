@@ -70,6 +70,20 @@ else
 	echo "netkraft-go: applied core inline-poll patch"
 fi
 
+# Core deferred TX kick patch [Ticket 9708d7c1cd]: the pinned virtio
+# driver notifies the host per submitted frame. The patch defers the
+# doorbell to virtio_netdev_tx_flush, which the NetKraft shim rings
+# once per submitted batch. The shim detects the symbol through a weak
+# extern, so a build from an unpatched core stays correct with
+# per-frame notifies. Idempotent: skip when applied.
+CORE_KICK_PATCH="$SAMPLE_DIR/patches/core-virtio-deferred-kick.patch"
+if git -C "$UK_DIR" apply -R --check "$CORE_KICK_PATCH" 2>/dev/null; then
+	echo "netkraft-go: core deferred-kick patch already applied"
+else
+	git -C "$UK_DIR" apply "$CORE_KICK_PATCH"
+	echo "netkraft-go: applied core deferred-kick patch"
+fi
+
 clone_or_update() {
 	name=$1 url=$2 rev=$3
 	if [ -d "$LIBS_DIR/$name/.git" ]; then
