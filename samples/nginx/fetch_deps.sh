@@ -70,4 +70,19 @@ else
 	git -C "$CORE_DIR" apply "$CORE_PATCH"
 	echo "netkraft-nginx: applied core inline-poll patch"
 fi
+
+# Core deferred TX kick patch [Ticket 9708d7c1cd]: the pinned virtio
+# driver notifies the host per submitted frame. The patch defers the
+# doorbell to virtio_netdev_tx_flush, which the NetKraft shim rings
+# once per submitted batch, so a drain round or send op costs one
+# notify. The shim detects the symbol through a weak extern, so an
+# unpatched core stays correct with per-frame notifies. Same file as
+# samples/go-httpbin ships. Idempotent: skip when applied.
+CORE_KICK_PATCH="$SAMPLE_DIR/patches/core-virtio-deferred-kick.patch"
+if git -C "$CORE_DIR" apply --reverse --check "$CORE_KICK_PATCH" 2>/dev/null; then
+	echo "netkraft-nginx: core deferred-kick patch already applied"
+else
+	git -C "$CORE_DIR" apply "$CORE_KICK_PATCH"
+	echo "netkraft-nginx: applied core deferred-kick patch"
+fi
 echo "netkraft-nginx: deps ready under $LIBS_DIR (nginx port patched for NetKraft)"

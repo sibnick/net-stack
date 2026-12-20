@@ -155,6 +155,25 @@ int netkraft_uk_netdev_tx_one(void *dev, uint16_t qid, void *pkt) {
   return uk_netdev_tx_one(dev, qid, pkt);
 }
 
+/* Deferred TX doorbell [Ticket 9708d7c1cd]. The pinned core rings the
+ * virtio queue inside every tx_one submit. The sample-applied
+ * deferred-kick patch (samples/go-httpbin/patches/) moves that
+ * doorbell out of submit into virtio_netdev_tx_flush(), so a batch of
+ * submitted frames costs one notify. The declaration is weak: on a
+ * core without the patch the symbol is null at link time, this
+ * wrapper answers -ENOSYS once, and the shim keeps per-frame
+ * notifies. Contract on a patched core: every TX submitter must call
+ * this after its last accepted submit; the NetKraft shims do. */
+void virtio_netdev_tx_flush(struct uk_netdev *dev)
+    __attribute__((weak));
+
+int netkraft_uk_netdev_tx_kick(void *dev) {
+  if (virtio_netdev_tx_flush == NULL)
+    return -ENOSYS;
+  virtio_netdev_tx_flush((struct uk_netdev *) dev);
+  return 0;
+}
+
 /* Yield for the D TX-gate spin [Ticket d9e9369b56]. uk_sched_yield()
  * is a C static inline, so the D netdev shim cannot call it directly;
  * this thin wrapper exposes it. On a cooperative scheduler it hands
