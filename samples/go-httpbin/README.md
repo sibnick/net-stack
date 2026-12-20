@@ -117,8 +117,9 @@ Useful overrides:
 ```sh
 make UK_ROOT=/path/to/unikraft
 GO=/path/to/go ./build_app.sh
+STRIP=1 ./build_app.sh    # drop Go debug sections (~3 MB smaller binary)
 HOST_PORT=19101 MEM=2048 ./run_qemu.sh
-APP_ARGS="go-httpbin -listen :9101" GUEST_PORT=9101 ./run_qemu.sh
+APP_ARGS="go-httpbin -port 9101" GUEST_PORT=9101 ./run_qemu.sh
 ```
 
 ## Kernel configuration notes
@@ -169,6 +170,12 @@ debugging time in this sample family:
   `POSIX_MAX_*_SOCKETS` in `src/netkraft/posix/socket.d`). That is
   plenty for a curl session; it is not a production connection table.
 - The QEMU hostfwd is TCP-only, like the other samples.
+- App responses that need more than one segment stall on the
+  guest-serve path: `GET /get?q=<800 chars>` never returns a byte
+  while the 100-char form works, and echo bodies over one MSS fail
+  the same way. Filed as its own defect ticket `b6e694596f` with the
+  pcap and repro; the five acceptance checks pass because their
+  responses fit one segment.
 - If the Go runtime faults, treat it as a posix-process/NetKraft seam
   defect, not an app defect: the paths to watch are `clone` and
   `rt_sigaction` (SIGURG preemption), `epoll_wait` (netpoll), `futex`,

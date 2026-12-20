@@ -30,11 +30,19 @@ fi
 mkdir -p "$OUT_DIR"
 export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 export GOFLAGS=-trimpath GOPATH="${GOPATH:-$SAMPLE_DIR/workdir/gopath}"
+# STRIP=1 drops the Go debug sections (~3 MB on v2.9.2) at the cost of
+# undecodable stack traces if the Go runtime ever faults. Off by
+# default: fault diagnosis is the point of a Go-runtime sample.
+if [ "${STRIP:-0}" = 1 ]; then
+	ldflags="-s -w"
+else
+	ldflags=""
+fi
 # -buildmode=pie: app-elfloader's loader rejects non-position-
 # independent images ("ELF executable is not position-independent").
-# Go answers with an ET_DYN static binary: still no libc, still no
-# program interpreter; the runtime relocates itself.
-"$go_bin" -C "$SRC_DIR" build -buildmode=pie -o "$OUT" ./cmd/go-httpbin
+# Go answers with an ET_DYN binary: no libc, zero DT_NEEDED entries,
+# so the loader only relocates it and jumps.
+"$go_bin" -C "$SRC_DIR" build -buildmode=pie ${ldflags:+-ldflags="$ldflags"} -o "$OUT" ./cmd/go-httpbin
 
 # Confirm the ticket's static contract a different way than PT_INTERP:
 # a Go PIE always carries the ld.so hint, but with zero DT_NEEDED
