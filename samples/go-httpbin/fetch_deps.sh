@@ -84,6 +84,20 @@ else
 	echo "netkraft-go: applied core deferred-kick patch"
 fi
 
+# Core PIT block-underflow patch [Ticket fdbcf2a4d4]: the pinned KVM
+# clock block path subtracts an expired deadline unsigned. The wrap
+# arms the PIT for its full 65535-tick range, so a short epoll park
+# slice sleeps 54.9 ms and stalls every burst request behind it. The
+# patch returns on an expired deadline. TCG hides the race; KVM hits
+# it under request load. Idempotent: skip when applied.
+CORE_PIT_PATCH="$SAMPLE_DIR/patches/core-pit-block-underflow.patch"
+if git -C "$UK_DIR" apply -R --check "$CORE_PIT_PATCH" 2>/dev/null; then
+	echo "netkraft-go: core pit-block-underflow patch already applied"
+else
+	git -C "$UK_DIR" apply "$CORE_PIT_PATCH"
+	echo "netkraft-go: applied core pit-block-underflow patch"
+fi
+
 clone_or_update() {
 	name=$1 url=$2 rev=$3
 	if [ -d "$LIBS_DIR/$name/.git" ]; then

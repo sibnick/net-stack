@@ -40,7 +40,12 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
   `virtio_netdev_tx_flush`, so a drain round or a send op that emits
   many frames rings the host once instead of once per frame. The
   netdev shim detects the symbol and falls back to the old per-frame
-  notifies on a core without the patch.
+  notifies on a core without the patch. It also applies
+  `patches/core-pit-block-underflow.patch` [Ticket fdbcf2a4d4]: the
+  pinned KVM block path subtracts an expired park deadline unsigned,
+  the wrap arms the PIT for its full range, and the guest sleeps
+  54.9 ms past the deadline. The patch returns on an expired
+  deadline, so KVM guests wake on time.
   The Spring Boot sample keeps its own pump thread.
 - `runtime.d` mirrors the poll cycle of `tests/unikraft/guest.d`:
   drain the netdev RX ring into `SocketTable.ingest`, run

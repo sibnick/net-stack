@@ -85,4 +85,17 @@ else
 	git -C "$CORE_DIR" apply "$CORE_KICK_PATCH"
 	echo "netkraft-nginx: applied core deferred-kick patch"
 fi
+
+# Core PIT block-underflow patch [Ticket fdbcf2a4d4]: the pinned KVM
+# clock block path subtracts an expired deadline unsigned. The wrap
+# arms the PIT for its full 65535-tick range, so a short park slice
+# sleeps 54.9 ms. The patch returns on an expired deadline. Same file
+# as samples/go-httpbin ships. Idempotent: skip when applied.
+CORE_PIT_PATCH="$SAMPLE_DIR/patches/core-pit-block-underflow.patch"
+if git -C "$CORE_DIR" apply --reverse --check "$CORE_PIT_PATCH" 2>/dev/null; then
+	echo "netkraft-nginx: core pit-block-underflow patch already applied"
+else
+	git -C "$CORE_DIR" apply "$CORE_PIT_PATCH"
+	echo "netkraft-nginx: applied core pit-block-underflow patch"
+fi
 echo "netkraft-nginx: deps ready under $LIBS_DIR (nginx port patched for NetKraft)"
