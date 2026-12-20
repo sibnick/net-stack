@@ -523,6 +523,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// table keeps the buffer-return contract: the frame rides
     /// txFrameBuf and the caller stages it.
     private PosixEmitSink emitSink;
+    /// True when the installed sink declared GSO acceptance at
+    /// registration (ticket b6e694596f). GSO merging is allowed only
+    /// for such a sink: the GlueFlush bridge contract smuggles the
+    /// mark through the table, and a sink that does not claim it
+    /// cannot deliver a marked frame. A merged frame such a sink
+    /// refused used to sit in the bridge hold forever, silencing the
+    /// connection. The registration phase sets it with the sink;
+    /// thread callers only read it.
+    private bool emitSinkGso;
     private PolicyState* policy_;
     private int fdBase_ = 0;
     private ushort shardId_ = 0;
@@ -613,13 +622,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Installs the commit-after-accept shard sink (ticket
-    /// c2c1669fc1). Registration-phase call, before any pump or app
-    /// thread starts: the bridge entry and the pump both read the
-    /// sink afterwards. Passing null restores the buffer-return
-    /// contract. The sink contract lives on PosixEmitSink.
-    void setEmitSink(PosixEmitSink sink) @trusted @nogc nothrow
+    /// c2c1669fc1). When set, sendSlotSegment hands every built frame
+    /// to this sink before it reports the frame sent, so a busy sink
+    /// defers the commit instead of stranding bytes that already
+    /// advanced snd_nxt. The registration phase sets it through
+    /// setEmitSink; thread callers only read it. Without a sink (host
+    /// tests, trace replay) the table keeps the buffer-return
+    /// contract: the frame rides txFrameBuf and the caller stages it.
+    /// sinkGso declares that this sink stages GSO-marked frames
+    /// itself (it claims the full offload mark and its queue cuts
+    /// them). Without the declaration the table emits plain segments
+    /// only, whatever the device negotiated (ticket b6e694596f).
+    /// Passing null restores the buffer-return contract. The sink
+    /// contract lives on PosixEmitSink.
+    void setEmitSink(PosixEmitSink sink, bool sinkGso = false) @trusted @nogc nothrow
     {
         emitSink = sink;
+        emitSinkGso = sink !is null && sinkGso;
     }
 
     /// Updates the steering configuration used for outbound ephemeral port picks.
@@ -2409,8 +2428,17 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // every conformance trace path is untouched. The device cuts
         // the frame before the wire; sequence accounting below
         // advances by the merged length.
+        // Ticket b6e694596f: with an emit sink installed the merge is
+        // allowed only when the sink declared GSO acceptance. A sink
+        // that cannot carry the mark refused the merged frame (its
+        // staging slot ended below one GSO frame), the bridge hold
+        // then took a frame that could never leave, and the wire-order
+        // hold rule silenced every later frame. A plain-segment release
+        // fits every sink stage, so an undeclared sink always makes
+        // progress. Without a sink the pump stages the frame itself,
+        // mark included, and keeps the merge.
         size_t gsoSize = 0;
-        if (trivial && stack_.config.txSegmentOffload)
+        if (trivial && stack_.config.txSegmentOffload && (emitSink is null || emitSinkGso))
         {
             // Ticket 322fc89639: the merged frame must fit the caller's
             // staging buffer. Cap the merge at the buffer minus the
@@ -4483,9 +4511,11 @@ bool registerPosixShardOps(ushort shardId, void* ctx, const(PosixGlueOps)* ops,
 }
 
 /// Registers a parameterized SocketTableT!L instance on shardId.
-/// Passing a null table clears the binding for shardId.
+/// Passing a null table clears the binding for shardId. sinkGso
+/// declares that flush stages GSO-marked frames on this shard; the
+/// table merges only when it is set (ticket b6e694596f).
 bool registerPosixShard(SocketLimits L)(ushort shardId, SocketTableT!L* table,
-        GlueFlush flush = null, PosixWakeFn wake = null, void* wakeCtx = null) @trusted
+        GlueFlush flush = null, PosixWakeFn wake = null, void* wakeCtx = null, bool sinkGso = false) @trusted
 {
     if (shardId >= POSIX_MAX_SHARDS)
         return false;
@@ -4517,7 +4547,7 @@ bool registerPosixShard(SocketLimits L)(ushort shardId, SocketTableT!L* table,
     // sink wired (ticket c2c1669fc1). A shard with flush null keeps
     // the buffer-return contract: its pump emits frames itself. This
     // runs in the registration phase, before pump or app threads.
-    table.setEmitSink(flush is null ? null : &emitSinkFor!L);
+    table.setEmitSink(flush is null ? null : &emitSinkFor!L, sinkGso);
     return registerPosixShardOps(shardId, cast(void*) table, posixGlueOpsFor!L(),
             table.descriptorBase(), table.descriptorEnd(), flush, effWake, wakeCtx);
 }
@@ -4598,12 +4628,14 @@ bool routePosixWakeOnShard(int shardId, int fd, int evset, int evclr) @trusted @
 }
 
 /// Registers a single SocketTableT!L instance on shard 0 for the C driver.
-void registerPosixTable(SocketLimits L)(SocketTableT!L* table, GlueFlush flush) @trusted
+/// sinkGso declares that flush stages GSO-marked frames (ticket
+/// b6e694596f); the default false keeps the table on plain segments.
+void registerPosixTable(SocketLimits L)(SocketTableT!L* table, GlueFlush flush, bool sinkGso = false) @trusted
 {
     resetPosixBridge();
     if (table is null)
         return;
-    registerPosixShard!L(0, table, flush);
+    registerPosixShard!L(0, table, flush, null, null, sinkGso);
 }
 
 // TX hold for the bridge emit path (ticket 4320fdb3f7). A frame the

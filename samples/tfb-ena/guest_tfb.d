@@ -170,6 +170,16 @@ private GlueFlush[SHARD_COUNT] bridgeSinks() @trusted
     return sinks;
 }
 
+/// Every sink above claims the full offload mark and stages GSO
+/// frames through the queue, so each shard declares GSO acceptance
+/// and keeps segmentation offload on a TSO4 device. [Ticket b6e694596f]
+private bool[SHARD_COUNT] bridgeSinkGsoCaps() @safe @nogc nothrow pure
+{
+    bool[SHARD_COUNT] caps;
+    caps[] = true;
+    return caps;
+}
+
 /// Reports the compiled shard count so the C side stays generic.
 extern (C) ushort netkraft_tfb_shard_count() @trusted
 {
@@ -241,7 +251,7 @@ extern (C) int netkraft_tfb_init(ushort numShards) @trusted
     FlowSteerConfig steerCfg = FlowSteerConfig.hardwareTrust();
     if (!shardSet.init(SHARD_COUNT, cfg, steerCfg))
         return -9;
-    if (!shardSet.registerAllWithBridge(bridgeSinks(), &tfbWake, null))
+    if (!shardSet.registerAllWithBridge(bridgeSinks(), &tfbWake, null, bridgeSinkGsoCaps()))
         return -10;
 
     if (posixShardCount() != SHARD_COUNT)

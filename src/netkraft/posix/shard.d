@@ -300,12 +300,14 @@ struct SocketShardT(SocketLimits L = TestLimits)
         return table.activePolicy();
     }
 
-    /// Registers this shard and its descriptor range with the POSIX bridge.
-    bool registerWithBridge(GlueFlush flush = null) @trusted
+    /// Registers this shard and its descriptor range with the POSIX
+    /// bridge. sinkGso declares that flush stages GSO-marked frames; the
+    /// table merges only when it is set (ticket b6e694596f).
+    bool registerWithBridge(GlueFlush flush = null, bool sinkGso = false) @trusted
     {
         if (!initialized)
             return false;
-        return registerPosixShard!L(shardId, &table, flush, wakeFn, wakeCtx);
+        return registerPosixShard!L(shardId, &table, flush, wakeFn, wakeCtx, sinkGso);
     }
 
     /// Ingests one Ethernet frame, enforcing steering rules unless in hardwareRss mode.
@@ -708,9 +710,12 @@ struct ShardSetT(SocketLimits L = TestLimits, ushort MaxShards = 4)
         return true;
     }
 
-    /// Registers all active shards with per-shard flush sinks and wake callbacks.
+    /// Registers all active shards with per-shard flush sinks and wake
+    /// callbacks. sinkGsoCaps reports, per shard, which sinks stage
+    /// GSO-marked frames; a missing entry declares none (ticket
+    /// b6e694596f).
     bool registerAllWithBridge(const(GlueFlush)[] flushes,
-            PosixWakeFn wake = null, void* wakeCtx = null) @trusted
+            PosixWakeFn wake = null, void* wakeCtx = null, const bool[] sinkGsoCaps = null) @trusted
     {
         resetPosixBridge();
         foreach (ushort id; 0 .. activeCount)
@@ -718,7 +723,8 @@ struct ShardSetT(SocketLimits L = TestLimits, ushort MaxShards = 4)
             if (wake !is null)
                 shards[id].setWakeCallback(wake, wakeCtx);
             GlueFlush f = id < flushes.length ? flushes[id] : null;
-            if (!shards[id].registerWithBridge(f))
+            bool cap = sinkGsoCaps !is null && id < sinkGsoCaps.length && sinkGsoCaps[id];
+            if (!shards[id].registerWithBridge(f, cap))
                 return false;
         }
         return true;

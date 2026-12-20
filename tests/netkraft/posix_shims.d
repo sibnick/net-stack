@@ -2217,6 +2217,9 @@ private int bridgeSinkFlush(const(ubyte)* d, size_t l) @trusted @nogc nothrow
     // Ticket 322fc89639: the 2048-byte shard scratch rejected the
     // 2-MSS GSO frame. The ring stalled with no timer armed. The
     // scratch is 3072 now, so the full frame reaches the sink.
+    // Ticket b6e694596f: the merge rides a sink only when the sink
+    // declared GSO acceptance; this sink takes frames up to the full
+    // scratch, so it declares the capability.
     static ShimEnv e;
     assert(e.setup(true, true)); // ARP resolved, TSO4 negotiated
     int cli = e.tbl.socket(SocketType.stream);
@@ -2225,7 +2228,7 @@ private int bridgeSinkFlush(const(ubyte)* d, size_t l) @trusted @nogc nothrow
 
     resetPosixBridge();
     assert(bindThreadToPosixShard(-1)); // no stale shard affinity
-    registerPosixTable(&e.tbl, &bridgeSinkFlush);
+    registerPosixTable(&e.tbl, &bridgeSinkFlush, true);
     bridgeSinkLen = 0;
 
     ubyte[2000] body;
