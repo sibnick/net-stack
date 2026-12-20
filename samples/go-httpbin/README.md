@@ -181,6 +181,22 @@ debugging time in this sample family:
   `rt_sigaction` (SIGURG preemption), `epoll_wait` (netpoll), `futex`,
   and `mmap`. File such a find as its own defect ticket.
 
+## Memory footprint
+
+Measured on the msi rig with the stripped build (`STRIP=1`) at
+`MEM=1024` (MiB guest RAM), QEMU 10.2 TCG, hostfwd user-net:
+
+| Point | QEMU process RSS |
+| :-- | :-- |
+| After warm-up (first 200 OK) | 206 MiB |
+| After 100 GET + echo POST attempts | 218 MiB |
+
+The RSS includes the QEMU device model; the guest's own touched RAM
+is what the pump, musl, the loader, the Go heap arena, and the ring
+buffers fault in during that run. On-disk: kernel 28 MiB (embeds the
+8.3 MiB initrd). The Go server itself stays small: httpbin keeps no
+state between requests.
+
 ## Files
 
 | Path | Purpose |
