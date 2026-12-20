@@ -35,6 +35,21 @@ extern (C) int netkraft_posix_selftest();
 // and EPOLLHUP from the Unikraft posix-fd and ukfile headers.
 extern (C) void netkraft_posix_wake(int fd, int evset, int evclr);
 
+// Shard-0 shim lock (posix_netsock_abi.c: netkraft_posix_lock/unlock).
+// The guest JVM is a core posix-layer client, so this app runs the
+// LOCKED regime: no pump executor is bound, and every socket call
+// enters the D core inline under this lock. The pump round below is the
+// same D core entry - it drives the same SocketTable, the same RX
+// staging rings and the same TX staging ring and virtqueue - so it must
+// hold the same lock. Without it a pump round and a JVM send ran
+// concurrently on the shared TX path: both popped the same staging slot
+// and both handed the same netbuf to the driver, so TX completion
+// released it twice (netbuf refcount underflow, kernel crash), and the
+// RX ring producer and consumer tore each other's slots.
+// [Ticket d331cdc842]
+extern (C) void netkraft_posix_lock();
+extern (C) void netkraft_posix_unlock();
+
 private enum int WAKE_POLLIN = 0x141;
 private enum int WAKE_POLLOUT = 0x304;
 private enum int WAKE_POLLERR = 0x008;
@@ -113,6 +128,10 @@ private __gshared int[table.NDESCRIPTORS] published;
 /// 1 ms steady-readiness re-arm beat. [Ticket 8a83b9795e]
 private __gshared ulong[table.NDESCRIPTORS] lastPulse;
 
+/// Readiness snapshot the pump fills under the shim lock and publishes
+/// after dropping it. The pump is its only user. [Ticket d331cdc842]
+private __gshared int[table.NDESCRIPTORS] levelSnap;
+
 extern (C) int netkraft_spring_poll() @trusted
 {
     // TX backpressure is NOT an error (sync of the samples/nginx fix,
@@ -122,9 +141,16 @@ extern (C) int netkraft_spring_poll() @trusted
     // out on a later round; the batch that did not fit is dropped and
     // TCP recovers. Negative codes stay reserved for real errors.
     // [Ticket e31f4141be]
+    // The whole core round runs under shard 0's shim lock, exactly like
+    // an inline socket call from the JVM: the table, both staging rings
+    // and the driver queues have one owner at a time. [Ticket d331cdc842]
+    netkraft_posix_lock();
     device.pollRx();
     if (device.hasIoError())
+    {
+        netkraft_posix_unlock();
         return -5;
+    }
 
     size_t len;
     ulong tsNs;
@@ -155,6 +181,15 @@ extern (C) int netkraft_spring_poll() @trusted
     if (hasPosixTxHold(0))
         flushPosixTxHold(0);
 
+    // Snapshot every descriptor's readiness level while the lock is
+    // held, then drop the lock and publish. A publish takes the ukfile
+    // poll-queue proplock, and the shim lock order forbids a proplock
+    // under nk_lock (ticket 1562c5c180), so the wake calls must run
+    // outside the round. [Ticket d331cdc842]
+    foreach (int fd; 0 .. levelSnap.length)
+        levelSnap[fd] = wakeEvents(table.ready(fd));
+    netkraft_posix_unlock();
+
     deliverReadiness(nowMs);
     return 0;
 }
@@ -166,11 +201,15 @@ extern (C) int netkraft_spring_poll() @trusted
 /// between two rounds still emits a set transition for edge and
 /// latched waiters. The cooperative scheduler prevents waiters
 /// observing the clear/set interleave. [Ticket 8a83b9795e]
+/// The levels come from the pump's locked snapshot, never from the
+/// table here: this loop runs after the round dropped the shim lock, so
+/// reading the table here would race the JVM's inline ops.
+/// [Ticket d331cdc842]
 private void deliverReadiness(ulong nowMs) @trusted
 {
     for (int fd; fd < published.length; fd++)
     {
-        int cur = wakeEvents(table.ready(fd));
+        int cur = levelSnap[fd];
         int prev = published[fd];
         bool changed = cur != prev;
         bool rearm = cur != 0 && nowMs - lastPulse[fd] >= 1;
