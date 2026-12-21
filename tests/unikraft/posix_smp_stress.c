@@ -52,18 +52,22 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <uk/alloc.h>
+#include <uk/cpumask.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
 #include <unistd.h>
 
+#if defined(CONFIG_LIBPOSIX_PROCESS)
 extern int uk_posix_process_create_pthread(struct uk_thread *thread);
+#endif
 
 /* Shard binding, routing, and executor entries (D bridge + ABI). */
 extern int netkraft_posix_pump_bind(int shard);
@@ -394,9 +398,38 @@ void netkraft_posix_smp_stress_start(int executors)
 		    NULL);
 
 		if (p) {
-			uk_thread_container_init_fn1(p, nk_st_pump1_entry,
-			                               NULL);
-			uk_sched_thread_add(uk_sched_current(), p);
+			/* Stage-3 pump topology [Ticket 4ccaf9abc8]:
+			 * uk_sched_thread_setaffinity needs the thread
+			 * attached to a scheduler first, so add it before
+			 * pinning the shard-1 pump to lcpu 1. */
+			struct uk_cpumask mask;
+			int arc;
+
+			uk_thread_container_init_fn1(p,
+				nk_st_pump1_entry, NULL);
+			arc = uk_sched_thread_add(uk_sched_current(), p);
+			if (arc == 0) {
+				uk_cpumask_zero(&mask);
+				uk_cpumask_set_cpu(1, &mask);
+				arc = uk_sched_thread_setaffinity(p,
+					&mask);
+			}
+			if (arc == -EINVAL) {
+				/* Single-vCPU boot: the mask may only name
+				 * online CPUs, so lcpu 1 does not exist.
+				 * Keep the pump on lcpu 0, matching the
+				 * pre-stage-3 single-vCPU behaviour. */
+				uk_cpumask_zero(&mask);
+				uk_cpumask_set_cpu(0, &mask);
+				arc = uk_sched_thread_setaffinity(p,
+					&mask);
+			}
+			if (arc != 0) {
+				printf("NETKRAFT FAIL pump affinity %d\n",
+				       arc);
+				__atomic_store_n(&nk_st_errors, -1,
+						 __ATOMIC_RELEASE);
+			}
 		}
 	}
 
@@ -411,7 +444,14 @@ void netkraft_posix_smp_stress_start(int executors)
 		d->id = i;
 		t = uk_thread_create_container(a, a, NK_ST_STACK, a, 0, a,
 		                               false, "nkstress", d, NULL);
+#if defined(CONFIG_LIBPOSIX_PROCESS)
 		if (!t || uk_posix_process_create_pthread(t) != 0) {
+#else
+		/* Without the posix-process runtime the worker stays a
+		 * plain uk_thread; the routed socket ABI does not need
+		 * the pthread TLS seeding [Ticket 4ccaf9abc8]. */
+		if (!t) {
+#endif
 			/* Spawn failure must not hang the gate: count
 			 * this worker as finished without errors. */
 			__atomic_fetch_add(&nk_st_done, 1, __ATOMIC_RELAXED);

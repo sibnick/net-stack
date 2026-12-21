@@ -1,0 +1,47 @@
+# Variant: SMP build for the stage-3 gate [Ticket 4ccaf9abc8].
+# Complete config: the default defconfig plus two-vCPU SMP. Build with
+#   make UK_DEFCONFIG=$PWD/defconfig-smp UK_BUILD=.../build-smp \
+#        UK_CONFIG=.../build-smp/.config
+# and boot with QEMU -smp 2. The default defconfig stays single-vCPU.
+CONFIG_ARCH_X86_64=y
+CONFIG_PLAT_KVM=y
+
+CONFIG_APPNGINXNK=y
+CONFIG_LIBNGINX=y
+CONFIG_LIBNGINX_HTTP=y
+# CONFIG_LIBNGINX_HTTP_V2 is not set
+# CONFIG_LIBNGINX_MAIN_FUNCTION is not set
+
+CONFIG_LIBMUSL=y
+
+# NetKraft serves the AF_INET socket family for nginx. lwip stays off:
+# the patched lib-nginx Config.uk no longer selects it.
+CONFIG_LIBNETKRAFT=y
+CONFIG_LIBPOSIX_SOCKET=y
+CONFIG_LIBPOSIX_POLL=y
+
+# nginx reads its conf, html, and logs from a cpio initrd mounted
+# as a ramfs root.
+CONFIG_LIBVFSCORE=y
+CONFIG_LIBRAMFS=y
+CONFIG_LIBUKCPIO=y
+CONFIG_LIBVFSCORE_AUTOMOUNT=y
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI=y
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI_EINITRD=y
+
+CONFIG_LIBVIRTIO_NET=y
+CONFIG_LIBVIRTIO_PCI=y
+
+CONFIG_LIBUKBOOT_MAINTHREAD=y
+CONFIG_LIBUKBOOT_HEAP_NBPAGES=16384
+
+# The model dispatch chain needs more than the 64 KB default stack
+# [Ticket 531cc82d4b].
+CONFIG_STACK_SIZE_PAGE_ORDER=6
+
+# Two-vCPU SMP [Ticket 4ccaf9abc8]: boot with QEMU -smp 2.
+CONFIG_UKPLAT_CPU_MAXCOUNT=2
+CONFIG_HAVE_SMP=y
+CONFIG_LIBUKBOOT_INITSECONDARY=y
+CONFIG_LIBUKBOOT_INITSCHEDCOOP=y
+CONFIG_LIBUKSCHEDCOOP=y

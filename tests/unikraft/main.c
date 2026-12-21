@@ -3,6 +3,8 @@
 #include <time.h>
 #include <uk/config.h>
 #if defined(CONFIG_HAVE_SMP)
+#include <errno.h>
+#include <uk/cpumask.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
@@ -65,6 +67,23 @@ int main(int argc, char *argv[])
 		printf("NETKRAFT REGIME routed\n");
 	}
 #if defined(CONFIG_HAVE_SMP)
+	/* Stage-3 pump topology [Ticket 4ccaf9abc8]: the shard-0 pump
+	 * (this thread) stays on lcpu 0; posix_smp_stress pins the
+	 * shard-1 pump to lcpu 1. */
+	if (!locked) {
+		struct uk_cpumask mask;
+		struct uk_thread *self = uk_thread_current();
+
+		uk_cpumask_zero(&mask);
+		uk_cpumask_set_cpu(0, &mask);
+		if (self == NULL ||
+		    uk_sched_thread_setaffinity(self, &mask) != 0) {
+			printf("NETKRAFT FAIL pump affinity\n");
+			return 1;
+		}
+	}
+#endif
+#if defined(CONFIG_HAVE_SMP)
 	/* Two-shard mode: the stress binds workers to different shards
 	 * and verifies each shard's pump serves its own traffic.
 	 * [Ticket 493b573ae0] */
@@ -77,23 +96,32 @@ int main(int argc, char *argv[])
 #endif
 	printf("NETKRAFT READY\n");
 	printf("NETKRAFT ECHO udp:7 tcp:7\n");
+#if defined(CONFIG_HAVE_SMP)
+	/* Report the stress result once, then keep serving: returning
+	 * from main resets the guest, which kills the QEMU gate's
+	 * frame exchange [Ticket 4ccaf9abc8]. */
+	static int stress_reported;
+#endif
 	for (;;) {
 		netkraft_posix_drain(0);
 #if defined(CONFIG_HAVE_SMP)
 		rc = netkraft_posix_smp_stress_result();
-		if (rc != 0) {
+		if (rc != 0 && !stress_reported) {
 			long long ms = nk_now_ms() - t0;
 			int rounds = netkraft_posix_smp_stress_work();
 
-			printf("NETKRAFT SMP STRESS %s\n",
-			       rc > 0 ? "PASS" : "FAIL");
+			stress_reported = 1;
+			if (rc < 0) {
+				printf("NETKRAFT FAIL smp stress\n");
+				return 1;
+			}
+			printf("NETKRAFT SMP STRESS PASS\n");
 			if (ms > 0)
 				printf("NETKRAFT STRESS %s rounds=%d ms=%lld r/s=%lld\n",
 				       locked ? "locked" : "routed",
 				       rounds, ms,
 				       ms ? (long long) rounds * 1000 / ms
 				          : 0);
-			return rc > 0 ? 0 : 1;
 		}
 		/* Cooperative scheduling: the stress workers share the
 		 * scheduler with this loop. Hand them the CPU whenever

@@ -78,7 +78,7 @@ LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 LEM_SRCS    := $(wildcard spec/upstream/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
 
 all: $(LIB_TARGET)
 
@@ -369,6 +369,14 @@ test-unikraft:
 
 test-qemu: test-unikraft
 	python3 tests/unikraft/qemu_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu
+
+# SMP gate [Ticket 4ccaf9abc8]: build the defconfig-smp variant and
+# run the QEMU gate with -smp 2; the runner also requires the guest
+# per-shard SMP stress to pass.
+test-qemu-smp:
+	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) VARIANT=smp all
+	python3 -B tests/unikraft/check_frames.py $(UK_KERNEL).dbg
+	python3 tests/unikraft/qemu_gate.py --kernel $(UK_KERNEL) --smp 2 --log-dir $(BUILD_DIR)/qemu-smp
 
 test-qemu-ddos: test-unikraft
 	python3 tests/unikraft/ddos_priority_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu-ddos

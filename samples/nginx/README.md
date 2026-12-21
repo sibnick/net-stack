@@ -33,19 +33,20 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
   `netkraft_posix_set_poll_hook()`. `epoll_wait` runs that round
   whenever a round finds no ready events, and parks in 100 us slices
   while the hook is present, so timers and retransmits keep beating.
-  `fetch_deps.sh` applies the core patch to the shared core store,
-  like the Spring Boot sample applies its worker patch there. It also
-  applies `patches/core-virtio-deferred-kick.patch` [Ticket
+  `fetch_deps.sh` applies the core patch to the shared core store. It
+  also applies `patches/core-virtio-deferred-kick.patch` [Ticket
   9708d7c1cd]: the virtio driver defers its doorbell to
   `virtio_netdev_tx_flush`, so a drain round or a send op that emits
   many frames rings the host once instead of once per frame. The
   netdev shim detects the symbol and falls back to the old per-frame
-  notifies on a core without the patch. It also applies
-  `patches/core-pit-block-underflow.patch` [Ticket fdbcf2a4d4]: the
-  pinned KVM block path subtracts an expired park deadline unsigned,
-  the wrap arms the PIT for its full range, and the guest sleeps
-  54.9 ms past the deadline. The patch returns on an expired
-  deadline, so KVM guests wake on time.
+  notifies on a core without the patch. The patch is ported to the
+  multi-queue virtio driver of the pinned fork tip. The KVM
+  block-underflow fix [Ticket fdbcf2a4d4] and the posix worker API are
+  upstream in that tip, so their former core patches are gone, and
+  `main.c` no longer carries the paging TLB stubs: ukschedcoop guards
+  every `uk_paging_tlb_*` call behind `CONFIG_LIBUKPAGING`
+  [Ticket 4ccaf9abc8]. `defconfig-smp` builds the sample for two
+  vCPUs; the default defconfig stays single-vCPU.
   The Spring Boot sample keeps its own pump thread.
 - `runtime.d` mirrors the poll cycle of `tests/unikraft/guest.d`:
   drain the netdev RX ring into `SocketTable.ingest`, run

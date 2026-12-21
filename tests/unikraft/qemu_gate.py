@@ -234,7 +234,7 @@ def run(args, log, guest_path):
         cmd = [
             args.qemu,
             "-machine",
-            "pc,accel=tcg",
+            f"pc,accel={args.accel}",
             "-m",
             "128M",
             "-nographic",
@@ -248,6 +248,8 @@ def run(args, log, guest_path):
             "-device",
             "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56",
         ]
+        if args.smp > 1:
+            cmd += ["-smp", str(args.smp)]
         print("QEMU: " + " ".join(cmd), file=log, flush=True)
         proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=guest, stderr=subprocess.STDOUT
@@ -358,6 +360,23 @@ def run(args, log, guest_path):
                     return None
 
                 recv_until("TCP close", fin_seen)
+
+                if args.smp > 1 or args.stress:
+                    # Stage-3 exit gate [Ticket 4ccaf9abc8]: per-shard
+                    # pumps pinned to their own lcpos must finish the
+                    # two-shard posix stress without errors.
+                    wait_for(
+                        lambda: (
+                            b"NETKRAFT SMP STRESS PASS" in guest_path.read_bytes()
+                            or b"NETKRAFT SMP STRESS FAIL" in guest_path.read_bytes()
+                        ),
+                        "SMP stress completion",
+                    )
+                    require(
+                        b"NETKRAFT SMP STRESS PASS" in guest_path.read_bytes(),
+                        "SMP stress did not pass",
+                    )
+                    print("PASS SMP stress (per-shard pumps)", file=log, flush=True)
         finally:
             proc.terminate()
             try:
@@ -372,7 +391,24 @@ def main():
     parser.add_argument("--kernel", type=pathlib.Path, required=True)
     parser.add_argument("--log-dir", type=pathlib.Path, required=True)
     parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument(
+        "--accel",
+        choices=["tcg", "kvm"],
+        default="tcg",
+        help="QEMU accelerator; kvm needs /dev/kvm access",
+    )
+    parser.add_argument(
+        "--stress",
+        action="store_true",
+        help="also require the guest SMP stress to pass at any vCPU count",
+    )
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument(
+        "--smp",
+        type=int,
+        default=1,
+        help="QEMU vCPU count; above 1 also requires the guest SMP stress to pass",
+    )
     args = parser.parse_args()
     args.log_dir.mkdir(parents=True, exist_ok=True)
     guest_path = args.log_dir / "guest.log"

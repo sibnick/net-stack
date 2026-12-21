@@ -10,9 +10,12 @@ driver with the posix-socket layer.
 - Linux x86-64, Python 3, Git, GNU Make, LDC, and a C toolchain.
 - `qemu-system-x86_64` with TCG and the `virtio-net-pci` device.
 - A clean Unikraft Git checkout at commit
-  `dd99f7491214edadffb9c5018ec102e1294abf44` (`integration/smp-scalability` tip
-  with the 2 MiB `ukallocpool` arena API). Override `UK_REVISION` in
-  `tests/unikraft/Makefile` to gate against another core revision.
+  `4909fbc09777f0786107f12e9baec69dcab1f9ca` (fork
+  `integration/smp-scalability` tip: paging fixes, sd-stats non-SMP
+  guard, KVM expired-deadline block guard, CPU-affinity API, virtio-net
+  multi-queue driver, and the 2 MiB `ukallocpool` arena API). Override
+  `UK_REVISION` in `tests/unikraft/Makefile` to gate against another
+  core revision. [Ticket 4ccaf9abc8]
 
 The build checks the commit and rejects tracked changes. Untracked files do not
 change the check. The test uses TCG. It does not need KVM, root, a TAP device,
@@ -39,6 +42,18 @@ By default, the guest binds one 2 MiB-backed `ukallocpool` per RX and TX queue
 `NETKRAFT_ALLOCPOOL=0` to opt out on older Unikraft cores without the 2 MiB
 arena API. `defconfig-ac1` enables `-smp 4` lockstat acceptance checks with
 `load_echo.py` while keeping one pinned CPU-0 poller.
+
+## SMP gate [Ticket 4ccaf9abc8]
+
+`make test-qemu-smp` builds the guest from `defconfig-smp` (two vCPUs)
+and runs `qemu_gate.py --smp 2`. The main pump pins to lcpu 0 and the
+shard-1 pump (`nk_st_pump1_entry`) pins to lcpu 1 through
+`uk_sched_thread_setaffinity`. After the TCP close, the runner also
+waits for the guest's two-shard posix stress and requires
+`NETKRAFT SMP STRESS PASS`: each shard's own pump must serve its bound
+traffic across CPUs. Inspect `build/qemu-smp/guest.log` and
+`build/qemu-smp/test.log` after a run. The default `defconfig` and
+`make test-qemu` stay single-vCPU.
 
 The guest uses `10.0.2.15` and MAC `52:54:00:12:34:56`. The host peer uses
 `10.0.2.2` and MAC `52:55:00:00:02:02`. The link is isolated from other traffic.

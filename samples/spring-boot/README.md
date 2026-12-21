@@ -55,14 +55,14 @@ network stack. No lwIP and no Linux kernel is involved.
   Python 3, `cpio`, `qemu-system-x86_64`, and a host JDK 25
   (default `/usr/lib/jvm/java-25-openjdk-amd64`) plus Maven for the
   demo jar (`build_app.sh` finds `mvn` or a cached wrapper dist).
-- A Unikraft core checkout at 0.21 (`Ijiraq`). `fetch_deps.sh` clones
-  the pinned revision (`65fe4316`, the Phase 6 Unikraft pin) into
+- A Unikraft core checkout at the fork `integration/smp-scalability`
+  tip (`4909fbc0`). `fetch_deps.sh` clones the pinned revision into
   `../../.unikraft/unikraft` (the repository root `.unikraft/unikraft`).
   This sample does not bind per-queue `ukallocpool` arenas yet. Pass
   `UK_ROOT=` to build against another tree. It needs the merged
-  `posix-*` libs, `ukbinfmt`, `ukvmem`, and `libukpaging`. The working
-  `exp-ship` fork tip does not work right now. Its paging debug
-  instrumentation only compiles with `CONFIG_HAVE_SMP` on.
+  `posix-*` libs, `ukbinfmt`, `ukvmem`, and `libukpaging`. The pin
+  carries the paging fixes (former mirror issues 1 and 2), so the
+  non-SMP build compiles again [Ticket 4ccaf9abc8].
 
 ## Build and run
 
@@ -191,7 +191,7 @@ debugging time:
 | `defconfig` | Kernel config: Linux ABI + paging + ukvmem + NetKraft, no lwip. |
 | `runtime.d` | NetKraft bring-up and the RX/TX/timer pump (D). |
 | `patches/app-elfloader-netkraft.patch` | Stack + pump start hook in `main()`, build rules, LIBNETKRAFT selects. |
-| `patches/core-netkraft-worker.patch` | Core fix: `execve()` spares posix threads marked with `uk_posix_pthread_set_worker()`, so the pump survives the guest image swap. Applied by `fetch_deps.sh`. |
+| (upstream) | The posix worker API (`uk_posix_pthread_set_worker`) and the execve survival guard are upstream in the pinned core; `core-netkraft-worker.patch` is no longer shipped or applied [Ticket 4ccaf9abc8]. |
 | `fetch_deps.sh`, `build_app.sh`, `build_initrd.sh`, `run_qemu.sh` | Setup, jar build, packaging, launch. |
 | `build_rootfs.sh` | jlink JVM image + glibc libs + etc + jar -> workdir/rootfs. |
 | `workdir/` | Cloned ports, rootfs, initrd, kernel build. Not tracked. |
