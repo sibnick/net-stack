@@ -16,15 +16,9 @@
 extern int netkraft_nginx_init(void);
 extern int nginx_main(int argc, char *argv[]);
 
-/* This Unikraft tree (exp-ship fork) has ukschedcoop calling the
- * paging TLB fence hooks [Ticket 8921c68fee], but the sample runs
- * without paging and with one CPU. Nothing can invalidate another
- * CPU's mappings, so acknowledging an invalidation is a no-op.
- * libukpaging itself is not built here: on this fork its debug
- * tripwire code does not compile with any kconfig combination. */
-void uk_paging_tlb_self_fence(void) {}
-
-void uk_paging_tlb_halted_set(int halted) { (void)halted; }
+/* The paging TLB fence hooks are gone: ukschedcoop in the pinned core
+ * guards every uk_paging_tlb_* call behind CONFIG_LIBUKPAGING, so a
+ * no-paging build needs no stubs [Ticket 4ccaf9abc8]. */
 
 int main(int argc, char *argv[]) {
   if (netkraft_nginx_init() != 0)

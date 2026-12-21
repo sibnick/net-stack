@@ -19,11 +19,14 @@ LIBELF_REV=c03d4ceb22a2b9e9799238f9c277a14284d313ad     # unikraft/lib-libelf st
 MUSL_REV=5fed64ecd7f8abb29df444c73df6d797d4efa18f       # unikraft/lib-musl staging
 # mccutchen/go-httpbin tag v2.9.2.
 HTTPBIN_REV=499044e10c54d01bda9918c7fe004a96c7d077d0
-# Unikraft core: the revision the app-elfloader patches are proven on
-# (samples/spring-boot pin, Ijiraq 0.21.0). The sample builds against
-# this checkout under the repository's .unikraft/ store, not against a
+# Unikraft core: the fork integration/smp-scalability tip. That lineage
+# carries the paging fixes (fork mirror issues 1 and 2), the sd-stats
+# non-SMP guard, the posix worker API (uk_posix_pthread_set_worker),
+# the KVM expired-deadline block guard, the CPU-affinity API, and the
+# virtio-net multi-queue driver. The sample builds against this
+# checkout under the repository's .unikraft/ store, not against a
 # working fork tree that may carry debug instrumentation.
-UK_REV=65fe431698a9a266ba00d801b73ad71f41d5d5c1   # Ijiraq 0.21.0 (spring-boot sample pin)
+UK_REV=4909fbc09777f0786107f12e9baec69dcab1f9ca   # fork integration/smp-scalability tip [Ticket 4ccaf9abc8]
 UK_DIR=$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)/.unikraft/unikraft
 CORE_EPOLL_PATCH="$SAMPLE_DIR/patches/core-epoll-inline-poll.patch"
 
@@ -35,20 +38,26 @@ mkdir -p "$LIBS_DIR"
 if [ ! -d "$UK_DIR/.git" ] || [ "$(git -C "$UK_DIR" rev-parse HEAD 2>/dev/null)" != "$UK_REV" ]; then
 	if [ ! -d "$UK_DIR/.git" ]; then
 		mkdir -p "$(dirname "$UK_DIR")"
-		# The pin is a fork commit (sibnick/unikraft). Clone from the
-		# local sibling checkout when present (fast, offline); fall
-		# back to the fork on GitHub over HTTPS, which needs no
-		# ssh key on build rigs.
-		local_src=""
-		[ -d "$SAMPLE_DIR/../../../unikraft/.git" ] && \
-			local_src=$(CDPATH= cd -- "$SAMPLE_DIR/../../.." && pwd)/unikraft
-		if [ -n "$local_src" ]; then
-			git clone -q "$local_src" "$UK_DIR"
-		else
-			git clone -q https://github.com/sibnick/unikraft.git "$UK_DIR"
-		fi
+		# The pin is a fork commit. The fork's source of truth is
+		# its Fossil repository; the sibling unikraft checkout is
+		# Fossil-only (no git), so clone the GitHub mirror, which
+		# the fork's git export keeps in sync, over HTTPS.
+		git clone -q https://github.com/sibnick/unikraft.git "$UK_DIR"
 	else
+		# The clone may predate the Fossil cutover and carry a
+		# dead local origin; point it at the mirror before
+		# refreshing [Ticket 4ccaf9abc8].
+		case "$(git -C "$UK_DIR" remote get-url origin 2>/dev/null)" in
+		/*|file:*)
+			git -C "$UK_DIR" remote set-url origin https://github.com/sibnick/unikraft.git ;;
+		esac
 		git -C "$UK_DIR" fetch --all --tags -q || true
+		# A pin bump must not inherit stale patch hunks from the
+		# previous pin; sample fetch steps re-apply what they need.
+		if ! git -C "$UK_DIR" diff-index --quiet HEAD --; then
+			echo "netkraft-go: discarding stale core edits before re-pin"
+			git -C "$UK_DIR" checkout -q -- .
+		fi
 	fi
 	git -C "$UK_DIR" checkout -q "$UK_REV" || {
 		echo "netkraft-go: pinned core $UK_REV not reachable from $UK_DIR origin" >&2
@@ -84,19 +93,11 @@ else
 	echo "netkraft-go: applied core deferred-kick patch"
 fi
 
-# Core PIT block-underflow patch [Ticket fdbcf2a4d4]: the pinned KVM
-# clock block path subtracts an expired deadline unsigned. The wrap
-# arms the PIT for its full 65535-tick range, so a short epoll park
-# slice sleeps 54.9 ms and stalls every burst request behind it. The
-# patch returns on an expired deadline. TCG hides the race; KVM hits
-# it under request load. Idempotent: skip when applied.
-CORE_PIT_PATCH="$SAMPLE_DIR/patches/core-pit-block-underflow.patch"
-if git -C "$UK_DIR" apply -R --check "$CORE_PIT_PATCH" 2>/dev/null; then
-	echo "netkraft-go: core pit-block-underflow patch already applied"
-else
-	git -C "$UK_DIR" apply "$CORE_PIT_PATCH"
-	echo "netkraft-go: applied core pit-block-underflow patch"
-fi
+# The PIT block-underflow fix [Ticket fdbcf2a4d4] is upstream in the
+# pinned core: the KVM clock block path now returns on an expired
+# deadline (fork plat/kvm commit "do not arm the LAPIC one-shot for an
+# expired deadline"), so the former core-pit-block-underflow.patch is
+# gone.
 
 clone_or_update() {
 	name=$1 url=$2 rev=$3

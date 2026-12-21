@@ -84,8 +84,8 @@ crash surface the JVM cells carry is out of scope.
   `cpio`, `readelf`, `qemu-system-x86_64`, and a Go toolchain 1.23 or
   newer for the app build (`build_app.sh` finds `$GO`, `go`, or
   `~/sdk/go/bin/go`).
-- A Unikraft core checkout at 0.21 (`Ijiraq`). `fetch_deps.sh` clones
-  the pinned revision (`65fe4316`, the `samples/spring-boot` pin) into
+- A Unikraft core checkout at the fork `integration/smp-scalability`
+  tip (`4909fbc0`). `fetch_deps.sh` clones the pinned revision into
   `../../.unikraft/unikraft` (the repository root `.unikraft/unikraft`).
   Pass `UK_ROOT=` to build against another tree; the tree must carry
   the merged `posix-*` libs, `ukbinfmt`, `ukvmem`, and `libukpaging`.
@@ -225,8 +225,8 @@ state between requests.
 | `runtime.d` | NetKraft bring-up and the inline RX/TX/timer drain round (D). |
 | `patches/app-elfloader-netkraft.patch` | Stack bring-up hook in `main()`, build rules, LIBNETKRAFT selects. |
 | `patches/core-epoll-inline-poll.patch` | Core patch, shared with `samples/nginx`: posix-poll epoll gains the weak inline-drain call site [Ticket aee47b1377]. Applied by `fetch_deps.sh`. |
-| `patches/core-virtio-deferred-kick.patch` | Core patch, shared with `samples/nginx`: the virtio driver defers its doorbell to `virtio_netdev_tx_flush`, so one flush or one batched op costs one host notify instead of one per frame [Ticket 9708d7c1cd]. Applied by `fetch_deps.sh`; the shim falls back to per-frame notifies when the patch is absent. |
-| `patches/core-pit-block-underflow.patch` | Core patch, shared with `samples/nginx`: the KVM clock block path subtracts an expired deadline unsigned. The wrap arms the PIT for its full 65535-tick range, so a short park sleeps 54.9 ms and every burst request behind it stalls. The patch returns on an expired deadline [Ticket fdbcf2a4d4]. Applied by `fetch_deps.sh`; unpatched cores keep the old sleep behavior. |
+| `patches/core-virtio-deferred-kick.patch` | Core patch, shared with `samples/nginx`: the virtio driver defers its doorbell to `virtio_netdev_tx_flush`, so one flush or one batched op costs one host notify instead of one per frame [Ticket 9708d7c1cd]. Applied by `fetch_deps.sh`; the shim falls back to per-frame notifies when the patch is absent. Ported to the multi-queue driver of the pinned fork tip [Ticket 4ccaf9abc8]. |
+| (upstream) | The PIT block-underflow fix [Ticket fdbcf2a4d4] is upstream in the pinned core (the KVM clock block path returns on an expired deadline), so `core-pit-block-underflow.patch` is no longer shipped or applied. |
 | `patches/musl-uktsd-guard.patch` | musl glue guard shared with `samples/spring-boot`. |
 | `fetch_deps.sh`, `build_app.sh`, `build_rootfs.sh`, `build_initrd.sh`, `run_qemu.sh` | Setup, Go build, packaging, launch. |
 | `workdir/` | Cloned ports, Go binary, rootfs, initrd, kernel build. Not tracked. |

@@ -1,0 +1,20 @@
+# Variant: two-vCPU gate [Ticket 4ccaf9abc8] (Scaling stage 3).
+# Boot with QEMU -smp 2: the main pump pins to lcpu 0, the shard-1
+# pump to lcpu 1, and the SMP stress verifies per-shard routing and
+# the cross-CPU wake path. Based on defconfig; lockstat stays off.
+CONFIG_ARCH_X86_64=y
+CONFIG_PLAT_KVM=y
+CONFIG_UKPLAT_CPU_MAXCOUNT=2
+CONFIG_HAVE_SMP=y
+CONFIG_LIBUKBOOT=y
+CONFIG_LIBUKBOOT_INITSECONDARY=y
+CONFIG_LIBUKBOOT_INITSCHEDCOOP=y
+CONFIG_LIBUKSCHEDCOOP=y
+CONFIG_LIBNETKRAFT=y
+CONFIG_LIBPOSIX_SOCKET=y
+CONFIG_LIBPOSIX_SOCKET_POLLED=y
+CONFIG_LIBPOSIX_POLL=y
+CONFIG_APPNETKRAFT_TEST=y
+CONFIG_LIBVIRTIO_NET=y
+CONFIG_LIBVIRTIO_PCI=y
+CONFIG_LIBUKALLOCPOOL=y

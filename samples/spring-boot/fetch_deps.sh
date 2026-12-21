@@ -15,13 +15,17 @@ MUSL_PATCH="$SAMPLE_DIR/patches/musl-uktsd-guard.patch"
 ELFLOADER_REV=0cd7a2b2c4d5ece85647c0c9903b50426e849420  # unikraft/app-elfloader staging
 LIBELF_REV=c03d4ceb22a2b9e9799238f9c277a14284d313ad     # unikraft/lib-libelf staging
 MUSL_REV=5fed64ecd7f8abb29df444c73df6d797d4efa18f       # unikraft/lib-musl staging
-# Unikraft core: the same revision the QEMU integration gate pins
-# (Ijiraq 0.21.0, fix/mca-network-stall tip). The sample builds against
-# this checkout under the repository's .unikraft/ store, not against a
+# Unikraft core: the fork integration/smp-scalability tip, the same
+# revision the QEMU integration gate pins [Ticket 4ccaf9abc8]. That
+# lineage carries the paging fixes (fork mirror issues 1 and 2), the
+# sd-stats non-SMP guard, the posix worker API the pump needs across
+# execve (uk_posix_pthread_set_worker, now upstream), the KVM
+# expired-deadline block guard, the CPU-affinity API, and the
+# virtio-net multi-queue driver. The sample builds against this
+# checkout under the repository's .unikraft/ store, not against a
 # working fork tree that may carry debug instrumentation.
-UK_REV=65fe431698a9a266ba00d801b73ad71f41d5d5c1   # QEMU gate pin (Ijiraq 0.21.0)
+UK_REV=4909fbc09777f0786107f12e9baec69dcab1f9ca   # fork integration/smp-scalability tip [Ticket 4ccaf9abc8]
 UK_DIR=$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)/.unikraft/unikraft
-CORE_PATCH="$SAMPLE_DIR/patches/core-netkraft-worker.patch"
 
 mkdir -p "$LIBS_DIR"
 
@@ -31,19 +35,26 @@ mkdir -p "$LIBS_DIR"
 if [ ! -d "$UK_DIR/.git" ] || [ "$(git -C "$UK_DIR" rev-parse HEAD 2>/dev/null)" != "$UK_REV" ]; then
 	if [ ! -d "$UK_DIR/.git" ]; then
 		mkdir -p "$(dirname "$UK_DIR")"
-		# The pin is a fork commit (sibnick/unikraft). Clone from the
-		# local sibling checkout when present (fast, offline); fall
-		# back to the fork on GitHub.
-		local_src=""
-		[ -d "$SAMPLE_DIR/../../../unikraft/.git" ] && \
-			local_src=$(CDPATH= cd -- "$SAMPLE_DIR/../../.." && pwd)/unikraft
-		if [ -n "$local_src" ]; then
-			git clone -q "$local_src" "$UK_DIR"
-		else
-			git clone -q git@github.com:sibnick/unikraft.git "$UK_DIR"
-		fi
+		# The pin is a fork commit. The fork's source of truth is
+		# its Fossil repository; the sibling unikraft checkout is
+		# Fossil-only (no git), so clone the GitHub mirror, which
+		# the fork's git export keeps in sync, over HTTPS.
+		git clone -q https://github.com/sibnick/unikraft.git "$UK_DIR"
 	else
+		# The clone may predate the Fossil cutover and carry a
+		# dead local origin; point it at the mirror before
+		# refreshing [Ticket 4ccaf9abc8].
+		case "$(git -C "$UK_DIR" remote get-url origin 2>/dev/null)" in
+		/*|file:*)
+			git -C "$UK_DIR" remote set-url origin https://github.com/sibnick/unikraft.git ;;
+		esac
 		git -C "$UK_DIR" fetch --all --tags -q || true
+		# A pin bump must not inherit stale patch hunks from the
+		# previous pin; sample fetch steps re-apply what they need.
+		if ! git -C "$UK_DIR" diff-index --quiet HEAD --; then
+			echo "netkraft-spring: discarding stale core edits before re-pin"
+			git -C "$UK_DIR" checkout -q -- .
+		fi
 	fi
 	git -C "$UK_DIR" checkout -q "$UK_REV" || {
 		echo "netkraft-spring: pinned core $UK_REV not reachable from $UK_DIR origin" >&2
@@ -51,16 +62,10 @@ if [ ! -d "$UK_DIR/.git" ] || [ "$(git -C "$UK_DIR" rev-parse HEAD 2>/dev/null)"
 fi
 echo "netkraft-spring: unikraft core at $UK_DIR ($(git -C "$UK_DIR" rev-parse --short HEAD))"
 
-# Core worker patch: execve() spares posix threads marked with
-# uk_posix_pthread_set_worker(), so the NetKraft pump survives the
-# guest image swap. Idempotent: skip when already applied.
-if git -C "$UK_DIR" apply -R --check "$CORE_PATCH" 2>/dev/null; then
-	echo "netkraft-spring: core worker patch already applied"
-else
-	git -C "$UK_DIR" checkout -q -- lib/posix-process
-	git -C "$UK_DIR" apply "$CORE_PATCH"
-	echo "netkraft-spring: applied core worker patch"
-fi
+# The core worker patch is upstream in the pinned core: execve()
+# spares posix threads marked with uk_posix_pthread_set_worker(), so
+# the NetKraft pump survives the guest image swap. The former
+# core-netkraft-worker.patch is gone [Ticket 4ccaf9abc8].
 
 clone_or_update() {
 	name=$1 url=$2 rev=$3
