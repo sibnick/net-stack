@@ -16,7 +16,7 @@
 /// below are the only wake source in polled mode.
 module gonk.runtime;
 
-import netkraft.meta.config : RuntimeLimits;
+import netkraft.meta.config : RuntimeLimits, DeterminizationPolicy, defaultPolicy;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpointT;
 import netkraft.net.udp.endpoint : UdpEndpointT;
@@ -102,6 +102,17 @@ extern (C) int netkraft_go_init() @trusted
         return -3;
     if (!table.link(&stack, &udp, &tcp))
         return -4;
+
+    // QEMU user-netting (SLIRP) releases one TCP segment per peer
+    // ACK: its tcp_output sends one segment per call and waits for
+    // the ACK to send the next. Behind that relay the every-2-segments
+    // rule never fires, so each multi-segment request waits out the
+    // full delayed-ACK timeout on one segment boundary. Acknowledge
+    // every data segment instead. [Ticket 09ca57b694]
+    DeterminizationPolicy ackPol = defaultPolicy;
+    ackPol.delackEveryNSegs = 1;
+    if (!table.setPolicy(ackPol))
+        return -7;
 
     // Wire the posix_netsock AF_INET driver to this descriptor table,
     // so the Go socket calls reach netkraft and stack output frames
