@@ -234,7 +234,7 @@ def run(args, log, guest_path):
         cmd = [
             args.qemu,
             "-machine",
-            "pc,accel=tcg",
+            f"pc,accel={args.accel}",
             "-m",
             "128M",
             "-nographic",
@@ -361,7 +361,7 @@ def run(args, log, guest_path):
 
                 recv_until("TCP close", fin_seen)
 
-                if args.smp > 1:
+                if args.smp > 1 or args.stress:
                     # Stage-3 exit gate [Ticket 4ccaf9abc8]: per-shard
                     # pumps pinned to their own lcpos must finish the
                     # two-shard posix stress without errors.
@@ -391,6 +391,17 @@ def main():
     parser.add_argument("--kernel", type=pathlib.Path, required=True)
     parser.add_argument("--log-dir", type=pathlib.Path, required=True)
     parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument(
+        "--accel",
+        choices=["tcg", "kvm"],
+        default="tcg",
+        help="QEMU accelerator; kvm needs /dev/kvm access",
+    )
+    parser.add_argument(
+        "--stress",
+        action="store_true",
+        help="also require the guest SMP stress to pass at any vCPU count",
+    )
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument(
         "--smp",
