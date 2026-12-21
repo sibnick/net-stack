@@ -43,8 +43,8 @@
 module netkraft.posix.socket;
 
 import core.atomic : MemoryOrder, atomicFetchAdd, atomicLoad, atomicStore, cas;
-import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits,
-    RuntimeLimits, isValidSocketLimits, defaultPolicy, shouldAckImmediately;
+import netkraft.meta.config : CongestionAlgo, DeterminizationPolicy, SocketLimits, TestLimits,
+    RuntimeLimits, isValidPolicy, isValidSocketLimits, defaultPolicy, shouldAckImmediately;
 import netkraft.net.classify : ClassifyVerdict, PolicyState, generateSynCookie, verifySynCookie;
 import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig, FlowSteerMode,
     MAX_FLOW_SHARDS, pickSteeredEphemeralPortWithConfig, shardForDirectionalFlow, shardForTuple;
@@ -546,6 +546,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private ulong steerSeed_ = DEFAULT_FLOW_STEER_SEED;
     private FlowSteerConfig steerCfg_;
 
+    /// Determinization policy for this table's delayed-ACK choices.
+    /// Defaults to the shipped defaultPolicy. Samples behind the QEMU
+    /// user-netting relay raise the every-N-segments rule to 1: that
+    /// relay releases one segment per ACK, so the default rule can
+    /// never fire and every multi-segment request waits out the full
+    /// delayed-ACK timeout. [Ticket 09ca57b694]
+    private DeterminizationPolicy ackPolicy_ = defaultPolicy;
+
     /// Base descriptor number owned by this table.
     int descriptorBase() const pure
     {
@@ -639,6 +647,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         emitSink = sink;
         emitSinkGso = sink !is null && sinkGso;
+    }
+
+    /// Sets the determinization policy that governs this table's
+    /// delayed-ACK choices. Callers set it once, before the first
+    /// traffic. An invalid policy is rejected and changes nothing.
+    /// [Ticket 09ca57b694]
+    bool setPolicy(const DeterminizationPolicy p)
+    {
+        if (!isValidPolicy(p))
+            return false;
+        ackPolicy_ = p;
+        return true;
     }
 
     /// Updates the steering configuration used for outbound ephemeral port picks.
@@ -2696,7 +2716,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.pendingAck = true;
                 if (!s.tt_delack.armed)
                 {
-                    s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
+                    s.tt_delack.arm(nowMs + ackPolicy_.delackTimeoutMs);
                     noteDeadline(s.tt_delack.deadline);
                 }
             }
@@ -2894,7 +2914,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                         s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
                 if (res != SegSend.sent)
                 {
-                    s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
+                    s.tt_delack.arm(nowMs + ackPolicy_.delackTimeoutMs);
                     noteDeadline(s.tt_delack.deadline);
                 }
             }
@@ -3561,14 +3581,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     {
                         profFastDataHit += 1;
                         immutable bool defer = !shouldAckImmediately(false,
-                                false, cast(uint)(s.delackSegs + 1), defaultPolicy);
+                                false, cast(uint)(s.delackSegs + 1), ackPolicy_);
                         if (defer)
                         {
                             s.pendingAck = true;
                             if (s.delackSegs < ubyte.max)
                                 s.delackSegs += 1;
-                            s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
-                            noteDeadline(nowMs + defaultPolicy.delackTimeoutMs);
+                            s.tt_delack.arm(nowMs + ackPolicy_.delackTimeoutMs);
+                            noteDeadline(nowMs + ackPolicy_.delackTimeoutMs);
                             syncTimerBit(idx);
                             if (s.txCount > s.txSent && s.sndWnd > 0)
                             {
@@ -3791,15 +3811,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             immutable bool hasSynOrFin = th.isSyn() || th.isFin();
             immutable bool isOutOfOrder = data.length > 0 && th.seqNum() != rcvBeforeRaw;
             immutable bool defer = data.length > 0 && s.state == TcpState.ESTABLISHED
-                && !shouldAckImmediately(hasSynOrFin, isOutOfOrder,
-                        s.delackSegs + 1, defaultPolicy);
+                && !shouldAckImmediately(hasSynOrFin, isOutOfOrder, s.delackSegs + 1, ackPolicy_);
             if (defer)
             {
                 s.pendingAck = true;
                 if (s.delackSegs < ubyte.max)
                     s.delackSegs += 1;
-                s.tt_delack.arm(nowMs + defaultPolicy.delackTimeoutMs);
-                noteDeadline(nowMs + defaultPolicy.delackTimeoutMs);
+                s.tt_delack.arm(nowMs + ackPolicy_.delackTimeoutMs);
+                noteDeadline(nowMs + ackPolicy_.delackTimeoutMs);
                 syncTimerBit(idx);
                 flen = 0;
             }
