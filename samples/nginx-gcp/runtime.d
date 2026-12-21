@@ -170,6 +170,50 @@ private __gshared ulong[table.NDESCRIPTORS] lastPulse;
 /// [Ticket ddb1d0caf0]
 private __gshared int[table.NDESCRIPTORS] levelSnap;
 
+// Counters-only tail diagnostic. Enable with NETKRAFT_DIAG=1 at build
+// time. No per-event serial output is emitted by this diagnostic.
+version (NETKRAFT_DIAG)
+{
+    private __gshared ulong diagRounds, diagRx, diagTicks, diagFlush, diagFlushZero;
+    private __gshared ulong diagStageFail, diagIoError, diagWinStart;
+    private __gshared ulong diagLastRound, diagRoundGapMax, diagTxPendMax;
+    private __gshared ulong diagDwellN, diagDwellMax, diagD50, diagD100, diagD200, diagDclose;
+    private __gshared ulong[table.NDESCRIPTORS] diagIn;
+
+    private void diagWindow(ulong nowMs) @trusted
+    {
+        import core.stdc.stdio : printf;
+
+        if (diagWinStart == 0)
+        {
+            diagWinStart = nowMs;
+            return;
+        }
+        if (nowMs < diagWinStart || nowMs - diagWinStart < 2000)
+            return;
+        printf("NETKRAFT DIAG t=%lu rounds=%lu rx=%lu tick=%lu flush=%lu fzero=%lu stage=%lu ioerr=%lu gapmax=%lu tpendmax=%lu dwell=%lu d50=%lu d100=%lu d200=%lu dmax=%lu dclose=%lu\n",
+                nowMs, diagRounds, diagRx, diagTicks, diagFlush,
+                diagFlushZero, diagStageFail, diagIoError, diagRoundGapMax,
+                diagTxPendMax, diagDwellN, diagD50, diagD100, diagD200, diagDwellMax, diagDclose);
+        diagRounds = 0;
+        diagRx = 0;
+        diagTicks = 0;
+        diagFlush = 0;
+        diagFlushZero = 0;
+        diagStageFail = 0;
+        diagIoError = 0;
+        diagRoundGapMax = 0;
+        diagTxPendMax = 0;
+        diagDwellN = 0;
+        diagDwellMax = 0;
+        diagD50 = 0;
+        diagD100 = 0;
+        diagD200 = 0;
+        diagDclose = 0;
+        diagWinStart = nowMs;
+    }
+}
+
 extern (C) int netkraft_nginx_poll() @trusted
 {
     // Nonzero when this round moved something: received, timed,
@@ -190,11 +234,25 @@ extern (C) int netkraft_nginx_poll() @trusted
     // rings and the driver queues have one owner at a time.
     // [Ticket ddb1d0caf0]
     int work = 0;
+    version (NETKRAFT_DIAG)
+    {
+        diagRounds++;
+        immutable ulong diagEntryMs = clock.monotonicMs();
+        if (diagLastRound != 0 && diagEntryMs > diagLastRound)
+        {
+            immutable ulong gap = diagEntryMs - diagLastRound;
+            if (gap > diagRoundGapMax)
+                diagRoundGapMax = gap;
+        }
+        diagLastRound = diagEntryMs;
+    }
     netkraft_posix_lock();
 
     device.pollRx();
     if (device.hasIoError())
     {
+        version (NETKRAFT_DIAG)
+            diagIoError++;
         netkraft_posix_unlock();
         return -5;
     }
@@ -206,12 +264,18 @@ extern (C) int netkraft_nginx_poll() @trusted
     while (device.recvPacketChecked(rxBuffer[], len, tsNs, hwCsumValid))
     {
         work = 1;
+        version (NETKRAFT_DIAG)
+            diagRx++;
         immutable ulong pktMs = tsNs / 1_000_000;
         if (pktMs > nowMs)
             nowMs = pktMs;
         size_t txLen = table.ingest(rxBuffer[0 .. len], nowMs, txBuffer[], hwCsumValid);
         if (!stageOut(txLen))
+        {
+            version (NETKRAFT_DIAG)
+                diagStageFail++;
             break; // staging ring full: stop producing, flush what we have
+        }
     }
 
     // Drive the shim timer clock (retransmit, persist, keep-alive)
@@ -220,14 +284,30 @@ extern (C) int netkraft_nginx_poll() @trusted
     while (table.tickTimers(nowMs, txBuffer[], len) > 0)
     {
         work = 1;
+        version (NETKRAFT_DIAG)
+            diagTicks++;
         if (!stageOut(len))
+        {
+            version (NETKRAFT_DIAG)
+                diagStageFail++;
             break; // same backpressure rule as the ingest loop
+        }
     }
 
     if (device.txPending() > 0)
     {
         work = 1;
-        device.flushAllTx(); // a refused batch stays staged and retries
+        version (NETKRAFT_DIAG)
+        {
+            diagFlush++;
+            immutable ulong pend = device.txPending();
+            if (pend > diagTxPendMax)
+                diagTxPendMax = pend;
+            if (device.flushAllTx() == 0)
+                diagFlushZero++;
+        }
+        else
+            device.flushAllTx(); // a refused batch stays staged and retries
     }
 
     if (hasPosixTxHold(0))
@@ -247,6 +327,8 @@ extern (C) int netkraft_nginx_poll() @trusted
 
     if (deliverReadiness(nowMs))
         work = 1;
+    version (NETKRAFT_DIAG)
+        diagWindow(nowMs);
     return work;
 }
 
@@ -269,6 +351,40 @@ private bool deliverReadiness(ulong nowMs) @trusted
     {
         int cur = levelSnap[fd];
         int prev = published[fd];
+        version (NETKRAFT_DIAG)
+        {
+            bool nowIn = (cur & WAKE_POLLIN) != 0;
+            bool wasIn = (prev & WAKE_POLLIN) != 0;
+            if (!table.isOpen(fd) && diagIn[fd] != 0)
+            {
+                diagIn[fd] = 0;
+                diagDclose++;
+            }
+            else if (nowIn && !wasIn)
+                diagIn[fd] = nowMs;
+            else if (!nowIn && wasIn && diagIn[fd] != 0)
+            {
+                immutable ulong dwell = nowMs - diagIn[fd];
+                diagIn[fd] = 0;
+                if (dwell >= 50)
+                {
+                    if (!table.isOpen(fd))
+                        diagDclose++;
+                    else
+                    {
+                        diagDwellN++;
+                        if (dwell >= 200)
+                            diagD200++;
+                        else if (dwell >= 100)
+                            diagD100++;
+                        else
+                            diagD50++;
+                    }
+                }
+                if (dwell > diagDwellMax)
+                    diagDwellMax = dwell;
+            }
+        }
         // Publish on any change, and re-arm steady readiness on a
         // 1 ms beat. The beat covers readiness that fell and rose
         // between two rounds: no transition shows in the cache, but
@@ -319,5 +435,13 @@ private int glueFlush(const ubyte* data, size_t len) @trusted
     // 1 means staged, not flushed: a full driver ring keeps the frame
     // staged for the pump. Returning 0 for a staged frame made the
     // bridge hold a duplicate and drop newer frames. [Ticket 8d296d1753]
-    return device.stageAndKick(data[0 .. len], table.takeTxChecksumSeed()) ? 1 : 0;
+    version (NETKRAFT_DIAG)
+    {
+        bool staged = device.stageAndKick(data[0 .. len], table.takeTxChecksumSeed());
+        if (!staged)
+            diagStageFail++;
+        return staged ? 1 : 0;
+    }
+    else
+        return device.stageAndKick(data[0 .. len], table.takeTxChecksumSeed()) ? 1 : 0;
 }
