@@ -4,7 +4,7 @@
 set -eu
 
 SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-ROOTFS="$SAMPLE_DIR/rootfs"
+ROOTFS=${ROOTFS_DIR:-$SAMPLE_DIR/rootfs}
 # The vfscore embedded-initrd automount reads $(UK_APP)/initrd.cpio,
 # so the archive lives at the sample root, not under workdir.
 OUT="$SAMPLE_DIR/initrd.cpio"
