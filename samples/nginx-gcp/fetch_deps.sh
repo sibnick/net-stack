@@ -1,0 +1,69 @@
+#!/bin/sh
+# Fetch the external port libraries for the nginx sample and apply the
+# NetKraft backend patch to lib-nginx. Idempotent: existing clones are
+# refreshed instead of re-cloned.
+set -eu
+
+SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+LIBS_DIR="$SAMPLE_DIR/workdir/libs"
+LTS_ADAPT="$SAMPLE_DIR/../nginx/patches/lib-nginx-lts-1.28.3.patch"
+NGINX_PATCH="$SAMPLE_DIR/patches/lib-nginx-netkraft-backend.patch"
+EPOLL_PATCH="$SAMPLE_DIR/../nginx/patches/lib-nginx-epoll-event-method.patch"
+
+NGINX_REV=stable   # lib-nginx port branch, adapted to nginx 1.28.3 below
+MUSL_REV=staging   # musl libc port branch
+
+mkdir -p "$LIBS_DIR"
+
+clone_or_update() {
+	name=$1 url=$2 rev=$3
+	if [ -d "$LIBS_DIR/$name/.git" ]; then
+		git -C "$LIBS_DIR/$name" fetch --depth 1 origin "$rev"
+		git -C "$LIBS_DIR/$name" checkout -q -f FETCH_HEAD
+	else
+		git clone --depth 1 -b "$rev" "$url" "$LIBS_DIR/$name"
+	fi
+}
+
+clone_or_update nginx https://github.com/unikraft/lib-nginx.git "$NGINX_REV"
+clone_or_update musl https://github.com/unikraft/lib-musl.git "$MUSL_REV"
+
+# Reset the port working tree, so re-runs stay idempotent after the
+# patches below have been applied.
+git -C "$LIBS_DIR/nginx" checkout -qf -- .
+# The patches add new files (untracked): drop them too, so a
+# re-run re-applies cleanly. [Ticket e7c1f0fea0]
+git -C "$LIBS_DIR/nginx" clean -qfd
+
+# Apply the LTS adaptation patch (shared with samples/nginx): bump the
+# port's nginx tarball to legacy LTS 1.28.3. [Ticket 123dcf1b00]
+git -C "$LIBS_DIR/nginx" apply "$LTS_ADAPT"
+
+# Apply the NetKraft backend patch: drop the libnginx selects for
+# lwip, pthread-embedded, and uktime. nginx socket calls then land on
+# the NetKraft AF_INET posix driver registered by posix_netsock_abi.c.
+git -C "$LIBS_DIR/nginx" apply "$NGINX_PATCH"
+
+# Apply the epoll event-method patch (shared with samples/nginx).
+# The sample drains the stack inline from the epoll wait path
+# [Ticket aee47b1377], so the select fallback (NGINX_NK_EPOLL=0) is
+# no longer supported: with no pump thread, a select-only nginx never
+# moves the stack. [Ticket 5a667c067c]
+if [ "${NGINX_NK_EPOLL:-1}" != 0 ]; then
+	git -C "$LIBS_DIR/nginx" apply "$EPOLL_PATCH"
+fi
+
+# Apply the core inline-poll patch [Ticket aee47b1377]: the pinned
+# core's posix-poll epoll gains a weak call site for the NetKraft
+# inline drain, so the nginx event loop moves the stack itself inside
+# epoll_wait and the sample needs no pump thread. UK_ROOT selects the
+# isolated GCP core used by this sample build.
+CORE_DIR=${UK_ROOT:-$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)/.unikraft/unikraft}
+CORE_PATCH="$SAMPLE_DIR/patches/core-epoll-inline-poll.patch"
+if git -C "$CORE_DIR" apply --reverse --check "$CORE_PATCH" 2>/dev/null; then
+	echo "netkraft-nginx: core inline-poll patch already applied"
+else
+	git -C "$CORE_DIR" apply "$CORE_PATCH"
+	echo "netkraft-nginx: applied core inline-poll patch"
+fi
+echo "netkraft-nginx: deps ready under $LIBS_DIR (nginx port patched for NetKraft)"

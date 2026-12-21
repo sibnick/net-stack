@@ -1,0 +1,63 @@
+# Kraftfile for NetKraft nginx on Google Cloud gVNIC.
+# The make flow is the primary build path. Override the core and gve
+# library paths when using an isolated checkout.
+spec: v0.7
+
+name: nginx-gcp
+
+rootfs: ./initrd.cpio
+
+targets:
+  - qemu/x86_64
+
+unikraft:
+  source: ../../../unikraft-gcp/.unikraft/unikraft
+  kconfig:
+    CONFIG_APPNGINXNK: "y"
+    CONFIG_LIBNGINX: "y"
+    CONFIG_LIBNGINX_HTTP: "y"
+    CONFIG_LIBNGINX_HTTP_V2: "n"
+    CONFIG_LIBNGINX_MAIN_FUNCTION: "n"
+    CONFIG_LIBMUSL: "y"
+    CONFIG_LIBNETKRAFT: "y"
+    CONFIG_LIBPOSIX_SOCKET: "y"
+    CONFIG_LIBPOSIX_POLL: "y"
+    CONFIG_LIBLWIP: "n"
+    CONFIG_LIBVFSCORE: "y"
+    CONFIG_LIBRAMFS: "y"
+    CONFIG_LIBUKCPIO: "y"
+    CONFIG_LIBVFSCORE_AUTOMOUNT: "y"
+    CONFIG_LIBVFSCORE_AUTOMOUNT_CI: "y"
+    CONFIG_LIBVFSCORE_AUTOMOUNT_CI_EINITRD: "y"
+    CONFIG_LIBUKBUS: "y"
+    CONFIG_LIBUKBUS_PCI: "y"
+    CONFIG_LIBUKNETDEV: "y"
+    CONFIG_LIBUKNETDEV_MAXNBQUEUES: "1"
+    CONFIG_LIBGVE: "y"
+    CONFIG_LIBGVE_MAX_QUEUES: "8"
+    CONFIG_LIBGVE_RSS: "y"
+    CONFIG_LIBGVE_TX_CHECKSUM: "y"
+    CONFIG_LIBGVE_RX_CHECKSUM: "y"
+    CONFIG_LIBUKINTCTLR_APIC: "n"
+    CONFIG_LIBVIRTIO_NET: "n"
+    CONFIG_LIBVIRTIO_PCI: "n"
+    CONFIG_LIBUKBOOT_MAINTHREAD: "y"
+    CONFIG_LIBUKBOOT_HEAP_NBPAGES: "16384"
+    CONFIG_LIBUKALLOCPOOL: "n"
+    CONFIG_UKPLAT_CPU_MAXCOUNT: "1"
+    CONFIG_STACK_SIZE_PAGE_ORDER: "6"
+    CONFIG_LIBUKPRINT_KLVL_INFO: "y"
+    CONFIG_LIBUKDEBUG: "y"
+    CONFIG_LIBUKDEBUG_PRINTK: "y"
+    CONFIG_LIBUKDEBUG_PRINTK_INFO: "y"
+    CONFIG_OPTIMIZE_PERF: "y"
+
+libraries:
+  nginx:
+    source: ./workdir/libs/nginx
+  musl:
+    source: ./workdir/libs/musl
+  netkraft:
+    source: ../..
+  gve:
+    source: ../../../unikraft-gcp/drivers/gve
