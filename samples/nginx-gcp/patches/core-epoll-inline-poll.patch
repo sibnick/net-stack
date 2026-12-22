@@ -1,0 +1,98 @@
+NetKraft posix-poll patch [Ticket aee47b1377]: call a caller-inline
+poll hook from the epoll wait path.
+
+A POSIX guest that serves from a pinned event-loop thread needs the
+NetKraft stack moved while it waits. Today a separate pump thread
+ping-pongs with the event loop through yields and sleeps. Add a weak
+hook call site to epoll_wait. The NetKraft posix_netsock shim links a
+strong definition that drains the caller thread's own shard queues.
+epoll_wait runs it when a round finds no ready events, before each
+park, and bounds every park to a 100 us slice while the hook is
+present so timers and retransmits keep beating during long or
+infinite waits. The caller deadline still bounds the total wait. A
+guest without the shim resolves the weak symbol to NULL and keeps the
+original wait behavior byte for byte.
+
+Applies to lib/posix-poll/epoll.c at the sample core pin
+65fe431698a9a266ba00d801b73ad71f41d5d5c1. The same hunks apply at the
+integration gate pin dd99f7491214edadffb9c5018ec102e1294abf44: the two
+pins differ only in epoll_autodel().
+
+diff --git a/lib/posix-poll/epoll.c b/lib/posix-poll/epoll.c
+index 75d27642..10dbdd56 100644
+--- a/lib/posix-poll/epoll.c
++++ b/lib/posix-poll/epoll.c
+@@ -29,6 +29,22 @@
+ 
+ static const char EPOLL_VOLID[] = "epoll_vol";
+ 
++/* Caller-inline poll hook [Ticket aee47b1377]. The NetKraft
++ * posix_netsock shim links a strong definition that drains the caller
++ * thread's own shard queues. epoll_wait calls it when a round finds no
++ * ready events, so a pinned event-loop thread moves its own stack
++ * instead of parking for a separate pump thread. A guest without that
++ * shim resolves this weak symbol to NULL and keeps the original wait
++ * behavior. */
++extern void netkraft_posix_epoll_inline_poll(void)
++	__attribute__((weak));
++
++/* Park slice while the hook is present. The hook replaces the pump
++ * idle beat, so use the same 100 us beat: when a slice expires the
++ * next round drains again. The caller deadline still bounds the total
++ * wait. */
++#define NK_EPOLL_INLINE_PARK_NS 100000
++
+ #define EPOLL_FNAME "epollfd"
+ #define EPOLL_FNAME_LEN (sizeof(EPOLL_FNAME) - 1)
+ 
+@@ -633,6 +649,10 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+ {
+ 	struct epoll_alloc *al = __containerof(epf, struct epoll_alloc, f);
+ 	__nsec deadline;
++	/* Non-zero when the NetKraft inline drain is linked [Ticket
++	 * aee47b1377]. Then every park is a short slice, so the drain
++	 * runs again even while nothing can wake the park. */
++	int has_hook = (netkraft_posix_epoll_inline_poll != NULL);
+ 
+ 	if (unlikely(epf->vol != EPOLL_VOLID))
+ 		return -EINVAL;
+@@ -659,11 +679,38 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+ 	uk_sched_yield();
+ #endif /* CONFIG_LIBPOSIX_POLL_YIELD */
+ 
+-	while (uk_file_poll_until(epf, UKFD_POLLIN, deadline)) {
++	while (1) {
++		__nsec slice;
++		__nsec now;
+ 		int lvlev = 0;
+ 		int nout = 0;
+ 		struct epoll_entry **pp;
+ 
++		/* [Ticket aee47b1377] Drain before parking: the wait
++		 * below blocks for the whole slice, so only the hook
++		 * can move the stack while this thread waits. */
++		if (has_hook &&
++		    uk_file_poll_immediate(epf, UKFD_POLLIN) == 0)
++			netkraft_posix_epoll_inline_poll();
++
++		/* Park target: the caller deadline without the hook, a
++		 * 100 us slice with it, never past the deadline. */
++		now = ukplat_monotonic_clock();
++		slice = now + NK_EPOLL_INLINE_PARK_NS;
++		if (!has_hook || (deadline && deadline < slice))
++			slice = deadline;
++		if (!uk_file_poll_until(epf, UKFD_POLLIN, slice)) {
++			/* The park ended with no event. Without the
++			 * hook this is the caller timeout, as before.
++			 * With the hook it is only a slice expiry. An
++			 * infinite wait continues; a finite wait ends at
++			 * its deadline. */
++			if (!has_hook || (deadline &&
++			    ukplat_monotonic_clock() >= deadline))
++				break;
++			continue; /* slice expired: drain again */
++		}
++
+ 		uk_file_event_clear(epf, UKFD_POLLIN);
+ 		uk_file_wlock(epf);
+ 

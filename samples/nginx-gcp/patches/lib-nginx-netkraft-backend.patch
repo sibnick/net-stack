@@ -1,0 +1,26 @@
+diff --git a/Config.uk b/Config.uk
+index 3b907e8..7819501 100644
+--- a/Config.uk
++++ b/Config.uk
+@@ -9,21 +9,8 @@ menuconfig LIBNGINX
+ 	select LIBPOSIX_SOCKET
+ 	select LIBPOSIX_EVENT
+ 	imply LIBUKMMAP
+-	select LIBUKTIME
+ 	select LIBUKSIGNAL
+ 	select LIBMUSL
+-	select LIBLWIP
+-	select LWIP_UKNETDEV
+-	select LWIP_TCP
+-	select LWIP_WND_SCALE
+-	select LWIP_TCP_KEEPALIVE
+-	select LWIP_THREADS
+-	select LWIP_SOCKET
+-	select LWIP_AUTOIFACE
+-	select LWIP_IPV4
+-	select LWIP_DHCP
+-	select LWIP_DNS
+-	select LIBPTHREAD_EMBEDDED
+ 
+ if LIBNGINX
+ 
