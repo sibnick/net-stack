@@ -57,9 +57,9 @@ crash surface the JVM cells carry is out of scope.
   the AF_INET driver NetKraft registers with the posix-socket layer.
   `runtime.d` runs the `samples/nginx` inline shape [Ticket
   aee47b1377, switch dc1f97d471]: it registers the drain round with
-  `netkraft_posix_set_poll_hook()`, and the patched posix-poll epoll
-  (`patches/core-epoll-inline-poll.patch`) runs that round from Go's
-  `epoll_wait(2)` downcalls, bounding each park to a 100 us slice. The
+  `netkraft_posix_set_poll_hook()`, and the upstream posix-poll epoll
+  runs that round from Go's `epoll_wait(2)` downcalls, bounding each
+  park to a 100 us slice [Ticket 83a062dd409f]. The
   round drains the netdev RX ring into `SocketTable`, runs
   `tickTimers`, flushes output frames, and pushes readiness pulses with
   `netkraft_posix_wake()` so Go threads blocked in `epoll_wait(2)` wake
@@ -85,7 +85,7 @@ crash surface the JVM cells carry is out of scope.
   newer for the app build (`build_app.sh` finds `$GO`, `go`, or
   `~/sdk/go/bin/go`).
 - A Unikraft core checkout at the fork `integration/smp-scalability`
-  tip (`4909fbc0`). `fetch_deps.sh` clones the pinned revision into
+  tip (`b89b6518`). `fetch_deps.sh` clones the pinned revision into
   `../../.unikraft/unikraft` (the repository root `.unikraft/unikraft`).
   Pass `UK_ROOT=` to build against another tree; the tree must carry
   the merged `posix-*` libs, `ukbinfmt`, `ukvmem`, and `libukpaging`.
@@ -95,7 +95,7 @@ crash surface the JVM cells carry is out of scope.
 ```sh
 ./fetch_deps.sh     # clones app-elfloader + libelf + musl + go-httpbin
                     # into workdir/libs, pins the Unikraft core,
-                    # applies the three NetKraft core patches
+                    # applies the required NetKraft patches
 ./build_app.sh      # static Go build -> workdir/bin/go-httpbin
 ./build_rootfs.sh   # assembles workdir/rootfs: just the binary + dirs
 ./build_initrd.sh   # packs workdir/initrd.cpio (~4 MB)
@@ -224,7 +224,6 @@ state between requests.
 | `defconfig` | Kernel config: Linux ABI + paging + ukvmem + NetKraft, no lwip. |
 | `runtime.d` | NetKraft bring-up and the inline RX/TX/timer drain round (D). |
 | `patches/app-elfloader-netkraft.patch` | Stack bring-up hook in `main()`, build rules, LIBNETKRAFT selects. |
-| `patches/core-epoll-inline-poll.patch` | Core patch, shared with `samples/nginx`: posix-poll epoll gains the weak inline-drain call site [Ticket aee47b1377]. Applied by `fetch_deps.sh`. |
 | `patches/core-virtio-deferred-kick.patch` | Core patch, shared with `samples/nginx`: the virtio driver defers its doorbell to `virtio_netdev_tx_flush`, so one flush or one batched op costs one host notify instead of one per frame [Ticket 9708d7c1cd]. Applied by `fetch_deps.sh`; the shim falls back to per-frame notifies when the patch is absent. Ported to the multi-queue driver of the pinned fork tip [Ticket 4ccaf9abc8]. |
 | (upstream) | The PIT block-underflow fix [Ticket fdbcf2a4d4] is upstream in the pinned core (the KVM clock block path returns on an expired deadline), so `core-pit-block-underflow.patch` is no longer shipped or applied. |
 | `patches/musl-uktsd-guard.patch` | musl glue guard shared with `samples/spring-boot`. |

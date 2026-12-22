@@ -719,9 +719,8 @@ void netkraft_posix_wake(int fd, int evset, int evclr)
  * netkraft_posix_set_poll_hook registers a shard's drain round, one
  * per pinned core, set once at bring-up.
  * netkraft_posix_epoll_inline_poll is the strong definition of the
- * symbol that a patched posix-poll epoll calls weakly on the wait
- * path when a round finds no ready events. See
- * samples/nginx/patches/core-epoll-inline-poll.patch.
+ * symbol that the upstream posix-poll epoll calls weakly on the wait
+ * path when a round finds no ready events [Ticket 83a062dd409f].
  *
  * The hook runs on the caller thread and outside every core
  * proplock: epoll calls it before parking, never from the driver poll

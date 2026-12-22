@@ -56,7 +56,7 @@ network stack. No lwIP and no Linux kernel is involved.
   (default `/usr/lib/jvm/java-25-openjdk-amd64`) plus Maven for the
   demo jar (`build_app.sh` finds `mvn` or a cached wrapper dist).
 - A Unikraft core checkout at the fork `integration/smp-scalability`
-  tip (`4909fbc0`). `fetch_deps.sh` clones the pinned revision into
+  tip (`b89b6518`). `fetch_deps.sh` clones the pinned revision into
   `../../.unikraft/unikraft` (the repository root `.unikraft/unikraft`).
   This sample does not bind per-queue `ukallocpool` arenas yet. Pass
   `UK_ROOT=` to build against another tree. It needs the merged

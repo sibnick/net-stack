@@ -26,9 +26,8 @@ HTTPBIN_REV=499044e10c54d01bda9918c7fe004a96c7d077d0
 # virtio-net multi-queue driver. The sample builds against this
 # checkout under the repository's .unikraft/ store, not against a
 # working fork tree that may carry debug instrumentation.
-UK_REV=4909fbc09777f0786107f12e9baec69dcab1f9ca   # fork integration/smp-scalability tip [Ticket 4ccaf9abc8]
+UK_REV=b89b6518ed996b9c0887911c9e5d90f8e6068a74   # upstream integration tip with inline epoll fix [Ticket 83a062dd409f]
 UK_DIR=$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)/.unikraft/unikraft
-CORE_EPOLL_PATCH="$SAMPLE_DIR/patches/core-epoll-inline-poll.patch"
 
 mkdir -p "$LIBS_DIR"
 
@@ -65,19 +64,8 @@ if [ ! -d "$UK_DIR/.git" ] || [ "$(git -C "$UK_DIR" rev-parse HEAD 2>/dev/null)"
 fi
 echo "netkraft-go: unikraft core at $UK_DIR ($(git -C "$UK_DIR" rev-parse --short HEAD))"
 
-# Core inline-poll patch [Ticket aee47b1377, sample switch dc1f97d471]:
-# the pinned core's posix-poll epoll gains a weak call site for the
-# NetKraft inline drain, so the guest's epoll_wait downcalls move the
-# stack themselves and the sample needs no pump thread. The sample
-# once drove the round from a pump pthread and applied the core worker
-# patch for that thread's execve survival; the pump is gone, so that
-# patch is no longer applied here. Idempotent: skip when applied.
-if git -C "$UK_DIR" apply -R --check "$CORE_EPOLL_PATCH" 2>/dev/null; then
-	echo "netkraft-go: core inline-poll patch already applied"
-else
-	git -C "$UK_DIR" apply "$CORE_EPOLL_PATCH"
-	echo "netkraft-go: applied core inline-poll patch"
-fi
+# The inline epoll hook and deadline handling are upstream in the pinned
+# core [Ticket 83a062dd409f]. No local epoll patch is applied.
 
 # Core deferred TX kick patch [Ticket 9708d7c1cd]: the pinned virtio
 # driver notifies the host per submitted frame. The patch defers the

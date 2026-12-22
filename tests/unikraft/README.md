@@ -10,10 +10,10 @@ driver with the posix-socket layer.
 - Linux x86-64, Python 3, Git, GNU Make, LDC, and a C toolchain.
 - `qemu-system-x86_64` with TCG and the `virtio-net-pci` device.
 - A clean Unikraft Git checkout at commit
-  `4909fbc09777f0786107f12e9baec69dcab1f9ca` (fork
+  `b89b6518ed996b9c0887911c9e5d90f8e6068a74` (fork
   `integration/smp-scalability` tip: paging fixes, sd-stats non-SMP
   guard, KVM expired-deadline block guard, CPU-affinity API, virtio-net
-  multi-queue driver, and the 2 MiB `ukallocpool` arena API). Override
+  multi-queue driver, inline epoll fix, and the 2 MiB `ukallocpool` arena API). Override
   `UK_REVISION` in `tests/unikraft/Makefile` to gate against another
   core revision. [Ticket 4ccaf9abc8]
 

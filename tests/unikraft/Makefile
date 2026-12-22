@@ -7,16 +7,13 @@
 # kernel now lands in .unikraft/build/unikraft_qemu-x86_64 here).
 
 UK_ROOT ?= $(CURDIR)/../../.unikraft/unikraft
-# Cutover revision [Ticket ab883d028a]: integration/smp-scalability tip
-# carrying the 2 MiB pool arena API (uk_allocpool_alloc_aligned),
-# uk_alloc_unregister, uklockstat and uk_xcpu. Re-pinned to the same
-# fork tip the samples use [Ticket 4ccaf9abc8]: the lineage carries the
-# paging fixes (former mirror issues 1 and 2), the sd-stats non-SMP
-# guard, the KVM expired-deadline block guard, the CPU-affinity API
-# (uk_sched_thread_setaffinity), and the virtio-net multi-queue driver.
+# Re-pinned to the upstream integration revision with the inline epoll
+# fix [Ticket 83a062dd409f]. The lineage also carries the paging fixes,
+# sd-stats non-SMP guard, KVM expired-deadline guard, CPU-affinity API,
+# and virtio-net multi-queue driver.
 # Override UK_REVISION=... to gate against another core build
 # [Ticket 30f5e4b2de].
-UK_REVISION ?= 4909fbc09777f0786107f12e9baec69dcab1f9ca
+UK_REVISION ?= b89b6518ed996b9c0887911c9e5d90f8e6068a74
 
 # Variant defconfig, merged through scripts/kraft-build.sh --variant
 # (defconfig-NAME in this directory). Empty means the default
