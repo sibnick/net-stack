@@ -2779,6 +2779,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // One firing per call (ticket 56c8220c08).
         if (s.tt_rexmt.armed && s.tt_rexmt.expires(nowMs))
         {
+            // A pending data-after-close reset must win over RTO. Otherwise
+            // retransmission or exhaustion can discard it before acceptance.
+            if (s.rstPending)
+            {
+                sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+                return 1;
+            }
             ModelSockState q = makeModelSockState(*s, nowMs, false);
             ModelTimerOutcome outcome;
             if (s.tt_rexmt.shift > TCP_MAXRXTSHIFT)
@@ -3443,7 +3450,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             s.rstPending = true;
             s.rstFlags = inputAck ? cast(ubyte) TCP_RST : cast(ubyte)(TCP_RST | TCP_ACK);
             s.rstSeq = inputAck ? th.ackNum() : 0;
-            s.rstAck = inputAck ? 0 : th.seqNum() + cast(uint) data.length;
+            s.rstAck = inputAck ? 0 : SeqForeign(th.seqNum()).add(cast(uint) data.length).raw;
             size_t flen;
             sendPendingRst(idx, nowMs, txFrameBuf, flen);
             return flen;

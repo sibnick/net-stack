@@ -546,19 +546,21 @@ private void tcpOf(const(ubyte)[] f, out uint seq, out uint ack, out ubyte flags
 // Ticket 7b9efad76a: a controllable sink for the data-after-close retry test.
 private __gshared bool afterCloseSinkBusy;
 private __gshared size_t afterCloseSinkCalls;
+private __gshared ubyte afterCloseSinkLastFlags;
 
 private int afterCloseSink(void* ctx, const(ubyte)* data, size_t len) @trusted @nogc nothrow
 {
     cast(void) ctx;
-    cast(void) data;
-    cast(void) len;
     afterCloseSinkCalls += 1;
+    if (len > 47)
+        afterCloseSinkLastFlags = data[47];
     return afterCloseSinkBusy ? 0 : 1;
 }
 
 /// Handshake to ESTABLISHED by manual frames (no listener): connect to
 /// port 8099 and answer with a SYN,ACK that carries `window`.
-private void handshakePeer(ref ShimEnv e, int cli, ulong t0, ushort window, ref uint iss)
+private void handshakePeer(ref ShimEnv e, int cli, ulong t0, ushort window,
+        ref uint iss, uint peerSeq = 40000)
 {
     ubyte[1514] txBuf;
     size_t txLen;
@@ -567,7 +569,8 @@ private void handshakePeer(ref ShimEnv e, int cli, ulong t0, ushort window, ref 
     assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
     ubyte[1514] frame;
     size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
-            8099, e.tbl.localPortOf(cli), 40000, iss + 1, TCP_SYN | TCP_ACK, window, null, frame[]);
+            8099, e.tbl.localPortOf(cli), peerSeq, iss + 1, TCP_SYN | TCP_ACK,
+            window, null, frame[]);
     assert(flen > 0);
     assert(e.tbl.ingest(frame[0 .. flen], t0 + 10, txBuf[]) > 0);
     TcpState st;
@@ -1230,6 +1233,36 @@ unittest
     assert(e.tbl.activeRingsCount() == 0);
 }
 
+@("TCP: non-ACK RST ACK uses modular sequence arithmetic")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss, 0xFFFF_FFFEu);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+
+    // rcv_nxt is 0xffffffff after the peer SYN. Two payload octets at
+    // 0xffffffff end at one, which is new in modular sequence space.
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 0xFFFF_FFFFu, 0, TCP_PSH, 16384, cast(const(ubyte)[]) "xx", frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 2020, txBuf[]) == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == 0);
+    assert(ack == 1);
+    assert(e.tbl.activeRingsCount() == 0);
+}
+
 @("TCP: duplicate and old data after close keep the slot")
 unittest
 {
@@ -1364,6 +1397,64 @@ unittest
     assert(e.tbl.tickTimers(2022, txBuf[], txLen) == 1);
     assert(txLen == 0);
     assert(afterCloseSinkCalls == 3);
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+    e.tbl.setEmitSink(null);
+}
+
+@("TCP: pending RST wins over an exhausted RTO while the sink is busy")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.activeRingsCount() == 1);
+
+    afterCloseSinkCalls = 0;
+    afterCloseSinkLastFlags = 0;
+    afterCloseSinkBusy = true;
+    e.tbl.setEmitSink(&afterCloseSink);
+
+    // Keep FIN unacknowledged and advance through shifts 0..12. The next
+    // RTO expiry would drop the slot if it ran before the pending RST.
+    ulong now = 2000;
+    foreach (i; 0 .. 13)
+    {
+        now += 64_000;
+        reseed(e, now);
+        assert(e.tbl.tickTimers(now, txBuf[], txLen) == 1);
+        assert(e.tbl.activeRingsCount() == 1);
+    }
+    assert(afterCloseSinkCalls == 13);
+
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 2, TCP_ACK | TCP_PSH, 16384,
+            cast(const(ubyte)[]) "x", frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], now, txBuf[]) == 0);
+    assert(afterCloseSinkCalls == 14);
+    assert(afterCloseSinkLastFlags == TCP_RST);
+    assert(e.tbl.activeRingsCount() == 1);
+
+    now += 64_000;
+    reseed(e, now);
+    assert(e.tbl.tickTimers(now, txBuf[], txLen) == 1);
+    assert(afterCloseSinkCalls == 15);
+    assert(afterCloseSinkLastFlags == TCP_RST);
+    assert(e.tbl.activeRingsCount() == 1);
+
+    afterCloseSinkBusy = false;
+    now += 1;
+    assert(e.tbl.tickTimers(now, txBuf[], txLen) == 1);
+    assert(afterCloseSinkCalls == 16);
     assert(e.tbl.activeRingsCount() == 0);
     assert(e.tbl.activeTimersCount() == 0);
     e.tbl.setEmitSink(null);
