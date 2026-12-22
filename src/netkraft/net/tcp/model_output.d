@@ -65,7 +65,9 @@ struct ModelSockState
     bool probe; /// BSD window_probe: a closed send window still probes
 }
 
-/// Outcome of one flat CTFE timer transition dispatch.
+/// Outcome of one flat CTFE timer transition dispatch. This is a
+/// segment-only bridge. POSIX post-state and timing deviations are
+/// recorded in docs/posix-timer-policy.md.
 struct ModelTimerOutcome
 {
     bool matched;
