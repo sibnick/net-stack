@@ -1055,7 +1055,21 @@ struct Model
         case "privileged_ports": // TCP1_hostTypes.lem: { Port n | n < 1024 }
             return mkAtom("PrivilegedPorts");
         case "set_of_bool_fn":
-            return args.length == 1 ? sfFlagsOf(args[0]) : Value.unknownV();
+            if (args.length != 1)
+                return Value.unknownV();
+            Value flags = sfFlagsOf(args[0]);
+            if (flags.kind != Value.Kind.unknown)
+                return flags;
+            // A deterministic segment relation is a singleton set for the
+            // IN guard. Keep the existing socket-flag special case above.
+            if (args[0].kind == Value.Kind.ctor && recGet(args[0], "data")
+                    .kind != Value.Kind.unknown && recGet(args[0], "seq").kind != Value
+                    .Kind.unknown)
+            {
+                Value[1] one = [args[0]];
+                return mkList(one[]);
+            }
+            return it.listShape(args[0]) ? args[0] : Value.unknownV();
         case "sf_default": // TCP1_params.lem
             return args.length == 2 ? sfDefault(args[0], args[1]) : Value.unknownV();
             // -- deliver_in_2/deliver_in_3 host-state plumbing atoms ----------
@@ -1254,12 +1268,14 @@ struct Model
             return Value.unknownV();
         case "num_MIN": // HOL num minimum
         case "MIN": // HOL num minimum (num model)
+        case "min": // Lem lowercase minimum in timer_tt_rexmt_1
             if (args.length == 2 && args[0].kind == Value.Kind.num && args[1].kind == Value
                     .Kind.num)
                 return mkNum(args[0].num < args[1].num ? args[0].num : args[1].num);
             return Value.unknownV();
         case "num_MAX": // HOL num maximum
         case "MAX": // HOL num maximum (num model)
+        case "max": // Lem lowercase maximum in timer_tt_rexmt_1
             if (args.length == 2 && args[0].kind == Value.Kind.num && args[1].kind == Value
                     .Kind.num)
                 return mkNum(args[0].num > args[1].num ? args[0].num : args[1].num);
@@ -1383,9 +1399,15 @@ struct Model
                 return Value.fls(); // some quad side unspecified: F per Lem
             }
             return Value.unknownV();
+        case "bsd_make_phantom_segment": // TCP1_auxFns.lem 1427
+            return phantomSegment(args);
         case "tcp_output_really": // TCP1_auxFns.lem 1718: the BSD output function
             if (args.length == 5)
                 return tcpOutputReally(args);
+            return Value.unknownV();
+        case "enqueue_or_fail": // TCP1_auxFns.lem 2061: control-block variant
+            if (args.length == 8)
+                return enqueueOrFailCb(args);
             return Value.unknownV();
         case "enqueue_or_fail_sock": // TCP1_auxFns.lem 2074: route, enqueue, roll back
             if (args.length == 8)
@@ -1566,6 +1588,8 @@ struct Model
             return startTtRexmtGen("Rexmt", args);
         case "start_tt_rexmtsyn": // TCP1_auxFns.lem: start_tt_rexmt_gen RexmtSyn
             return startTtRexmtGen("RexmtSyn", args);
+        case "start_tt_persist": // TCP1_auxFns.lem 725
+            return startTtPersist(args);
         default:
             return Value.unknownV();
         }
@@ -2103,6 +2127,51 @@ struct Model
         return r;
     }
 
+    /// bsd_make_phantom_segment (TCP1_auxFns.lem 1427): the deterministic
+    /// no-flag segment used by the BSD LISTEN retransmit branch. The pinned
+    /// scenario has cantsndmore = F, so FIN is false and urp_garbage = 0.
+    Value phantomSegment(const Value[] args) @nogc nothrow
+    {
+        if (args.length != 4 || !it.listShape(args[1]) || args[1].seqLen != 4)
+            return Value.unknownV();
+        Value cb = args[0];
+        Value quad = args[1];
+        Value rcvWnd = recGet(cb, "rcv_wnd");
+        Value rcvScale = recGet(cb, "rcv_scale");
+        Value sndUna = recGet(cb, "snd_una");
+        Value sndMax = recGet(cb, "snd_max");
+        Value rcvNxt = recGet(cb, "rcv_nxt");
+        Value doingTs = recGet(cb, "tf_doing_tstmp");
+        if (rcvWnd.kind != Value.Kind.num || rcvScale.kind != Value.Kind.num
+                || sndUna.kind != Value.Kind.num || sndMax.kind != Value.Kind.num
+                || rcvNxt.kind != Value.Kind.num || doingTs.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        if (doingTs.kind == Value.Kind.true_)
+            return Value.unknownV(); // timestamp options are outside this scenario
+        immutable ulong win = rcvWnd.num >> rcvScale.num;
+        if (win > 0xFFFF)
+            return Value.unknownV();
+        immutable bool fin = args[3].kind == Value.Kind.true_
+            && SeqLocal(cast(uint) sndUna.num).lt(SeqLocal(cast(uint)(sndMax.num - 1)));
+        immutable ulong seq = fin ? sndUna.num : sndMax.num;
+        Value[18] sv = [
+            some(it.pool[quad.seqStart + 1]), some(it.pool[quad.seqStart]),
+            some(it.pool[quad.seqStart + 3]), some(it.pool[quad.seqStart + 2]),
+            mkNum(seq), rcvNxt, Value.fls(), Value.fls(), Value.fls(),
+            Value.fls(), Value.fls(), mkBool(fin), mkNum(win), none(),
+            mkNum(0), none(), none(), mkList(null)
+        ];
+        enum string[18] SF = [
+                "is1", "is2", "ps1", "ps2", "seq", "ack", "URG", "ACK", "PSH",
+                "RST", "SYN", "FIN", "win", "ws", "urp", "mss", "tcpSegment_ts",
+                "data"
+            ];
+        int[18] snm;
+        foreach (k, f; SF)
+            snm[k] = strId(f);
+        return mkCtor("", snm[], sv[]);
+    }
+
     /// tcp_output_really (TCP1_auxFns.lem 1718-1898): the BSD output
     /// function, transcribed for the model's integer-time world.
     /// Returns the relation pair (sock', outsegs').
@@ -2384,6 +2453,41 @@ struct Model
         return tuplePair(sockPrime, mkList(outs[]));
     }
 
+    /// Minimal socket carrying only a TCP control block. The enqueue relation
+    /// needs no other socket fields; this lets it reuse enqueueOrFailSock.
+    private Value cbOnlySock(Value cb) @nogc nothrow
+    {
+        Value tcp = recSet(tcpSockCreate(), "cb", cb);
+        if (tcp.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value[1] pa = [tcp];
+        Value pr = mkCtor("TCP_PROTO", null, pa[]);
+        int[1] names = [strId("pr")];
+        Value[1] values = [pr];
+        return mkCtor("", names[], values[]);
+    }
+
+    /// enqueue_or_fail (TCP1_auxFns.lem 2061): the control-block variant of
+    /// the socket-level relation. Wrap the two control blocks, run the same
+    /// rollback and queue logic, then unwrap the resulting control block.
+    Value enqueueOrFailCb(const Value[] a) @nogc nothrow
+    {
+        if (a.length != 8)
+            return Value.unknownV();
+        Value sock0 = cbOnlySock(a[6]);
+        Value sockIn = cbOnlySock(a[7]);
+        if (sock0.kind == Value.Kind.unknown || sockIn.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value[8] sa = [a[0], a[1], a[2], a[3], a[4], a[5], sock0, sockIn];
+        Value r = enqueueOrFailSock(sa);
+        if (r.kind != Value.Kind.seq || r.seqLen != 2)
+            return Value.unknownV();
+        Value cbp = cbOf(it.pool[r.seqStart]);
+        if (cbp.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        return tuplePair(cbp, it.pool[r.seqStart + 1]);
+    }
+
     /// enqueue_or_fail_sock (TCP1_auxFns.lem 2074) via rollback_tcp_output
     /// (TCP1_auxFns.lem 1970) and enqueue_oq_list_qinfo: route the msg,
     /// revert the tcpcb on failure, enqueue (msg, T) on success under
@@ -2508,6 +2612,36 @@ struct Model
         immutable ulong rxtcur = a > rto ? a : rto;
         Value[2] tup = [mkAtom(mode), mkNum(shift)];
         Value[2] targs = [mkList(tup[]), mkNum(now + rxtcur)];
+        Value[1] timed = [mkCtor("Timed", null, targs[])];
+        return mkCtor("Some", null, timed[]);
+    }
+
+    /// start_tt_persist (TCP1_auxFns.lem 725): computed_rto with the BSD
+    /// backoff list, clamped to TCPTV_PERSMIN = 5 and TCPTV_PERSMAX = 60.
+    Value startTtPersist(const Value[] args) @nogc nothrow
+    {
+        if (args.length != 3 || args[0].kind != Value.Kind.num)
+            return Value.unknownV();
+        immutable uint shift = cast(uint) args[0].num;
+        enum uint[12] BACKOFFS = [1, 2, 4, 8, 16, 32, 64, 64, 64, 64, 64, 64];
+        immutable uint mult = shift < 12 ? BACKOFFS[shift] : 0;
+        Value ri = args[1];
+        Value rmin = recGet(ri, "t_rttmin");
+        Value srtt = recGet(ri, "t_srtt");
+        Value rvar = recGet(ri, "t_rttvar");
+        if (rmin.kind != Value.Kind.num || srtt.kind != Value.Kind.num || rvar.kind
+                != Value.Kind.num)
+            return Value.unknownV();
+        ulong base = srtt.num + 4 * rvar.num;
+        if (base < rmin.num)
+            base = rmin.num;
+        ulong cur = mult * base;
+        if (cur > 60)
+            cur = 60;
+        if (cur < 5)
+            cur = 5;
+        Value[2] tup = [mkAtom("Persist"), mkNum(shift)];
+        Value[2] targs = [mkList(tup[]), mkNum(now + cur)];
         Value[1] timed = [mkCtor("Timed", null, targs[])];
         return mkCtor("Some", null, timed[]);
     }
@@ -2642,7 +2776,8 @@ struct Model
             int h = SYNTH_KIDS[SYNTH_N_CS[node]];
             string nm = SYNTH_N_A[h] >= 0 ? SYNTH_STRS[SYNTH_N_A[h]] : "";
             if (nm == "dequeue_iq" || nm == "enqueue_and_ignore_fail" || nm == "tcp_drop_and_close"
-                    || nm == "tcp_output_really" || nm == "enqueue_or_fail_sock")
+                    || nm == "tcp_output_really" || nm == "enqueue_or_fail"
+                    || nm == "enqueue_or_fail_sock")
                 return true;
         }
         foreach (c; SYNTH_N_CS[node] .. SYNTH_N_CS[node] + SYNTH_N_CL[node])

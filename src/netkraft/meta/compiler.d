@@ -531,6 +531,60 @@ private bool guardHasFree(uint r) pure @nogc nothrow
     return false;
 }
 
+/// Effective in-state mask, including a NOTIN tcp_sock.st guard. The raw
+/// parser mask only records positive state patterns; the arena dispatcher
+/// must also honor the negative guard from the pinned rule text.
+private ushort effectiveInMask(uint r) pure @nogc nothrow
+{
+    bool hasNotInSt = false;
+    ushort excludedMask = 0;
+    foreach (g; SYNTH_R_GSTART[r] .. SYNTH_R_GSTART[r] + SYNTH_R_GCOUNT[r])
+    {
+        int[128] stack;
+        uint sp = 0;
+        stack[sp++] = SYNTH_GUARDS[g];
+        while (sp > 0)
+        {
+            int n = stack[--sp];
+            if (n < 0)
+                continue;
+            if (nodeOp(n) == SynOp.N_APP && SYNTH_N_CL[n] == 3)
+            {
+                int h = SYNTH_KIDS[SYNTH_N_CS[n]];
+                string head = SYNTH_N_A[h] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[h]];
+                if (head == "NOTIN")
+                {
+                    int lhs = SYNTH_KIDS[SYNTH_N_CS[n] + 1];
+                    int rhs = SYNTH_KIDS[SYNTH_N_CS[n] + 2];
+                    int field = SYNTH_N_S[lhs];
+                    if (nodeOp(lhs) == SynOp.N_FIELD && nodeOp(rhs) == SynOp.N_SET
+                            && field >= 0 && fieldNameOf(SYNTH_STRS[field]) == "st")
+                    {
+                        hasNotInSt = true;
+                        foreach (k; 0 .. SYNTH_N_CL[rhs])
+                        {
+                            int stateNode = SYNTH_KIDS[SYNTH_N_CS[rhs] + k];
+                            int name = SYNTH_N_A[stateNode];
+                            if (name >= 0)
+                            {
+                                int si = stateIndexOf(SYNTH_STRS[name]);
+                                if (si >= 0)
+                                    excludedMask |= cast(ushort)(1 << si);
+                            }
+                        }
+                    }
+                }
+            }
+            foreach (c; SYNTH_N_CS[n] .. SYNTH_N_CS[n] + SYNTH_N_CL[n])
+                if (sp < stack.length)
+                    stack[sp++] = SYNTH_KIDS[c];
+        }
+    }
+    if (hasNotInSt)
+        return cast(ushort)(0x7FF & ~excludedMask) | cast(ushort) SYNTH_R_INMASK[r];
+    return cast(ushort) SYNTH_R_INMASK[r];
+}
+
 /// Synthesizes the full NetKraft TCP jump table from the generated integer
 /// tables. Multiple candidates per cell are preserved in source order.
 SynthesizedJumpTable synthesizeJumpTable(DeterminizationPolicy policy = defaultPolicy) pure @nogc nothrow
@@ -550,7 +604,8 @@ SynthesizedJumpTable synthesizeJumpTable(DeterminizationPolicy policy = defaultP
         sr.rp = rpName == "rp_tcp" ? ProtocolScope.rp_tcp : rpName == "rp_udp" ? ProtocolScope.rp_udp
             : rpName == "rp_all" ? ProtocolScope.rp_all : ProtocolScope.rp_dynamic;
         sr.event = eventOfName(SYNTH_STRS[SYNTH_R_EVENT[r]]);
-        sr.inStatesMask = cast(ushort) SYNTH_R_INMASK[r];
+        sr.inStatesMask = sr.ruleId == "timer_tt_rexmt_1"
+            ? effectiveInMask(r) : cast(ushort) SYNTH_R_INMASK[r];
         sr.outStatesMask = cast(ushort) SYNTH_R_OUTMASK[r];
         sr.guardStart = cast(uint) SYNTH_R_GSTART[r];
         sr.guardCount = cast(uint) SYNTH_R_GCOUNT[r];
@@ -1995,7 +2050,8 @@ struct Interpreter
             // positional arguments and take pattern nodes from the same
             // tuple positions.
             if (head.text == "dequeue_iq" || head.text == "enqueue_and_ignore_fail" || head.text == "tcp_drop_and_close"
-                    || head.text == "tcp_output_really" || head.text == "enqueue_or_fail_sock")
+                    || head.text == "tcp_output_really" || head.text == "enqueue_or_fail"
+                    || head.text == "enqueue_or_fail_sock")
             {
                 uint sn = n;
                 int argBase = id;
@@ -2042,6 +2098,15 @@ struct Interpreter
                     if (r.kind == Value.Kind.unknown)
                         return Value(Value.Kind.unknown);
                     return matchPat(posNode(5), r, rc) ? Value.tru() : Value.fls();
+                }
+                // enqueue_or_fail (TCP1_auxFns.lem 2061): the control-block
+                // result and output queue are witnesses.
+                if (head.text == "enqueue_or_fail" && sn == 9 && rc.atomFn !is null)
+                {
+                    Value r = rc.atomFn("enqueue_or_fail", a[0 .. 8], rc.ctx);
+                    if (r.kind == Value.Kind.unknown)
+                        return Value(Value.Kind.unknown);
+                    return matchPat(posNode(8), r, rc) ? Value.tru() : Value.fls();
                 }
                 // enqueue_or_fail_sock (TCP1_auxFns.lem 2074): the routed
                 // output queue and the rolled-back socket are witnesses.

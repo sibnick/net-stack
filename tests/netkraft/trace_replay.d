@@ -29,6 +29,9 @@ private enum string[] TRACES = [
         import("tests/traces/data_transfer.trace"),
         import("tests/traces/timer_delack.trace"),
         import("tests/traces/timer_keep.trace"),
+        import("tests/traces/timer_fin_wait_2.trace"),
+        import("tests/traces/timer_rexmt.trace"),
+        import("tests/traces/timer_persist.trace"),
     ];
 
 private RuleEvent flatEventForRule(string ruleId) pure @nogc nothrow
@@ -387,6 +390,9 @@ private struct EquivObserver
     uint checkedFlatSteps;
     uint deliverSteps;
     uint timerSteps;
+    uint finWait2Steps;
+    uint rexmtSteps;
+    uint persistSteps;
 }
 
 private void onTraceStep(void* ctx, ref Model m, string kind, string expRule, bool before) @trusted nothrow
@@ -420,6 +426,12 @@ private void onTraceStep(void* ctx, ref Model m, string kind, string expRule, bo
     else
     {
         obs.timerSteps++;
+        if (expRule == "timer_tt_fin_wait_2_1")
+            obs.finWait2Steps++;
+        else if (expRule == "timer_tt_rexmt_1")
+            obs.rexmtSteps++;
+        else if (expRule == "timer_tt_persist_1")
+            obs.persistSteps++;
     }
 
     FlatSegmentOut fsegOut;
@@ -447,7 +459,13 @@ private void onTraceStep(void* ctx, ref Model m, string kind, string expRule, bo
         assert(fs.cb.rcv_wnd == postModel.cb.rcv_wnd);
         assert(fs.cb.rcv_adv == postModel.cb.rcv_adv);
         assert(fs.cb.last_ack_sent == postModel.cb.last_ack_sent);
-        assert(fs.cb.tt_rexmt == postModel.cb.tt_rexmt);
+        assert(fs.cb.tt_rexmt.armed == postModel.cb.tt_rexmt.armed);
+        if (fs.cb.tt_rexmt.armed)
+        {
+            assert(fs.cb.tt_rexmt.mode == postModel.cb.tt_rexmt.mode);
+            assert(fs.cb.tt_rexmt.shift == postModel.cb.tt_rexmt.shift);
+            assert(fs.cb.tt_rexmt.deadline == postModel.cb.tt_rexmt.deadline);
+        }
         assert(fs.cb.tt_keep == postModel.cb.tt_keep);
         assert(fs.cb.tt_2msl == postModel.cb.tt_2msl);
         assert(fs.cb.tt_delack == postModel.cb.tt_delack);
@@ -470,8 +488,26 @@ private void onTraceStep(void* ctx, ref Model m, string kind, string expRule, bo
                     assert(fsegOut.seq == cast(uint) extractNumField(m, oqSeg, "seq", 0));
                     assert(fsegOut.ack == cast(uint) extractNumField(m, oqSeg, "ack", 0));
                     assert(fsegOut.win == cast(ushort) extractNumField(m, oqSeg, "win", 0));
+                    ubyte expectedFlags = 0;
+                    if (extractBoolField(m, oqSeg, "ACK", false))
+                        expectedFlags |= TCP_ACK;
+                    if (extractBoolField(m, oqSeg, "FIN", false))
+                        expectedFlags |= TCP_FIN;
+                    if (extractBoolField(m, oqSeg, "PSH", false))
+                        expectedFlags |= TCP_PSH;
+                    if (extractBoolField(m, oqSeg, "RST", false))
+                        expectedFlags |= TCP_RST;
+                    if (extractBoolField(m, oqSeg, "SYN", false))
+                        expectedFlags |= TCP_SYN;
+                    if (extractBoolField(m, oqSeg, "URG", false))
+                        expectedFlags |= TCP_URG;
+                    assert(fsegOut.flags == expectedFlags);
+                    assert(fsegOut.urp == cast(ushort) extractNumField(m, oqSeg, "urp", 0));
                     Value oqData = m.recGet(oqSeg, "data");
                     assert(!m.it.listShape(oqData) || oqData.seqLen == fsegOut.dataLen);
+                    if (m.it.listShape(oqData))
+                        foreach (k; 0 .. oqData.seqLen)
+                            assert(fsegOut.data[k] == cast(ubyte) m.it.pool[oqData.seqStart + k].num);
                 }
             }
         }
@@ -484,17 +520,26 @@ unittest
     uint totalChecked = 0;
     uint totalDeliver = 0;
     uint totalTimer = 0;
+    uint finWait2Coverage = 0;
+    uint rexmtCoverage = 0;
+    uint persistCoverage = 0;
     foreach (idx, text; TRACES)
     {
         Sink diag;
         EquivObserver obs;
         bool ok = () @trusted { return runTraceObserved(text, diag, &onTraceStep, &obs); }();
-        assert(ok);
+        assert(ok, diag.buf[0 .. diag.len]);
         totalChecked += obs.checkedFlatSteps;
         totalDeliver += obs.deliverSteps;
         totalTimer += obs.timerSteps;
+        finWait2Coverage += obs.finWait2Steps;
+        rexmtCoverage += obs.rexmtSteps;
+        persistCoverage += obs.persistSteps;
     }
     assert(totalChecked >= 10);
     assert(totalDeliver >= 5);
-    assert(totalTimer >= 5);
+    assert(totalTimer >= 8);
+    assert(finWait2Coverage == 1);
+    assert(rexmtCoverage == 1);
+    assert(persistCoverage == 1);
 }
