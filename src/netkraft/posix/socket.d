@@ -61,7 +61,7 @@ import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.congestion : CcState;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal, recvAcceptable;
 import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_KEEP_INIT_TICKS,
-    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, UnitTimer, startRexmtTimer;
+    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
 import netkraft.net.wire.checksum : partialChecksumSeed, tcpChecksum, transportChecksum;
@@ -379,6 +379,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // commit-after-accept succeeds. The incoming segment owns these
         // fields so the retry has the same RST construction as the first try.
         bool rstPending;
+        bool rstTimeoutClose; // an RTO close waits for RST acceptance
         ubyte rstFlags;
         uint rstSeq;
         uint rstAck;
@@ -1712,9 +1713,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// all firings and then sees zero. The timer arms, per open TCP
     /// descriptor:
     ///   * RTO retransmit: resends the oldest unacked octets (SYN,
-    ///     data) with the pinned BSD backoff list; retries exhausted
-    ///     past TCP_MAXRXTSHIFT drops the connection with a latched
-    ///     SocketError.timeout (timer_tt_rexmtsyn_1).
+    ///     data) with the pinned BSD backoff list; model exhaustion
+    ///     drops the connection with a latched SocketError.timeout.
     ///   * Connection establishment: an active connect expires after
     ///     TCPTV_KEEP_INIT with a latched SocketError.timeout.
     ///   * Zero-window persist: probes with an ACK while the peer
@@ -2678,7 +2678,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (res == SegSend.sent)
         {
             s.rstPending = false;
-            releaseSlot(idx);
+            if (s.rstTimeoutClose)
+            {
+                s.rstTimeoutClose = false;
+                dropTimedOut(idx);
+            }
+            else
+                releaseSlot(idx);
             return;
         }
         // The pending reset owns retry timing. Cancel RTO so an expired
@@ -2715,6 +2721,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.persistIntvlMs = 0;
         s.finPumpProbes = 0; // ticket cf59875abd: reset with the slot
         s.finPending = false; // ticket 2b0ac86a6b: the pump dies with the slot
+        s.rstPending = false;
+        s.rstTimeoutClose = false;
         s.state = TcpState.CLOSED;
         s.softError = SocketError.timeout;
         s.rxCount = 0;
@@ -2788,16 +2796,26 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             syncTimerBit(idx);
         }
+        // A pending reset exclusively owns retry timing. Other timers
+        // must not emit while the close RST awaits sink acceptance.
+        if (s.rstPending && s.tt_persist.armed)
+        {
+            if (!s.tt_persist.expires(nowMs))
+                return 0;
+            sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+            return 1;
+        }
         RttInf ri = shimRttInf();
         size_t flen;
 
         // RTO retransmit: run flat CTFE rule timer_tt_rexmtsyn_1 or
         // timer_tt_rexmt_1, then back off through the pinned BSD list.
-        // One firing per call (ticket 56c8220c08).
+        // The model owns exhaustion boundaries and state guards. One
+        // firing per call (ticket 56c8220c08).
         if (s.tt_rexmt.armed && s.tt_rexmt.expires(nowMs))
         {
-            // A pending data-after-close reset must win over RTO. Otherwise
-            // retransmission or exhaustion can discard it before acceptance.
+            // A pending reset must win over RTO. Otherwise retransmission
+            // or exhaustion can discard it before acceptance.
             if (s.rstPending)
             {
                 sendPendingRst(idx, nowMs, txFrameBuf, txLen);
@@ -2805,27 +2823,45 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             ModelSockState q = makeModelSockState(*s, nowMs, false);
             ModelTimerOutcome outcome;
-            if (s.tt_rexmt.shift > TCP_MAXRXTSHIFT)
+            const bool evaluated = modelTickRexmt(q, s.state, s.tt_rexmt, outcome);
+            if (!evaluated || !outcome.matched)
             {
-                modelTickRexmt(q, s.state, s.tt_rexmt, outcome);
-                dropTimedOut(idx);
+                // The ordinary rule excludes CLOSE_WAIT, FIN_WAIT_2,
+                // TIME_WAIT, and other guarded states. Do not use the
+                // BSD fallback to retransmit or re-arm in those states.
+                txLen = 0;
+                s.tt_rexmt.clear();
+                syncTimerBit(idx);
                 return 1;
             }
-            RexmtTimer evalTt = s.tt_rexmt;
-            if (s.state == TcpState.SYN_RECEIVED && evalTt.shift >= 3)
-                evalTt.shift = 2;
-            else if (s.state == TcpState.SYN_SENT && evalTt.shift >= TCP_MAXRXTSHIFT - 1)
-                evalTt.shift = cast(ubyte)(TCP_MAXRXTSHIFT - 2);
-            else if (evalTt.shift >= TCP_MAXRXTSHIFT)
-                evalTt.shift = cast(ubyte)(TCP_MAXRXTSHIFT - 1);
+            if (outcome.closeSocket)
+            {
+                if (outcome.hasSegment)
+                {
+                    // tcp_drop_and_close emits its RST before the socket
+                    // closes. Keep it pending until the sink accepts it.
+                    s.rstPending = true;
+                    s.rstTimeoutClose = true;
+                    s.rstFlags = outcome.seg.flags;
+                    s.rstSeq = outcome.seg.seq;
+                    s.rstAck = outcome.seg.ack;
+                    sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+                }
+                else
+                {
+                    // SYN_SENT and LISTEN have no close segment.
+                    txLen = 0;
+                    dropTimedOut(idx);
+                }
+                return 1;
+            }
 
-            if (modelTickRexmt(q, s.state, evalTt, outcome) && outcome.matched
-                    && outcome.hasSegment && (!s.synAcked
-                        || outcome.seg.dataLen > 0 || s.txSent == 0) // Ticket cf59875abd: when the outstanding octet is
-                    // our FIN and the model output does not carry it,
-                    // rexmitSlot re-emits the FIN below.
-                     && !(s.finSent && s.sndUna != s.sndNxt
-                        && outcome.seg.dataLen == 0 && (outcome.seg.flags & TCP_FIN) == 0))
+            if (outcome.hasSegment && (!s.synAcked || outcome.seg.dataLen > 0
+                    || s.txSent == 0) // Ticket cf59875abd: when the outstanding octet is
+                // our FIN and the model output does not carry it,
+                // rexmitSlot re-emits the FIN below.
+                 && !(s.finSent && s.sndUna != s.sndNxt
+                    && outcome.seg.dataLen == 0 && (outcome.seg.flags & TCP_FIN) == 0))
             {
                 sendSlotSegment(*s, outcome.seg.flags, outcome.seg.seq,
                         outcome.seg.ack, outcome.hasMss,
@@ -2836,8 +2872,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 rexmitSlot(*s, nowMs, txFrameBuf, flen);
             }
             txLen = flen;
-            startRexmtTimer(s.tt_rexmt, ri, s.tt_rexmt.mode,
-                    cast(ubyte)(s.tt_rexmt.shift + 1), nowMs);
+            immutable RexmtMode nextMode = s.state == TcpState.SYN_SENT
+                ? RexmtMode.RexmtSyn : RexmtMode.Rexmt;
+            startRexmtTimer(s.tt_rexmt, ri, nextMode, cast(ubyte)(s.tt_rexmt.shift + 1), nowMs);
             noteDeadline(s.tt_rexmt.deadline);
             syncTimerBit(idx);
             return 1;
@@ -3482,6 +3519,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // output ACK flag and both sequence numbers.
             immutable bool inputAck = th.isAck();
             s.rstPending = true;
+            s.rstTimeoutClose = false;
             s.rstFlags = inputAck ? cast(ubyte) TCP_RST : cast(ubyte)(TCP_RST | TCP_ACK);
             s.rstSeq = inputAck ? th.ackNum() : 0;
             s.rstAck = inputAck ? 0 : SeqForeign(th.seqNum()).add(cast(uint) data.length).raw;
