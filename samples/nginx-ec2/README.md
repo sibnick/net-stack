@@ -28,15 +28,14 @@ through `src/netkraft/plat/unikraft/posix_netsock_abi.c`.
 
 - `main.c` brings the stack up, then calls `nginx_main()` from
   libnginx. No pump thread runs [Ticket aee47b1377]: the nginx epoll
-  loop moves the stack itself. `patches/core-epoll-inline-poll.patch`
-  adds a weak hook call site to the pinned core's posix-poll epoll,
-  and `runtime.d` registers shard 0's drain round with
+  loop moves the stack itself. The pinned core provides the weak hook
+  call site and deadline handling upstream [Ticket 83a062dd409f], and
+  `runtime.d` registers shard 0's drain round with
   `netkraft_posix_set_poll_hook()`. `epoll_wait` runs that round
   whenever a round finds no ready events, and parks in 100 us slices
   while the hook is present, so timers and retransmits keep beating.
-  `fetch_deps.sh` applies the core patch to the shared core store,
-  like the Spring Boot sample applies its worker patch there. The
-  Spring Boot sample keeps its own pump thread.
+  `fetch_deps.sh` leaves the core epoll path unpatched. The Spring Boot
+  sample keeps its own pump thread.
 - `runtime.d` mirrors the poll cycle of `tests/unikraft/guest.d`:
   drain the netdev RX ring into `SocketTable.ingest`, run
   `tickTimers`, and flush output frames. It registers the descriptor

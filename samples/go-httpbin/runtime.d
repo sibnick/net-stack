@@ -52,10 +52,10 @@ extern (C) void netkraft_posix_lock();
 extern (C) void netkraft_posix_unlock();
 
 // Caller-inline poll hook registration (posix_netsock_abi.c): one
-// drain round per pinned core, set once at bring-up. The patched
-// posix-poll epoll (patches/core-epoll-inline-poll.patch) calls the
-// registered round when a wait finds no ready events, and bounds each
-// park to a 100 us slice while the hook is present.
+// drain round per pinned core, set once at bring-up. The upstream
+// posix-poll epoll calls the registered round when a wait finds no
+// ready events, and bounds each park to a 100 us slice while the hook
+// is present [Ticket 83a062dd409f].
 // [Ticket aee47b1377, sample switch dc1f97d471]
 extern (C) int netkraft_posix_set_poll_hook(int shard, void function(int, void*) fn, void* ctx);
 

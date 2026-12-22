@@ -53,18 +53,6 @@ if [ "${NGINX_NK_EPOLL:-1}" != 0 ]; then
 	git -C "$LIBS_DIR/nginx" apply "$EPOLL_PATCH"
 fi
 
-# Apply the core inline-poll patch [Ticket aee47b1377]: the pinned
-# core's posix-poll epoll gains a weak call site for the NetKraft
-# inline drain, so the nginx event loop moves the stack itself inside
-# epoll_wait and the sample needs no pump thread. It edits the shared
-# core store at <repo>/.unikraft/unikraft, the same flow and pin the
-# Spring Boot sample uses for its core worker patch.
-CORE_DIR=$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)/.unikraft/unikraft
-CORE_PATCH="$SAMPLE_DIR/patches/core-epoll-inline-poll.patch"
-if git -C "$CORE_DIR" apply --reverse --check "$CORE_PATCH" 2>/dev/null; then
-	echo "netkraft-nginx: core inline-poll patch already applied"
-else
-	git -C "$CORE_DIR" apply "$CORE_PATCH"
-	echo "netkraft-nginx: applied core inline-poll patch"
-fi
+# The inline epoll hook and deadline handling are upstream in the pinned
+# core [Ticket 83a062dd409f]. No local epoll patch is applied.
 echo "netkraft-nginx: deps ready under $LIBS_DIR (nginx port patched for NetKraft)"

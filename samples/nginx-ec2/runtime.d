@@ -45,7 +45,7 @@ private enum int WAKE_POLLHUP = 0x010;
 
 // Caller-inline poll hook registration (posix_netsock_abi.c)
 // [Ticket aee47b1377]: one drain round per shard, called by a core
-// posix-poll epoll (see patches/core-epoll-inline-poll.patch) from
+// upstream posix-poll epoll from
 // its wait path when no ready events are pending.
 extern (C) int netkraft_posix_set_poll_hook(int shard, void function(int, void*) fn, void* ctx);
 

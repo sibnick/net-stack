@@ -24,7 +24,7 @@ MUSL_REV=5fed64ecd7f8abb29df444c73df6d797d4efa18f       # unikraft/lib-musl stag
 # virtio-net multi-queue driver. The sample builds against this
 # checkout under the repository's .unikraft/ store, not against a
 # working fork tree that may carry debug instrumentation.
-UK_REV=4909fbc09777f0786107f12e9baec69dcab1f9ca   # fork integration/smp-scalability tip [Ticket 4ccaf9abc8]
+UK_REV=b89b6518ed996b9c0887911c9e5d90f8e6068a74   # upstream integration tip with inline epoll fix [Ticket 83a062dd409f]
 UK_DIR=$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)/.unikraft/unikraft
 
 mkdir -p "$LIBS_DIR"

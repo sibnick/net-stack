@@ -22,8 +22,9 @@ curl or wrk  <---- gVNIC ---->  nginx_main
 - Git, GNU Make, a C toolchain, Python 3, and `cpio`.
 
 The sample uses the NetKraft inline epoll drain. `fetch_deps.sh` applies
-the lib-nginx LTS, NetKraft backend, and epoll patches. It also applies
-the core inline-poll patch to `UK_ROOT`.
+the lib-nginx LTS, NetKraft backend, and epoll patches. The pinned
+upstream core provides the inline-poll hook and deadline handling
+[Ticket 83a062dd409f], so no local core epoll patch is applied.
 
 ## Build
 
@@ -105,5 +106,5 @@ gateway IPv4 bytes. Custom IP plans require matching changes in
 | `main.c` | NetKraft init, boot marker, and nginx entry. |
 | `runtime.d` | NetKraft pump, GCP addressing, and static ARP. |
 | `rootfs/nginx/` | nginx configuration and test page. |
-| `fetch_deps.sh` | Fetches and patches nginx, musl, and the core hook. |
+| `fetch_deps.sh` | Fetches and patches nginx and musl; uses the upstream core hook. |
 | `build_initrd.sh` | Packs the root filesystem. |
