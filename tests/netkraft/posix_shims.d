@@ -543,6 +543,19 @@ private void tcpOf(const(ubyte)[] f, out uint seq, out uint ack, out ubyte flags
     flags = f[47];
 }
 
+// Ticket 7b9efad76a: a controllable sink for the data-after-close retry test.
+private __gshared bool afterCloseSinkBusy;
+private __gshared size_t afterCloseSinkCalls;
+
+private int afterCloseSink(void* ctx, const(ubyte)* data, size_t len) @trusted @nogc nothrow
+{
+    cast(void) ctx;
+    cast(void) data;
+    cast(void) len;
+    afterCloseSinkCalls += 1;
+    return afterCloseSinkBusy ? 0 : 1;
+}
+
 /// Handshake to ESTABLISHED by manual frames (no listener): connect to
 /// port 8099 and answer with a SYN,ACK that carries `window`.
 private void handshakePeer(ref ShimEnv e, int cli, ulong t0, ushort window, ref uint iss)
@@ -1176,10 +1189,184 @@ unittest
             cast(const(ubyte)[]) "x", frame[]);
     assert(flen > 0);
     assert(e.tbl.ingest(frame[0 .. flen], 2020, txBuf[]) == 54);
-    assert(txBuf[47] == (TCP_RST | TCP_ACK));
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    // An ACK input produces RST without ACK at the incoming ACK number.
+    assert(flags == TCP_RST);
+    assert(seq == iss + 2);
+    assert(ack == 0);
     assert(e.tbl.activeRingsCount() == 0);
     assert(e.tbl.activeTimersCount() == 0);
     assert(e.tbl.timeWaitCount() == 0);
+}
+
+@("TCP: non-ACK data after close builds RST|ACK from the input segment")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 2010, txBuf[]);
+
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, 0, TCP_PSH, 16384, cast(const(ubyte)[]) "x", frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 2020, txBuf[]) == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == 0);
+    assert(ack == 40002);
+    assert(e.tbl.activeRingsCount() == 0);
+}
+
+@("TCP: duplicate and old data after close keep the slot")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 2010, txBuf[]);
+
+    ubyte[1514] frame;
+    ubyte[1514] reply;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40000, iss + 2, TCP_ACK | TCP_PSH, 16384,
+            cast(const(ubyte)[]) "x", frame[]);
+    assert(flen > 0);
+    size_t n = e.tbl.ingest(frame[0 .. flen], 2020, reply[]);
+    if (n > 0)
+    {
+        uint seq, ack;
+        ubyte flags;
+        tcpOf(reply[], seq, ack, flags);
+        assert((flags & TCP_RST) == 0);
+    }
+    assert(e.tbl.activeRingsCount() == 1);
+
+    // Two octets at 0xffffffff end at one. The modular end is old,
+    // not a new payload, and must not release the closed slot.
+    flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099,
+            port, 0xFFFF_FFFFu, iss + 2, TCP_ACK | TCP_PSH, 16384,
+            cast(const(ubyte)[]) "xx", frame[]);
+    assert(flen > 0);
+    n = e.tbl.ingest(frame[0 .. flen], 2021, reply[]);
+    if (n > 0)
+    {
+        uint seq, ack;
+        ubyte flags;
+        tcpOf(reply[], seq, ack, flags);
+        assert((flags & TCP_RST) == 0);
+    }
+    assert(e.tbl.activeRingsCount() == 1);
+}
+
+@("TCP: RST input after close is not answered with another RST")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 2010, txBuf[]);
+
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 2, TCP_RST | TCP_ACK | TCP_PSH, 16384,
+            cast(const(ubyte)[]) "x", frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 2020, txBuf[]) == 0);
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+}
+
+@("TCP: SYN input after close does not trigger the data-after-close reset")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 2010, txBuf[]);
+
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, 0, TCP_SYN | TCP_PSH, 16384, cast(const(ubyte)[]) "x", frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 2020, txBuf[]) == 0);
+    assert(e.tbl.activeRingsCount() == 1);
+}
+
+@("TCP: a busy sink keeps the closed slot and retries the RST")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 2010, txBuf[]);
+    assert(e.tbl.activeRingsCount() == 1);
+
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = true;
+    e.tbl.setEmitSink(&afterCloseSink);
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 2, TCP_ACK | TCP_PSH, 16384,
+            cast(const(ubyte)[]) "x", frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 2020, txBuf[]) == 0);
+    assert(afterCloseSinkCalls == 1);
+    assert(e.tbl.activeRingsCount() == 1);
+
+    // The first retry is still refused. The slot and its one millisecond
+    // retry remain alive until the sink accepts the reset.
+    assert(e.tbl.tickTimers(2021, txBuf[], txLen) == 1);
+    assert(txLen == 0);
+    assert(afterCloseSinkCalls == 2);
+    assert(e.tbl.activeRingsCount() == 1);
+    afterCloseSinkBusy = false;
+    assert(e.tbl.tickTimers(2022, txBuf[], txLen) == 1);
+    assert(txLen == 0);
+    assert(afterCloseSinkCalls == 3);
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+    e.tbl.setEmitSink(null);
 }
 
 @("TCP: retry exhaustion past TCP_MAXRXTSHIFT drops the connection with a timeout")
