@@ -163,6 +163,9 @@ enum ulong POSIX_KEEP_IDLE_MS = 75_000;
 /// pinned value as TCPTV_KEEP_INIT in netkraft.net.tcp.tcb).
 enum ulong POSIX_KEEP_INTVL_MS = 75_000;
 
+/// FIN_WAIT_2 max idle time: TCPTV_MAXIDLE = 8 * TCPTV_KEEPINTVL.
+enum ulong POSIX_FIN_WAIT_2_MAXIDLE_MS = 8 * POSIX_KEEP_INTVL_MS;
+
 /// Keep-alive probes without a peer answer before the connection
 /// dies with a timeout (BSD TCP_KEEPCNT = 8).
 enum ulong POSIX_KEEP_PROBES_MAX = 8;
@@ -233,6 +236,8 @@ struct ShimTimers
     ubyte keepProbes;
     bool delackArmed;
     ulong delackDeadline;
+    bool finWait2Armed;
+    ulong finWait2Deadline;
     bool pendingAck;
 }
 
@@ -368,6 +373,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         /// flush that moves the last of them. The flush that drains the
         /// ring carries the FIN instead of a plain segment. [Ticket 2b0ac86a6b]
         bool finPending;
+        // A data-after-close reset refused by the sink stays here until
+        // commit-after-accept succeeds. The incoming segment owns these
+        // fields so the retry has the same RST construction as the first try.
+        bool rstPending;
+        ubyte rstFlags;
+        uint rstSeq;
+        uint rstAck;
         TcpState state;
         bool didBind; // an explicit bind already named the local quad
         ubyte[4] localIp; // all-zero is the wildcard (ANY) address
@@ -424,6 +436,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         UnitTimer tt_persist; // zero-window persist timer (tcb.d record)
         UnitTimer tt_keep; // keep-alive timer (tcpcb field 2, tcb.d)
         UnitTimer tt_delack; // delayed-ACK deadline (ticket 85f7fd8cdb)
+        UnitTimer tt_fin_wait_2; // FIN_WAIT_2 max-idle timer (TCPTV_MAXIDLE)
         bool pendingAck; // an in-order data ACK is deferred onto a later frame
         ubyte delackSegs; // in-order segments waiting for their ACK
         ulong persistIntvlMs; // current persist probe interval
@@ -1290,6 +1303,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.appClosed = true;
                 s.osSockHandle = null;
                 s.tt_keep.clear();
+                s.tt_fin_wait_2.clear();
                 s.tt_persist.clear();
                 s.persistIntvlMs = 0;
                 // Ticket cf59875abd: the FIN is on the wire and still
@@ -1584,6 +1598,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         t.keepProbes = s.keepProbes;
         t.delackArmed = s.tt_delack.armed;
         t.delackDeadline = s.tt_delack.deadline;
+        t.finWait2Armed = s.tt_fin_wait_2.armed;
+        t.finWait2Deadline = s.tt_fin_wait_2.deadline;
         t.pendingAck = s.pendingAck;
         return true;
     }
@@ -1668,6 +1684,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.tt_persist.clear();
                 s.tt_keep.clear();
                 s.tt_delack.clear();
+                s.tt_fin_wait_2.clear();
                 s.pendingAck = false;
                 s.delackSegs = 0;
                 clearTimerBit(cast(int) i);
@@ -1750,6 +1767,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                         nextDeadline = s.tt_keep.deadline;
                     if (s.tt_delack.armed && s.tt_delack.deadline < nextDeadline)
                         nextDeadline = s.tt_delack.deadline;
+                    if (s.tt_fin_wait_2.armed && s.tt_fin_wait_2.deadline < nextDeadline)
+                        nextDeadline = s.tt_fin_wait_2.deadline;
                 }
             }
         }
@@ -1893,6 +1912,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
             nextTimerDeadlineMs = deadline;
     }
 
+    /// Arm or refresh the FIN_WAIT_2 max-idle timer. The pinned TCP rule
+    /// resets this timer on every received segment in FIN_WAIT_2.
+    private void armFinWait2(ref TcpSlot s, int idx, ulong nowMs) pure @nogc nothrow
+    {
+        s.tt_fin_wait_2.arm(nowMs + POSIX_FIN_WAIT_2_MAXIDLE_MS);
+        noteDeadline(s.tt_fin_wait_2.deadline);
+        syncTimerBit(idx);
+    }
+
     private void syncTimerBit(int idx) pure @nogc nothrow
     {
         if (idx < 0 || idx >= MAX_TCP_SOCKETS)
@@ -1900,7 +1928,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         const TcpSlot* s = &tslots[idx];
         immutable bool want = s.used && s.state != TcpState.CLOSED
             && (s.tt_rexmt.armed || s.tt_persist.armed || s.tt_keep.armed
-                    || s.tt_delack.armed || s.rxWindowDirty);
+                    || s.tt_delack.armed || s.tt_fin_wait_2.armed || s.rxWindowDirty);
         immutable size_t w = cast(size_t) idx >> 6;
         immutable ulong mask = 1UL << (cast(uint) idx & 63u);
         immutable bool had = (activeTimerBits[w] & mask) != 0;
@@ -2627,6 +2655,29 @@ struct SocketTableT(SocketLimits L = TestLimits)
         noteDeadline(s.tt_persist.deadline);
     }
 
+    /// Send the saved data-after-close reset. Only an accepted frame releases
+    /// the slot. A busy sink keeps the pending reset and its 1 ms clock.
+    private void sendPendingRst(int idx, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    {
+        TcpSlot* s = &tslots[idx];
+        immutable SegSend res = sendSlotSegment(*s, s.rstFlags, s.rstSeq,
+                s.rstAck, false, null, nowMs, txFrameBuf, frameLen);
+        if (res == SegSend.sent)
+        {
+            s.rstPending = false;
+            releaseSlot(idx);
+            return;
+        }
+        // The pending reset owns retry timing. Cancel RTO so an expired
+        // RTO cannot bypass the busy-retry deadline.
+        s.tt_rexmt.clear();
+        if (res == SegSend.sinkBusy)
+            armTxBusyRetry(*s, nowMs);
+        else
+            armTxRetry(*s, nowMs);
+        syncTimerBit(idx);
+    }
+
     /// Timer expired with retries exhausted (timer_tt_rexmtsyn_1) or
     /// keep-alive probes unanswered: drop the connection with a
     /// latched timeout. When appClosed is set, free the slot now.
@@ -2643,6 +2694,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.tt_persist.clear();
         s.tt_keep.clear();
         s.tt_delack.clear();
+        s.tt_fin_wait_2.clear();
         s.pendingAck = false;
         s.delackSegs = 0;
         s.keepProbes = 0;
@@ -2730,6 +2782,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // One firing per call (ticket 56c8220c08).
         if (s.tt_rexmt.armed && s.tt_rexmt.expires(nowMs))
         {
+            // A pending data-after-close reset must win over RTO. Otherwise
+            // retransmission or exhaustion can discard it before acceptance.
+            if (s.rstPending)
+            {
+                sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+                return 1;
+            }
             ModelSockState q = makeModelSockState(*s, nowMs, false);
             ModelTimerOutcome outcome;
             if (s.tt_rexmt.shift > TCP_MAXRXTSHIFT)
@@ -2774,6 +2833,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // closed; an open window stops the timer and flushes.
         if (s.tt_persist.armed && s.tt_persist.expires(nowMs))
         {
+            // A refused data-after-close reset owns this timer until the
+            // sink accepts it. Do not enter the ordinary flush or probe path.
+            if (s.rstPending)
+            {
+                sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+                return 1;
+            }
             if (s.sndWnd > 0)
             {
                 size_t busyFlen;
@@ -2925,6 +2991,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.tt_delack.clear();
             }
             txLen = flen;
+            syncTimerBit(idx);
+            return 1;
+        }
+
+        // FIN_WAIT_2 max-idle expiry: tcp_close releases the slot and rings.
+        if (s.tt_fin_wait_2.armed && s.tt_fin_wait_2.expires(nowMs))
+        {
+            if (s.state == TcpState.FIN_WAIT_2)
+            {
+                releaseSlot(idx);
+                return 1;
+            }
+            s.tt_fin_wait_2.clear();
             syncTimerBit(idx);
             return 1;
         }
@@ -3183,6 +3262,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         fs.cb.t_maxseg = POSIX_TCP_MSS;
         fs.cb.tt_rexmt = s.tt_rexmt;
         fs.cb.tt_keep = s.tt_keep;
+        fs.cb.tt_fin_wait_2 = s.tt_fin_wait_2;
         if (s.tsRecentOpen)
         {
             fs.cb.ts_recent.open(s.tsRecent);
@@ -3359,6 +3439,27 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         TcpSlot* s = &tslots[idx];
         markEvent(FD_TCP_BASE + idx); // any accepted segment may move ready state
+        if (s.appClosed && data.length > 0 && !th.isRst() && !th.isSyn()
+                && (s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.CLOSING
+                    || s.state == TcpState.LAST_ACK
+                    || s.state == TcpState.FIN_WAIT_2 || s.state == TcpState.TIME_WAIT)
+                && SeqForeign(th.seqNum()).add(cast(uint) data.length).gt(s.rcvNxt))
+        {
+            // deliver_in_3b: only new data after the owning thread is gone
+            // closes the socket. RST and SYN inputs stay on their own paths.
+            // make_rst_segment_from_seg uses the input ACK to choose the
+            // output ACK flag and both sequence numbers.
+            immutable bool inputAck = th.isAck();
+            s.rstPending = true;
+            s.rstFlags = inputAck ? cast(ubyte) TCP_RST : cast(ubyte)(TCP_RST | TCP_ACK);
+            s.rstSeq = inputAck ? th.ackNum() : 0;
+            s.rstAck = inputAck ? 0 : SeqForeign(th.seqNum()).add(cast(uint) data.length).raw;
+            size_t flen;
+            sendPendingRst(idx, nowMs, txFrameBuf, flen);
+            return flen;
+        }
+        if (s.state == TcpState.FIN_WAIT_2)
+            armFinWait2(*s, idx, nowMs);
         FlatSegmentIn fseg = makeFlatSegIn(ipHdr, th, ro, data);
 
         // RST: RFC 5961 section 3.2 placement rules via flatEvalRst (ticket 325b4ac12b).
@@ -3389,6 +3490,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.tt_persist.clear();
                 s.tt_keep.clear();
                 s.tt_delack.clear();
+                s.tt_fin_wait_2.clear();
                 s.pendingAck = false;
                 s.delackSegs = 0;
                 s.keepProbes = 0;
@@ -3787,6 +3889,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
 
         s.state = fres.nextState == TcpState.TIME_WAIT ? TcpState.FIN_WAIT_2 : fres.nextState;
+        if (fres.nextState == TcpState.FIN_WAIT_2)
+            armFinWait2(*s, idx, nowMs);
 
         // Ticket 9149813262: the deferred ACK flush. It runs after the
         // inbound bookkeeping, so the frame carries the post-segment
