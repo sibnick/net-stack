@@ -1154,6 +1154,34 @@ unittest
     assert(e.tbl.activeTimersCount() == 0);
 }
 
+@("TCP: data after close emits RST and releases the slot")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 2010, txBuf[]);
+    assert(e.tbl.activeRingsCount() == 1);
+
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 2, TCP_ACK | TCP_PSH, 16384,
+            cast(const(ubyte)[]) "x", frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 2020, txBuf[]) == 54);
+    assert(txBuf[47] == (TCP_RST | TCP_ACK));
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.timeWaitCount() == 0);
+}
+
 @("TCP: retry exhaustion past TCP_MAXRXTSHIFT drops the connection with a timeout")
 unittest
 {

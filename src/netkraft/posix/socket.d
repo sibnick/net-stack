@@ -3395,6 +3395,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         TcpSlot* s = &tslots[idx];
         markEvent(FD_TCP_BASE + idx); // any accepted segment may move ready state
+        if (s.appClosed && data.length > 0 && (s.state == TcpState.FIN_WAIT_1
+                || s.state == TcpState.CLOSING || s.state == TcpState.LAST_ACK
+                || s.state == TcpState.FIN_WAIT_2 || s.state == TcpState.TIME_WAIT))
+        {
+            // deliver_in_3b: data after the owning thread is gone closes the
+            // socket and emits RST|ACK, even if the TX sink refuses the frame.
+            size_t flen;
+            sendSlotSegment(*s, TCP_RST | TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                    false, null, nowMs, txFrameBuf, flen);
+            releaseSlot(idx);
+            return flen;
+        }
         if (s.state == TcpState.FIN_WAIT_2)
             armFinWait2(*s, idx, nowMs);
         FlatSegmentIn fseg = makeFlatSegIn(ipHdr, th, ro, data);
