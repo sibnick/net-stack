@@ -3361,3 +3361,38 @@ unittest
     assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed);
     assert(e.tbl.tickTimers(3000, txBuf[], txLen) == 0 && txLen == 0);
 }
+
+// Ticket 431ad471a1: model timer priority and explicit POSIX policy.
+
+@("TCP: delayed ACK precedes keep-alive when both are due")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    // The peer data arms delayed ACK for 1210 ms. Keep-alive is due at
+    // 76010 ms. Jump directly to that deadline so both timers are due.
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1, TCP_PSH | TCP_ACK,
+            16384, cast(const(ubyte)[]) "x", frame[]);
+    assert(flen > 0);
+    ubyte[1514] txBuf;
+    assert(e.tbl.ingest(frame[0 .. flen], 1010, txBuf[]) == 0);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t));
+    assert(t.pendingAck && t.delackArmed && t.delackDeadline == 1210);
+    assert(t.keepArmed && t.keepDeadline == 76010);
+    size_t txLen;
+
+    // The model order emits delayed ACK first. The same-stamp drain
+    // then emits the keep-alive probe as a separate firing.
+    assert(e.tbl.tickTimers(76010, txBuf[], txLen) == 1 && txLen == 54);
+    assert(e.tbl.timersOf(cli, t));
+    assert(!t.pendingAck && !t.delackArmed && t.keepProbes == 0);
+    assert(e.tbl.tickTimers(76010, txBuf[], txLen) == 1 && txLen == 54);
+    assert(e.tbl.timersOf(cli, t) && t.keepProbes == 1);
+}

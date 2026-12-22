@@ -2880,22 +2880,6 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return 1;
         }
 
-        // Connection establishment: timer_tt_conn_est_1 closes an
-        // active connect with ETIMEDOUT. SYN_SENT emits no RST or other
-        // segment, and dropTimedOut clears every slot timer.
-        if (s.tt_conn_est.armed && s.tt_conn_est.expires(nowMs))
-        {
-            if (s.state == TcpState.SYN_SENT)
-            {
-                txLen = 0;
-                dropTimedOut(idx);
-                return 1;
-            }
-            s.tt_conn_est.clear();
-            syncTimerBit(idx);
-            return 1;
-        }
-
         // Zero-window persist: probe while the peer window stays
         // closed; an open window stops the timer and flushes.
         if (s.tt_persist.armed && s.tt_persist.expires(nowMs))
@@ -2993,6 +2977,34 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return 1;
         }
 
+        // Delayed ACK deadline (ticket 85f7fd8cdb): the application
+        // stayed silent past the deadline. Emit the held ACK now.
+        // The model dispatches delayed ACK before keep-alive.
+        if (s.tt_delack.armed && s.tt_delack.expires(nowMs))
+        {
+            immutable bool canReceive = s.state == TcpState.ESTABLISHED
+                || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2;
+            if (s.pendingAck && canReceive)
+            {
+                immutable SegSend res = sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw,
+                        s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+                if (res != SegSend.sent)
+                {
+                    s.tt_delack.arm(nowMs + ackPolicy_.delackTimeoutMs);
+                    noteDeadline(s.tt_delack.deadline);
+                }
+            }
+            else
+            {
+                s.pendingAck = false;
+                s.delackSegs = 0;
+                s.tt_delack.clear();
+            }
+            txLen = flen;
+            syncTimerBit(idx);
+            return 1;
+        }
+
         // Keep-alive: probe an idle ESTABLISHED descriptor; a reply
         // from the peer (any matched segment) resets the probe count.
         if (s.tt_keep.armed && s.tt_keep.expires(nowMs))
@@ -3035,29 +3047,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return 1;
         }
 
-        // Delayed ACK deadline (ticket 85f7fd8cdb): the application
-        // stayed silent past the deadline. Emit the held ACK now.
-        if (s.tt_delack.armed && s.tt_delack.expires(nowMs))
+        // Connection establishment follows keep-alive in the model order.
+        // timer_tt_conn_est_1 closes an active connect with ETIMEDOUT.
+        // SYN_SENT emits no RST or other segment.
+        if (s.tt_conn_est.armed && s.tt_conn_est.expires(nowMs))
         {
-            immutable bool canReceive = s.state == TcpState.ESTABLISHED
-                || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2;
-            if (s.pendingAck && canReceive)
+            if (s.state == TcpState.SYN_SENT)
             {
-                immutable SegSend res = sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw,
-                        s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
-                if (res != SegSend.sent)
-                {
-                    s.tt_delack.arm(nowMs + ackPolicy_.delackTimeoutMs);
-                    noteDeadline(s.tt_delack.deadline);
-                }
+                txLen = 0;
+                dropTimedOut(idx);
+                return 1;
             }
-            else
-            {
-                s.pendingAck = false;
-                s.delackSegs = 0;
-                s.tt_delack.clear();
-            }
-            txLen = flen;
+            s.tt_conn_est.clear();
             syncTimerBit(idx);
             return 1;
         }
