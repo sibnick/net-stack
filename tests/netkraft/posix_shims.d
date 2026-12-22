@@ -9,7 +9,7 @@ module netkraft.posix_shims;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.meta.config : CongestionAlgo, RuntimeLimits, SocketLimits, TestLimits;
 import netkraft.net.tcp.endpoint : TcpEndpoint, TcpEndpointT;
-import netkraft.net.tcp.tcb : TCPTV_2MSL_TICKS;
+import netkraft.net.tcp.tcb : TCPTV_2MSL_TICKS, TCPTV_KEEP_INIT_TICKS;
 import netkraft.net.udp.endpoint : UdpEndpoint, UdpEndpointT, UDP_RX_QUEUE_LEN;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
@@ -588,7 +588,7 @@ private void ingestAck(ref ShimEnv e, int cli, uint peerSeq, uint ack, ushort wn
     e.tbl.ingest(frame[0 .. flen], ms, reply[]);
 }
 
-@("TCP: connect arms the RTO timer; the SYN,ACK full ack stops it")
+@("TCP: connect arms both handshake timers; SYN,ACK cancels them")
 unittest
 {
     static ShimEnv e;
@@ -601,13 +601,17 @@ unittest
     // connect arms tt_rexmt in RexmtSyn mode at the RFC initial RTO:
     // 1000 + 1000 ms * SYN multiplier 1 = 2000 (tickets 74978079ca
     // and 8da92f8137: the unmeasured timer base is the 1 s clamp).
+    // connect_1 also arms tt_conn_est with TCPTV_KEEP_INIT.
     ShimTimers t;
     assert(e.tbl.timersOf(cli, t));
     assert(t.rexmtArmed && t.rexmtMode == RexmtMode.RexmtSyn && t.rexmtShift == 0);
     assert(t.rexmtDeadline == 2000);
+    assert(t.connEstArmed);
+    assert(t.connEstDeadline == 1000 + TCPTV_KEEP_INIT_TICKS);
     assert(!t.persistArmed && !t.keepArmed);
 
-    // The SYN,ACK acknowledges the SYN octet fully: the timer stops.
+    // The SYN,ACK acknowledges the SYN octet fully: both handshake
+    // timers stop. deliver_in_2 clears tt_conn_est in the model.
     uint iss, sndUna, sndNxt, rcvNxt;
     assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
     ubyte[1514] frame;
@@ -618,11 +622,59 @@ unittest
     TcpState st;
     assert(e.tbl.stateOf(cli, st) && st == TcpState.ESTABLISHED);
     assert(e.tbl.timersOf(cli, t));
-    assert(!t.rexmtArmed);
+    assert(!t.rexmtArmed && !t.connEstArmed);
     // The established descriptor starts the keep-alive idle clock at
     // the last peer segment: 1010 + 75000 ms.
     assert(t.keepArmed && t.keepDeadline == 1010 + POSIX_KEEP_IDLE_MS);
     assert(t.keepProbes == 0);
+
+    // The old connection-establishment deadline cannot close the
+    // established socket. The keep-alive deadline is still in the future.
+    assert(e.tbl.tickTimers(1000 + TCPTV_KEEP_INIT_TICKS, txBuf[], txLen) == 0);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.ESTABLISHED);
+}
+
+@("TCP: connection-establishment expiry closes SYN_SENT without output")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    immutable ulong connEstDeadline = 1000 + TCPTV_KEEP_INIT_TICKS;
+    assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+
+    // Drain the earlier SYN RTO firings. The next RTO is at 128000,
+    // but the 75 s connection-establishment deadline comes first.
+    enum ulong[6] fires = [2000, 4000, 8000, 16000, 32000, 64000];
+    foreach (ms; fires)
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 58);
+
+    // A fire-free scan rebuilds the cached lower bound. It must include
+    // the 76000 connection deadline, not only the next RTO at 128000.
+    assert(e.tbl.tickTimers(64000, txBuf[], txLen) == 0 && txLen == 0);
+
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && t.connEstArmed);
+    assert(t.connEstDeadline == connEstDeadline);
+    assert(e.tbl.tickTimers(connEstDeadline, txBuf[], txLen) == 1 && txLen == 0);
+
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    assert(e.tbl.ready(cli) == (READY_READABLE | READY_ERROR));
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.timersOf(cli, t));
+    assert(!t.rexmtArmed && !t.connEstArmed && !t.persistArmed && !t.keepArmed);
+    assert(!t.delackArmed && !t.finWait2Armed);
+
+    ubyte[8] buf;
+    size_t n;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.timeout);
+    assert(e.tbl.connectPoll(cli, connEstDeadline, txBuf[], txLen) == SocketError.timeout);
+    assert(txLen == 0);
+    assert(e.tbl.tickTimers(connEstDeadline, txBuf[], txLen) == 0 && txLen == 0);
 }
 
 @("TCP: simultaneous open answers a crossing SYN with SYN,ACK and converges")
@@ -658,9 +710,11 @@ unittest
     TcpState st;
     assert(e.tbl.stateOf(cli, st) && st == TcpState.SYN_RECEIVED);
 
-    // The SYN,ACK stays outstanding: the timer keeps running.
+    // The SYN,ACK stays outstanding: the RTO keeps running. The
+    // crossing SYN clears tt_conn_est in deliver_in_2.
     ShimTimers t;
     assert(e.tbl.timersOf(cli, t) && t.rexmtArmed && t.rexmtMode == RexmtMode.RexmtSyn);
+    assert(!t.connEstArmed);
 
     // The peer final ACK completes the handshake on the accept path.
     flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp, 8099,
@@ -668,7 +722,7 @@ unittest
     assert(flen > 0);
     e.tbl.ingest(frame[0 .. flen], 1010, txBuf[]);
     assert(e.tbl.stateOf(cli, st) && st == TcpState.ESTABLISHED);
-    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed);
+    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed && !t.connEstArmed);
 
     // Data after the crossing SYN is in-window: the reassembly buffer
     // was rebased onto the peer ISN by the crossing SYN itself, so the
@@ -1508,7 +1562,7 @@ unittest
     e.tbl.setEmitSink(null);
 }
 
-@("TCP: retry exhaustion past TCP_MAXRXTSHIFT drops the connection with a timeout")
+@("TCP: RTO firing precedes overdue connection-establishment expiry")
 unittest
 {
     static ShimEnv e;
@@ -1518,39 +1572,20 @@ unittest
     size_t txLen;
     assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
 
-    // Thirteen fires retransmit the SYN through the whole pinned BSD
-    // backoff list: shift 0..12. The unmeasured base is the RFC 6298
-    // 1 s clamp (ticket 8da92f8137) and SYN losses back off
-    // exponentially on it (ticket b74518d85d, RFC 6298 2.1 and 5.5),
-    // so the interval doubles per shift; past index 11 the fallback
-    // is the saturation value, so the tail sits on the 64 s cap.
-    enum ulong[13] fires = [
-            2000, 4000, 8000, 16000, 32000, 64000, 128000, 192000, 256000,
-            320000, 384000, 448000, 512000
-        ];
+    // Jump beyond both deadlines. The model runs RTO first, so this
+    // call retransmits once and leaves the expired connection timer.
+    assert(e.tbl.tickTimers(128000, txBuf[], txLen) == 1 && txLen == 58);
     ShimTimers t;
-    foreach (i, ms; fires)
-    {
-        if (ms == 320000)
-            reseed(e, 310000);
-        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 58);
-        assert(e.tbl.timersOf(cli, t));
-        assert(t.rexmtArmed && t.rexmtShift == cast(ubyte)(i + 1));
-        assert(t.rexmtDeadline == (i + 1 < 13 ? fires[i + 1] : 576000));
-    }
+    assert(e.tbl.timersOf(cli, t) && t.rexmtArmed && t.connEstArmed);
 
-    // The fourteenth fire finds shift 13 > TCP_MAXRXTSHIFT: the
-    // connection drops with a latched timeout and no frame.
-    assert(e.tbl.tickTimers(576000, txBuf[], txLen) == 1);
-    assert(txLen == 0);
-    assert(e.tbl.softError(cli) == SocketError.timeout);
-    assert((e.tbl.ready(cli) & READY_ERROR) != 0);
+    // The same-stamp drain runs timer_tt_conn_est_1 next. It closes
+    // SYN_SENT with a latched timeout and emits no segment.
+    assert(e.tbl.tickTimers(128000, txBuf[], txLen) == 1 && txLen == 0);
     TcpState st;
     assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
-    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed && !t.keepArmed);
-    ubyte[8] buf;
-    size_t n;
-    assert(e.tbl.recv(cli, buf[], n) == SocketError.timeout);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed && !t.connEstArmed);
 }
 
 @("posix_netsock bridge: type flags, SO_ERROR sign, and EINPROGRESS")
