@@ -1028,6 +1028,15 @@ private size_t ingestAckTo(ref ShimEnv e, ushort dport, uint peerSeq, uint ack,
     return e.tbl.ingest(frame[0 .. flen], ms, reply[]);
 }
 
+/// Drain earlier timer firings without hiding a later FIN_WAIT_2 expiry.
+private void drainDueTimers(ref SocketTable tbl, ulong nowMs, ubyte[] txBuf, out size_t txLen)
+{
+    for (int n = 0; n < 32; ++n)
+        if (tbl.tickTimers(nowMs, txBuf, txLen) == 0)
+            return;
+    assert(false, "timer drain did not quiesce");
+}
+
 @("TCP: keep-alive probes, an answer resets the count, expiry latches a timeout")
 unittest
 {
@@ -1089,6 +1098,60 @@ unittest
     assert(e.tbl.isOpen(cli)); // the descriptor stays open until close
     assert(e.tbl.close(cli, 826200, txBuf[], txLen) == SocketError.ok);
     assert(!e.tbl.isOpen(cli));
+}
+
+@("TCP: FIN_WAIT_2 ACK-only closes expire and release slots")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    size_t txLen;
+    foreach (i; 0 .. 8)
+    {
+        int cli = e.tbl.socket(SocketType.stream);
+        assert(cli >= 0);
+        uint iss;
+        handshakePeer(e, cli, 1000 + i * 1000, 16384, iss);
+        ushort port = e.tbl.localPortOf(cli);
+        assert(e.tbl.close(cli, 2000 + i * 1000, txBuf[], txLen) == SocketError.ok);
+        ingestAckTo(e, port, 40001, iss + 2, 16384, 2010 + i * 1000, txBuf[]);
+        assert(e.tbl.activeRingsCount() == 1);
+        assert(e.tbl.activeTimersCount() == 1);
+        reseed(e, 560000 + i * 1000);
+        drainDueTimers(e.tbl, 602009 + i * 1000, txBuf[], txLen);
+        assert(e.tbl.tickTimers(602010 + i * 1000, txBuf[], txLen) == 1);
+        assert(txLen == 0);
+        assert(e.tbl.activeRingsCount() == 0);
+        assert(e.tbl.activeTimersCount() == 0);
+    }
+    int next = e.tbl.socket(SocketType.stream);
+    assert(next >= 0);
+}
+
+@("TCP: FIN_WAIT_2 timer refreshes on received segments")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(cli, 2000, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 2010, txBuf[]);
+    reseed(e, 290000);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 300000, txBuf[]);
+    reseed(e, 850000);
+    drainDueTimers(e.tbl, 602010, txBuf[], txLen);
+    drainDueTimers(e.tbl, 899999, txBuf[], txLen);
+    assert(e.tbl.tickTimers(900000, txBuf[], txLen) == 1);
+    assert(txLen == 0);
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
 }
 
 @("TCP: retry exhaustion past TCP_MAXRXTSHIFT drops the connection with a timeout")
