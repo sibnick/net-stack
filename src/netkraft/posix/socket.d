@@ -60,8 +60,8 @@ import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.congestion : CcState;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal, recvAcceptable;
-import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_MIN_TICKS,
-    TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, UnitTimer, startRexmtTimer;
+import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_KEEP_INIT_TICKS,
+    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
 import netkraft.net.wire.checksum : partialChecksumSeed, tcpChecksum, transportChecksum;
@@ -238,6 +238,8 @@ struct ShimTimers
     ulong delackDeadline;
     bool finWait2Armed;
     ulong finWait2Deadline;
+    bool connEstArmed;
+    ulong connEstDeadline;
     bool pendingAck;
 }
 
@@ -437,6 +439,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         UnitTimer tt_keep; // keep-alive timer (tcpcb field 2, tcb.d)
         UnitTimer tt_delack; // delayed-ACK deadline (ticket 85f7fd8cdb)
         UnitTimer tt_fin_wait_2; // FIN_WAIT_2 max-idle timer (TCPTV_MAXIDLE)
+        UnitTimer tt_conn_est; // active-open deadline (TCPTV_KEEP_INIT)
         bool pendingAck; // an in-order data ACK is deferred onto a later frame
         ubyte delackSegs; // in-order segments waiting for their ACK
         ulong persistIntvlMs; // current persist probe interval
@@ -1018,10 +1021,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.invalid;
         }
         tcpConnMap.insert(connKey(s.localIp, s.localPort, s.peerIp, s.peerPort), tidx);
-        // The SYN is outstanding: arm the retransmit timer (connect_1
-        // arms tt_rexmt with the RexmtSyn mode in the model).
+        // The SYN is outstanding: connect_1 arms both the retransmit
+        // timer and the 75 s connection-establishment timer.
         armShimRexmt(s.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
         noteDeadline(s.tt_rexmt.deadline);
+        s.tt_conn_est.arm(nowMs + TCPTV_KEEP_INIT_TICKS);
+        noteDeadline(s.tt_conn_est.deadline);
         syncTimerBit(tidx);
         return SocketError.wouldBlock; // EINPROGRESS: poll writable
     }
@@ -1600,6 +1605,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         t.delackDeadline = s.tt_delack.deadline;
         t.finWait2Armed = s.tt_fin_wait_2.armed;
         t.finWait2Deadline = s.tt_fin_wait_2.deadline;
+        t.connEstArmed = s.tt_conn_est.armed;
+        t.connEstDeadline = s.tt_conn_est.deadline;
         t.pendingAck = s.pendingAck;
         return true;
     }
@@ -1685,6 +1692,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.tt_keep.clear();
                 s.tt_delack.clear();
                 s.tt_fin_wait_2.clear();
+                s.tt_conn_est.clear();
                 s.pendingAck = false;
                 s.delackSegs = 0;
                 clearTimerBit(cast(int) i);
@@ -1701,12 +1709,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// txFrameBuf and every emitted frame reaches the caller intact. Each
     /// firing either re-arms its timer in the future or tears the
     /// connection down, so a caller that loops on the same stamp drains
-    /// all firings and then sees zero. The three timer arms, per open TCP
+    /// all firings and then sees zero. The timer arms, per open TCP
     /// descriptor:
     ///   * RTO retransmit: resends the oldest unacked octets (SYN,
     ///     data) with the pinned BSD backoff list; retries exhausted
     ///     past TCP_MAXRXTSHIFT drops the connection with a latched
     ///     SocketError.timeout (timer_tt_rexmtsyn_1).
+    ///   * Connection establishment: an active connect expires after
+    ///     TCPTV_KEEP_INIT with a latched SocketError.timeout.
     ///   * Zero-window persist: probes with an ACK while the peer
     ///     window stays closed; the interval doubles up to
     ///     POSIX_PERSIST_MAX_MS; an open window clears the timer and
@@ -1769,6 +1779,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                         nextDeadline = s.tt_delack.deadline;
                     if (s.tt_fin_wait_2.armed && s.tt_fin_wait_2.deadline < nextDeadline)
                         nextDeadline = s.tt_fin_wait_2.deadline;
+                    if (s.tt_conn_est.armed && s.tt_conn_est.deadline < nextDeadline)
+                        nextDeadline = s.tt_conn_est.deadline;
                 }
             }
         }
@@ -1928,7 +1940,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         const TcpSlot* s = &tslots[idx];
         immutable bool want = s.used && s.state != TcpState.CLOSED
             && (s.tt_rexmt.armed || s.tt_persist.armed || s.tt_keep.armed
-                    || s.tt_delack.armed || s.tt_fin_wait_2.armed || s.rxWindowDirty);
+                    || s.tt_delack.armed || s.tt_fin_wait_2.armed
+                    || s.tt_conn_est.armed || s.rxWindowDirty);
         immutable size_t w = cast(size_t) idx >> 6;
         immutable ulong mask = 1UL << (cast(uint) idx & 63u);
         immutable bool had = (activeTimerBits[w] & mask) != 0;
@@ -2695,6 +2708,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.tt_keep.clear();
         s.tt_delack.clear();
         s.tt_fin_wait_2.clear();
+        s.tt_conn_est.clear();
         s.pendingAck = false;
         s.delackSegs = 0;
         s.keepProbes = 0;
@@ -2825,6 +2839,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
             startRexmtTimer(s.tt_rexmt, ri, s.tt_rexmt.mode,
                     cast(ubyte)(s.tt_rexmt.shift + 1), nowMs);
             noteDeadline(s.tt_rexmt.deadline);
+            syncTimerBit(idx);
+            return 1;
+        }
+
+        // Connection establishment: timer_tt_conn_est_1 closes an
+        // active connect with ETIMEDOUT. SYN_SENT emits no RST or other
+        // segment, and dropTimedOut clears every slot timer.
+        if (s.tt_conn_est.armed && s.tt_conn_est.expires(nowMs))
+        {
+            if (s.state == TcpState.SYN_SENT)
+            {
+                txLen = 0;
+                dropTimedOut(idx);
+                return 1;
+            }
+            s.tt_conn_est.clear();
             syncTimerBit(idx);
             return 1;
         }
@@ -3263,6 +3293,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         fs.cb.tt_rexmt = s.tt_rexmt;
         fs.cb.tt_keep = s.tt_keep;
         fs.cb.tt_fin_wait_2 = s.tt_fin_wait_2;
+        fs.cb.tt_conn_est = s.tt_conn_est;
         if (s.tsRecentOpen)
         {
             fs.cb.ts_recent.open(s.tsRecent);
@@ -3491,6 +3522,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.tt_keep.clear();
                 s.tt_delack.clear();
                 s.tt_fin_wait_2.clear();
+                s.tt_conn_est.clear();
                 s.pendingAck = false;
                 s.delackSegs = 0;
                 s.keepProbes = 0;
@@ -3760,6 +3792,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 advanceAck(*s, th.ackNum(), nowMs);
             }
             s.state = fres.nextState;
+            // deliver_in_2 clears tt_conn_est for both ESTABLISHED and
+            // the simultaneous-open SYN_RECEIVED transition.
+            s.tt_conn_est.clear();
             syncTimerBit(idx);
             size_t flen = 0;
             if (fres.hasSegmentOut)
