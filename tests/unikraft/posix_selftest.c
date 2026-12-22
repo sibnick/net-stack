@@ -46,6 +46,28 @@ static uint16_t st_swap16(uint16_t v)
 		return -(step);                                   \
 	} while (0)
 
+#if defined(CONFIG_LIBPOSIX_EVENTFD) && defined(CONFIG_LIBPOSIX_FDTAB)
+#include <sys/eventfd.h>
+
+extern int uk_sys_eventfd(unsigned int, int);
+extern int netkraft_posix_set_poll_hook(int shard,
+		void (*fn)(int, void *), void *ctx);
+
+static int st_eventfd = -1;
+static int st_hook_calls;
+
+static void st_inline_hook(int shard, void *ctx)
+{
+	(void) shard;
+	(void) ctx;
+	st_hook_calls++;
+	if (st_hook_calls == 3 && st_eventfd >= 0) {
+		uint64_t one = 1;
+		(void) write(st_eventfd, &one, sizeof(one));
+	}
+}
+#endif
+
 static int st_bind_port(int fd, int port)
 {
 	struct sockaddr_in a;
@@ -68,6 +90,10 @@ int netkraft_posix_selftest(void)
 	int on;
 	int fd, tfd, epfd;
 	int rc;
+#if defined(CONFIG_LIBPOSIX_EVENTFD) && defined(CONFIG_LIBPOSIX_FDTAB)
+	int evfd, epfd2;
+	struct epoll_event ev2;
+#endif
 
 	/* 1. A plain UDP socket must map to netkraft descriptor 0 and
 	 * still return a valid posix file: a zero descriptor is not a
@@ -138,6 +164,37 @@ int netkraft_posix_selftest(void)
 		ST_FAIL(12, "epoll_wait rc %d events 0x%x", rc,
 		        (unsigned) ev.events);
 	close(epfd);
+
+#if defined(CONFIG_LIBPOSIX_EVENTFD) && defined(CONFIG_LIBPOSIX_FDTAB)
+	/* 7b. An infinite epoll wait must keep slicing until the hook
+	 * produces an event. The old patch returned zero after one slice. */
+	evfd = uk_sys_eventfd(0, 0);
+	if (evfd < 0)
+		ST_FAIL(19, "eventfd rc %d errno %d", evfd, errno);
+	epfd2 = epoll_create1(0);
+	if (epfd2 < 0)
+		ST_FAIL(20, "epoll_create1 rc %d errno %d", epfd2, errno);
+	memset(&ev2, 0, sizeof(ev2));
+	ev2.events = EPOLLIN;
+	ev2.data.fd = evfd;
+	rc = epoll_ctl(epfd2, EPOLL_CTL_ADD, evfd, &ev2);
+	if (rc != 0)
+		ST_FAIL(21, "epoll_ctl eventfd rc %d errno %d", rc, errno);
+	st_eventfd = evfd;
+	st_hook_calls = 0;
+	rc = netkraft_posix_set_poll_hook(0, st_inline_hook, 0);
+	if (rc != 0)
+		ST_FAIL(22, "set poll hook rc %d", rc);
+	rc = epoll_wait(epfd2, &ev2, 1, -1);
+	(void) netkraft_posix_set_poll_hook(0, 0, 0);
+	if (rc < 1 || (ev2.events & EPOLLIN) == 0)
+		ST_FAIL(23, "infinite epoll_wait rc %d events 0x%x calls %d",
+		        rc, (unsigned) ev2.events, st_hook_calls);
+	if (st_hook_calls < 3)
+		ST_FAIL(24, "infinite epoll_wait calls %d", st_hook_calls);
+	close(epfd2);
+	close(evfd);
+#endif
 
 	/* 8. SOCK_STREAM with SOCK_NONBLOCK set must still decode as a
 	 * stream socket: listen only succeeds on stream descriptors. */

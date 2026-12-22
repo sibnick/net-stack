@@ -56,7 +56,7 @@ index 75d27642..10dbdd56 100644
  
  	if (unlikely(epf->vol != EPOLL_VOLID))
  		return -EINVAL;
-@@ -659,11 +679,37 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+@@ -659,11 +679,38 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
  	uk_sched_yield();
  #endif /* CONFIG_LIBPOSIX_POLL_YIELD */
  
@@ -84,10 +84,11 @@ index 75d27642..10dbdd56 100644
 +		if (!uk_file_poll_until(epf, UKFD_POLLIN, slice)) {
 +			/* The park ended with no event. Without the
 +			 * hook this is the caller timeout, as before.
-+			 * With the hook it is only a slice expiry
-+			 * unless the caller deadline passed too. */
-+			if (!has_hook || !deadline ||
-+			    ukplat_monotonic_clock() >= deadline)
++			 * With the hook it is only a slice expiry. An
++			 * infinite wait continues; a finite wait ends at
++			 * its deadline. */
++			if (!has_hook || (deadline &&
++			    ukplat_monotonic_clock() >= deadline))
 +				break;
 +			continue; /* slice expired: drain again */
 +		}
