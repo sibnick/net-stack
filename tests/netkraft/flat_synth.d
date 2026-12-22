@@ -1181,3 +1181,64 @@ private size_t buildTestTcpFrame(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
     assert(parseIpv4Header(ps, ihOut) && parseTcpHeader(ps, thOut));
     assert((thOut.flags & TCP_RST) != 0);
 }
+
+// Ticket 9a59b24d1e: pinned RTO boundaries and state guards.
+
+@("RTO model boundaries and state guards match pinned rules")
+unittest
+{
+    ModelSockState q;
+    q.localIp = [10, 0, 2, 15];
+    q.peerIp = [10, 0, 2, 2];
+    q.netmask = [255, 255, 255, 0];
+    q.localPort = 2000;
+    q.peerPort = 80;
+    q.iss = 1000;
+    q.sndUna = 1001;
+    q.sndNxt = 1003;
+    q.sndWnd = 4096;
+    q.rcvNxt = 500;
+    q.rcvBuf = 2048;
+    q.rcvWnd = 2048;
+    q.tMaxseg = 1460;
+    q.nowMs = 100;
+    static immutable ubyte[2] PAY = ['h', 'i'];
+    q.sndq = PAY[];
+
+    RexmtTimer rt;
+    ModelTimerOutcome rOut;
+
+    // SYN_SENT drops at shift 11, not after a later manual clamp.
+    rt.arm(RexmtMode.RexmtSyn, 10, 100);
+    assert(modelTickRexmt(q, TcpState.SYN_SENT, rt, rOut));
+    assert(rOut.matched && !rOut.closeSocket && rOut.hasSegment);
+    rt.arm(RexmtMode.RexmtSyn, 11, 100);
+    assert(modelTickRexmt(q, TcpState.SYN_SENT, rt, rOut));
+    assert(rOut.matched && rOut.closeSocket && !rOut.hasSegment);
+
+    // SYN_RECEIVED uses TCP_SYNACKMAXRXTSHIFT = 3 and emits RST|ACK.
+    rt.arm(RexmtMode.Rexmt, 2, 100);
+    assert(modelTickRexmt(q, TcpState.SYN_RECEIVED, rt, rOut));
+    assert(rOut.matched && !rOut.closeSocket && rOut.hasSegment);
+    rt.arm(RexmtMode.Rexmt, 3, 100);
+    assert(modelTickRexmt(q, TcpState.SYN_RECEIVED, rt, rOut));
+    assert(rOut.matched && rOut.closeSocket && rOut.hasSegment);
+    assert(rOut.seg.flags == (TCP_RST | TCP_ACK));
+
+    // Ordinary established RTO drops at shift 12.
+    rt.arm(RexmtMode.Rexmt, 11, 100);
+    assert(modelTickRexmt(q, TcpState.ESTABLISHED, rt, rOut));
+    assert(rOut.matched && !rOut.closeSocket && rOut.hasSegment);
+    rt.arm(RexmtMode.Rexmt, 12, 100);
+    assert(modelTickRexmt(q, TcpState.ESTABLISHED, rt, rOut));
+    assert(rOut.matched && rOut.closeSocket && rOut.hasSegment);
+    assert(rOut.seg.flags == (TCP_RST | TCP_ACK));
+
+    // The ordinary rule does not match these guarded states.
+    foreach (st; [TcpState.CLOSE_WAIT, TcpState.FIN_WAIT_2, TcpState.TIME_WAIT])
+    {
+        rt.arm(RexmtMode.Rexmt, 0, 100);
+        assert(!modelTickRexmt(q, st, rt, rOut));
+        assert(!rOut.matched && !rOut.closeSocket && !rOut.hasSegment);
+    }
+}

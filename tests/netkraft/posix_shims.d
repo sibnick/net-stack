@@ -547,13 +547,21 @@ private void tcpOf(const(ubyte)[] f, out uint seq, out uint ack, out ubyte flags
 private __gshared bool afterCloseSinkBusy;
 private __gshared size_t afterCloseSinkCalls;
 private __gshared ubyte afterCloseSinkLastFlags;
+private __gshared uint afterCloseSinkLastSeq;
+private __gshared uint afterCloseSinkLastAck;
 
 private int afterCloseSink(void* ctx, const(ubyte)* data, size_t len) @trusted @nogc nothrow
 {
     cast(void) ctx;
     afterCloseSinkCalls += 1;
     if (len > 47)
+    {
         afterCloseSinkLastFlags = data[47];
+        afterCloseSinkLastSeq = (cast(uint) data[38] << 24) | (
+                cast(uint) data[39] << 16) | (cast(uint) data[40] << 8) | data[41];
+        afterCloseSinkLastAck = (cast(uint) data[42] << 24) | (
+                cast(uint) data[43] << 16) | (cast(uint) data[44] << 8) | data[45];
+    }
     return afterCloseSinkBusy ? 0 : 1;
 }
 
@@ -3202,4 +3210,154 @@ unittest
     }
     assert(e.tbl.recv(cli, buf[], read) == SocketError.ok && read == 4 * 64);
     assert(peerSeq == 40001 + 100 * 64);
+}
+
+// Ticket 9a59b24d1e: RTO exhaustion and close output.
+
+@("TCP: SYN-RECEIVED RTO drops at shift three with RST")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.connect(cli, e.localIp, 8099, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    uint iss, sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
+
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 31000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1005, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.SYN_RECEIVED);
+    assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
+    immutable uint closeSeq = sndNxt;
+    immutable uint closeAck = rcvNxt;
+
+    // Shifts 0, 1, and 2 retransmit SYN,ACK. Shift 3 is the
+    // TCP_SYNACKMAXRXTSHIFT exhaustion boundary.
+    enum ulong[3] fires = [2000, 4000, 8000];
+    foreach (i, ms; fires)
+    {
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 58);
+        ShimTimers t;
+        assert(e.tbl.timersOf(cli, t) && t.rexmtArmed);
+        assert(t.rexmtShift == cast(ubyte)(i + 1));
+        assert(t.rexmtMode == RexmtMode.Rexmt);
+    }
+
+    assert(e.tbl.tickTimers(16000, txBuf[], txLen) == 1 && txLen == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == closeSeq && ack == closeAck);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    assert(e.tbl.activeTimersCount() == 0);
+}
+
+@("TCP: established RTO exhaustion emits RST only after sink acceptance")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "hello", 2000, txBuf[], wrote,
+            txLen) == SocketError.ok);
+    assert(wrote == 5 && txLen == 59);
+    uint sndUna, sndNxt, rcvNxt;
+    assert(e.tbl.seqOf(cli, iss, sndUna, sndNxt, rcvNxt));
+    immutable uint closeSeq = sndNxt;
+    immutable uint closeAck = rcvNxt;
+
+    // Shift 11 retransmits. Shift 12 is the ordinary RTO drop boundary.
+    enum ulong[12] fires = [
+            3000, 5000, 9000, 17000, 33000, 65000, 129000, 193000, 257000, 321000,
+            385000, 449000
+        ];
+    foreach (i, ms; fires)
+    {
+        if (ms == 321000)
+            reseed(e, 310000);
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1 && txLen == 59);
+        ShimTimers t;
+        assert(e.tbl.timersOf(cli, t) && t.rexmtArmed);
+        assert(t.rexmtShift == cast(ubyte)(i + 1));
+    }
+
+    // A refused close RST stays pending. It must not release the slot
+    // or let the expired RTO retransmit the payload instead.
+    afterCloseSinkBusy = true;
+    afterCloseSinkCalls = 0;
+    e.tbl.setEmitSink(&afterCloseSink);
+    assert(e.tbl.tickTimers(513000, txBuf[], txLen) == 1 && txLen == 0);
+    assert(afterCloseSinkCalls == 1);
+    assert(afterCloseSinkLastFlags == (TCP_RST | TCP_ACK));
+    assert(afterCloseSinkLastSeq == closeSeq && afterCloseSinkLastAck == closeAck);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.ESTABLISHED);
+    assert(e.tbl.activeRingsCount() == 1);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed && t.persistArmed);
+
+    // The expired keep-alive timer cannot overtake the pending RST.
+    assert(e.tbl.tickTimers(513000, txBuf[], txLen) == 0 && txLen == 0);
+    assert(afterCloseSinkCalls == 1);
+
+    afterCloseSinkBusy = false;
+    assert(e.tbl.tickTimers(513001, txBuf[], txLen) == 1 && txLen == 0);
+    assert(afterCloseSinkCalls == 2);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    assert(e.tbl.activeTimersCount() == 0);
+    // A non-appClosed timeout keeps the ring allocation until close(2).
+    assert(e.tbl.activeRingsCount() == 1);
+    ubyte[8] buf;
+    size_t n;
+    assert(e.tbl.recv(cli, buf[], n) == SocketError.timeout);
+    assert(e.tbl.close(cli, 513002, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.activeRingsCount() == 0);
+    e.tbl.setEmitSink(null);
+}
+
+@("TCP: CLOSE_WAIT RTO expiry does not use the retransmission fallback")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "hello", 2000, txBuf[], wrote,
+            txLen) == SocketError.ok);
+    assert(wrote == 5 && txLen == 59);
+
+    // The old ACK leaves the data unacknowledged. The FIN moves to
+    // CLOSE_WAIT while the RTO remains armed.
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 2500, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+    ShimTimers t;
+    assert(e.tbl.timersOf(cli, t) && t.rexmtArmed);
+
+    // timer_tt_rexmt_1 excludes CLOSE_WAIT. Clear the expired RTO
+    // without retransmitting, re-arming, or emitting a close RST.
+    assert(e.tbl.tickTimers(3000, txBuf[], txLen) == 1 && txLen == 0);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+    assert(e.tbl.timersOf(cli, t) && !t.rexmtArmed);
+    assert(e.tbl.tickTimers(3000, txBuf[], txLen) == 0 && txLen == 0);
 }
