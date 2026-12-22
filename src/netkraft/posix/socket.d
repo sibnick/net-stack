@@ -2668,6 +2668,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
             releaseSlot(idx);
             return;
         }
+        // The pending reset owns retry timing. Cancel RTO so an expired
+        // RTO cannot bypass the busy-retry deadline.
+        s.tt_rexmt.clear();
         if (res == SegSend.sinkBusy)
             armTxBusyRetry(*s, nowMs);
         else
