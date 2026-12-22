@@ -373,6 +373,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         /// flush that moves the last of them. The flush that drains the
         /// ring carries the FIN instead of a plain segment. [Ticket 2b0ac86a6b]
         bool finPending;
+        // A data-after-close reset refused by the sink stays here until
+        // commit-after-accept succeeds. The incoming segment owns these
+        // fields so the retry has the same RST construction as the first try.
+        bool rstPending;
+        ubyte rstFlags;
+        uint rstSeq;
+        uint rstAck;
         TcpState state;
         bool didBind; // an explicit bind already named the local quad
         ubyte[4] localIp; // all-zero is the wildcard (ANY) address
@@ -2648,6 +2655,29 @@ struct SocketTableT(SocketLimits L = TestLimits)
         noteDeadline(s.tt_persist.deadline);
     }
 
+    /// Send the saved data-after-close reset. Only an accepted frame releases
+    /// the slot. A busy sink keeps the pending reset and its 1 ms clock.
+    private void sendPendingRst(int idx, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    {
+        TcpSlot* s = &tslots[idx];
+        immutable SegSend res = sendSlotSegment(*s, s.rstFlags, s.rstSeq,
+                s.rstAck, false, null, nowMs, txFrameBuf, frameLen);
+        if (res == SegSend.sent)
+        {
+            s.rstPending = false;
+            releaseSlot(idx);
+            return;
+        }
+        // The pending reset owns retry timing. Cancel RTO so an expired
+        // RTO cannot bypass the busy-retry deadline.
+        s.tt_rexmt.clear();
+        if (res == SegSend.sinkBusy)
+            armTxBusyRetry(*s, nowMs);
+        else
+            armTxRetry(*s, nowMs);
+        syncTimerBit(idx);
+    }
+
     /// Timer expired with retries exhausted (timer_tt_rexmtsyn_1) or
     /// keep-alive probes unanswered: drop the connection with a
     /// latched timeout. When appClosed is set, free the slot now.
@@ -2752,6 +2782,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // One firing per call (ticket 56c8220c08).
         if (s.tt_rexmt.armed && s.tt_rexmt.expires(nowMs))
         {
+            // A pending data-after-close reset must win over RTO. Otherwise
+            // retransmission or exhaustion can discard it before acceptance.
+            if (s.rstPending)
+            {
+                sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+                return 1;
+            }
             ModelSockState q = makeModelSockState(*s, nowMs, false);
             ModelTimerOutcome outcome;
             if (s.tt_rexmt.shift > TCP_MAXRXTSHIFT)
@@ -2796,6 +2833,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // closed; an open window stops the timer and flushes.
         if (s.tt_persist.armed && s.tt_persist.expires(nowMs))
         {
+            // A refused data-after-close reset owns this timer until the
+            // sink accepts it. Do not enter the ordinary flush or probe path.
+            if (s.rstPending)
+            {
+                sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+                return 1;
+            }
             if (s.sndWnd > 0)
             {
                 size_t busyFlen;
@@ -3395,16 +3439,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         TcpSlot* s = &tslots[idx];
         markEvent(FD_TCP_BASE + idx); // any accepted segment may move ready state
-        if (s.appClosed && data.length > 0 && (s.state == TcpState.FIN_WAIT_1
-                || s.state == TcpState.CLOSING || s.state == TcpState.LAST_ACK
-                || s.state == TcpState.FIN_WAIT_2 || s.state == TcpState.TIME_WAIT))
+        if (s.appClosed && data.length > 0 && !th.isRst() && !th.isSyn()
+                && (s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.CLOSING
+                    || s.state == TcpState.LAST_ACK
+                    || s.state == TcpState.FIN_WAIT_2 || s.state == TcpState.TIME_WAIT)
+                && SeqForeign(th.seqNum()).add(cast(uint) data.length).gt(s.rcvNxt))
         {
-            // deliver_in_3b: data after the owning thread is gone closes the
-            // socket and emits RST|ACK, even if the TX sink refuses the frame.
+            // deliver_in_3b: only new data after the owning thread is gone
+            // closes the socket. RST and SYN inputs stay on their own paths.
+            // make_rst_segment_from_seg uses the input ACK to choose the
+            // output ACK flag and both sequence numbers.
+            immutable bool inputAck = th.isAck();
+            s.rstPending = true;
+            s.rstFlags = inputAck ? cast(ubyte) TCP_RST : cast(ubyte)(TCP_RST | TCP_ACK);
+            s.rstSeq = inputAck ? th.ackNum() : 0;
+            s.rstAck = inputAck ? 0 : SeqForeign(th.seqNum()).add(cast(uint) data.length).raw;
             size_t flen;
-            sendSlotSegment(*s, TCP_RST | TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
-                    false, null, nowMs, txFrameBuf, flen);
-            releaseSlot(idx);
+            sendPendingRst(idx, nowMs, txFrameBuf, flen);
             return flen;
         }
         if (s.state == TcpState.FIN_WAIT_2)
