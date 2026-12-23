@@ -19,6 +19,7 @@ public final class NetKraftIoHandler implements IoHandler {
     private static final int MAX_PENDING_READS = 512;
     private static final int HEAP_SCRATCH_BYTES = 65536;
     private static final int IDLE_TIME_CHECK_STRIDE = 64;
+    private static final int BUSY_YIELD_STRIDE = 64;
     private static final long BUSY_POLL_WINDOW_NS = 5_000_000L;
     private static final long MAX_PARK_NANOS = 200_000L;
 
@@ -44,6 +45,7 @@ public final class NetKraftIoHandler implements IoHandler {
     private boolean inPollBatch = false;
     private boolean txDirty = false;
     private int idleSpins = 0;
+    private int busyLoops = 0;
     private long idleSinceNs = 0L;
 
     public NetKraftIoHandler(int shardId) {
@@ -197,6 +199,10 @@ public final class NetKraftIoHandler implements IoHandler {
         } else {
             idleSpins = 0;
             idleSinceNs = 0L;
+            if (++busyLoops >= BUSY_YIELD_STRIDE) {
+                busyLoops = 0;
+                NetKraftFfm.idleYield();
+            }
         }
         return handled;
     }
