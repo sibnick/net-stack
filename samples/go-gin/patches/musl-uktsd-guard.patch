@@ -1,0 +1,62 @@
+diff --git a/__uk_init_tls.c b/__uk_init_tls.c
+index 0cddb83..6432361 100644
+--- a/__uk_init_tls.c
++++ b/__uk_init_tls.c
+@@ -195,6 +195,14 @@ static void __uk_init_libc(void)
+ 	libc.page_size = __PAGE_SIZE;
+ }
+ 
++/* [Ticket c767807b0a] See uk_thread_uktcb_fini(): the tsd we allocate
++ * here is tagged in kernel-reserved uKTLS slots so the teardown can
++ * distinguish our allocation from musl-owned tsd areas.
++ */
++#define UKTSD_OWN_MAGIC 0x554b545344746167UL	/* 'UKTSDtag' */
++static __thread unsigned long uktsd_own_tag;
++static __thread void *uktsd_own_ptr;
++
+ /*
+  * This callback will only be called for threads that are NOT
+  * created with the pthread API but we still want them to be
+@@ -218,6 +226,8 @@ int uk_thread_uktcb_init(struct uk_thread *thread, void *tcb)
+ 	 * zero the pointers on pthread_key_create.
+ 	 */
+ 	memset(td->tsd, 0, __uk_tsd_size);
++	uk_thread_uktls_var(thread, uktsd_own_tag) = UKTSD_OWN_MAGIC;
++	uk_thread_uktls_var(thread, uktsd_own_ptr) = td->tsd;
+ 	td->locale = &libc.global_locale;
+ 	td->next = self->next;
+ 	td->prev = self;
+@@ -234,8 +244,31 @@ void uk_thread_uktcb_fini(struct uk_thread *thread, void *tcb)
+ {
+ 	struct pthread *td = (struct pthread *) tcb;
+ 
+-	uk_pr_debug("%s uk_thread %p, tcb %p\n", __func__, thread, tcb);
+-	uk_free(uk_alloc_get_default(), td->tsd);
++	/* [Ticket c767807b0a, supersedes e7c1f0fea0] tsd ownership. A
++	 * thread's tsd is one of:
++	 *  - musl's static main TSD (__pthread_tsd_main) - installed on
++	 *    the first pthread_create() (pthread_create.c) or by crt
++	 *    init_tls; static, never ours,
++	 *  - tsd inside a pthread child's own TLS/stack block, allocated
++	 *    by musl's pthread_create at the end of the child mapping and
++	 *    freed by pthread_join/detach - musl-owned,
++	 *  - the page uk_thread_uktcb_init() allocated for a kernel
++	 *    created thread - the only one we own.
++	 * The e7c1f0fea0 fix skipped the static case but still freed the
++	 * musl-owned in-block tsd of pthread children on every process
++	 * exit: uk_free_ifpages on a pointer inside a live musl block
++	 * (metadata base=0) is the exit-path kernel crash of ticket
++	 * c767807b0a. Track our own allocation in reserved uKTLS slots
++	 * (outside the TLS image musl manages, same mechanism as
++	 * libposix-process's clone sanity magic) and free only that.
++	 */
++	if (uk_thread_uktls_var(thread, uktsd_own_tag) == UKTSD_OWN_MAGIC) {
++		void *ours = uk_thread_uktls_var(thread, uktsd_own_ptr);
++
++		uk_thread_uktls_var(thread, uktsd_own_tag) = 0;
++		uk_thread_uktls_var(thread, uktsd_own_ptr) = NULL;
++		uk_free(uk_alloc_get_default(), ours);
++	}
+ }
+ 
+ /*

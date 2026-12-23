@@ -523,6 +523,7 @@ struct NetdevShim
     private bool ioError;
     private bool kickUnsupported; // txKickFn answered an error once
     private int txBatchDepth; // open TX batch windows, ticket 9708d7c1cd
+    private bool txDeferFlush; // opt-in cross-syscall TX batching
     private ulong lastRxTsNs;
 
     /// Creates a shim from driver ops, allocator, and platform clock.
@@ -1176,11 +1177,18 @@ struct NetdevShim
     /// staging ring is FIFO and every frame it hands over was already
     /// accepted by the sink contract. Reports whether it submitted any
     /// frame. [Ticket 9708d7c1cd]
+    /// Opt-in cross-syscall TX batching: when true, endTxBatch() leaves
+    /// frames staged for the caller's own flush threshold or poll round.
+    void setDeferTxFlush(bool defer) @safe @nogc nothrow
+    {
+        txDeferFlush = defer;
+    }
+
     bool endTxBatch() @trusted
     {
         if (txBatchDepth > 0)
             txBatchDepth--;
-        if (txRing.count() > 0)
+        if (!txDeferFlush && txRing.count() > 0)
             return flushAllTx() > 0;
         return false;
     }
