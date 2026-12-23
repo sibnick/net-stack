@@ -17,11 +17,15 @@ Emitted format (canonical prefix grammar, same as the D reader):
   ev call <tid> <name> <arg>... user-level call event
   ev time <t>                  advance the tick counter (timer tau step)
   ev deliver                   inbound datagram delivery (tau step)
+  ev output                    socket output transition (tau step)
+  ev emit                      output-queue datagram emission
   set <field>=<value>          host configuration before the step
   expect <rule_id> [value|-]    expected rule and return value
   snap <field>=<value>          expected host field after the step
 Values: numbers, atoms, true/false, (Name a b), (L x y), (M),
 (M (P k v) ...), (R (field value) ...) with fields sorted by name.
+The executable corpus represents iq/oq as a flattened list of Timed entries.
+This host encoding is explicit and is not a literal HOL type proof.
 
 Usage:
   python3 tools/reference/lemref.py emit   # print derived traces
@@ -1646,7 +1650,14 @@ def step_timer_keep(h, lines):
 def step_deliver_martian(h, tid, lines):
     """deliver_in_4: drop a segment whose source address is None."""
     i2 = ctor("IP", num(10))
-    h["ifds"] = map_set(h["ifds"], i2, NONE)
+    ifid = ctor("ETH", num(0))
+    ifd = rec(
+        ipset=lst(i2),
+        primary=i2,
+        netmask=ctor("NETMASK", num(0xFF000000)),
+        up=boo(True),
+    )
+    h["ifds"] = map_set(h["ifds"], ifid, ifd)
     seg = rec(is1=NONE, is2=some(i2))
     dgram = ctor("TCP", seg)
     h["iq"] = lst(ctor("Timed", dgram, SCHED))
@@ -1655,7 +1666,7 @@ def step_deliver_martian(h, tid, lines):
     # Guard derivation: dequeue_iq takes the head; is2 = Some i2 with
     # i2 IN local_ips(h.ifds); the martian disjunct holds because
     # is1 = None makes `not (is1 = None)` false.
-    assert map_has(h["ifds"], i2)
+    assert i2 in get(map_get(h["ifds"], ifid), "ipset")[1]
     h["iq"] = lst()
     lines.append("ev deliver")
     lines.append("expect deliver_in_4")
@@ -3195,7 +3206,407 @@ def scenario_timer_persist():
     return "\n".join(lines) + "\n"
 
 
+def scenario_output_data():
+    lines = header(
+        "Pinned trace: deliver_out_1 emits and queues an established data segment.",
+        holes="forall exists",
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    sid = ctor("SID", num(0))
+    i1 = ctor("IP", num(10))
+    i2 = ctor("IP", num(9))
+    cb0 = initial_cb()
+    cb0 = rec(
+        **{
+            **dict(cb0[1]),
+            "iss": num(1000),
+            "snd_una": num(1001),
+            "snd_nxt": num(1001),
+            "snd_max": num(2000),
+            "snd_wnd": num(1024),
+            "rcv_nxt": num(3),
+            "rcv_adv": num(57344),
+            "rcv_wnd": num(57341),
+            "last_ack_sent": num(1),
+            "rcv_scale": num(0),
+            "tf_shouldacknow": boo(False),
+            "tt_rexmt": NONE,
+            "tt_delack": NONE,
+            "tt_keep": some(ctor("Timed", atom("unit"), num(0))),
+        }
+    )
+    t = tcp_sock_parts(ctor("TCP_PROTO", tcp_sock_closed()))
+    t.update(
+        st=atom("ESTABLISHED"),
+        cb=cb0,
+        lis=NONE,
+        sndq=lst(num(1), num(2), num(3)),
+        sndurp=NONE,
+        rcvq=lst(),
+        rcvurp=NONE,
+        iobc=atom("NO_OOBDATA"),
+    )
+    p = dict(
+        fid=some(ctor("FID", num(0))),
+        sf=sf_default(h["arch"], atom("SOCK_STREAM")),
+        is1=some(i1),
+        p1=some(ctor("Port", num(2000))),
+        is2=some(i2),
+        p2=some(ctor("Port", num(80))),
+        es=NONE,
+        cs=boo(False),
+        cr=boo(False),
+        pr=tcp_sock_build(t),
+    )
+    h["socks"] = fmap((sid, sock_build(p)))
+    h["oq"] = lst()
+    lines.append(f"set socks={fmt(h['socks'])}")
+    lines.append("set oq=(L)")
+    # Reuse the independent output calculation. Its timer-driven event is
+    # replaced by the deliver_out_1 driver after the route is installed.
+    step_timer_output(h, lines, "deliver_out_1", "tt_keep", False)
+    lines = ["ev output" if line == "ev time 0" else line for line in lines]
+    return "\n".join(lines) + "\n"
+
+
+def scenario_output_persist():
+    lines = header(
+        "Pinned trace: deliver_out_1 starts a persist timer without output.",
+        holes="forall exists",
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    sid = ctor("SID", num(0))
+    i1 = ctor("IP", num(10))
+    i2 = ctor("IP", num(9))
+    cb0 = initial_cb()
+    cb0 = rec(
+        **{
+            **dict(cb0[1]),
+            "iss": num(1000),
+            "snd_una": num(1001),
+            "snd_nxt": num(1001),
+            "snd_max": num(2000),
+            "snd_wnd": num(0),
+            "rcv_nxt": num(3),
+            "rcv_adv": num(57344),
+            "rcv_wnd": num(57341),
+            "last_ack_sent": num(1),
+            "rcv_scale": num(0),
+            "tf_shouldacknow": boo(False),
+            "tt_rexmt": NONE,
+            "tt_delack": NONE,
+        }
+    )
+    t = tcp_sock_parts(ctor("TCP_PROTO", tcp_sock_closed()))
+    t.update(
+        st=atom("ESTABLISHED"),
+        cb=cb0,
+        lis=NONE,
+        sndq=lst(num(1), num(2), num(3)),
+        sndurp=NONE,
+        rcvq=lst(),
+        rcvurp=NONE,
+        iobc=atom("NO_OOBDATA"),
+    )
+    p = dict(
+        fid=some(ctor("FID", num(0))),
+        sf=sf_default(h["arch"], atom("SOCK_STREAM")),
+        is1=some(i1),
+        p1=some(ctor("Port", num(2000))),
+        is2=some(i2),
+        p2=some(ctor("Port", num(80))),
+        es=NONE,
+        cs=boo(False),
+        cr=boo(False),
+        pr=tcp_sock_build(t),
+    )
+    h["socks"] = fmap((sid, sock_build(p)))
+    h["ifds"] = fmap()
+    h["rttab"] = lst()
+    h["oq"] = lst()
+
+    # No data fits in the zero send window. There is no window update,
+    # urgent data, or immediate ACK, so do_output is false. A nonempty
+    # send queue and no retransmit timer select the persist mutator.
+    cbd = raw_fields(cb0)
+    unused = min(cbd["snd_wnd"], cbd["snd_cwnd"]) - (
+        (cbd["snd_nxt"] - cbd["snd_una"]) & 0xFFFFFFFF
+    )
+    have_data = cbd["snd_nxt"] < ((cbd["snd_una"] + len(t["sndq"][1])) & 0xFFFFFFFF)
+    rcv_buf = sf_default_n(h["arch"], atom("SOCK_STREAM"), "SO_RCVBUF")
+    window_delta = min(TCP_MAXWIN_V << cbd["rcv_scale"], rcv_buf) - (
+        (cbd["rcv_adv"] - cbd["rcv_nxt"]) & 0xFFFFFFFF
+    )
+    need_update = window_delta >= 2 * cbd["t_maxseg"] or 2 * window_delta >= rcv_buf
+    do_output = (have_data and unused > 0) or need_update or cbd["tf_shouldacknow"]
+    assert not do_output and unused == 0 and have_data
+    assert timer_mode(cbd["tt_rexmt"]) is None
+
+    # start_tt_persist 0 uses the initial RTT estimate and clamps to 5.
+    ri = raw_fields(cbd["t_rttinf"])
+    base = max(ri["t_rttmin"], ri["t_srtt"] + 4 * ri["t_rttvar"])
+    deadline = max(5, min(60, base))
+    cb_final = rec(
+        **{
+            **dict(cb0[1]),
+            "tt_rexmt": some(
+                ctor("Timed", lst(atom("Persist"), num(0)), num(deadline))
+            ),
+        }
+    )
+    sock_final = sock_build(p, pr=tcp_sock_build(t, cb=cb_final))
+    socks_final = map_set(h["socks"], sid, sock_final)
+    lines += [
+        f"set socks={fmt(h['socks'])}",
+        "set ifds=(M)",
+        "set rttab=(L)",
+        "set oq=(L)",
+        "ev output",
+        "expect deliver_out_1",
+        "snap oq=(L)",
+        f"snap socks={fmt(socks_final)}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def scenario_output_route_rollback():
+    lines = header(
+        "Pinned trace: deliver_out_1 rolls back a SYN_SENT FIN after routing failure.",
+        holes="forall exists",
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    sid = ctor("SID", num(0))
+    i1 = ctor("IP", num(10))
+    i2 = ctor("IP", num(9))
+    cb0 = initial_cb()
+    cb0 = rec(
+        **{
+            **dict(cb0[1]),
+            "iss": num(1000),
+            "snd_una": num(1001),
+            "snd_nxt": num(1001),
+            "snd_max": num(2000),
+            "snd_wnd": num(1024),
+            "rcv_nxt": num(3),
+            "rcv_adv": num(57344),
+            "rcv_wnd": num(57341),
+            "last_ack_sent": num(1),
+            "rcv_scale": num(0),
+            "tf_shouldacknow": boo(True),
+            "tf_rxwin0sent": boo(False),
+            "t_rttseg": NONE,
+            "t_softerror": NONE,
+            "tt_delack": some(ctor("Timed", atom("unit"), num(0))),
+            "tt_rexmt": some(ctor("Timed", lst(atom("Rexmt"), num(0)), num(20))),
+        }
+    )
+    t = tcp_sock_parts(ctor("TCP_PROTO", tcp_sock_closed()))
+    t.update(
+        st=atom("SYN_SENT"),
+        cb=cb0,
+        lis=NONE,
+        sndq=lst(),
+        sndurp=NONE,
+        rcvq=lst(),
+        rcvurp=NONE,
+        iobc=atom("NO_OOBDATA"),
+    )
+    p = dict(
+        fid=some(ctor("FID", num(0))),
+        sf=sf_default(h["arch"], atom("SOCK_STREAM")),
+        is1=some(i1),
+        p1=some(ctor("Port", num(2000))),
+        is2=some(i2),
+        p2=some(ctor("Port", num(80))),
+        es=NONE,
+        cs=boo(True),
+        cr=boo(False),
+        pr=tcp_sock_build(t),
+    )
+    sock = sock_build(p)
+    h["socks"] = fmap((sid, sock))
+    h["ifds"] = fmap()
+    h["rttab"] = lst()
+    h["oq"] = lst()
+
+    # tcp_output_required (auxFns 1569-1660), evaluated independently.
+    cbd = raw_fields(cb0)
+    una, mx, nxt, iss = cbd["snd_una"], cbd["snd_max"], cbd["snd_nxt"], cbd["iss"]
+    if mx == una and cbd["t_idletime"] >= computed_rxtcur(cbd["t_rttinf"]):
+        cwnd = cbd["t_maxseg"] * (
+            SS_FLTSZ_LOCAL_V if is_localnet(h["ifds"], i2) else SS_FLTSZ_V
+        )
+    else:
+        cwnd = cbd["snd_cwnd"]
+    win = min(cbd["snd_wnd"], cwnd)
+    unused = win - ((nxt - una) & 0xFFFFFFFF)
+    st = t["st"]
+    fin_req = p["cs"][1] and st not in (atom("FIN_WAIT_2"), atom("TIME_WAIT"))
+    syn_not_acked = st in (atom("SYN_SENT"), atom("SYN_RECEIVED"))
+    last_seq = (una + len(t["sndq"][1])) & 0xFFFFFFFF
+    last_fin_seq = (
+        last_seq + (1 if fin_req else 0) + (1 if syn_not_acked else 0)
+    ) & 0xFFFFFFFF
+    have_data = nxt < last_seq
+    have_data_or_fin = nxt < last_fin_seq
+    rcv_buf = sf_default_n(h["arch"], atom("SOCK_STREAM"), "SO_RCVBUF")
+    max_win = TCP_MAXWIN_V << cbd["rcv_scale"]
+    first_edge = min(max_win, rcv_buf - len(t["rcvq"][1]))
+    window_delta = first_edge - ((cbd["rcv_adv"] - cbd["rcv_nxt"]) & 0xFFFFFFFF)
+    need_update = window_delta >= 2 * cbd["t_maxseg"] or 2 * window_delta >= rcv_buf
+    do_output = (
+        (have_data_or_fin and (not have_data or unused > 0))
+        or need_update
+        or t["sndurp"] != NONE
+        or cbd["tf_shouldacknow"]
+    )
+    assert do_output
+    assert not (not do_output and t["sndq"][1] and timer_mode(cbd["tt_rexmt"]) is None)
+
+    # tcp_output_really (auxFns 1718-1898) for the empty send queue.
+    sndq = t["sndq"][1]
+    diff = (nxt - una) & 0xFFFFFFFF
+    drop_n = diff if diff < len(sndq) else len(sndq)
+    data_p = sndq[drop_n:]
+    take = min(max(unused, 0), cbd["t_maxseg"])
+    data = data_p[:take]
+    fin = fin_req and ((nxt + len(data)) & 0xFFFFFFFF) >= last_seq
+    ack_flag = not (fin and st == atom("SYN_SENT"))
+    nxt_p = nxt
+    if fin and (
+        (
+            ((nxt + len(data)) & 0xFFFFFFFF) == ((last_seq + 1) & 0xFFFFFFFF)
+            and una != iss
+        )
+        or ((nxt - iss) & 0xFFFFFFFF) == 2
+    ):
+        nxt_p = (nxt - 1) & 0xFFFFFFFF
+    psh = len(data) > 0 and ((nxt + len(data)) & 0xFFFFFFFF) == last_seq
+    rcv_wnd_pp = max(
+        (cbd["rcv_adv"] - cbd["rcv_nxt"]) & 0xFFFFFFFF,
+        rcv_buf - len(t["rcvq"][1]),
+    )
+    avoid = (
+        0 if rcv_wnd_pp < rcv_buf // 4 and rcv_wnd_pp < cbd["t_maxseg"] else rcv_wnd_pp
+    )
+    rcv_wnd_p = max(
+        (cbd["rcv_adv"] - cbd["rcv_nxt"]) & 0xFFFFFFFF,
+        min(max_win, avoid),
+    )
+    adv_win = rcv_wnd_p >> cbd["rcv_scale"]
+    seg = rec(
+        is1=p["is1"],
+        is2=p["is2"],
+        ps1=p["p1"],
+        ps2=p["p2"],
+        seq=num(nxt_p),
+        ack=num(cbd["rcv_nxt"]),
+        URG=boo(False),
+        ACK=boo(ack_flag),
+        PSH=boo(psh),
+        RST=boo(False),
+        SYN=boo(False),
+        FIN=boo(fin),
+        win=num(adv_win),
+        ws=NONE,
+        urp=num(0),
+        mss=NONE,
+        tcpSegment_ts=NONE,
+        data=lst(*data),
+    )
+    assert fin and not ack_flag and adv_win == 57344
+
+    # Post-output state, followed by rollback_tcp_output f0 and f1.
+    nxt_pp = (nxt_p + len(data) + (1 if fin else 0)) & 0xFFFFFFFF
+    mx_p = max(mx, nxt_pp)
+    cb_post = rec(
+        **{
+            **dict(cb0[1]),
+            "snd_cwnd": num(cwnd),
+            "rcv_wnd": num(rcv_wnd_p),
+            "tf_rxwin0sent": boo(rcv_wnd_p == 0),
+            "tf_shouldacknow": boo(False),
+            "snd_max": num(mx_p),
+            "snd_nxt": num(nxt_pp),
+            "tt_delack": NONE,
+            "last_ack_sent": num(cbd["rcv_nxt"]),
+            "rcv_adv": num((cbd["rcv_nxt"] + rcv_wnd_p) & 0xFFFFFFFF),
+        }
+    )
+    cb_final = rec(
+        **{
+            **dict(cb_post[1]),
+            "snd_nxt": num(una),
+            "tt_delack": dict(cb0[1])["tt_delack"],
+            "last_ack_sent": num(cbd["last_ack_sent"]),
+            "rcv_adv": num(cbd["rcv_adv"]),
+            "t_softerror": some(atom("EHOSTUNREACH")),
+        }
+    )
+    sock_final = sock_build(p, pr=tcp_sock_build(t, st=st, cb=cb_final))
+    socks_final = map_set(h["socks"], sid, sock_final)
+    lines += [
+        "# Empty rttab gives EHOSTUNREACH on FreeBSD. rcvdsyn is true",
+        "# because the BSD SYN_SENT FIN leaves the state unchanged.",
+        f"set socks={fmt(h['socks'])}",
+        "set ifds=(M)",
+        "set rttab=(L)",
+        "set oq=(L)",
+        "ev output",
+        "expect deliver_out_1",
+        "snap oq=(L)",
+        f"snap socks={fmt(socks_final)}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def scenario_output_nonlocal():
+    lines = header(
+        "Pinned trace: deliver_out_99 emits a nonlocal UDP datagram.",
+        holes="forall exists",
+    )
+    h = new_host("FreeBSD_4_6_RELEASE", "Unprivileged")
+    i1 = ctor("IP", num(10))
+    i2 = ctor("IP", num(9))
+    ifid = ctor("ETH", num(0))
+    ifd = rec(
+        ipset=lst(i1),
+        primary=i1,
+        netmask=ctor("NETMASK", num(0xFF000000)),
+        up=boo(True),
+    )
+    h["ifds"] = fmap((ifid, ifd))
+    h["rttab"] = lst()
+    h["ticks"] = num(0)
+    udp = rec(
+        udp_data=lst(),
+        udp_is1=some(i1),
+        udp_is2=some(i2),
+        udp_ps1=some(ctor("Port", num(2000))),
+        udp_ps2=some(ctor("Port", num(80))),
+    )
+    msg = ctor("UDP", udp)
+    # The executable corpus uses a flattened list of Timed entries for
+    # iq/oq. This is the established host encoding, not a literal HOL proof
+    # of the timed(list msg) type declaration.
+    h["oq"] = lst(ctor("Timed", msg, atom("sched_timer")))
+    lines += [
+        "# IP 9 is outside the interface ipset containing only IP 10.",
+        f"set ifds={fmt(h['ifds'])}",
+        "set rttab=(L)",
+        f"set oq={fmt(h['oq'])}",
+        "ev emit",
+        f"expect deliver_out_99 {fmt(msg)}",
+        "snap oq=(L)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 SCENARIOS = {
+    "output_data.trace": scenario_output_data,
+    "output_persist.trace": scenario_output_persist,
+    "output_route_rollback.trace": scenario_output_route_rollback,
+    "output_nonlocal.trace": scenario_output_nonlocal,
     "socket_bind.trace": scenario_socket_bind,
     "socket_listen.trace": scenario_socket_listen,
     "thread_return.trace": scenario_thread_return,

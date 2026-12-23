@@ -2049,9 +2049,9 @@ struct Interpreter
             // these to one tuple argument (f (a,b,c)): spread it into
             // positional arguments and take pattern nodes from the same
             // tuple positions.
-            if (head.text == "dequeue_iq" || head.text == "enqueue_and_ignore_fail" || head.text == "tcp_drop_and_close"
-                    || head.text == "tcp_output_really" || head.text == "enqueue_or_fail"
-                    || head.text == "enqueue_or_fail_sock")
+            if (head.text == "dequeue_iq" || head.text == "dequeue_oq" || head.text == "enqueue_and_ignore_fail"
+                    || head.text == "tcp_drop_and_close" || head.text == "tcp_output_really"
+                    || head.text == "enqueue_or_fail" || head.text == "enqueue_or_fail_sock")
             {
                 uint sn = n;
                 int argBase = id;
@@ -2077,8 +2077,8 @@ struct Interpreter
                     return argBase == id ? kid(id, cast(int) i + 1) : kid(argBase, cast(int) i);
                 }
 
-                if (head.text == "dequeue_iq" && sn == 3)
-                    return evalDequeueIq(posNode(1), posNode(2), a, rc);
+                if ((head.text == "dequeue_iq" || head.text == "dequeue_oq") && sn == 3)
+                    return evalDequeueQueue(posNode(1), posNode(2), a, rc);
                 if (head.text == "enqueue_and_ignore_fail" && sn == 6)
                     return evalEnqueueOq(posNode(5), a, rc);
                 if (head.text == "tcp_drop_and_close" && sn == 4 && rc.atomFn !is null)
@@ -2156,20 +2156,20 @@ struct Interpreter
         return Value(Value.Kind.unknown);
     }
 
-    /// dequeue_iq (iq, iq', some datagram): queue relation over Timed
-    /// entries (TCP1_preHostTypes.lem). Binds an unbound iq' and matches
-    /// the datagram pattern. iqNode is the iq' argument node, segNode the
-    /// Some/TCP pattern node (spread from the tuple when needed).
-    private Value evalDequeueIq(int iqNode, int segNode, const Value[] args,
+    /// dequeue_iq and dequeue_oq (queue, queue', some message): queue
+    /// relations over Timed entries (TCP1_preHostTypes.lem). Bind an unbound
+    /// queue' and match the message pattern. queueNode is the queue' argument
+    /// node, msgNode the Some/message pattern node (spread from the tuple).
+    private Value evalDequeueQueue(int queueNode, int msgNode, const Value[] args,
             ref const(RuleContext) rc) @nogc nothrow
     {
-        Value iq = args[0];
-        if (!listShape(iq))
+        Value queue = args[0];
+        if (!listShape(queue))
             return Value(Value.Kind.unknown);
-        uint m = iq.seqLen;
+        uint m = queue.seqLen;
         uint tailStart = sp;
         foreach (k; 1 .. m)
-            if (!push(pool[iq.seqStart + k]))
+            if (!push(pool[queue.seqStart + k]))
             {
                 sp = tailStart;
                 return Value(Value.Kind.unknown);
@@ -2181,21 +2181,21 @@ struct Interpreter
             expected = Value(Value.Kind.ctor, 0, "None", 0, 0);
         else
         {
-            Value e0 = pool[iq.seqStart];
+            Value e0 = pool[queue.seqStart];
             if (e0.kind != Value.Kind.ctor || e0.text != "Timed" || e0.seqLen != 2)
                 return Value(Value.Kind.unknown);
-            Value dgram = pool[e0.seqStart];
+            Value msg = pool[e0.seqStart];
             uint ds = sp;
-            if (!push(dgram))
+            if (!push(msg))
             {
                 sp = tailStart;
                 return Value(Value.Kind.unknown);
             }
             expected = Value(Value.Kind.ctor, 0, "Some", ds, 1);
         }
-        if (nodeOp(iqNode) == SynOp.N_BOUND)
+        if (nodeOp(queueNode) == SynOp.N_BOUND)
         {
-            string nm = SYNTH_N_A[iqNode] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[iqNode]];
+            string nm = SYNTH_N_A[queueNode] < 0 ? "" : SYNTH_STRS[SYNTH_N_A[queueNode]];
             if (lookup(nm).kind == Value.Kind.unknown)
             {
                 if (bind(nm, tail) < 0)
@@ -2209,7 +2209,7 @@ struct Interpreter
         }
         else if (eqTri(args[1], tail) != Tri.yes)
             return Value.fls();
-        return matchPat(segNode, expected, rc) ? Value.tru() : Value.fls();
+        return matchPat(msgNode, expected, rc) ? Value.tru() : Value.fls();
     }
 
     /// enqueue_and_ignore_fail (arch, rttab, ifds, segs, oq, oq'): under

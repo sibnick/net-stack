@@ -492,6 +492,28 @@ private void putU32(ref ubyte[4] d, uint v) pure @nogc nothrow
     d[3] = cast(ubyte) v;
 }
 
+version (unittest)
+{
+    private void setLocalIp10Ifds(ref TcpEndpoint ep) @nogc nothrow
+    {
+        Value[1] ip10 = [ep.model.mkNum(10)];
+        Value ip = ep.model.mkCtor("IP", null, ip10[]);
+        Value[1] ips = [ip];
+        Value ipset = ep.model.mkList(ips[]);
+        Value[1] nm = [ep.model.mkNum(0xFF000000)];
+        Value netmask = ep.model.mkCtor("NETMASK", null, nm[]);
+        int[4] names = [
+            strId("ipset"), strId("netmask"), strId("primary"), strId("up")
+        ];
+        Value[4] values = [ipset, netmask, ip, Value.tru()];
+        Value ifd = ep.model.mkCtor("", names[], values[]);
+        Value[1] eth = [ep.model.mkNum(0)];
+        Value key = ep.model.mkCtor("ETH", null, eth[]);
+        Value[2] fe = [key, ifd];
+        ep.model.fields[HostField.ifds] = ep.model.mkCtor("FMap", null, fe[]);
+    }
+}
+
 @("classifyWire accepts an IPv4 TCP segment and reads its fields")
 unittest
 {
@@ -535,9 +557,7 @@ unittest
 {
     TcpEndpoint ep;
     ep.setup("FreeBSD_4_6_RELEASE");
-    Value[1] ip10 = [ep.model.mkNum(10)];
-    Value[2] fe = [ep.model.mkCtor("IP", null, ip10[]), ep.model.none()];
-    ep.model.fields[HostField.ifds] = ep.model.mkCtor("FMap", null, fe[]);
+    setLocalIp10Ifds(ep);
     // Source 224.0.0.1 is multicast: deliver_in_4 drops it (martian source).
     auto pkt = buildWire(0xE000_0001u, 10, 7, 9, TCP_FL_ACK, 1, 0, 64);
     assert(ep.deliver(pkt[]));
@@ -561,11 +581,8 @@ unittest
 {
     TcpEndpoint ep;
     ep.setup("FreeBSD_4_6_RELEASE");
-    // ifds: local IP 10 with no interface record, as in the pinned
-    // deliver_drop trace.
-    Value[1] ip10 = [ep.model.mkNum(10)];
-    Value[2] fe = [ep.model.mkCtor("IP", null, ip10[]), ep.model.none()];
-    ep.model.fields[HostField.ifds] = ep.model.mkCtor("FMap", null, fe[]);
+    // Use the same canonical interface ipset as deliver_drop.trace.
+    setLocalIp10Ifds(ep);
 
     TcpSegHeader hdr;
     hdr.srcPort = 7;
@@ -581,9 +598,7 @@ unittest
 {
     TcpEndpoint ep;
     ep.setup("FreeBSD_4_6_RELEASE");
-    Value[1] ip10 = [ep.model.mkNum(10)];
-    Value[2] fe = [ep.model.mkCtor("IP", null, ip10[]), ep.model.none()];
-    ep.model.fields[HostField.ifds] = ep.model.mkCtor("FMap", null, fe[]);
+    setLocalIp10Ifds(ep);
     TcpSegHeader hdr;
     hdr.srcPort = 7;
     hdr.dstPort = 9;
@@ -726,9 +741,7 @@ unittest
 {
     TcpEndpoint ep;
     ep.setup("FreeBSD_4_6_RELEASE");
-    Value[1] ip10 = [ep.model.mkNum(10)];
-    Value[2] fe = [ep.model.mkCtor("IP", null, ip10[]), ep.model.none()];
-    ep.model.fields[HostField.ifds] = ep.model.mkCtor("FMap", null, fe[]);
+    setLocalIp10Ifds(ep);
     // WS 7 + NOP, MSS 1460, TS 111/222, then NOP pad to 20 bytes.
     immutable ubyte[20] opts = [
         3, 3, 7, 1, 2, 4, 5, 180, 8, 10, 0, 0, 0, 111, 0, 0, 0, 222, 1, 1

@@ -741,9 +741,6 @@ unittest
 
     Model m;
     setupModelFromFlat(m, s);
-    Value[1] ip10 = [m.mkNum(10)];
-    Value[2] ifFe = [m.mkCtor("IP", null, ip10[]), m.none()];
-    m.fields[HostField.ifds] = m.mkCtor("FMap", null, ifFe[]);
     Value[1] dstA = [m.mkNum(10)];
     Value[2] segFields = [m.none(), m.some(m.mkCtor("IP", null, dstA[]))];
     int[2] segIds = [strId("is1"), strId("is2")];
