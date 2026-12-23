@@ -35,7 +35,7 @@ is also a shim contract.
 | Persist | Starts at 6000 ms and doubles to 64000 ms. Emits a bare ACK. FIN pumping uses 100 ms. TX retries use 1000 ms or 1 ms. | The model uses an RTT-based 5 to 60 second probe and can emit one payload byte. | Bare-ACK output and retry clocks are deliberate POSIX policy. Model post-state is not committed. |
 | Delayed ACK | Uses a configurable 200 ms default and every-second-segment policy. Emits only the held bare ACK. | The model can flush queued payload and arm RTO through output rules. | Held-ACK-only output is deliberate. A sent frame discharges the pending ACK. |
 | Keep-alive | Uses 75000 ms idle and interval periods. Allows eight unanswered probes before timeout. Uses normal `snd_nxt` output. | The model uses `snd_una - 1`, updates `last_ack_sent`, and does not clear delayed ACK. | Sequence, probe cap, and ACK discharge are documented POSIX deviations. |
-| FIN_WAIT_2 | Uses 600000 ms max idle and releases the slot. | The model has a separate timer rule and socket close path. | The shim timer is integrated. Runtime JVM A/B remains tracked separately. |
+| FIN_WAIT_2 | Uses 600000 ms max idle and releases the slot. | The model has a separate timer rule and socket close path. | The shim timer is integrated. JVM A/B smoke passed for the baseline and integrated revisions. The 600000 ms expiry remains covered by host regressions. |
 | TIME_WAIT | Sweeps the FIFO head before scanning socket timers. | The model dispatches 2MSL per socket in timer order. | The FIFO sweep is deliberate decoupling. |
 
 ## Post-Transition State
