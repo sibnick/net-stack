@@ -18,3 +18,4 @@ samples/spring-boot/app/target/
 .Kraftfile.local
 compile_commands.json
 samples/nginx-ec2/workdir/
+samples/go-gin/workdir/
