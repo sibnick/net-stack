@@ -1071,10 +1071,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.state != TcpState.LISTEN)
             return SocketError.invalid;
         if (s.blCount == 0)
+        {
+            s.wakeDipRx = true; // drained: replay the next rise [Ticket 04c31c870b]
             return SocketError.wouldBlock;
+        }
         immutable int child = s.backlog[s.blHead];
         s.blHead = (s.blHead + 1) & LISTEN_BACKLOG_MASK;
         s.blCount -= 1;
+        if (s.blCount == 0)
+            s.wakeDipRx = true; // drained: replay the next rise [Ticket 04c31c870b]
         markEvent(FD_TCP_BASE + idx); // backlog depth moved
         TcpSlot* c = &tslots[child];
         newFd = fdBase_ + FD_TCP_BASE + child;
@@ -1247,7 +1252,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.state == TcpState.ESTABLISHED || s.state == TcpState.SYN_RECEIVED
                 || s.state == TcpState.SYN_SENT || s.state == TcpState.FIN_WAIT_1
                 || s.state == TcpState.FIN_WAIT_2)
+        {
+            s.wakeDipRx = true; // empty at EAGAIN: replay the next rise [Ticket 04c31c870b]
             return SocketError.wouldBlock;
+        }
         return SocketError.closed;
     }
 

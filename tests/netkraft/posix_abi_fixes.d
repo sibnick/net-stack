@@ -750,6 +750,71 @@ import netkraft.posix.socket : E_MSGSIZE, POSIX_TX_RING_BYTES, READY_READABLE, S
         assert((w.evset & WAKE_POLLIN) != 0); // replayed rising edge
     }
 
+    @("posix ABI: a drained accept backlog between passes replays the readable edge")
+    @trusted unittest
+    {
+        auto sh = armedShard();
+        scope (exit)
+            free(sh);
+
+        int srv = bridgeCreate(1);
+        assert(srv >= 0);
+        assert(bridgeBind(srv, GUEST_IP.ptr, SERVE_PORT) == 0);
+        assert(bridgeListen(srv, 4) == 0);
+        bridgeSetSockHandle(srv, &handleTagA);
+
+        void queueConn(ushort sport, uint cisn, ulong nowMs)
+        {
+            resetSink();
+            ubyte[256] f;
+            ubyte[2048] txOut;
+            size_t n = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, sport,
+                    SERVE_PORT, cisn, 0, TCP_SYN, 4096, null, f[]);
+            assert(n > 0);
+            assert(sh.ingest(f[0 .. n], nowMs, txOut[]) == 0);
+            assert(sinkDelivered == 1);
+            immutable size_t flen = sinkFrameLen[0];
+            PacketSlice ps = PacketSlice(sinkFrames[0][ETH_HLEN + IPV4_HLEN_MIN .. flen]);
+            TcpHeader synAck;
+            assert(parseTcpHeader(ps, synAck) && synAck.isSyn() && synAck.isAck());
+            n = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, sport,
+                    SERVE_PORT, cisn + 1, synAck.seqNum() + 1, TCP_ACK, 4096, null, f[]);
+            assert(n > 0);
+            assert(sh.ingest(f[0 .. n], nowMs + 1, txOut[]) == 0);
+        }
+
+        // Connection #1 arrives and completes handshake into the listener backlog.
+        queueConn(30060, 7000, 10);
+
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1);
+        assert(sawWake(srv, WAKE_POLLIN)); // snapshot holds listener readable
+
+        // The app drains the listener backlog to empty (and hits EAGAIN).
+        // No wake pass runs in this window: models an EPOLLET acceptor parking.
+        int c1;
+        ubyte[4] pip;
+        ushort pport;
+        assert(sh.table.accept(srv, c1, pip, pport) == SocketError.ok);
+        int cEmpty;
+        assert(sh.table.accept(srv, cEmpty, pip, pport) == SocketError.wouldBlock);
+
+        // Connection #2 arrives before the next wake pass runs. The listener
+        // backlog is non-empty again, while prevReady never observed 0.
+        queueConn(30061, 8000, 20);
+
+        resetWakeLog();
+        assert(sh.deliverReadiness() >= 1);
+        const(WakeRec)* w = lastWake(srv);
+        assert(w !is null);
+        assert((w.evset & WAKE_POLLIN) != 0); // replayed rising edge [Ticket 04c31c870b]
+
+        // The replay happens once: the next pass sees no transition.
+        resetWakeLog();
+        assert(sh.deliverReadiness() == 0);
+        assert(lastWake(srv) is null);
+    }
+
     @("posix ABI: index reuse still resets the wake snapshot")
     @trusted unittest
     {
