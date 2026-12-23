@@ -547,6 +547,10 @@ struct NetdevShim
         rxPoolBound = false;
         txPoolBound = false;
         rxPolicies = (PolicyState*[MAX_QUEUE_SLOTS]).init;
+        if (cachedMtu == 0)
+            cachedMtu = 1500;
+        rxRings.setWeights(TieredRxRings!DEFAULT_RING_CAPACITY.DEFAULT_HIGH_WEIGHT,
+                TieredRxRings!DEFAULT_RING_CAPACITY.DEFAULT_NORMAL_WEIGHT);
         nkPrimaryShim = &this;
     }
 
@@ -666,6 +670,8 @@ struct NetdevShim
         started = false;
         lastRxTsNs = 0;
         rxRings.reset();
+        rxRings.setWeights(rxRings.DEFAULT_HIGH_WEIGHT,
+                rxRings.DEFAULT_NORMAL_WEIGHT);
         txRing.reset();
     }
 
@@ -1440,6 +1446,8 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         txAlloc = txAllocator;
         clock = clk;
         rxRings.reset();
+        rxRings.setWeights(rxRings.DEFAULT_HIGH_WEIGHT,
+                rxRings.DEFAULT_NORMAL_WEIGHT);
         txQ[] = null;
         txHead = 0;
         txCountPut(0);
@@ -1461,6 +1469,8 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     {
         drainTxQueue();
         rxRings.reset();
+        rxRings.setWeights(rxRings.DEFAULT_HIGH_WEIGHT,
+                rxRings.DEFAULT_NORMAL_WEIGHT);
         txQ[] = null;
         txHead = 0;
         txCountPut(0);

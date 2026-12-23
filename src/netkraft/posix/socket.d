@@ -762,6 +762,27 @@ struct SocketTableT(SocketLimits L = TestLimits)
         stack_ = stack;
         udp_ = udp;
         tcp_ = tcp;
+        // Support zero-initialized (.bss / = void) tables so large ServeLimits
+        // instances avoid 100+ MB of .rodata __initZ / .data ELF bloat.
+        if (nextTimerDeadlineMs == 0)
+        {
+            twHead = -1;
+            twTail = -1;
+            nextTimerDeadlineMs = ulong.max;
+            nextEphemeral = POSIX_TCP_EPHEMERAL_FIRST;
+            nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
+            issCounter = 1000;
+            ccAlgo = CongestionAlgo.newReno;
+            if (shardCount_ == 0)
+                shardCount_ = 1;
+            if (steerSeed_ == 0)
+                steerSeed_ = DEFAULT_FLOW_STEER_SEED;
+            ackPolicy_ = defaultPolicy;
+            tcpConnMap.setSeed(DEFAULT_FLOW_STEER_SEED);
+            tcpListenMap.setSeed(DEFAULT_FLOW_STEER_SEED);
+            twMap.setSeed(DEFAULT_FLOW_STEER_SEED);
+            portRefMap.setSeed(DEFAULT_FLOW_STEER_SEED);
+        }
         return true;
     }
 

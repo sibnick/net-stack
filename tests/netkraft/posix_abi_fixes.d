@@ -844,4 +844,61 @@ import netkraft.posix.socket : E_MSGSIZE, POSIX_TX_RING_BYTES, READY_READABLE, S
         assert(w.evclr == 0);
     }
 
+    @("posix ABI: zero-initialized (.bss / = void) SocketShard initializes cleanly")
+    @trusted unittest
+    {
+        import core.stdc.string : memset;
+
+        resetPosixBridge();
+        resetSink();
+        resetWakeLog();
+
+        auto sh = cast(SocketShard*) malloc(SocketShard.sizeof);
+        assert(sh !is null);
+        scope (exit)
+            free(sh);
+
+        // Simulate a static `__gshared SocketShard shard = void;` placed in .bss
+        // (all bytes zero, bypassing D's .rodata __initZ template).
+        memset(sh, 0, SocketShard.sizeof);
+
+        immutable Ipv4Config cfg = guestCfg();
+        assert((*sh).init(0, 1, cfg));
+        sh.stack.arp.update(PEER_IP, PEER_MAC, 1);
+        sh.setWakeCallback(&recordWake);
+        assert(sh.registerWithBridge(&sinkFramesFn));
+
+        // Verify non-zero defaults were restored by init() / link().
+        assert(sh.stack.nextIpId == 1);
+        assert(sh.strictSteering);
+
+        int srv = bridgeCreate(1);
+        assert(srv >= 0);
+        assert(bridgeBind(srv, GUEST_IP.ptr, SERVE_PORT) == 0);
+        assert(bridgeListen(srv, 4) == 0);
+
+        // Complete a 3-way TCP handshake on the .bss-initialized shard.
+        ubyte[256] f;
+        ubyte[2048] txOut;
+        size_t n = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 31001,
+                SERVE_PORT, 9000, 0, TCP_SYN, 4096, null, f[]);
+        assert(n > 0);
+        assert(sh.ingest(f[0 .. n], 10, txOut[]) == 0);
+        assert(sinkDelivered == 1);
+        immutable size_t flen = sinkFrameLen[0];
+        PacketSlice ps = PacketSlice(sinkFrames[0][ETH_HLEN + IPV4_HLEN_MIN .. flen]);
+        TcpHeader synAck;
+        assert(parseTcpHeader(ps, synAck) && synAck.isSyn() && synAck.isAck());
+        n = buildTcpWire(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 31001,
+                SERVE_PORT, 9001, synAck.seqNum() + 1, TCP_ACK, 4096, null, f[]);
+        assert(n > 0);
+        assert(sh.ingest(f[0 .. n], 11, txOut[]) == 0);
+
+        int cli;
+        ubyte[4] pip;
+        ushort pport;
+        assert(sh.table.accept(srv, cli, pip, pport) == SocketError.ok);
+        assert(cli >= 0 && pport == 31001);
+    }
+
 }

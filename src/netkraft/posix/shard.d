@@ -6,7 +6,7 @@
 module netkraft.posix.shard;
 
 import core.atomic : MemoryOrder, atomicLoad, atomicStore;
-import netkraft.meta.config : SocketLimits, TestLimits;
+import netkraft.meta.config : SocketLimits, TestLimits, defaultPolicy;
 import netkraft.net.classify : PolicyState;
 import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig,
     FlowSteerMode, FlowSteerResult, MAX_FLOW_SHARDS, classifyFlowFrameWithConfig;
@@ -220,6 +220,8 @@ struct SocketShardT(SocketLimits L = TestLimits)
         txHoldMark = TxOffloadMark.init;
         if (!stack.init(cfg))
             return false;
+        if (!tcp.policy.bsd_arch && !tcp.policy.linux_arch && !tcp.policy.windows_arch)
+            tcp.policy = defaultPolicy;
         if (!table.configureShardWithConfig(id, totalShards, steerConfig))
             return false;
         if (!table.link(&stack, &udp, &tcp))
@@ -229,6 +231,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
         queueId = id;
         steerSeed = steerConfig.seed;
         steerCfg = steerConfig;
+        strictSteering = true;
         initialized = true;
         return true;
     }

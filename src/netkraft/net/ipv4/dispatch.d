@@ -85,7 +85,13 @@ struct Ipv4Stack
             config.mtu = DEFAULT_ETHER_MTU;
         if (config.defaultTtl == 0)
             config.defaultTtl = 64;
+        if (nextIpId == 0)
+            nextIpId = 1;
+        if (arp.entryTtlMs == 0)
+            arp = ArpCache.init;
         pmtu.defaultMtu = config.mtu;
+        if (pmtu.agingMs == 0)
+            pmtu.agingMs = PmtuCache.init.agingMs;
 
         static immutable ubyte[4] zeroIp = [0, 0, 0, 0];
         if (!isZeroIp(cfg.netmask))
