@@ -19,7 +19,7 @@ import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, I
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.net.udp.endpoint : UDP_MAX_DATAGRAM;
 import netkraft.posix.shard : SocketShard, WAKE_POLLOUT, WAKE_POLLIN;
-import netkraft.posix.socket : E_INVAL, POSIX_TX_RING_BYTES, READY_READABLE, SocketError, bridgeAccept, bridgeBind,
+import netkraft.posix.socket : E_MSGSIZE, POSIX_TX_RING_BYTES, READY_READABLE, SocketError, bridgeAccept, bridgeBind,
     bridgeCreate, bridgeListen, bridgeSendTo, bridgeSetSockHandle, resetPosixBridge;
 
 @safe @nogc nothrow
@@ -449,12 +449,12 @@ import netkraft.posix.socket : E_INVAL, POSIX_TX_RING_BYTES, READY_READABLE, Soc
         assert(sinkCalls == 1);
         assert(sinkDelivered == 1);
 
-        // A datagram over the cap never reaches the wire, so the gather cap is
-        // the right place to stop: the stack refuses it with EINVAL.
+        // A datagram over the cap never reaches the wire. The stack
+        // reports EMSGSIZE after any required implicit bind.
         ubyte[UDP_MAX_DATAGRAM + 1] over;
         over[] = 0x56;
         sinkCalls = 0;
-        assert(bridgeSendTo(ufd, PEER_IP.ptr, PEER_PORT, over.ptr, over.length, 70) == -E_INVAL);
+        assert(bridgeSendTo(ufd, PEER_IP.ptr, PEER_PORT, over.ptr, over.length, 70) == -E_MSGSIZE);
         assert(sinkCalls == 0);
     }
 
