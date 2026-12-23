@@ -383,6 +383,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // fields so the retry has the same RST construction as the first try.
         bool rstPending;
         bool rstTimeoutClose; // an RTO close waits for RST acceptance
+        bool listenerChildCloseRst; // listener close owns this pending RST
         ubyte rstFlags;
         uint rstSeq;
         uint rstAck;
@@ -1281,8 +1282,58 @@ struct SocketTableT(SocketLimits L = TestLimits)
         size_t flen;
         if (s.state == TcpState.LISTEN)
         {
+            // close_8: initialize every eligible child before the first
+            // send. Buffer-only callers drain later through timers.
             foreach (k; 0 .. s.blCount)
-                releaseSlot(s.backlog[(s.blHead + k) & LISTEN_BACKLOG_MASK]);
+            {
+                immutable int child = s.backlog[(s.blHead + k) & LISTEN_BACKLOG_MASK];
+                TcpSlot* c = &tslots[child];
+                if (!c.used)
+                    continue;
+                if (c.state == TcpState.CLOSED || c.state == TcpState.LISTEN
+                        || c.state == TcpState.SYN_SENT)
+                {
+                    releaseSlot(child);
+                    continue;
+                }
+                c.listenerChildCloseRst = true;
+                c.appClosed = true;
+                if (!c.rstPending)
+                {
+                    c.rstPending = true;
+                    c.rstTimeoutClose = false;
+                    c.rstFlags = cast(ubyte)(TCP_RST | TCP_ACK);
+                    c.rstSeq = c.sndNxt.raw;
+                    c.rstAck = c.rcvNxt.raw;
+                    c.tt_rexmt.clear();
+                    c.tt_persist.clear();
+                    c.tt_keep.clear();
+                    c.tt_delack.clear();
+                    c.tt_fin_wait_2.clear();
+                    c.tt_conn_est.clear();
+                    c.pendingAck = false;
+                    c.delackSegs = 0;
+                    c.rxWindowDirty = false;
+                    c.finPending = false;
+                    c.finPumpProbes = 0;
+                    armTxBusyRetry(*c, nowMs);
+                    syncTimerBit(child);
+                }
+            }
+            foreach (k; 0 .. s.blCount)
+            {
+                immutable int child = s.backlog[(s.blHead + k) & LISTEN_BACKLOG_MASK];
+                TcpSlot* c = &tslots[child];
+                if (!c.used || !c.listenerChildCloseRst)
+                    continue;
+                size_t childLen;
+                immutable SegSend res = sendPendingRst(child, nowMs, txFrameBuf, childLen);
+                if (res != SegSend.sent || emitSink is null)
+                {
+                    txLen = childLen;
+                    break;
+                }
+            }
             releaseSlot(tidx);
             return SocketError.ok;
         }
@@ -2683,7 +2734,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
     /// Send the saved data-after-close reset. Only an accepted frame releases
     /// the slot. A busy sink keeps the pending reset and its 1 ms clock.
-    private void sendPendingRst(int idx, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    private SegSend sendPendingRst(int idx, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
     {
         TcpSlot* s = &tslots[idx];
         immutable SegSend res = sendSlotSegment(*s, s.rstFlags, s.rstSeq,
@@ -2698,7 +2749,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             else
                 releaseSlot(idx);
-            return;
+            return res;
         }
         // The pending reset owns retry timing. Cancel RTO so an expired
         // RTO cannot bypass the busy-retry deadline.
@@ -2708,6 +2759,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         else
             armTxRetry(*s, nowMs);
         syncTimerBit(idx);
+        return res;
     }
 
     /// Timer expired with retries exhausted (timer_tt_rexmtsyn_1) or
@@ -2736,6 +2788,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.finPending = false; // ticket 2b0ac86a6b: the pump dies with the slot
         s.rstPending = false;
         s.rstTimeoutClose = false;
+        s.listenerChildCloseRst = false;
         s.state = TcpState.CLOSED;
         s.softError = SocketError.timeout;
         s.rxCount = 0;
@@ -2855,6 +2908,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     // closes. Keep it pending until the sink accepts it.
                     s.rstPending = true;
                     s.rstTimeoutClose = true;
+                    s.listenerChildCloseRst = false;
                     s.rstFlags = outcome.seg.flags;
                     s.rstSeq = outcome.seg.seq;
                     s.rstAck = outcome.seg.ack;
@@ -3520,6 +3574,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ulong nowMs, ubyte[] txFrameBuf)
     {
         TcpSlot* s = &tslots[idx];
+        if (s.listenerChildCloseRst)
+            return 0; // a listener-close RST owns this slot until acceptance
         markEvent(FD_TCP_BASE + idx); // any accepted segment may move ready state
         if (s.appClosed && data.length > 0 && !th.isRst() && !th.isSyn()
                 && (s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.CLOSING
@@ -3534,6 +3590,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             immutable bool inputAck = th.isAck();
             s.rstPending = true;
             s.rstTimeoutClose = false;
+            s.listenerChildCloseRst = false;
             s.rstFlags = inputAck ? cast(ubyte) TCP_RST : cast(ubyte)(TCP_RST | TCP_ACK);
             s.rstSeq = inputAck ? th.ackNum() : 0;
             s.rstAck = inputAck ? 0 : SeqForeign(th.seqNum()).add(cast(uint) data.length).raw;
