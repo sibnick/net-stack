@@ -1,0 +1,264 @@
+package com.sibnick.netkraft.ffm;
+
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+
+/**
+ * Direct Java 25 Foreign Function &amp; Memory (FFM) binding for NetKraft.
+ *
+ * <p>Reads the {@code NETKRAFT_FFM_TABLE} environment variable published by
+ * {@code netkraft_ffm_publish_env()} and binds critical downcall handles to
+ * NetKraft socket operations without POSIX syscalls or epoll.
+ *
+ * <p>Supports both ABI v1 (144 bytes, 16 function slots, single shard) and
+ * ABI v2 (176 bytes, 20 function slots, shard-aware).
+ */
+public final class NetKraftFfm {
+    public static final long MAGIC = 0x4E4B46464D303031L;
+    public static final int VERSION_1 = 1;
+    public static final int VERSION_2 = 2;
+    public static final int HEADER_BYTES = 16;
+    public static final int V1_FN_COUNT = 16;
+    public static final int V2_FN_COUNT = 20;
+    public static final int V1_STRUCT_SIZE = HEADER_BYTES + V1_FN_COUNT * 8;
+    public static final int V2_STRUCT_SIZE = HEADER_BYTES + V2_FN_COUNT * 8;
+
+    public static final int EAGAIN = -11;
+    public static final int READY_READABLE = 1;
+    public static final int READY_WRITABLE = 2;
+    public static final int READY_ERROR = 4;
+
+    private static final Throwable UNAVAILABILITY_CAUSE;
+    private static final int ABI_VERSION;
+    private static final int CACHED_SHARD_COUNT;
+    private static final int CACHED_FD_STRIDE;
+
+    private static final MethodHandle PING;
+    private static final MethodHandle CLOCK_MS;
+    private static final MethodHandle ACTIVATE;
+    private static final MethodHandle LOCAL_IP;
+    private static final MethodHandle SOCKET_TCP;
+    private static final MethodHandle BIND;
+    private static final MethodHandle LISTEN;
+    private static final MethodHandle ACCEPT;
+    private static final MethodHandle RECV;
+    private static final MethodHandle SEND;
+    private static final MethodHandle CLOSE;
+    private static final MethodHandle READY;
+    private static final MethodHandle FLUSH_TX;
+    private static final MethodHandle POLL_EVENTS;
+    private static final MethodHandle IDLE_YIELD;
+    private static final MethodHandle SHARD_LISTEN_FD;
+    private static final MethodHandle POLL_EVENTS_SHARD;
+
+    private NetKraftFfm() {}
+
+    private static MethodHandle bindCritical(Linker linker, long addr, FunctionDescriptor desc) {
+        return linker.downcallHandle(
+                MemorySegment.ofAddress(addr),
+                desc,
+                Linker.Option.critical(true));
+    }
+
+    static {
+        Throwable cause = null;
+        int abiVer = 0;
+        int sc = 1;
+        int fs = 4096;
+
+        MethodHandle ping = null, clockMs = null, activate = null, localIp = null;
+        MethodHandle socketTcp = null, bind = null, listen = null, accept = null;
+        MethodHandle recv = null, send = null, close = null, ready = null;
+        MethodHandle flushTx = null, pollEvents = null, idleYield = null;
+        MethodHandle shardListenFd = null, pollEventsShard = null;
+
+        try {
+            String env = System.getenv("NETKRAFT_FFM_TABLE");
+            if (env == null || env.isBlank()) {
+                throw new IllegalStateException("NETKRAFT_FFM_TABLE is not set");
+            }
+            String trimmed = env.trim();
+            long addr = (trimmed.startsWith("0x") || trimmed.startsWith("0X"))
+                    ? Long.parseUnsignedLong(trimmed.substring(2), 16)
+                    : Long.parseUnsignedLong(trimmed, 16);
+            if (addr == 0L) {
+                throw new IllegalStateException("NETKRAFT_FFM_TABLE address is zero");
+            }
+
+            MemorySegment hdr = MemorySegment.ofAddress(addr).reinterpret(HEADER_BYTES);
+            long magic = hdr.get(ValueLayout.JAVA_LONG_UNALIGNED, 0L);
+            int version = hdr.get(ValueLayout.JAVA_INT_UNALIGNED, 8L);
+            int size = hdr.get(ValueLayout.JAVA_INT_UNALIGNED, 12L);
+
+            int fnCount;
+            if (magic == MAGIC && version == VERSION_1 && size == V1_STRUCT_SIZE) {
+                fnCount = V1_FN_COUNT;
+            } else if (magic == MAGIC && version == VERSION_2 && size == V2_STRUCT_SIZE) {
+                fnCount = V2_FN_COUNT;
+            } else {
+                throw new IllegalStateException("Invalid NetKraft FFM table header: magic=0x"
+                        + Long.toHexString(magic) + " version=" + version + " size=" + size);
+            }
+
+            MemorySegment seg = MemorySegment.ofAddress(addr).reinterpret(size);
+            long[] fns = new long[fnCount];
+            for (int i = 0; i < fnCount; i++) {
+                long fn = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, HEADER_BYTES + (long) i * 8L);
+                if (fn == 0L) {
+                    throw new IllegalStateException("NetKraft FFM table slot " + i + " is null");
+                }
+                fns[i] = fn;
+            }
+
+            Linker linker = Linker.nativeLinker();
+            ping = bindCritical(linker, fns[0], FunctionDescriptor.of(ValueLayout.JAVA_LONG,
+                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+            clockMs = bindCritical(linker, fns[2], FunctionDescriptor.of(ValueLayout.JAVA_LONG));
+            activate = bindCritical(linker, fns[3], FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            localIp = bindCritical(linker, fns[4], FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            socketTcp = bindCritical(linker, fns[5], FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            bind = bindCritical(linker, fns[6], FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            listen = bindCritical(linker, fns[7], FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            accept = bindCritical(linker, fns[8], FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+            recv = bindCritical(linker, fns[9], FunctionDescriptor.of(ValueLayout.JAVA_LONG,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+            send = bindCritical(linker, fns[10], FunctionDescriptor.of(ValueLayout.JAVA_LONG,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+            close = bindCritical(linker, fns[11], FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT));
+            ready = bindCritical(linker, fns[12], FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT));
+            flushTx = bindCritical(linker, fns[13], FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            pollEvents = bindCritical(linker, fns[14], FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+            idleYield = bindCritical(linker, fns[15], FunctionDescriptor.of(ValueLayout.JAVA_INT));
+
+            if (version >= VERSION_2) {
+                MethodHandle shardCount = bindCritical(linker, fns[16],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT));
+                MethodHandle fdStride = bindCritical(linker, fns[17],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT));
+                shardListenFd = bindCritical(linker, fns[18],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                pollEventsShard = bindCritical(linker, fns[19],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+                sc = (int) shardCount.invokeExact();
+                fs = (int) fdStride.invokeExact();
+                if (sc < 1) sc = 1;
+                if (fs < 1) fs = 4096;
+            }
+            abiVer = version;
+        } catch (Throwable t) {
+            cause = t;
+        }
+
+        UNAVAILABILITY_CAUSE = cause;
+        ABI_VERSION = abiVer;
+        CACHED_SHARD_COUNT = sc;
+        CACHED_FD_STRIDE = fs;
+        PING = ping;
+        CLOCK_MS = clockMs;
+        ACTIVATE = activate;
+        LOCAL_IP = localIp;
+        SOCKET_TCP = socketTcp;
+        BIND = bind;
+        LISTEN = listen;
+        ACCEPT = accept;
+        RECV = recv;
+        SEND = send;
+        CLOSE = close;
+        READY = ready;
+        FLUSH_TX = flushTx;
+        POLL_EVENTS = pollEvents;
+        IDLE_YIELD = idleYield;
+        SHARD_LISTEN_FD = shardListenFd;
+        POLL_EVENTS_SHARD = pollEventsShard;
+    }
+
+    public static boolean isAvailable() { return UNAVAILABILITY_CAUSE == null; }
+    public static Throwable unavailabilityCause() { return UNAVAILABILITY_CAUSE; }
+    public static int abiVersion() { return ABI_VERSION; }
+    public static int shardCount() { return CACHED_SHARD_COUNT; }
+    public static int fdStride() { return CACHED_FD_STRIDE; }
+
+    public static int shardOfFd(int fd) {
+        if (fd < 0 || CACHED_SHARD_COUNT <= 1) return 0;
+        int s = fd / CACHED_FD_STRIDE;
+        return (s >= 0 && s < CACHED_SHARD_COUNT) ? s : 0;
+    }
+
+    public static void ensureAvailable() {
+        if (UNAVAILABILITY_CAUSE != null) {
+            throw new IllegalStateException("NetKraft FFM transport unavailable", UNAVAILABILITY_CAUSE);
+        }
+    }
+
+    public static long ping(long a, long b) {
+        try { return (long) PING.invokeExact(a, b); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static long clockMs() {
+        try { return (long) CLOCK_MS.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int activate() {
+        try { return (int) ACTIVATE.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int localIpBe() {
+        try { return (int) LOCAL_IP.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int socketTcp() {
+        try { return (int) SOCKET_TCP.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int bind(int fd, int ipBe, int port) {
+        try { return (int) BIND.invokeExact(fd, ipBe, port); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int listen(int fd, int backlog) {
+        try { return (int) LISTEN.invokeExact(fd, backlog); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int accept(int fd, long peerIpAddr, long peerPortAddr) {
+        try { return (int) ACCEPT.invokeExact(fd, peerIpAddr, peerPortAddr); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static long recv(int fd, long bufAddr, long len) {
+        try { return (long) RECV.invokeExact(fd, bufAddr, len); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static long send(int fd, long bufAddr, long len, int flushNow) {
+        try { return (long) SEND.invokeExact(fd, bufAddr, len, flushNow); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int close(int fd) {
+        try { return (int) CLOSE.invokeExact(fd); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int ready(int fd) {
+        try { return (int) READY.invokeExact(fd); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int flushTx() {
+        try { return (int) FLUSH_TX.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int pollEvents(long outPairsAddr, int maxEvents) {
+        try { return (int) POLL_EVENTS.invokeExact(outPairsAddr, maxEvents); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int idleYield() {
+        try { return (int) IDLE_YIELD.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int shardListenFd(int shard) {
+        if (SHARD_LISTEN_FD == null) return -1;
+        try { return (int) SHARD_LISTEN_FD.invokeExact(shard); } catch (Throwable t) { throw propagate(t); }
+    }
+    public static int pollEventsShard(int shard, long outPairsAddr, int maxEvents) {
+        if (POLL_EVENTS_SHARD == null) {
+            return shard == 0 ? pollEvents(outPairsAddr, maxEvents) : 0;
+        }
+        try { return (int) POLL_EVENTS_SHARD.invokeExact(shard, outPairsAddr, maxEvents); } catch (Throwable t) { throw propagate(t); }
+    }
+
+    private static RuntimeException propagate(Throwable t) {
+        if (t instanceof RuntimeException re) return re;
+        if (t instanceof Error e) throw e;
+        return new RuntimeException(t);
+    }
+}

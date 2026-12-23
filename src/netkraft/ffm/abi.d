@@ -1,0 +1,249 @@
+/// NetKraft Foreign Function & Memory (FFM) direct socket bridge.
+///
+/// Maps SocketError to negative POSIX errno values and wraps a SocketShardT
+/// plus a duck-typed netdev queue so runtimes can serve Java 25 FFM (or any
+/// direct FFI caller) without POSIX socket or epoll layers.
+module netkraft.ffm.abi;
+
+import netkraft.meta.config : SocketLimits;
+import netkraft.posix.shard : SocketShardT;
+import netkraft.posix.socket : SocketError, SocketType;
+
+@safe @nogc nothrow:
+
+/// Magic value "NKFFM001" stored at offset 0 of FfmAbiTable.
+enum ulong NK_FFM_MAGIC = 0x4E4B46464D303031UL;
+
+/// ABI version constants.
+enum uint NK_FFM_VERSION_1 = 1u;
+enum uint NK_FFM_VERSION_2 = 2u;
+enum uint NK_FFM_VERSION = NK_FFM_VERSION_2;
+
+/// Expected struct sizes in bytes on 64-bit targets.
+enum size_t NK_FFM_V1_SIZE = 16 + 16 * (void*).sizeof;
+enum size_t NK_FFM_V2_SIZE = 16 + 20 * (void*).sizeof;
+
+/// Readiness bitmask constants shared with Java NetKraftFfm.
+enum int NK_FFM_READY_READABLE = 1;
+enum int NK_FFM_READY_WRITABLE = 2;
+enum int NK_FFM_READY_ERROR = 4;
+
+/// Binary-compatible D mirror of `struct netkraft_ffm_abi` in ffm_abi.h.
+extern (C) struct FfmAbiTable
+{
+    ulong magic;
+    uint version_;
+    uint structSize;
+
+    extern (C) long function(long, long) @nogc nothrow ping;
+    extern (C) long function(const(ubyte)*, size_t) @nogc nothrow sumBytes;
+    extern (C) long function() @nogc nothrow clockMs;
+    extern (C) int function() @nogc nothrow activate;
+    extern (C) uint function() @nogc nothrow localIp;
+    extern (C) int function() @nogc nothrow socketTcp;
+    extern (C) int function(int, uint, int) @nogc nothrow bind;
+    extern (C) int function(int, int) @nogc nothrow listen;
+    extern (C) int function(int, uint*, int*) @nogc nothrow accept;
+    extern (C) long function(int, ubyte*, size_t) @nogc nothrow recv;
+    extern (C) long function(int, const(ubyte)*, size_t, int) @nogc nothrow send;
+    extern (C) int function(int) @nogc nothrow close;
+    extern (C) int function(int) @nogc nothrow ready;
+    extern (C) int function() @nogc nothrow flushTx;
+    extern (C) int function(int*, int) @nogc nothrow pollEvents;
+    extern (C) int function() @nogc nothrow idleYield;
+    extern (C) int function() @nogc nothrow shardCount;
+    extern (C) int function() @nogc nothrow fdStride;
+    extern (C) int function(int) @nogc nothrow shardListenFd;
+    extern (C) int function(int, int*, int) @nogc nothrow pollEventsShard;
+}
+
+static assert(FfmAbiTable.sizeof == NK_FFM_V2_SIZE,
+        "FfmAbiTable size must match struct netkraft_ffm_abi in ffm_abi.h");
+static assert(FfmAbiTable.magic.offsetof == 0);
+static assert(FfmAbiTable.version_.offsetof == 8);
+static assert(FfmAbiTable.structSize.offsetof == 12);
+static assert(FfmAbiTable.ping.offsetof == 16);
+static assert(FfmAbiTable.pollEventsShard.offsetof == 16 + 19 * (void*).sizeof);
+
+/// Maps a NetKraft SocketError to a negative Linux errno code.
+int mapFfmSocketError(SocketError err) pure
+{
+    final switch (err)
+    {
+        case SocketError.ok:
+            return 0;
+        case SocketError.wouldBlock:
+            return -11; // -EAGAIN
+        case SocketError.closed:
+            return -32; // -EPIPE
+        case SocketError.connRefused:
+            return -111; // -ECONNREFUSED
+        case SocketError.timeout:
+            return -110; // -ETIMEDOUT
+        case SocketError.invalid:
+            return -22; // -EINVAL
+        case SocketError.full:
+            return -12; // -ENOMEM
+        case SocketError.messageTooBig:
+            return -90; // -EMSGSIZE
+    }
+}
+
+/// Converts a 4-byte IPv4 address into a big-endian uint.
+uint ipv4ToBe(const ref ubyte[4] ip) pure
+{
+    return (cast(uint) ip[0] << 24)
+        | (cast(uint) ip[1] << 16)
+        | (cast(uint) ip[2] << 8)
+        | cast(uint) ip[3];
+}
+
+/// Converts a big-endian uint into a 4-byte IPv4 address.
+ubyte[4] beToIpv4(uint ipBe) pure
+{
+    return [
+        cast(ubyte)(ipBe >> 24),
+        cast(ubyte)(ipBe >> 16),
+        cast(ubyte)(ipBe >> 8),
+        cast(ubyte) ipBe,
+    ];
+}
+
+/// Reusable single-shard FFM socket operations over SocketShardT!L.
+///
+/// Callers pass the shard, the queue (for TX staging/flushing), and the
+/// monotonic millisecond timestamp. Zero heap allocation, zero locks.
+struct FfmShardOpsT(SocketLimits L)
+{
+@safe @nogc nothrow:
+
+    /// Descriptor stride owned by one shard (maxUdp + maxTcp).
+    enum int FD_STRIDE = cast(int)(L.maxUdp + L.maxTcp);
+
+    /// Creates a new TCP socket on shard. Returns fd >= 0 or -EMFILE (-24).
+    static int socketTcp(ref SocketShardT!L shard)
+    {
+        immutable int fd = shard.table.socket(SocketType.stream);
+        return fd >= 0 ? fd : -24;
+    }
+
+    /// Binds fd to big-endian ipBe and host-order port.
+    static int bind(ref SocketShardT!L shard, int fd, uint ipBe, int port)
+    {
+        if (port < 0 || port > 65535)
+            return -22;
+        immutable ubyte[4] ip = beToIpv4(ipBe);
+        return mapFfmSocketError(shard.table.bind(fd, ip, cast(ushort) port));
+    }
+
+    /// Marks fd as a passive listener with backlog.
+    static int listen(ref SocketShardT!L shard, int fd, int backlog)
+    {
+        return mapFfmSocketError(shard.table.listen(fd, backlog));
+    }
+
+    /// Accepts one pending connection on fd and writes peer IP/port.
+    static int accept(ref SocketShardT!L shard, int fd, uint* peerIpBeOut, int* peerPortOut) @trusted
+    {
+        int newFd = -1;
+        ubyte[4] peerIp;
+        ushort peerPort = 0;
+        immutable SocketError err = shard.table.accept(fd, newFd, peerIp, peerPort);
+        if (err != SocketError.ok)
+            return mapFfmSocketError(err);
+        if (peerIpBeOut !is null)
+            *peerIpBeOut = ipv4ToBe(peerIp);
+        if (peerPortOut !is null)
+            *peerPortOut = cast(int) peerPort;
+        return newFd;
+    }
+
+    /// Reads up to len bytes from fd into buf. Returns bytes read or -errno.
+    static long recv(ref SocketShardT!L shard, int fd, ubyte* buf, size_t len) @trusted
+    {
+        if (buf is null && len > 0)
+            return -22;
+        size_t n = 0;
+        ubyte[] slice = len > 0 ? buf[0 .. len] : null;
+        immutable SocketError err = shard.table.recv(fd, slice, n);
+        if (err != SocketError.ok)
+            return cast(long) mapFfmSocketError(err);
+        return cast(long) n;
+    }
+
+    /// Writes up to len bytes to fd and stages any produced TX frame on queue.
+    static long send(Q)(ref SocketShardT!L shard, ref Q queue, int fd,
+            const(ubyte)* data, size_t len, ulong nowMs, int flushNow) @trusted
+    {
+        if (data is null && len > 0)
+            return -22;
+        if (shard.txHoldLen > 0)
+        {
+            queue.flushAllTx();
+            if (!shard.retryHeldTx(queue))
+                return -11;
+        }
+        size_t written = 0;
+        size_t txLen = 0;
+        const(ubyte)[] slice = len > 0 ? data[0 .. len] : null;
+        immutable SocketError err = shard.table.send(fd, slice, nowMs,
+                shard.txBuf[], written, txLen);
+        if (err != SocketError.ok)
+            return cast(long) mapFfmSocketError(err);
+        if (txLen > 0)
+            shard.stageTxOrHold(queue, txLen);
+        if ((flushNow != 0 && queue.txPending() > 0) || queue.txPending() >= 16)
+            queue.flushAllTx();
+        return cast(long) written;
+    }
+
+    /// Closes fd and stages any FIN/RST frame on queue.
+    static int close(Q)(ref SocketShardT!L shard, ref Q queue, int fd, ulong nowMs) @trusted
+    {
+        if (shard.txHoldLen > 0)
+        {
+            queue.flushAllTx();
+            shard.retryHeldTx(queue);
+        }
+        size_t txLen = 0;
+        immutable SocketError err = shard.table.close(fd, nowMs, shard.txBuf[], txLen);
+        if (txLen > 0)
+            shard.stageTxOrHold(queue, txLen);
+        if (queue.txPending() > 0)
+            queue.flushAllTx();
+        return mapFfmSocketError(err);
+    }
+
+    /// Returns the current readiness bitmask for fd.
+    static int ready(ref SocketShardT!L shard, int fd)
+    {
+        return cast(int) shard.table.ready(fd);
+    }
+
+    /// Drains dirty readiness wake events from shard into outPairs (fd, mask).
+    static int drainWakeEvents(ref SocketShardT!L shard, int* outPairs, int maxEvents) @trusted
+    {
+        if (outPairs is null || maxEvents <= 0 || !shard.table.anyWakeEvents())
+            return 0;
+        size_t cursor = 0;
+        int count = 0;
+        while (count < maxEvents)
+        {
+            immutable int idx = shard.table.nextWakeEvent(cursor);
+            if (idx < 0)
+                break;
+            immutable int fd = shard.fdBase() + idx;
+            immutable ubyte cur = shard.table.ready(fd);
+            shard.table.clearWakeEvent(idx);
+            bool dipTx, dipRx;
+            shard.table.takeWakeDip(fd, dipTx, dipRx);
+            if (cur != 0)
+            {
+                outPairs[count * 2] = fd;
+                outPairs[count * 2 + 1] = cast(int) cur;
+                count++;
+            }
+        }
+        return count;
+    }
+}

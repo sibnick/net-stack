@@ -1,0 +1,87 @@
+/* NetKraft Foreign Function & Memory (FFM) direct C ABI.
+ *
+ * Exposes a versioned function-pointer table so JVM (Java 25 FFM) and other
+ * language runtimes can call NetKraft sockets directly without POSIX syscalls,
+ * epoll, or musl wrappers.
+ */
+#ifndef NETKRAFT_FFM_ABI_H
+#define NETKRAFT_FFM_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NK_FFM_MAGIC           0x4E4B46464D303031ULL /* "NKFFM001" */
+#define NK_FFM_VERSION_1       1u
+#define NK_FFM_VERSION_2       2u
+#define NK_FFM_VERSION         NK_FFM_VERSION_2
+#define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
+
+#define NK_FFM_READY_READABLE  1
+#define NK_FFM_READY_WRITABLE  2
+#define NK_FFM_READY_ERROR     4
+
+/* Versioned function-pointer table published via NETKRAFT_FFM_TABLE.
+ *
+ * v1 (144 bytes): header (16B) + slots 0..15 (128B).
+ * v2 (176 bytes): v1 + shard-aware slots 16..19 (32B).
+ */
+struct netkraft_ffm_abi {
+	uint64_t magic;
+	uint32_t version;
+	uint32_t struct_size;
+
+	/* Slot 0..2: diagnostics and clock */
+	int64_t (*ping)(int64_t a, int64_t b);
+	int64_t (*sum_bytes)(const uint8_t *data, size_t len);
+	int64_t (*clock_ms)(void);
+
+	/* Slot 3..4: lifecycle and identity */
+	int (*activate)(void);
+	uint32_t (*local_ip)(void);
+
+	/* Slot 5..12: socket operations */
+	int (*socket_tcp)(void);
+	int (*bind)(int fd, uint32_t ip_be, int port);
+	int (*listen)(int fd, int backlog);
+	int (*accept)(int fd, uint32_t *peer_ip_be, int *peer_port);
+	int64_t (*recv)(int fd, uint8_t *buf, size_t len);
+	int64_t (*send)(int fd, const uint8_t *data, size_t len, int flush_now);
+	int (*close)(int fd);
+	int (*ready)(int fd);
+
+	/* Slot 13..15: I/O pumping and cooperative yield */
+	int (*flush_tx)(void);
+	int (*poll_events)(int *out_pairs, int max_events);
+	int (*idle_yield)(void);
+
+	/* Slot 16..19 (v2): multi-shard discovery and per-shard polling */
+	int (*shard_count)(void);
+	int (*fd_stride)(void);
+	int (*shard_listen_fd)(int shard);
+	int (*poll_events_shard)(int shard, int *out_pairs, int max_events);
+};
+
+/* Registers the caller's FFM callback table inside libnetkraft.
+ * Copies *ops into static storage, stamps magic/version/struct_size if zero,
+ * and installs the default activate hook when ops->activate is NULL.
+ * Returns 0 on success, -1 on invalid arguments. */
+int netkraft_ffm_register(const struct netkraft_ffm_abi *ops);
+
+/* Returns the registered static FFM ABI table pointer (or NULL if unregistered). */
+const struct netkraft_ffm_abi *netkraft_ffm_get_abi(void);
+
+/* Publishes the registered table address in NETKRAFT_FFM_TABLE. Returns 0 on success. */
+int netkraft_ffm_publish_env(void);
+
+/* Returns 1 after the runtime has called activate(), else 0. */
+int netkraft_ffm_is_active(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NETKRAFT_FFM_ABI_H */

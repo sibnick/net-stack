@@ -10,3 +10,13 @@ menuconfig LIBNETKRAFT
 	  The stack registers an AF_INET driver with the posix-socket
 	  layer and a poll/epoll/fcntl mapping with the posix-poll layer.
 	  Select a network driver in the guest configuration.
+
+if LIBNETKRAFT
+config LIBNETKRAFT_FFM
+	bool "Enable direct Foreign Function & Memory (FFM) ABI"
+	default n
+	help
+	  Publish the versioned netkraft_ffm_abi table via NETKRAFT_FFM_TABLE
+	  so Java 25 FFM and other direct FFI runtimes can bypass POSIX
+	  socket and epoll layers.
+endif
