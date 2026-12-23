@@ -198,6 +198,8 @@ private bool errName(string s, out SocketError e) pure @nogc nothrow
         e = SocketError.invalid;
     else if (s == "full")
         e = SocketError.full;
+    else if (s == "messageTooBig")
+        e = SocketError.messageTooBig;
     else
         return false;
     return true;
@@ -251,6 +253,8 @@ private string errText(SocketError e) pure @nogc nothrow
         return "invalid";
     case SocketError.full:
         return "full";
+    case SocketError.messageTooBig:
+        return "messageTooBig";
     }
 }
 

@@ -55,7 +55,7 @@ import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn,
     FlatSegmentOut, FlatSocketState, FlatTransitionResult, ModelSegment,
     ModelSockState, ModelTimerOutcome, flatInitSocketState,
     modelDeliverDrop, modelDeliverIn1, modelDeliverSegment, modelEvalRst,
-    modelOutputSegment, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
+    modelOutputSegmentForState, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
 import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.congestion : CcState;
@@ -174,8 +174,9 @@ enum ulong POSIX_KEEP_PROBES_MAX = 8;
 /// call that cannot complete now returns wouldBlock and the caller
 /// polls readiness. closed names a reset or lost connection,
 /// connRefused a RST answer to a connect, timeout an expired connect,
-/// invalid a bad descriptor or wrong state, and full a bound table,
-/// backlog, or port range with no room.
+/// invalid a bad descriptor or wrong state, full a bound table,
+/// backlog, or port range with no room, and messageTooBig an oversize
+/// UDP datagram.
 enum SocketError : ubyte
 {
     ok,
@@ -185,6 +186,7 @@ enum SocketError : ubyte
     timeout,
     invalid,
     full,
+    messageTooBig, // datagram exceeds UDP_MAX_DATAGRAM
 }
 
 /// socket() type argument. stream maps to TCP, dgram to UDP.
@@ -375,6 +377,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         /// flush that moves the last of them. The flush that drains the
         /// ring carries the FIN instead of a plain segment. [Ticket 2b0ac86a6b]
         bool finPending;
+        bool closeWaitSend; // application send requested in CLOSE_WAIT
         // A data-after-close reset refused by the sink stays here until
         // commit-after-accept succeeds. The incoming segment owns these
         // fields so the retry has the same RST construction as the first try.
@@ -1093,6 +1096,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (resolveUdp(fd, uidx))
         {
             UdpSlot* u = &uslots[uidx];
+            if (data.length > UDP_MAX_DATAGRAM)
+            {
+                // send_13 may autobind before reporting EMSGSIZE. Use
+                // the wildcard peer when no connected peer exists.
+                static immutable ubyte[4] anyIp = [0, 0, 0, 0];
+                return sendTo(fd, anyIp, 0, data, nowMs, txFrameBuf, written, txLen);
+            }
             if (!u.hasPeer)
             {
                 written = 0;
@@ -1117,10 +1127,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (resolveUdp(fd, uidx))
         {
             UdpSlot* u = &uslots[uidx];
-            if (data.length > UDP_MAX_DATAGRAM)
-                return SocketError.invalid;
             if (u.endpointSlot < 0 && bindUdpImplicit(*u, ip, port) < 0)
                 return SocketError.full;
+            if (data.length > UDP_MAX_DATAGRAM)
+                return SocketError.messageTooBig;
             bool arpPending;
             if (!udp_.send(*stack_, u.endpointSlot, ip, port, data, nowMs,
                     txFrameBuf, txLen, arpPending))
@@ -1141,8 +1151,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.invalid;
         if (s.state == TcpState.SYN_SENT || s.state == TcpState.SYN_RECEIVED)
             return SocketError.wouldBlock; // handshake still open
-        if (s.state != TcpState.ESTABLISHED)
+        if (s.state != TcpState.ESTABLISHED && s.state != TcpState.CLOSE_WAIT)
             return SocketError.closed;
+        if (s.state == TcpState.CLOSE_WAIT)
+            s.closeWaitSend = true;
         immutable size_t space = s.txRing.length - s.txCount;
         if (space == 0)
         {
@@ -2226,7 +2238,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private bool modelSegment(ref TcpSlot s, ulong nowMs, bool probe, out ModelSegment ms)
     {
         ModelSockState q = makeModelSockState(s, nowMs, probe);
-        return modelOutputSegment(q, ms);
+        return modelOutputSegmentForState(q, s.state, ms);
     }
 
     /// Clamp advertised receive window to [0, 65535] so ring sizes
@@ -2435,7 +2447,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // that moves the last bytes carries the FIN.
         immutable bool draining = s.finPending
             && (s.state == TcpState.ESTABLISHED || s.state == TcpState.CLOSE_WAIT);
-        if (s.state != TcpState.ESTABLISHED && !draining)
+        immutable bool closeWaitSend = s.closeWaitSend && s.state == TcpState.CLOSE_WAIT;
+        if (s.state != TcpState.ESTABLISHED && !draining && !closeWaitSend)
             return false;
         immutable uint inflight = s.sndNxt.raw - s.sndUna.raw - (s.synAcked ? 0 : 1);
         immutable uint room = s.sndWnd >= inflight ? s.sndWnd - inflight : 0;
@@ -4407,6 +4420,8 @@ int errnoOf(in SocketError e) pure @nogc nothrow
         return E_INVAL;
     case SocketError.full:
         return E_NOBUFS;
+    case SocketError.messageTooBig:
+        return E_MSGSIZE;
     }
 }
 

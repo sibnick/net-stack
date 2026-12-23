@@ -10,7 +10,7 @@ import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.meta.config : CongestionAlgo, RuntimeLimits, SocketLimits, TestLimits;
 import netkraft.net.tcp.endpoint : TcpEndpoint, TcpEndpointT;
 import netkraft.net.tcp.tcb : TCPTV_2MSL_TICKS, TCPTV_KEEP_INIT_TICKS;
-import netkraft.net.udp.endpoint : UdpEndpoint, UdpEndpointT, UDP_RX_QUEUE_LEN;
+import netkraft.net.udp.endpoint : UdpEndpoint, UdpEndpointT, UDP_MAX_DATAGRAM, UDP_RX_QUEUE_LEN;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP,
@@ -3395,4 +3395,79 @@ unittest
     assert(!t.pendingAck && !t.delackArmed && t.keepProbes == 0);
     assert(e.tbl.tickTimers(76010, txBuf[], txLen) == 1 && txLen == 54);
     assert(e.tbl.timersOf(cli, t) && t.keepProbes == 1);
+}
+
+// Ticket f1de53ef57: send rules and explicit POSIX error policy.
+
+@("TCP: CLOSE_WAIT accepts send without changing state")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+
+    ubyte[1514] frame;
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, e.tbl.localPortOf(cli), 40001, iss + 1, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+    assert(flen > 0);
+    ubyte[1514] txBuf;
+    assert(e.tbl.ingest(frame[0 .. flen], 1100, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+
+    size_t wrote, txLen;
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "world", 1200, txBuf[], wrote,
+            txLen) == SocketError.ok);
+    assert(wrote == 5 && txLen == 59);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_PSH | TCP_ACK));
+    assert(seq == iss + 1 && ack == 40002);
+    assert(txBuf[54 .. 59] == cast(const(ubyte)[]) "world");
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+}
+
+@("UDP: oversize send reports messageTooBig after implicit bind")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int u = e.tbl.socket(SocketType.dgram);
+    ubyte[UDP_MAX_DATAGRAM + 1] data;
+    data[] = 0x5a;
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e.tbl.send(u, data[], 0, txBuf[], wrote, txLen) == SocketError.messageTooBig);
+    assert(wrote == 0 && txLen == 0);
+
+    ubyte[4] ip;
+    ushort port;
+    assert(e.tbl.localOf(u, ip, port) && port != 0);
+    assert(errnoOf(SocketError.messageTooBig) == E_MSGSIZE);
+    assert(errOf(SocketError.messageTooBig) == -E_MSGSIZE);
+}
+
+@("TCP: send keeps sticky SO_ERROR after refusal")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    size_t txLen;
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.connect(cli, e.localIp, 9999, 50, txBuf[], txLen) == SocketError.wouldBlock);
+    feed(e.tbl, txBuf[0 .. txLen], 51, 3);
+    assert(e.tbl.softError(cli) == SocketError.connRefused);
+
+    ubyte[4] data;
+    size_t wrote;
+    assert(e.tbl.send(cli, data[], 60, txBuf[], wrote, txLen) == SocketError.connRefused);
+    assert(wrote == 0 && txLen == 0);
+    assert(e.tbl.softError(cli) == SocketError.connRefused);
+    assert((e.tbl.ready(cli) & READY_ERROR) != 0);
+    assert(e.tbl.send(cli, data[], 61, txBuf[], wrote, txLen) == SocketError.connRefused);
+    assert(e.tbl.softError(cli) == SocketError.connRefused);
 }

@@ -81,11 +81,18 @@ struct ModelTimerOutcome
 /// when the model routes and enqueues a segment, or false when it drops.
 bool modelOutputSegment(ref const ModelSockState q, out ModelSegment seg)
 {
+    return modelOutputSegmentForState(q, TcpState.ESTABLISHED, seg);
+}
+
+/// Evaluates output in an explicit TCP state. CLOSE_WAIT uses the same
+/// output relation as ESTABLISHED, including its FIN transition rules.
+bool modelOutputSegmentForState(ref const ModelSockState q, TcpState st, out ModelSegment seg)
+{
     seg = ModelSegment.init;
     if (q.rcvBuf < q.rcvWnd || q.tMaxseg == 0)
         return false;
 
-    FlatSocketState fs = buildFlatState(q, TcpState.ESTABLISHED);
+    FlatSocketState fs = buildFlatState(q, st);
     FlatSegmentOut fseg;
     if (!flatOutputSegment(fs, q.probe, fseg))
         return false;
