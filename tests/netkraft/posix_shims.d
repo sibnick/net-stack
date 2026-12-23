@@ -565,6 +565,31 @@ private int afterCloseSink(void* ctx, const(ubyte)* data, size_t len) @trusted @
     return afterCloseSinkBusy ? 0 : 1;
 }
 
+private __gshared bool listenerSinkBusy;
+private __gshared size_t listenerSinkCalls;
+private __gshared size_t listenerSinkAccepted;
+private __gshared ubyte[8] listenerSinkFlags;
+private __gshared uint[8] listenerSinkSeq;
+private __gshared uint[8] listenerSinkAck;
+
+private int listenerSink(void* ctx, const(ubyte)* data, size_t len) @trusted @nogc nothrow
+{
+    cast(void) ctx;
+    immutable size_t i = listenerSinkCalls++;
+    if (i < listenerSinkFlags.length && len > 47)
+    {
+        listenerSinkFlags[i] = data[47];
+        listenerSinkSeq[i] = (cast(uint) data[38] << 24) | (
+                cast(uint) data[39] << 16) | (cast(uint) data[40] << 8) | data[41];
+        listenerSinkAck[i] = (cast(uint) data[42] << 24) | (
+                cast(uint) data[43] << 16) | (cast(uint) data[44] << 8) | data[45];
+    }
+    if (listenerSinkBusy)
+        return 0;
+    listenerSinkAccepted += 1;
+    return 1;
+}
+
 /// Handshake to ESTABLISHED by manual frames (no listener): connect to
 /// port 8099 and answer with a SYN,ACK that carries `window`.
 private void handshakePeer(ref ShimEnv e, int cli, ulong t0, ushort window,
@@ -3505,7 +3530,7 @@ unittest
 }
 
 @("TCP: listener close releases queued children")
-unittest
+@trusted unittest
 {
     static ShimEnv e;
     assert(e.setup());
@@ -3513,6 +3538,8 @@ unittest
     assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
     assert(e.tbl.listen(srv, 2) == SocketError.ok);
     int[2] clients;
+    uint[2] clientSndNxt;
+    uint[2] clientRcvNxt;
     enum ulong[2] starts = [200, 210];
     foreach (i, t0; starts)
     {
@@ -3524,6 +3551,10 @@ unittest
         feed(e.tbl, txBuf[0 .. txLen], t0, 4);
         TcpState st;
         assert(e.tbl.stateOf(clients[i], st) && st == TcpState.ESTABLISHED);
+        uint iss, sndUna, sndNxt, rcvNxt;
+        assert(e.tbl.seqOf(clients[i], iss, sndUna, sndNxt, rcvNxt));
+        clientSndNxt[i] = sndNxt;
+        clientRcvNxt[i] = rcvNxt;
     }
     int cli1 = clients[0];
     int cli2 = clients[1];
@@ -3535,5 +3566,79 @@ unittest
     assert(e.tbl.close(srv, 300, txBuf[], txLen) == SocketError.ok);
     assert(!e.tbl.isOpen(srv));
     assert(e.tbl.isOpen(cli1) && e.tbl.isOpen(cli2));
+    assert(txLen == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == clientRcvNxt[0] && ack == clientSndNxt[0]);
+    // The second child remains pending until the timer pump drains it.
+    assert(e.tbl.activeRingsCount() == 3);
+    assert(e.tbl.activeTimersCount() == 3);
+    immutable size_t fired = e.tbl.tickTimers(301, txBuf[], txLen);
+    assert(fired == 1);
+    assert(txLen == 54);
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == clientRcvNxt[1] && ack == clientSndNxt[1]);
     assert(e.tbl.activeRingsCount() == 2);
+    assert(e.tbl.tickTimers(301, txBuf[], txLen) == 0 && txLen == 0);
+}
+
+@("TCP: listener close retries refused child RSTs exactly once")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 2) == SocketError.ok);
+    int[2] clients;
+    uint[2] clientSndNxt;
+    uint[2] clientRcvNxt;
+    enum ulong[2] starts = [400, 410];
+    foreach (i, t0; starts)
+    {
+        clients[i] = e.tbl.socket(SocketType.stream);
+        ubyte[1514] txBuf;
+        size_t txLen;
+        assert(e.tbl.connect(clients[i], e.localIp, 80, t0, txBuf[],
+                txLen) == SocketError.wouldBlock);
+        feed(e.tbl, txBuf[0 .. txLen], t0, 4);
+        TcpState st;
+        assert(e.tbl.stateOf(clients[i], st) && st == TcpState.ESTABLISHED);
+        uint iss, sndUna, sndNxt, rcvNxt;
+        assert(e.tbl.seqOf(clients[i], iss, sndUna, sndNxt, rcvNxt));
+        clientSndNxt[i] = sndNxt;
+        clientRcvNxt[i] = rcvNxt;
+    }
+    assert(e.tbl.backlogWaiting(srv) == 2);
+    assert(e.tbl.activeRingsCount() == 4);
+
+    listenerSinkCalls = 0;
+    listenerSinkAccepted = 0;
+    listenerSinkBusy = true;
+    e.tbl.setEmitSink(&listenerSink);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(srv, 500, txBuf[], txLen) == SocketError.ok);
+    assert(!e.tbl.isOpen(srv));
+    assert(txLen == 0);
+    assert(listenerSinkCalls == 1 && listenerSinkAccepted == 0);
+    assert(e.tbl.activeRingsCount() == 4);
+
+    listenerSinkBusy = false;
+    assert(e.tbl.tickTimers(501, txBuf[], txLen) == 1);
+    assert(e.tbl.activeRingsCount() == 3);
+    assert(e.tbl.tickTimers(501, txBuf[], txLen) == 1);
+    assert(e.tbl.activeRingsCount() == 2);
+    assert(listenerSinkAccepted == 2 && listenerSinkCalls == 3);
+    assert(listenerSinkFlags[1] == (TCP_RST | TCP_ACK));
+    assert(listenerSinkFlags[2] == (TCP_RST | TCP_ACK));
+    assert(listenerSinkSeq[1] == clientRcvNxt[0]);
+    assert(listenerSinkAck[1] == clientSndNxt[0]);
+    assert(listenerSinkSeq[2] == clientRcvNxt[1]);
+    assert(listenerSinkAck[2] == clientSndNxt[1]);
+    assert(e.tbl.tickTimers(501, txBuf[], txLen) == 0 && txLen == 0);
+    e.tbl.setEmitSink(null);
 }
