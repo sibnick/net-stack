@@ -471,6 +471,36 @@ struct Model
         return r;
     }
 
+    /// local_ips is the union of interface ipset lists, not the interface
+    /// keys. Membership uses a list representation, so duplicate addresses
+    /// are harmless and need no sorting or allocation beyond the arena.
+    Value localIps(Value ifds) @nogc nothrow
+    {
+        if (!isMap(ifds))
+            return Value.unknownV();
+        immutable uint start = it.sp;
+        uint n = 0;
+        foreach (i; 0 .. ifds.seqLen / 2)
+        {
+            Value ips = recGet(mapVal(ifds, i), "ipset");
+            if (!it.listShape(ips))
+            {
+                it.sp = start;
+                return Value.unknownV();
+            }
+            foreach (j; 0 .. ips.seqLen)
+                if (!it.push(it.pool[ips.seqStart + j]))
+                {
+                    it.sp = start;
+                    return Value.unknownV();
+                }
+            n += ips.seqLen;
+        }
+        if (n == 0)
+            return mkList(null);
+        return Value(Value.Kind.seq, 0, "", start, n, uint.max);
+    }
+
     // -- record access ---------------------------------------------------------
 
     /// Field lookup on any record-shaped value.
@@ -854,9 +884,9 @@ struct Model
                     return mkAtom("PROTO_UDP");
             }
             return Value.unknownV();
-        case "local_ips": // TCP1_hostLTS.lem: set of ifaddrs (keys)
-            if (args.length == 1 && isMap(args[0]))
-                return mapDom(args[0]);
+        case "local_ips": // TCP1_preHostTypes.lem: union of interface ipsets
+            if (args.length == 1)
+                return localIps(args[0]);
             return Value.unknownV();
         case "set_of_fmap":
             if (args.length == 1 && isMap(args[0]))
@@ -1050,6 +1080,13 @@ struct Model
                         && args[2].seqLen == 1
                         && args[1].kind == Value.Kind.atom && args[1].text == "I") // identity function
                     return it.pool[args[2].seqStart];
+                if (args[2].kind == Value.Kind.ctor
+                        && args[2].text == "PersistMutator" && args[2].seqLen == 2)
+                {
+                    Value kind = it.pool[args[2].seqStart];
+                    Value arch = it.pool[args[2].seqStart + 1];
+                    return applyPersistMutator(args[0], kind, arch);
+                }
             }
             return Value.unknownV();
         case "privileged_ports": // TCP1_hostTypes.lem: { Port n | n < 1024 }
@@ -1401,6 +1438,10 @@ struct Model
             return Value.unknownV();
         case "bsd_make_phantom_segment": // TCP1_auxFns.lem 1427
             return phantomSegment(args);
+        case "tcp_output_required": // TCP1_auxFns.lem 1569: output decision
+            if (args.length == 3)
+                return tcpOutputRequired(args);
+            return Value.unknownV();
         case "tcp_output_really": // TCP1_auxFns.lem 1718: the BSD output function
             if (args.length == 5)
                 return tcpOutputReally(args);
@@ -2172,6 +2213,183 @@ struct Model
         return mkCtor("", snm[], sv[]);
     }
 
+    /// Apply a persist mutator returned by tcp_output_required. The
+    /// compiled lambda is represented by a constructor so option_case can
+    /// apply the update without a general function evaluator.
+    Value applyPersistMutator(Value sock, Value kind, Value arch) @nogc nothrow
+    {
+        if (kind.kind != Value.Kind.atom || arch.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value tcp = tcpSockOf(sock);
+        if (tcp.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value cb = recGet(tcp, "cb");
+        if (cb.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        if (kind.text == "PersistStart")
+        {
+            Value[3] pa = [mkNum(0), recGet(cb, "t_rttinf"), arch];
+            Value timer = startTtPersist(pa[]);
+            if (timer.kind == Value.Kind.unknown)
+                return timer;
+            cb = recSet(cb, "tt_rexmt", timer);
+        }
+        else if (kind.text == "PersistWindowShrink")
+        {
+            Value timer = recGet(cb, "tt_rexmt");
+            if (isNoneOpt(timer))
+            {
+                Value[3] pa = [mkNum(0), recGet(cb, "t_rttinf"), arch];
+                timer = startTtPersist(pa[]);
+            }
+            else if (timer.kind == Value.Kind.ctor && timer.text == "Some" && timer.seqLen == 1)
+            {
+                Value timed = it.pool[timer.seqStart];
+                if (timed.kind != Value.Kind.ctor || timed.text != "Timed" || timed.seqLen != 2)
+                    return Value.unknownV();
+                Value payload = it.pool[timed.seqStart];
+                if (!it.listShape(payload) || payload.seqLen != 2)
+                    return Value.unknownV();
+                Value mode = it.pool[payload.seqStart];
+                if (mode.kind != Value.Kind.atom || mode.text != "Persist")
+                    return Value.unknownV();
+                Value[2] nextPayload = [mkAtom("Persist"), mkNum(0)];
+                Value[2] nextTimed = [
+                    mkList(nextPayload[]), it.pool[timed.seqStart + 1]
+                ];
+                timer = some(mkCtor("Timed", null, nextTimed[]));
+            }
+            else
+                return Value.unknownV();
+            if (timer.kind == Value.Kind.unknown)
+                return timer;
+            cb = recSet(cb, "tt_rexmt", timer);
+            cb = recSet(cb, "snd_nxt", recGet(cb, "snd_una"));
+        }
+        else
+            return Value.unknownV();
+        return withCb(sock, cb);
+    }
+
+    /// tcp_output_required (TCP1_auxFns.lem 1569-1660). Return
+    /// (do_output, persist_fun). Persist functions use the explicit
+    /// PersistMutator representation consumed by option_case below.
+    Value tcpOutputRequired(const Value[] a) @nogc nothrow
+    {
+        if (a.length != 3)
+            return Value.unknownV();
+        Value archV = a[0], ifds0 = a[1], sock = a[2];
+        Value tcp = tcpSockOf(sock);
+        if (tcp.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        Value cb = recGet(tcp, "cb"), st = recGet(tcp, "st");
+        Value sndq = recGet(tcp, "sndq"), sndurp = recGet(tcp, "sndurp");
+        Value rcvq = recGet(tcp, "rcvq"), ttRexmt = recGet(cb, "tt_rexmt");
+        if (cb.kind == Value.Kind.unknown || st.kind != Value.Kind.atom
+                || !it.listShape(sndq) || !it.listShape(rcvq))
+            return Value.unknownV();
+        Value sndUna = recGet(cb, "snd_una"), sndMax = recGet(cb, "snd_max");
+        Value sndNxt = recGet(cb, "snd_nxt"), sndWnd = recGet(cb, "snd_wnd");
+        Value sndCwnd = recGet(cb, "snd_cwnd"), tMaxseg = recGet(cb, "t_maxseg");
+        Value tIdle = recGet(cb, "t_idletime"), rttinf = recGet(cb, "t_rttinf");
+        Value rcvNxt = recGet(cb, "rcv_nxt"), rcvAdv = recGet(cb, "rcv_adv");
+        Value rcvScale = recGet(cb, "rcv_scale");
+        Value cantsnd = recGet(sock, "cantsndmore"), shouldAck = recGet(cb, "tf_shouldacknow");
+        if (sndUna.kind != Value.Kind.num || sndMax.kind != Value.Kind.num
+                || sndNxt.kind != Value.Kind.num || sndWnd.kind != Value.Kind.num
+                || sndCwnd.kind != Value.Kind.num || tMaxseg.kind != Value.Kind.num
+                || tIdle.kind != Value.Kind.num || rcvNxt.kind != Value.Kind.num
+                || rcvAdv.kind != Value.Kind.num || rcvScale.kind != Value.Kind.num
+                || (cantsnd.kind != Value.Kind.true_ && cantsnd.kind != Value.Kind.false_)
+                || (shouldAck.kind != Value.Kind.true_ && shouldAck.kind != Value.Kind.false_))
+            return Value.unknownV();
+        Value[1] ba = [archV];
+        Value bsdValue = atom("bsd_arch", ba[]);
+        if (bsdValue.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        immutable bool bsd = bsdValue.kind == Value.Kind.true_;
+
+        // Idle slow start and the unused send window.
+        ulong cwnd = sndCwnd.num;
+        if (sndMax.num == sndUna.num)
+        {
+            Value[1] ia = [tIdle];
+            Value idle = atom("stopwatch_val_of", ia[]);
+            Value rxtcur = computedRxtcur(rttinf);
+            if (idle.kind != Value.Kind.num || rxtcur.kind != Value.Kind.num)
+                return Value.unknownV();
+            if (idle.num >= rxtcur.num)
+            {
+                Value is2 = recGet(sock, "is2");
+                if (is2.kind != Value.Kind.ctor || is2.text != "Some" || is2.seqLen != 1)
+                    return Value.unknownV();
+                Value[2] la = [ifds0, it.pool[is2.seqStart]];
+                Value localnet = atom("is_localnet", la[]);
+                if (localnet.kind == Value.Kind.unknown)
+                    return Value.unknownV();
+                cwnd = tMaxseg.num * (localnet.kind == Value.Kind.true_ ? 4UL : 1UL);
+            }
+        }
+        immutable ulong win = sndWnd.num < cwnd ? sndWnd.num : cwnd;
+        immutable ulong flight = (sndNxt.num + 0x1_0000_0000UL - sndUna.num) & 0xFFFF_FFFFUL;
+        immutable long unused = cast(long) win - cast(long) flight;
+        immutable bool finRequired = cantsnd.kind == Value.Kind.true_
+            && st.text != "FIN_WAIT_2" && st.text != "TIME_WAIT";
+        immutable bool synNotAcked = bsd && (st.text == "SYN_SENT" || st.text == "SYN_RECEIVED");
+        immutable ulong lastSeq = (sndUna.num + sndq.seqLen) & 0xFFFF_FFFFUL;
+        immutable ulong lastFinSeq = (lastSeq + (finRequired ? 1UL : 0UL) + (synNotAcked ? 1UL : 0UL)) & 0xFFFF_FFFFUL;
+        immutable bool haveData = SeqLocal(cast(uint) sndNxt.num).lt(SeqLocal(cast(uint) lastSeq));
+        immutable bool haveDataOrFin = SeqLocal(cast(uint) sndNxt.num).lt(
+                SeqLocal(cast(uint) lastFinSeq));
+
+        // Receive-buffer space and the window-update test.
+        Value sfN = fieldFn("n", recGet(sock, "sf"));
+        ulong rcvBuf = 0;
+        bool haveBuf = false;
+        if (isMap(sfN))
+            foreach (i; 0 .. sfN.seqLen / 2)
+                if (it.eqTri(mapKey(sfN, i), mkAtom("SO_RCVBUF")) == Tri.yes
+                        && mapVal(sfN, i).kind == Value.Kind.num)
+                {
+                    rcvBuf = mapVal(sfN, i).num;
+                    haveBuf = true;
+                    break;
+                }
+        if (!haveBuf)
+            return Value.unknownV();
+        immutable ulong maxWin = rcvScale.num < 16 ? 65535UL << rcvScale.num : 65535UL;
+        immutable long bufferSpace = cast(long) rcvBuf - cast(long) rcvq.seqLen;
+        immutable long firstEdge = maxWin < bufferSpace ? cast(long) maxWin : bufferSpace;
+        immutable ulong advDiff = (rcvAdv.num + 0x1_0000_0000UL - rcvNxt.num) & 0xFFFF_FFFFUL;
+        immutable long windowDelta = firstEdge - cast(long) advDiff;
+        immutable bool needWindowUpdate = windowDelta >= 2 * cast(long) tMaxseg.num
+            || 2 * windowDelta >= cast(long) rcvBuf;
+        bool urgent = false;
+        if (sndurp.kind == Value.Kind.ctor && sndurp.text == "Some" && sndurp.seqLen == 1)
+            urgent = true;
+        else if (!isNoneOpt(sndurp))
+            return Value.unknownV();
+        immutable bool doOutput = (haveDataOrFin && (!haveData || unused > 0))
+            || needWindowUpdate || urgent || shouldAck.kind == Value.Kind.true_;
+
+        Value[1] moa = [ttRexmt];
+        Value mode = atom("mode_of", moa[]);
+        if (mode.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        immutable bool modeNone = mode.kind == Value.Kind.atom && mode.text == "None";
+        immutable bool cantSend = !doOutput && sndq.seqLen != 0 && modeNone;
+        immutable bool windowShrunk = win == 0 && unused < 0 && (!bsd || st.text != "SYN_SENT");
+        Value persistFun = none();
+        if (cantSend || windowShrunk)
+        {
+            Value[2] pa = [
+                mkAtom(cantSend ? "PersistStart" : "PersistWindowShrink"), archV
+            ];
+            persistFun = mkCtor("PersistMutator", null, pa[]);
+        }
+        return tuplePair(mkBool(doOutput), persistFun);
+    }
+
     /// tcp_output_really (TCP1_auxFns.lem 1718-1898): the BSD output
     /// function, transcribed for the model's integer-time world.
     /// Returns the relation pair (sock', outsegs').
@@ -2775,7 +2993,7 @@ struct Model
         {
             int h = SYNTH_KIDS[SYNTH_N_CS[node]];
             string nm = SYNTH_N_A[h] >= 0 ? SYNTH_STRS[SYNTH_N_A[h]] : "";
-            if (nm == "dequeue_iq" || nm == "enqueue_and_ignore_fail" || nm == "tcp_drop_and_close"
+            if (nm == "dequeue_iq" || nm == "dequeue_oq" || nm == "enqueue_and_ignore_fail" || nm == "tcp_drop_and_close"
                     || nm == "tcp_output_really" || nm == "enqueue_or_fail"
                     || nm == "enqueue_or_fail_sock")
                 return true;
@@ -3498,6 +3716,160 @@ bool deliverStep(Model* m) @nogc nothrow
     return true;
 }
 
+/// Emit the head of the host output queue with deliver_out_99. The driver
+/// resolves the message and destination witnesses concretely before it
+/// permits the compiled existential guard. Local and loopback destinations
+/// belong to deliver_loop_99 and never take this path.
+bool emitStep(Model* m) @nogc nothrow
+{
+    m.resetFailure();
+    m.matched = false;
+    m.fail = "";
+    m.hasRet = false;
+    uint env0 = m.it.envLen;
+    uint sp0 = m.it.sp;
+    bool success;
+    scope (exit)
+        if (!success)
+        {
+            m.it.unbindTo(env0);
+            m.it.sp = sp0;
+        }
+    Value oq = m.fields[HostField.oq];
+    if (!m.it.listShape(oq) || oq.seqLen == 0)
+    {
+        m.fail = "empty_output_queue";
+        return false;
+    }
+    Value timed = m.it.pool[oq.seqStart];
+    if (timed.kind != Value.Kind.ctor || timed.text != "Timed" || timed.seqLen != 2)
+    {
+        m.fail = "bad_output_queue_head";
+        return false;
+    }
+    Value msg = m.it.pool[timed.seqStart];
+    Value[1] ma = [msg];
+    Value dst = m.atom("msg_is2", ma[]);
+    if (dst.kind != Value.Kind.ctor || dst.text != "Some" || dst.seqLen != 1)
+    {
+        m.fail = "unknown_output_destination";
+        return false;
+    }
+    Value i2 = m.it.pool[dst.seqStart];
+    Value[1] ifa = [m.fields[HostField.ifds]];
+    Value local = m.atom("local_ips", ifa[]);
+    Value[2] na = [i2, local];
+    Value nonlocal = m.atom("NOTIN", na[]);
+    if (nonlocal.kind != Value.Kind.true_)
+    {
+        m.fail = "local_output_destination";
+        return false;
+    }
+    Value[1] lba = [i2];
+    if (m.atom("in_loopback", lba[]).kind == Value.Kind.true_)
+    {
+        m.fail = "loopback_output_destination";
+        return false;
+    }
+    m.bindBase();
+    if (!m.bindVar("msg", msg) || !m.bindVar("i2", i2))
+    {
+        m.fail = "bad_output_witness";
+        return false;
+    }
+    bool savedExists = m.allowExists;
+    m.allowExists = true; // the driver resolved this existential concretely
+    int ri = m.ruleIndexOf("deliver_out_99");
+    int[1] sink = [ri];
+    bool ok = ri >= 0 && m.tryCandidates(sink[]);
+    m.allowExists = savedExists;
+    if (!ok)
+    {
+        m.fail = "no_deliver_out_99_rule";
+        return false;
+    }
+    m.lastRet = msg;
+    m.hasRet = true;
+    m.matched = true;
+    success = true;
+    return true;
+}
+
+/// Run deliver_out_1 for a connected socket. The rule needs the socket map
+/// with that socket removed, so each candidate gets its own carved map.
+bool outputStep(Model* m) @nogc nothrow
+{
+    m.resetFailure();
+    m.matched = false;
+    m.fail = "";
+    m.hasRet = false;
+    Value socksM = m.fields[HostField.socks];
+    if (!m.isMap(socksM))
+    {
+        m.fail = "bad_socket_map";
+        return false;
+    }
+    int ri = m.ruleIndexOf("deliver_out_1");
+    if (ri < 0)
+    {
+        m.fail = "missing_deliver_out_1_rule";
+        return false;
+    }
+    foreach (i; 0 .. socksM.seqLen / 2)
+    {
+        Value sid = m.mapKey(socksM, i);
+        Value sock = m.mapVal(socksM, i);
+        if (sockTcpState(m, sock) < 0)
+            continue;
+        uint env0 = m.it.envLen;
+        uint sp0 = m.it.sp;
+        m.bindBase();
+        if (!m.bindVar("sid", sid) || !m.bindVar("sock", sock))
+        {
+            m.it.sp = sp0;
+            m.it.unbindTo(env0);
+            continue;
+        }
+        bindTimerSockParts(m, sock);
+        // deliver_out_1 uses fid directly as an option, unlike the
+        // SOME fid patterns in the other socket rules.
+        if (!m.bindVar("fid", m.recGet(sock, "fid")))
+        {
+            m.it.sp = sp0;
+            m.it.unbindTo(env0);
+            continue;
+        }
+        Value[64] fe;
+        uint n = 0;
+        foreach (j; 0 .. socksM.seqLen / 2)
+        {
+            if (m.it.eqTri(m.mapKey(socksM, j), sid) == Tri.yes)
+                continue;
+            if (n + 2 > fe.length)
+                break;
+            fe[n] = m.mapKey(socksM, j);
+            fe[n + 1] = m.mapVal(socksM, j);
+            n += 2;
+        }
+        if (!m.bindVar("socks", m.mkCtor("FMap", null, fe[0 .. n])))
+        {
+            m.it.sp = sp0;
+            m.it.unbindTo(env0);
+            continue;
+        }
+        int[1] sink = [ri];
+        if (m.tryCandidates(sink[]))
+        {
+            m.matched = true;
+            return true;
+        }
+        m.it.sp = sp0;
+        m.it.unbindTo(env0);
+    }
+    m.fail = "no_deliver_out_1_rule";
+    return false;
+}
+
 /// Per-quad TCB binding for deliver_in rules (ticket 8ee7c91c45). The
 /// compiled deliver rules name the processing socket through rule-local
 /// variables that the upstream text only constrains in the transition
@@ -3902,6 +4274,8 @@ string fmt(Model* m, Value v) @nogc nothrow
 //   ev call <tid> <name> <value>...
 //   ev time <number>
 //   ev deliver
+//   ev output
+//   ev emit
 //   expect <rule_id> <value|->
 //   snap <field>=<value>
 //
@@ -3962,8 +4336,9 @@ int tokenize(string line, ref string[20000] toks) pure @nogc nothrow
     return cast(int) n;
 }
 
-/// Optional observer invoked right before `ev time`/`ev deliver` (`before = true`)
-/// and right after `expect <rule>` succeeds (`before = false`).
+/// Optional observer invoked right before `ev time`/`ev deliver`/`ev output`/
+/// `ev emit` (`before = true`) and right after `expect <rule>` succeeds
+/// (`before = false`).
 alias TraceStepHook = void function(void* ctx, ref Model m, string kind, string expRule, bool before) @trusted nothrow;
 
 /// One replay: parses a trace, drives the model, and reports the first
@@ -4164,6 +4539,18 @@ bool runTraceObserved(string text, ref Sink diag, TraceStepHook hook, void* hook
                     hook(hookCtx, m, kind, "", true);
                 ok = deliverStep(&m);
             }
+            else if (kind == "emit")
+            {
+                if (hook !is null)
+                    hook(hookCtx, m, kind, "", true);
+                ok = emitStep(&m);
+            }
+            else if (kind == "output")
+            {
+                if (hook !is null)
+                    hook(hookCtx, m, kind, "", true);
+                ok = outputStep(&m);
+            }
             lastEvKind = kind;
             m.it.unbindTo(top);
             evDone = true;
@@ -4236,7 +4623,8 @@ bool runTraceObserved(string text, ref Sink diag, TraceStepHook hook, void* hook
                 }
             }
             evDone = false;
-            if (hook !is null && (lastEvKind == "time" || lastEvKind == "deliver"))
+            if (hook !is null && (lastEvKind == "time" || lastEvKind == "deliver"
+                    || lastEvKind == "output" || lastEvKind == "emit"))
                 hook(hookCtx, m, lastEvKind, expRule, false);
         }
         else if (kw == "snap" && nt >= 2)

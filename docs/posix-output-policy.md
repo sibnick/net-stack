@@ -14,21 +14,22 @@ slot release. Netsem `close_7` has no corresponding output queue.
 
 ## Listener Close
 
-The listener branch releases queued children and the listener. The
-current single-frame `close` API and `bridgeClose` path cannot represent
-one RST per queued child. Full `close_8` multi-frame output remains
-unimplemented. The regression checks slot release without asserting that
-missing RST output is correct.
+POSIX now implements `close_8` child-owned pending RSTs. It initializes
+every eligible child before the first emission. A buffer-only close can
+emit the first RST and leaves later children pending for the timer pump.
+Sink-driven emission can drain multiple children. A busy sink preserves
+each pending RST and its retry deadline until acceptance.
 
-A conforming implementation needs an output queue, sink-driven emission,
-or an extended close API. Busy-sink retry must preserve each pending RST
-until acceptance.
+The regressions cover buffer drainage, busy-sink retry, and exactly-once
+release. A release-only red variant fails at `posix_shims.d:3569`. Full
+`deliver_out_1` and `deliver_out_99` conformance remains open.
 
 ## Output Rules and Bridge State
 
-`deliver_out_1` and `deliver_out_99` remain outside the flat and trace
-paths. POSIX sends through the IPv4 path directly. Existing wire tests
-cover emitted bytes, but they are not Netsem output-rule proofs.
+`deliver_out_1` and `deliver_out_99` now have arena trace coverage through
+`ev output` and `ev emit`. They remain outside `FLAT_TARGET_RULES`. POSIX
+sends through the IPv4 path directly. Existing wire tests cover emitted
+bytes, but they are not Netsem output-rule proofs.
 
 `ModelSockState` and `ModelSegment` still omit `snd_cwnd`, `sndurp`, and
 `urp`. The output bridge does not commit a complete post-transition
@@ -44,9 +45,15 @@ model decouplings, not evidence of `deliver_out_1` equivalence.
 ## Coverage and Next Work
 
 The regressions in `tests/netkraft/posix_shims.d` cover handshake-close
-RST output and listener slot release. Existing packet and flat tests
-cover the current wire and model behavior.
+RST output, listener child RST drainage, busy-sink retry, and slot release.
+Existing packet and flat tests cover the current wire and model behavior.
 
-Full `close_8`, `deliver_out_1`, and `deliver_out_99` conformance needs
-new output-queue design and independent Netsem traces. Those items remain
-open rather than being documented as fixed behavior.
+Independent arena traces cover nonlocal emission, successful data output,
+persist-only updates, and routing rollback. Negative driver tests cover
+empty, local, and loopback output queues. The corpus uses a flattened list
+of `Timed` entries for `iq` and `oq`. This is an explicit host encoding,
+not a literal HOL proof of the `timed (list msg)` declaration.
+
+`local_ips` now uses the union of interface `ipset` lists. Flat output
+support and POSIX shim equivalence remain open. These traces do not claim
+formal equivalence with the POSIX shim.

@@ -25,6 +25,10 @@ private enum string[] TRACES = [
         import("tests/traces/handshake_timeout.trace"),
         import("tests/traces/rexmtsyn_exhausted.trace"),
         import("tests/traces/deliver_drop.trace"),
+        import("tests/traces/output_nonlocal.trace"),
+        import("tests/traces/output_data.trace"),
+        import("tests/traces/output_persist.trace"),
+        import("tests/traces/output_route_rollback.trace"),
         import("tests/traces/connect_active.trace"),
         import("tests/traces/data_transfer.trace"),
         import("tests/traces/timer_delack.trace"),
@@ -33,6 +37,15 @@ private enum string[] TRACES = [
         import("tests/traces/timer_rexmt.trace"),
         import("tests/traces/timer_persist.trace"),
     ];
+
+private static immutable string[3] REFUSAL_TRACES = [
+    "arch FreeBSD_4_6_RELEASE\nprivs Unprivileged\ninit\n" ~ "set ifds=(M (P (ETH 0) (R (ipset (L (IP 10))) (netmask (NETMASK 4278190080)) (primary (IP 10)) (up true))))\n" ~ "set oq=(L (Timed (UDP (R (udp_is2 (Some (IP 10))))) sched_timer))\n" ~ "ev emit\nexpect deliver_out_99\n",
+    "arch FreeBSD_4_6_RELEASE\nprivs Unprivileged\ninit\n" ~ "set ifds=(M)\n"
+    ~ "set oq=(L (Timed (UDP (R (udp_is2 (Some (IP 2130706439))))) sched_timer))\n"
+    ~ "ev emit\nexpect deliver_out_99\n",
+    "arch FreeBSD_4_6_RELEASE\nprivs Unprivileged\ninit\n"
+    ~ "set ifds=(M)\nset oq=(L)\nev emit\nexpect deliver_out_99\n",
+];
 
 private RuleEvent flatEventForRule(string ruleId) pure @nogc nothrow
 {
@@ -389,6 +402,8 @@ private struct EquivObserver
     string preArch;
     uint checkedFlatSteps;
     uint deliverSteps;
+    uint outputSteps;
+    uint emitSteps;
     uint timerSteps;
     uint finWait2Steps;
     uint rexmtSteps;
@@ -409,6 +424,10 @@ private void onTraceStep(void* ctx, ref Model m, string kind, string expRule, bo
         return;
     }
 
+    if (kind == "output")
+        obs.outputSteps++;
+    else if (kind == "emit")
+        obs.emitSteps++;
     immutable RuleEvent ev = flatEventForRule(expRule);
     if (ev == RuleEvent.other)
         return;
@@ -519,6 +538,8 @@ unittest
 {
     uint totalChecked = 0;
     uint totalDeliver = 0;
+    uint totalOutput = 0;
+    uint totalEmit = 0;
     uint totalTimer = 0;
     uint finWait2Coverage = 0;
     uint rexmtCoverage = 0;
@@ -531,6 +552,8 @@ unittest
         assert(ok, diag.buf[0 .. diag.len]);
         totalChecked += obs.checkedFlatSteps;
         totalDeliver += obs.deliverSteps;
+        totalOutput += obs.outputSteps;
+        totalEmit += obs.emitSteps;
         totalTimer += obs.timerSteps;
         finWait2Coverage += obs.finWait2Steps;
         rexmtCoverage += obs.rexmtSteps;
@@ -538,8 +561,20 @@ unittest
     }
     assert(totalChecked >= 10);
     assert(totalDeliver >= 5);
+    assert(totalOutput >= 1);
+    assert(totalEmit >= 1);
     assert(totalTimer >= 8);
     assert(finWait2Coverage == 1);
     assert(rexmtCoverage == 1);
     assert(persistCoverage == 1);
+}
+
+@("TCP: emit refuses empty, local, and loopback output queues")
+unittest
+{
+    foreach (text; REFUSAL_TRACES)
+    {
+        Sink diag;
+        assert(!runTrace(text, diag));
+    }
 }

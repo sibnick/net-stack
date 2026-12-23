@@ -7,7 +7,7 @@ holes forall
 init
 
 # One inbound TCP segment addressed to local IP 10 whose source address is None.
-set ifds=(M (P (IP 10) None))
+set ifds=(M (P (ETH 0) (R (ipset (L (IP 10))) (netmask (NETMASK 4278190080)) (primary (IP 10)) (up true))))
 set iq=(L (Timed (TCP (R (is1 None) (is2 (Some (IP 10))))) sched_timer))
 ev deliver
 expect deliver_in_4
