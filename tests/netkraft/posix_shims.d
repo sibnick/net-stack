@@ -3471,3 +3471,69 @@ unittest
     assert(e.tbl.send(cli, data[], 61, txBuf[], wrote, txLen) == SocketError.connRefused);
     assert(e.tbl.softError(cli) == SocketError.connRefused);
 }
+
+// Ticket 411f54d36b: output and close coverage.
+
+@("TCP: SYN-RECEIVED close emits RST and releases the slot")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 1) == SocketError.ok);
+    int cli = e.tbl.socket(SocketType.stream);
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.connect(cli, e.localIp, 80, 100, txBuf[], txLen) == SocketError.wouldBlock);
+    feed(e.tbl, txBuf[0 .. txLen], 101, 1);
+    assert(e.tbl.backlogWaiting(srv) == 1);
+
+    int acc;
+    ubyte[4] peer;
+    ushort peerPort;
+    assert(e.tbl.accept(srv, acc, peer, peerPort) == SocketError.ok);
+    TcpState st;
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.SYN_RECEIVED);
+    assert(e.tbl.close(acc, 110, txBuf[], txLen) == SocketError.ok);
+    assert(txLen == 54);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == TCP_RST);
+    assert(!e.tbl.isOpen(acc));
+}
+
+@("TCP: listener close releases queued children")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 2) == SocketError.ok);
+    int[2] clients;
+    enum ulong[2] starts = [200, 210];
+    foreach (i, t0; starts)
+    {
+        clients[i] = e.tbl.socket(SocketType.stream);
+        ubyte[1514] txBuf;
+        size_t txLen;
+        assert(e.tbl.connect(clients[i], e.localIp, 80, t0, txBuf[],
+                txLen) == SocketError.wouldBlock);
+        feed(e.tbl, txBuf[0 .. txLen], t0, 4);
+        TcpState st;
+        assert(e.tbl.stateOf(clients[i], st) && st == TcpState.ESTABLISHED);
+    }
+    int cli1 = clients[0];
+    int cli2 = clients[1];
+    assert(e.tbl.backlogWaiting(srv) == 2);
+    assert(e.tbl.activeRingsCount() == 4);
+
+    ubyte[1514] txBuf;
+    size_t txLen;
+    assert(e.tbl.close(srv, 300, txBuf[], txLen) == SocketError.ok);
+    assert(!e.tbl.isOpen(srv));
+    assert(e.tbl.isOpen(cli1) && e.tbl.isOpen(cli2));
+    assert(e.tbl.activeRingsCount() == 2);
+}
