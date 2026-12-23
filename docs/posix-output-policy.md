@@ -57,3 +57,16 @@ not a literal HOL proof of the `timed (list msg)` declaration.
 `local_ips` now uses the union of interface `ipset` lists. Flat output
 support and POSIX shim equivalence remain open. These traces do not claim
 formal equivalence with the POSIX shim.
+
+## Remaining Decouplings
+
+The arena traces do not add output rules to `FLAT_TARGET_RULES`. The POSIX
+bridge still omits `snd_cwnd`, `sndurp`, and `urp`. It also omits a complete
+post-transition control block and assumes route and interface state.
+
+The formal `close_8` relations are not fully modeled. `DRESTRICT`, `FILTER`,
+`ORDERINGS`, `MAP2`, `EVERY`, `enqueue_each_and_ignore_fail`, and
+`make_rst_segment_from_cb` remain outside the trace evaluator. POSIX
+listener-close behavior has socket regressions, but it has no formal
+`close_8` trace proof. The flattened queue encoding is also not a literal
+HOL type proof.
