@@ -1,8 +1,10 @@
 package com.sibnick.netkraft.ffm.netty;
 
 import com.sibnick.netkraft.ffm.NetKraftFfm;
+import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.AbstractServerChannel;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.DefaultChannelConfig;
@@ -14,6 +16,7 @@ import io.netty.channel.RecvByteBufAllocator;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.ServerSocketChannel;
 import io.netty.channel.socket.ServerSocketChannelConfig;
+import io.netty.util.AttributeKey;
 
 import java.io.IOException;
 import java.lang.foreign.ValueLayout;
@@ -26,6 +29,9 @@ import java.util.List;
 import java.util.Map;
 
 public final class NetKraftServerChannel extends AbstractServerChannel implements ServerSocketChannel {
+    public static final AttributeKey<ServerBootstrap> BOOTSTRAP_ATTR =
+            AttributeKey.valueOf("dev.netkraft.ffm.netty.ServerBootstrap");
+
     private final ServerConfig config = new ServerConfig(this);
     private final NetKraftIoHandle ioHandle = new ServerIoHandle();
     private int fd = -1;
@@ -35,6 +41,9 @@ public final class NetKraftServerChannel extends AbstractServerChannel implement
     private volatile boolean readPending;
     private int[] shardListenFds;
     private ShardAcceptHandle[] shardAcceptHandles;
+    private volatile ChannelHandler directChildHandler;
+    private volatile Map<ChannelOption<?>, Object> directChildOptions;
+    private volatile Map<AttributeKey<?>, Object> directChildAttrs;
 
     private NetKraftEventLoopGroup parentGroup() {
         EventLoop loop = eventLoop();
@@ -101,6 +110,12 @@ public final class NetKraftServerChannel extends AbstractServerChannel implement
         int shards = NetKraftFfm.shardCount();
         NetKraftEventLoopGroup group = parentGroup();
         if (shards > 1 && group != null && group.shardCount() >= shards) {
+            ServerBootstrap sb = attr(BOOTSTRAP_ATTR).get();
+            if (sb != null && sb.config().childHandler() != null) {
+                this.directChildHandler = sb.config().childHandler();
+                this.directChildOptions = sb.config().childOptions();
+                this.directChildAttrs = sb.config().childAttrs();
+            }
             this.shardListenFds = new int[shards];
             this.shardAcceptHandles = new ShardAcceptHandle[shards];
             for (int s = 0; s < shards; s++) {
@@ -153,12 +168,44 @@ public final class NetKraftServerChannel extends AbstractServerChannel implement
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private void registerChildDirect(NetKraftSocketChannel child, EventLoop targetLoop) {
+        Map<ChannelOption<?>, Object> opts = directChildOptions;
+        if (opts != null) {
+            for (Map.Entry<ChannelOption<?>, Object> e : opts.entrySet()) {
+                try {
+                    child.config().setOption((ChannelOption<Object>) e.getKey(), e.getValue());
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        Map<AttributeKey<?>, Object> attrs = directChildAttrs;
+        if (attrs != null) {
+            for (Map.Entry<AttributeKey<?>, Object> e : attrs.entrySet()) {
+                child.attr((AttributeKey<Object>) e.getKey()).set(e.getValue());
+            }
+        }
+        child.pipeline().addLast(directChildHandler);
+        targetLoop.register(child).addListener(f -> {
+            if (!f.isSuccess()) {
+                child.unsafe().closeForcibly();
+            }
+        });
+    }
+
     private void acceptOnShard(int lfd, NetKraftIoHandler shardHandler) {
         if (!isActive() || !readPending || shardHandler == null || lfd < 0) {
             return;
         }
+        ChannelHandler directHandler = directChildHandler;
+        NetKraftEventLoopGroup group = parentGroup();
+        int shard = shardHandler.shardId();
+        boolean directShardRegister = directHandler != null && group != null
+                && shard >= 0 && shard < group.shardCount();
+        EventLoop shardLoop = directShardRegister ? group.shardLoop(shard) : null;
+
         boolean onServerLoop = eventLoop().inEventLoop();
-        List<NetKraftSocketChannel> batch = onServerLoop ? null : new ArrayList<>(8);
+        List<NetKraftSocketChannel> batch = (directShardRegister || onServerLoop) ? null : new ArrayList<>(8);
         boolean acceptedAny = false;
         while (isActive() && readPending) {
             int childFd = NetKraftFfm.accept(lfd, shardHandler.peerIpAddr(), shardHandler.peerPortAddr());
@@ -170,13 +217,15 @@ public final class NetKraftServerChannel extends AbstractServerChannel implement
             InetSocketAddress remote = toInetSocketAddress(peerIp, peerPort);
             NetKraftSocketChannel child = new NetKraftSocketChannel(this, childFd, localAddr, remote);
             acceptedAny = true;
-            if (onServerLoop) {
+            if (directShardRegister) {
+                registerChildDirect(child, shardLoop);
+            } else if (onServerLoop) {
                 pipeline().fireChannelRead(child);
             } else {
                 batch.add(child);
             }
         }
-        if (acceptedAny) {
+        if (acceptedAny && !directShardRegister) {
             if (onServerLoop) {
                 pipeline().fireChannelReadComplete();
             } else {

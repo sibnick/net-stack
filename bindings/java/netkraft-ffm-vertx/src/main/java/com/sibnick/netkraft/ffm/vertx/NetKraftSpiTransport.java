@@ -74,6 +74,7 @@ public final class NetKraftSpiTransport implements Transport {
 
     @Override
     public void configure(TcpConfig options, boolean domainSocket, ServerBootstrap bootstrap) {
+        bootstrap.attr(NetKraftServerChannel.BOOTSTRAP_ATTR, bootstrap);
         bootstrap.option(ChannelOption.SO_REUSEADDR, options.isReuseAddress());
         bootstrap.childOption(ChannelOption.SO_KEEPALIVE, options.isSoKeepAlive());
         NioTransport.configChildOption(bootstrap, options, TcpOption.NODELAY, ChannelOption.TCP_NODELAY);
