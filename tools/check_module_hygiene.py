@@ -44,7 +44,7 @@ SKIP_DIRS = {".git", ".fossil-settings", "build", "upstream"}
 
 # Generated D snippets mixed in via string import; they carry no module
 # declaration and are not part of any module tree.
-MODULELESS = {"spec/ast/synth_data.d"}
+MODULELESS = {"spec/ast/synth_data.d", "spec/ast/ipv6_synth_data.d"}
 
 MODULE_RE = re.compile(r"^module\s+([\w.]+)\s*;", re.MULTILINE)
 

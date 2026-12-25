@@ -1,0 +1,107 @@
+(* NetKraft IPv6 Base Types Specification (Lem)
+ *
+ * Defines the state, event, and action vocabularies for:
+ *   - RFC 4861 Neighbor Discovery Protocol (NDP) Neighbor Cache
+ *   - RFC 4862 Stateless Address Autoconfiguration / DAD
+ *   - RFC 8200 IPv6 Extension Header and Option Processing
+ *
+ * Parsed by spec/parser/ (--ipv6) and valid Lem for HOL4/Isabelle export.
+ *)
+
+open import Pervasives_extra
+
+(* RFC 4861 Section 7.3.2: Neighbor Cache entry states *)
+type ndp_state =
+    NDP_NONE
+  | NDP_INCOMPLETE
+  | NDP_REACHABLE
+  | NDP_STALE
+  | NDP_DELAY
+  | NDP_PROBE
+
+(* RFC 4861 Section 7.2 / 7.3: Normalized Neighbor Cache events *)
+type ndp_event =
+    EV_TX_PACKET
+  | EV_RX_NA_SOLICITED_SAME_LL
+  | EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE
+  | EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE
+  | EV_RX_NA_SOLICITED_NO_LL
+  | EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE
+  | EV_RX_NA_UNSOLICITED_SAME_LL
+  | EV_RX_SLLAO_DIFF_LL
+  | EV_RX_SLLAO_NEW
+  | EV_UPPER_LAYER_CONFIRM
+  | EV_TIMER_RETRANS_MORE
+  | EV_TIMER_RETRANS_EXHAUSTED
+  | EV_TIMER_REACHABLE
+  | EV_TIMER_DELAY
+
+(* Deterministic Neighbor Cache side-effect actions *)
+type ndp_action =
+    ACT_NONE
+  | ACT_SEND_MCAST_NS
+  | ACT_SEND_UCAST_NS
+  | ACT_UPDATE_LL_AND_FLUSH
+  | ACT_UPDATE_LL_STALE
+  | ACT_ARM_REACHABLE
+  | ACT_ARM_DELAY
+  | ACT_DROP_ENTRY
+  | ACT_SEND_PACKET
+
+(* RFC 4862 Section 5.4 / 5.5: Interface address DAD and lifetime states *)
+type dad_state =
+    DAD_UNUSED
+  | DAD_TENTATIVE
+  | DAD_PREFERRED
+  | DAD_DEPRECATED
+  | DAD_DUPLICATE
+
+(* RFC 4862 DAD and address lifetime events *)
+type dad_event =
+    DAD_EV_ASSIGN
+  | DAD_EV_RETRANS_MORE
+  | DAD_EV_RETRANS_DONE
+  | DAD_EV_RX_NS_COLLISION
+  | DAD_EV_RX_NA_COLLISION
+  | DAD_EV_PREFERRED_EXPIRE
+  | DAD_EV_VALID_EXPIRE
+
+(* Deterministic DAD actions *)
+type dad_action =
+    DAD_ACT_NONE
+  | DAD_ACT_SEND_DAD_NS
+  | DAD_ACT_MARK_PREFERRED
+  | DAD_ACT_MARK_DUPLICATE
+  | DAD_ACT_MARK_DEPRECATED
+  | DAD_ACT_REMOVE_ADDR
+
+(* RFC 8200 Section 4: Extension header and next-header classes *)
+type exthdr_kind =
+    EH_HOP_BY_HOP
+  | EH_ROUTING_0
+  | EH_ROUTING_OTHER
+  | EH_FRAGMENT
+  | EH_DEST_OPTS
+  | EH_NO_NEXT
+  | EH_UPPER_TCP
+  | EH_UPPER_UDP
+  | EH_UPPER_ICMPV6
+  | EH_UNKNOWN
+
+(* RFC 8200 Section 4.2: Top two bits of an unrecognized option type *)
+type exthdr_opt_action =
+    OPT_SKIP
+  | OPT_DISCARD
+  | OPT_DISCARD_ICMP
+  | OPT_DISCARD_ICMP_UNICAST
+
+(* Deterministic extension-header processing verdicts *)
+type exthdr_verdict =
+    EH_ADVANCE
+  | EH_DELIVER_TCP
+  | EH_DELIVER_UDP
+  | EH_DELIVER_ICMPV6
+  | EH_DROP_SILENT
+  | EH_DROP_PARAM_PROB_0
+  | EH_DROP_PARAM_PROB_1
+  | EH_DROP_PARAM_PROB_2

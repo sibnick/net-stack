@@ -138,6 +138,26 @@ struct FlowSteerResult
 /// Orders endpoints lexicographically so both flow directions match.
 FlowTuple canonicalSymmetricTuple(const FlowTuple t)
 {
+    if (t.isIpv6)
+    {
+        int cmp = 0;
+        foreach (i; 0 .. 16)
+        {
+            if (t.localIp6[i] < t.peerIp6[i])
+            {
+                cmp = -1;
+                break;
+            }
+            if (t.localIp6[i] > t.peerIp6[i])
+            {
+                cmp = 1;
+                break;
+            }
+        }
+        if (cmp < 0 || (cmp == 0 && t.localPort <= t.peerPort))
+            return t;
+        return FlowTuple.fromV6Bytes(t.peerIp6, t.peerPort, t.localIp6, t.localPort, t.proto);
+    }
     if (t.localIp < t.peerIp || (t.localIp == t.peerIp && t.localPort <= t.peerPort))
         return t;
     return FlowTuple(t.peerIp, t.localIp, t.peerPort, t.localPort, t.proto);
@@ -202,6 +222,20 @@ uint toeplitzHashIpv4L4(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
     input[4 .. 8] = dstIp[];
     writeU16BE(input[8 .. 10], srcPort);
     writeU16BE(input[10 .. 12], dstPort);
+    return toeplitzHash(input[], key);
+}
+
+/// Computes a 32-bit Toeplitz RSS hash over big-endian IPv6 addresses and ports
+/// (36-byte NDIS/DPDK/ENA RSS input: 16B src + 16B dst + 2B sport + 2B dport).
+uint toeplitzHashIpv6L4(const ref ubyte[16] srcIp, const ref ubyte[16] dstIp,
+        ushort srcPort, ushort dstPort,
+        const ref ubyte[RSS_KEY_LEN] key = SYMMETRIC_RSS_KEY)
+{
+    ubyte[36] input;
+    input[0 .. 16] = srcIp[];
+    input[16 .. 32] = dstIp[];
+    writeU16BE(input[32 .. 34], srcPort);
+    writeU16BE(input[34 .. 36], dstPort);
     return toeplitzHash(input[], key);
 }
 

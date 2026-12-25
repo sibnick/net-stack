@@ -4,6 +4,7 @@
 /// Deletion uses backward-shift compaction so churn leaves zero tombstones.
 module netkraft.net.flow_table;
 
+import netkraft.net.wire.addr : IpAddr, IpFamily;
 import netkraft.net.wire.endian : readU32BE;
 
 @safe @nogc nothrow pure:
@@ -18,6 +19,7 @@ size_t nextPow2AtLeast(size_t n)
 }
 
 /// Canonical 5-tuple key for socket lookup and flow classification.
+/// Supports both IPv4 (default, zero overhead) and IPv6 (`Ticket d21d4dbca4`).
 struct FlowTuple
 {
 @safe @nogc nothrow pure:
@@ -26,6 +28,9 @@ struct FlowTuple
     ushort localPort;
     ushort peerPort;
     ubyte proto;
+    bool isIpv6;
+    ubyte[16] localIp6;
+    ubyte[16] peerIp6;
 
     /// Builds a FlowTuple from big-endian IPv4 byte arrays and host-order ports.
     static FlowTuple fromBytes(const ref ubyte[4] localIp, ushort localPort,
@@ -34,15 +39,51 @@ struct FlowTuple
         return FlowTuple(readU32BE(localIp), readU32BE(peerIp), localPort, peerPort, proto);
     }
 
+    /// Builds a FlowTuple from big-endian IPv6 byte arrays and host-order ports.
+    static FlowTuple fromV6Bytes(const ref ubyte[16] localIp, ushort localPort,
+            const ref ubyte[16] peerIp, ushort peerPort, ubyte proto = 0)
+    {
+        FlowTuple t;
+        t.localPort = localPort;
+        t.peerPort = peerPort;
+        t.proto = proto;
+        t.isIpv6 = true;
+        t.localIp6[] = localIp[];
+        t.peerIp6[] = peerIp[];
+        return t;
+    }
+
+    /// Builds a dual-stack FlowTuple from IpAddr values.
+    static FlowTuple fromIpAddr(const ref IpAddr localAddr, ushort localPort,
+            const ref IpAddr peerAddr, ushort peerPort, ubyte proto = 0)
+    {
+        if (localAddr.family == IpFamily.ipv6 || peerAddr.family == IpFamily.ipv6)
+        {
+            immutable IpAddr l6 = localAddr.toIpv4Mapped();
+            immutable IpAddr p6 = peerAddr.toIpv4Mapped();
+            return fromV6Bytes(l6.bytes, localPort, p6.bytes, peerPort, proto);
+        }
+        return FlowTuple(localAddr.asV4U32(), peerAddr.asV4U32(), localPort, peerPort, proto);
+    }
+
     /// Compares all five tuple fields for exact equality.
     bool opEquals(const FlowTuple rhs) const
     {
-        return localIp == rhs.localIp
-            && peerIp == rhs.peerIp
-            && localPort == rhs.localPort
-            && peerPort == rhs.peerPort
-            && proto == rhs.proto;
+        if (isIpv6 != rhs.isIpv6 || localPort != rhs.localPort
+                || peerPort != rhs.peerPort || proto != rhs.proto)
+            return false;
+        if (isIpv6)
+            return localIp6[] == rhs.localIp6[] && peerIp6[] == rhs.peerIp6[];
+        return localIp == rhs.localIp && peerIp == rhs.peerIp;
     }
+}
+
+private ulong readU64BEInline(const(ubyte)[] b)
+{
+    ulong v = 0;
+    foreach (i; 0 .. 8)
+        v = (v << 8) | b[i];
+    return v;
 }
 
 private ulong splitMix64(ulong x)
@@ -58,12 +99,20 @@ private ulong splitMix64(ulong x)
 /// Mixes a FlowTuple and seed into a 64-bit hash value.
 ulong mixFlowHash(const FlowTuple k, ulong seed = 0x9E37_79B9_7F4A_7C15UL)
 {
-    immutable ulong a = cast(ulong) k.localIp | (cast(ulong) k.peerIp << 32);
     immutable ulong b = cast(ulong) k.localPort
         | (cast(ulong) k.peerPort << 16)
         | (cast(ulong) k.proto << 32);
-    immutable ulong h1 = splitMix64(a ^ seed);
-    return splitMix64(h1 ^ b ^ (seed * 0x9E37_79B9_7F4A_7C15UL));
+    if (!k.isIpv6)
+    {
+        immutable ulong a = cast(ulong) k.localIp | (cast(ulong) k.peerIp << 32);
+        immutable ulong h1 = splitMix64(a ^ seed);
+        return splitMix64(h1 ^ b ^ (seed * 0x9E37_79B9_7F4A_7C15UL));
+    }
+    ulong h = splitMix64(readU64BEInline(k.localIp6[0 .. 8]) ^ seed ^ 0x6A09_E667_F3BC_C908UL);
+    h = splitMix64(h ^ readU64BEInline(k.localIp6[8 .. 16]));
+    h = splitMix64(h ^ readU64BEInline(k.peerIp6[0 .. 8]));
+    h = splitMix64(h ^ readU64BEInline(k.peerIp6[8 .. 16]));
+    return splitMix64(h ^ b ^ (seed * 0x9E37_79B9_7F4A_7C15UL));
 }
 
 /// Fixed-capacity open-addressed hash map keyed by FlowTuple.

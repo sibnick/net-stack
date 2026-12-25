@@ -1,0 +1,697 @@
+{
+  "abi": 1,
+  "dad_actions": [
+    "DAD_ACT_NONE",
+    "DAD_ACT_SEND_DAD_NS",
+    "DAD_ACT_MARK_PREFERRED",
+    "DAD_ACT_MARK_DUPLICATE",
+    "DAD_ACT_MARK_DEPRECATED",
+    "DAD_ACT_REMOVE_ADDR"
+  ],
+  "dad_events": [
+    "DAD_EV_ASSIGN",
+    "DAD_EV_RETRANS_MORE",
+    "DAD_EV_RETRANS_DONE",
+    "DAD_EV_RX_NS_COLLISION",
+    "DAD_EV_RX_NA_COLLISION",
+    "DAD_EV_PREFERRED_EXPIRE",
+    "DAD_EV_VALID_EXPIRE"
+  ],
+  "dad_rule_count": 8,
+  "dad_rules": [
+    {
+      "action": "DAD_ACT_SEND_DAD_NS",
+      "event": "DAD_EV_ASSIGN",
+      "name": "dad_unused_assign",
+      "next_state": "DAD_TENTATIVE",
+      "state": "DAD_UNUSED"
+    },
+    {
+      "action": "DAD_ACT_SEND_DAD_NS",
+      "event": "DAD_EV_RETRANS_MORE",
+      "name": "dad_tent_retrans_more",
+      "next_state": "DAD_TENTATIVE",
+      "state": "DAD_TENTATIVE"
+    },
+    {
+      "action": "DAD_ACT_MARK_PREFERRED",
+      "event": "DAD_EV_RETRANS_DONE",
+      "name": "dad_tent_retrans_done",
+      "next_state": "DAD_PREFERRED",
+      "state": "DAD_TENTATIVE"
+    },
+    {
+      "action": "DAD_ACT_MARK_DUPLICATE",
+      "event": "DAD_EV_RX_NS_COLLISION",
+      "name": "dad_tent_ns_collision",
+      "next_state": "DAD_DUPLICATE",
+      "state": "DAD_TENTATIVE"
+    },
+    {
+      "action": "DAD_ACT_MARK_DUPLICATE",
+      "event": "DAD_EV_RX_NA_COLLISION",
+      "name": "dad_tent_na_collision",
+      "next_state": "DAD_DUPLICATE",
+      "state": "DAD_TENTATIVE"
+    },
+    {
+      "action": "DAD_ACT_MARK_DEPRECATED",
+      "event": "DAD_EV_PREFERRED_EXPIRE",
+      "name": "dad_pref_expire",
+      "next_state": "DAD_DEPRECATED",
+      "state": "DAD_PREFERRED"
+    },
+    {
+      "action": "DAD_ACT_REMOVE_ADDR",
+      "event": "DAD_EV_VALID_EXPIRE",
+      "name": "dad_pref_valid_expire",
+      "next_state": "DAD_UNUSED",
+      "state": "DAD_PREFERRED"
+    },
+    {
+      "action": "DAD_ACT_REMOVE_ADDR",
+      "event": "DAD_EV_VALID_EXPIRE",
+      "name": "dad_depr_valid_expire",
+      "next_state": "DAD_UNUSED",
+      "state": "DAD_DEPRECATED"
+    }
+  ],
+  "dad_states": [
+    "DAD_UNUSED",
+    "DAD_TENTATIVE",
+    "DAD_PREFERRED",
+    "DAD_DEPRECATED",
+    "DAD_DUPLICATE"
+  ],
+  "exthdr_kinds": [
+    "EH_HOP_BY_HOP",
+    "EH_ROUTING_0",
+    "EH_ROUTING_OTHER",
+    "EH_FRAGMENT",
+    "EH_DEST_OPTS",
+    "EH_NO_NEXT",
+    "EH_UPPER_TCP",
+    "EH_UPPER_UDP",
+    "EH_UPPER_ICMPV6",
+    "EH_UNKNOWN"
+  ],
+  "exthdr_rule_count": 20,
+  "exthdr_rules": [
+    {
+      "is_first": true,
+      "kind": "EH_HOP_BY_HOP",
+      "name": "eh_hbh_first",
+      "verdict": "EH_ADVANCE"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_HOP_BY_HOP",
+      "name": "eh_hbh_later",
+      "verdict": "EH_DROP_PARAM_PROB_1"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_ROUTING_0",
+      "name": "eh_routing0_first",
+      "verdict": "EH_DROP_PARAM_PROB_0"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_ROUTING_0",
+      "name": "eh_routing0_later",
+      "verdict": "EH_DROP_PARAM_PROB_0"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_ROUTING_OTHER",
+      "name": "eh_routing_other_first",
+      "verdict": "EH_DROP_PARAM_PROB_0"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_ROUTING_OTHER",
+      "name": "eh_routing_other_later",
+      "verdict": "EH_DROP_PARAM_PROB_0"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_FRAGMENT",
+      "name": "eh_fragment_first",
+      "verdict": "EH_DROP_SILENT"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_FRAGMENT",
+      "name": "eh_fragment_later",
+      "verdict": "EH_DROP_SILENT"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_DEST_OPTS",
+      "name": "eh_dest_opts_first",
+      "verdict": "EH_ADVANCE"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_DEST_OPTS",
+      "name": "eh_dest_opts_later",
+      "verdict": "EH_ADVANCE"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_NO_NEXT",
+      "name": "eh_no_next_first",
+      "verdict": "EH_DROP_SILENT"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_NO_NEXT",
+      "name": "eh_no_next_later",
+      "verdict": "EH_DROP_SILENT"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_UPPER_TCP",
+      "name": "eh_upper_tcp_first",
+      "verdict": "EH_DELIVER_TCP"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_UPPER_TCP",
+      "name": "eh_upper_tcp_later",
+      "verdict": "EH_DELIVER_TCP"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_UPPER_UDP",
+      "name": "eh_upper_udp_first",
+      "verdict": "EH_DELIVER_UDP"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_UPPER_UDP",
+      "name": "eh_upper_udp_later",
+      "verdict": "EH_DELIVER_UDP"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_UPPER_ICMPV6",
+      "name": "eh_upper_icmpv6_first",
+      "verdict": "EH_DELIVER_ICMPV6"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_UPPER_ICMPV6",
+      "name": "eh_upper_icmpv6_later",
+      "verdict": "EH_DELIVER_ICMPV6"
+    },
+    {
+      "is_first": true,
+      "kind": "EH_UNKNOWN",
+      "name": "eh_unknown_first",
+      "verdict": "EH_DROP_PARAM_PROB_1"
+    },
+    {
+      "is_first": false,
+      "kind": "EH_UNKNOWN",
+      "name": "eh_unknown_later",
+      "verdict": "EH_DROP_PARAM_PROB_1"
+    }
+  ],
+  "exthdr_verdicts": [
+    "EH_ADVANCE",
+    "EH_DELIVER_TCP",
+    "EH_DELIVER_UDP",
+    "EH_DELIVER_ICMPV6",
+    "EH_DROP_SILENT",
+    "EH_DROP_PARAM_PROB_0",
+    "EH_DROP_PARAM_PROB_1",
+    "EH_DROP_PARAM_PROB_2"
+  ],
+  "ndp_actions": [
+    "ACT_NONE",
+    "ACT_SEND_MCAST_NS",
+    "ACT_SEND_UCAST_NS",
+    "ACT_UPDATE_LL_AND_FLUSH",
+    "ACT_UPDATE_LL_STALE",
+    "ACT_ARM_REACHABLE",
+    "ACT_ARM_DELAY",
+    "ACT_DROP_ENTRY",
+    "ACT_SEND_PACKET"
+  ],
+  "ndp_events": [
+    "EV_TX_PACKET",
+    "EV_RX_NA_SOLICITED_SAME_LL",
+    "EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE",
+    "EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE",
+    "EV_RX_NA_SOLICITED_NO_LL",
+    "EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE",
+    "EV_RX_NA_UNSOLICITED_SAME_LL",
+    "EV_RX_SLLAO_DIFF_LL",
+    "EV_RX_SLLAO_NEW",
+    "EV_UPPER_LAYER_CONFIRM",
+    "EV_TIMER_RETRANS_MORE",
+    "EV_TIMER_RETRANS_EXHAUSTED",
+    "EV_TIMER_REACHABLE",
+    "EV_TIMER_DELAY"
+  ],
+  "ndp_rule_count": 53,
+  "ndp_rules": [
+    {
+      "action": "ACT_SEND_MCAST_NS",
+      "event": "EV_TX_PACKET",
+      "name": "ndp_none_tx",
+      "next_state": "NDP_INCOMPLETE",
+      "state": "NDP_NONE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_SLLAO_NEW",
+      "name": "ndp_none_sllao_new",
+      "next_state": "NDP_STALE",
+      "state": "NDP_NONE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_SLLAO_DIFF_LL",
+      "name": "ndp_none_sllao_diff",
+      "next_state": "NDP_STALE",
+      "state": "NDP_NONE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_TX_PACKET",
+      "name": "ndp_inc_tx",
+      "next_state": "NDP_INCOMPLETE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_SOLICITED_SAME_LL",
+      "name": "ndp_inc_na_sol_same",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_inc_na_sol_diff_ov",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE",
+      "name": "ndp_inc_na_sol_diff_noov",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_SOLICITED_NO_LL",
+      "name": "ndp_inc_na_sol_noll",
+      "next_state": "NDP_INCOMPLETE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_inc_na_unsol_diff_ov",
+      "next_state": "NDP_STALE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_UNSOLICITED_SAME_LL",
+      "name": "ndp_inc_na_unsol_same",
+      "next_state": "NDP_STALE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_SLLAO_DIFF_LL",
+      "name": "ndp_inc_sllao_diff",
+      "next_state": "NDP_STALE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_SEND_MCAST_NS",
+      "event": "EV_TIMER_RETRANS_MORE",
+      "name": "ndp_inc_retrans_more",
+      "next_state": "NDP_INCOMPLETE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_DROP_ENTRY",
+      "event": "EV_TIMER_RETRANS_EXHAUSTED",
+      "name": "ndp_inc_retrans_done",
+      "next_state": "NDP_NONE",
+      "state": "NDP_INCOMPLETE"
+    },
+    {
+      "action": "ACT_SEND_PACKET",
+      "event": "EV_TX_PACKET",
+      "name": "ndp_reach_tx",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_RX_NA_SOLICITED_SAME_LL",
+      "name": "ndp_reach_na_sol_same",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_reach_na_sol_diff_ov",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE",
+      "name": "ndp_reach_na_sol_diff_noov",
+      "next_state": "NDP_STALE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_RX_NA_SOLICITED_NO_LL",
+      "name": "ndp_reach_na_sol_noll",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_reach_na_unsol_diff_ov",
+      "next_state": "NDP_STALE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_UNSOLICITED_SAME_LL",
+      "name": "ndp_reach_na_unsol_same",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_SLLAO_DIFF_LL",
+      "name": "ndp_reach_sllao_diff",
+      "next_state": "NDP_STALE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_UPPER_LAYER_CONFIRM",
+      "name": "ndp_reach_upper_confirm",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_TIMER_REACHABLE",
+      "name": "ndp_reach_timer_expire",
+      "next_state": "NDP_STALE",
+      "state": "NDP_REACHABLE"
+    },
+    {
+      "action": "ACT_ARM_DELAY",
+      "event": "EV_TX_PACKET",
+      "name": "ndp_stale_tx",
+      "next_state": "NDP_DELAY",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_RX_NA_SOLICITED_SAME_LL",
+      "name": "ndp_stale_na_sol_same",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_stale_na_sol_diff_ov",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE",
+      "name": "ndp_stale_na_sol_diff_noov",
+      "next_state": "NDP_STALE",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_RX_NA_SOLICITED_NO_LL",
+      "name": "ndp_stale_na_sol_noll",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_stale_na_unsol_diff_ov",
+      "next_state": "NDP_STALE",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_UNSOLICITED_SAME_LL",
+      "name": "ndp_stale_na_unsol_same",
+      "next_state": "NDP_STALE",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_SLLAO_DIFF_LL",
+      "name": "ndp_stale_sllao_diff",
+      "next_state": "NDP_STALE",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_UPPER_LAYER_CONFIRM",
+      "name": "ndp_stale_upper_confirm",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_STALE"
+    },
+    {
+      "action": "ACT_SEND_PACKET",
+      "event": "EV_TX_PACKET",
+      "name": "ndp_delay_tx",
+      "next_state": "NDP_DELAY",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_RX_NA_SOLICITED_SAME_LL",
+      "name": "ndp_delay_na_sol_same",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_delay_na_sol_diff_ov",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE",
+      "name": "ndp_delay_na_sol_diff_noov",
+      "next_state": "NDP_DELAY",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_RX_NA_SOLICITED_NO_LL",
+      "name": "ndp_delay_na_sol_noll",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_delay_na_unsol_diff_ov",
+      "next_state": "NDP_STALE",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_UNSOLICITED_SAME_LL",
+      "name": "ndp_delay_na_unsol_same",
+      "next_state": "NDP_DELAY",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_SLLAO_DIFF_LL",
+      "name": "ndp_delay_sllao_diff",
+      "next_state": "NDP_STALE",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_UPPER_LAYER_CONFIRM",
+      "name": "ndp_delay_upper_confirm",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_SEND_UCAST_NS",
+      "event": "EV_TIMER_DELAY",
+      "name": "ndp_delay_timer_expire",
+      "next_state": "NDP_PROBE",
+      "state": "NDP_DELAY"
+    },
+    {
+      "action": "ACT_SEND_PACKET",
+      "event": "EV_TX_PACKET",
+      "name": "ndp_probe_tx",
+      "next_state": "NDP_PROBE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_RX_NA_SOLICITED_SAME_LL",
+      "name": "ndp_probe_na_sol_same",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_AND_FLUSH",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_probe_na_sol_diff_ov",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE",
+      "name": "ndp_probe_na_sol_diff_noov",
+      "next_state": "NDP_PROBE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_RX_NA_SOLICITED_NO_LL",
+      "name": "ndp_probe_na_sol_noll",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE",
+      "name": "ndp_probe_na_unsol_diff_ov",
+      "next_state": "NDP_STALE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_NONE",
+      "event": "EV_RX_NA_UNSOLICITED_SAME_LL",
+      "name": "ndp_probe_na_unsol_same",
+      "next_state": "NDP_PROBE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_UPDATE_LL_STALE",
+      "event": "EV_RX_SLLAO_DIFF_LL",
+      "name": "ndp_probe_sllao_diff",
+      "next_state": "NDP_STALE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_ARM_REACHABLE",
+      "event": "EV_UPPER_LAYER_CONFIRM",
+      "name": "ndp_probe_upper_confirm",
+      "next_state": "NDP_REACHABLE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_SEND_UCAST_NS",
+      "event": "EV_TIMER_RETRANS_MORE",
+      "name": "ndp_probe_retrans_more",
+      "next_state": "NDP_PROBE",
+      "state": "NDP_PROBE"
+    },
+    {
+      "action": "ACT_DROP_ENTRY",
+      "event": "EV_TIMER_RETRANS_EXHAUSTED",
+      "name": "ndp_probe_retrans_done",
+      "next_state": "NDP_NONE",
+      "state": "NDP_PROBE"
+    }
+  ],
+  "ndp_states": [
+    "NDP_NONE",
+    "NDP_INCOMPLETE",
+    "NDP_REACHABLE",
+    "NDP_STALE",
+    "NDP_DELAY",
+    "NDP_PROBE"
+  ],
+  "opt_action_rule_count": 8,
+  "opt_action_rules": [
+    {
+      "is_multicast": false,
+      "name": "opt_skip_ucast",
+      "opt_action": "OPT_SKIP",
+      "verdict": "EH_ADVANCE"
+    },
+    {
+      "is_multicast": true,
+      "name": "opt_skip_mcast",
+      "opt_action": "OPT_SKIP",
+      "verdict": "EH_ADVANCE"
+    },
+    {
+      "is_multicast": false,
+      "name": "opt_discard_ucast",
+      "opt_action": "OPT_DISCARD",
+      "verdict": "EH_DROP_SILENT"
+    },
+    {
+      "is_multicast": true,
+      "name": "opt_discard_mcast",
+      "opt_action": "OPT_DISCARD",
+      "verdict": "EH_DROP_SILENT"
+    },
+    {
+      "is_multicast": false,
+      "name": "opt_discard_icmp_ucast",
+      "opt_action": "OPT_DISCARD_ICMP",
+      "verdict": "EH_DROP_PARAM_PROB_2"
+    },
+    {
+      "is_multicast": true,
+      "name": "opt_discard_icmp_mcast",
+      "opt_action": "OPT_DISCARD_ICMP",
+      "verdict": "EH_DROP_PARAM_PROB_2"
+    },
+    {
+      "is_multicast": false,
+      "name": "opt_discard_icmp_ucast_only_u",
+      "opt_action": "OPT_DISCARD_ICMP_UNICAST",
+      "verdict": "EH_DROP_PARAM_PROB_2"
+    },
+    {
+      "is_multicast": true,
+      "name": "opt_discard_icmp_ucast_only_m",
+      "opt_action": "OPT_DISCARD_ICMP_UNICAST",
+      "verdict": "EH_DROP_SILENT"
+    }
+  ],
+  "opt_actions": [
+    "OPT_SKIP",
+    "OPT_DISCARD",
+    "OPT_DISCARD_ICMP",
+    "OPT_DISCARD_ICMP_UNICAST"
+  ]
+}
