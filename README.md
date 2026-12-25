@@ -113,6 +113,7 @@ NetKraft targets FreeBSD/F-Stack feature completeness and execution speed inside
 This project uses **Fossil SCM** for version control, issue tracking, design documentation, and wikis.
 
 ### Cloning and Opening the Repository
+
 ```bash
 # Clone the repository
 fossil clone https://<your-fossil-server>/netkraft netkraft.fossil
@@ -132,10 +133,12 @@ fossil open ../netkraft.fossil
 Fossil is the source of truth. The Git mirror is a one-way export for GitHub publishing. Never commit into the mirror.
 
 Run the helper script from the repository root:
+
 ```bash
 # Sync Fossil, export new check-ins and tags, push, and repair mirror state
 scripts/git_export.sh
 ```
+
 The script runs `fossil sync`, exports new check-ins with `fossil git export ../git-mirror --mainbranch main --autopush git@github.com:sibnick/net-stack.git`, verifies that all Fossil tags reached the mirror, repairs mirror refs with `git fetch` and `git reset`, and prints `fossil git status`.
 
 ---
@@ -148,6 +151,7 @@ The script runs `fossil sync`, exports new check-ins with `fossil git export ../
 * **Host Tooling:** QEMU/KVM for guest execution, Podman for Phase 7 wire suites, and standard POSIX build utilities.
 
 ### Building and Testing Targets
+
 ```bash
 # Build the -betterC static library (build/libnetkraft.a)
 make
@@ -215,6 +219,7 @@ The `samples/` directory provides three integration patterns:
 * **Custom bare-metal D/C apps** (`samples/ena-sharded`, `samples/http-serve`, `samples/tfb-ena`): Drive `SocketTableT` or `SocketShardT` directly with `CONFIG_LIBNETKRAFT_AUTO_RUNTIME=n`. ENA samples read `ENA_ROOT`, which defaults to a sibling `Unikraft-ENA` checkout.
 
 Build and run examples:
+
 ```bash
 # ELF-loader sample workflow (example: go-gin)
 make -C samples/go-gin deps
