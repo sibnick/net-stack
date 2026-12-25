@@ -13,7 +13,7 @@ UK_ROOT ?= $(CURDIR)/../../.unikraft/unikraft
 # and virtio-net multi-queue driver.
 # Override UK_REVISION=... to gate against another core build
 # [Ticket 30f5e4b2de].
-UK_REVISION ?= 942b05f4ef2d739cb7f01feff5212de48aa82818
+UK_REVISION ?= fa8e6829e87e4f64f077155c88b79110a238bc7e
 
 # Variant defconfig, merged through scripts/kraft-build.sh --variant
 # (defconfig-NAME in this directory). Empty means the default
