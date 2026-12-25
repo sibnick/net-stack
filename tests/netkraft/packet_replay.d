@@ -200,6 +200,10 @@ private bool errName(string s, out SocketError e) pure @nogc nothrow
         e = SocketError.full;
     else if (s == "messageTooBig")
         e = SocketError.messageTooBig;
+    else if (s == "addrInUse")
+        e = SocketError.addrInUse;
+    else if (s == "connReset")
+        e = SocketError.connReset;
     else
         return false;
     return true;
@@ -255,6 +259,10 @@ private string errText(SocketError e) pure @nogc nothrow
         return "full";
     case SocketError.messageTooBig:
         return "messageTooBig";
+    case SocketError.addrInUse:
+        return "addrInUse";
+    case SocketError.connReset:
+        return "connReset";
     }
 }
 

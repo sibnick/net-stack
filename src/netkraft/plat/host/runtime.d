@@ -19,8 +19,11 @@ import netkraft.posix.socket;
 
 @safe @nogc nothrow:
 
-/// Largest frame the pump stages, one Ethernet MTU plus FCS headroom.
-enum size_t HOST_FRAME_MAX = 1518;
+/// Largest frame the pump stages: 1500 MTU + 14 Ethernet + 4 VLAN + 4 FCS.
+enum size_t HOST_FRAME_MAX = 1522;
+
+/// Maximum RX frames drained per step() call to prevent timer starvation.
+enum size_t MAX_RX_PER_STEP = 64;
 
 /// Emits one produced frame. The sink is @trusted so host code can
 /// bridge C descriptors through a pointer context; the runtime only
@@ -82,11 +85,13 @@ struct HostRuntime
     size_t step(ulong nowMs, FrameSink sink, void* ctx)
     {
         size_t sunk;
-        while (true)
+        size_t rxCount;
+        while (rxCount < MAX_RX_PER_STEP)
         {
             const ptrdiff_t n = readFrame(dev.rxFd, rx[]);
             if (n <= 0) // 0: nothing readable; -1: hard error
                 break;
+            rxCount += 1;
             const size_t txLen = tbl.ingest(rx[0 .. n], nowMs, tx[]);
             if (txLen > 0)
             {

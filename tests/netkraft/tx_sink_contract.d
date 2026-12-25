@@ -583,14 +583,14 @@ private void sendTagged(int fd, ubyte tag, ulong nowMs) @trusted
     sendTagged(fd, 0xA1, 10);
     shim.beginTxBatch(); // a nested bracket (a blocked op overlapping a peer's)
     sendTagged(fd, 0xB2, 11);
-    // A close sends the ring unconditionally: frames A1 and B2 were
-    // already accepted by the table, so sending them at the inner
-    // close is early, never lost, and keeps FIFO order.
+    // Nested close decrements depth without flushing; only the outer
+    // close flushes both frames in FIFO order with one doorbell.
+    assert(!shim.endTxBatch());
+    assert(dev.accepted == 0);
+    assert(dev.kicks == 0);
     assert(shim.endTxBatch());
     assert(dev.accepted == 2);
     assert(dev.firstPayloadByte[0 .. 2] == [0xA1, 0xB2]);
-    assert(dev.kicks == 1);
-    assert(!shim.endTxBatch()); // outer close: nothing left to send
     assert(dev.kicks == 1);
     assert(dev.live() == 0);
 }

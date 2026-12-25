@@ -169,7 +169,9 @@ struct UkAllocator
     }
 
     /// Frees a slice allocated by this allocator and clears the caller reference.
-    void freeSlice(ref ubyte[] buf) @trusted
+    /// Marked @system because callers must pass a slice previously returned
+    /// by this allocator.
+    void freeSlice(ref ubyte[] buf) @system
     {
         if (buf.ptr !is null && ops.freeFn !is null)
         {
@@ -181,7 +183,7 @@ struct UkAllocator
     }
 }
 
-unittest
+@system unittest
 {
     auto alloc = UkAllocator.createDefault();
     assert(alloc.activeCount() == 0);

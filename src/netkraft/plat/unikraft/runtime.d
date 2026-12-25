@@ -145,7 +145,7 @@ version (NETKRAFT_MODE_FFM_MQ)
         }
 
         shards[0].setWakeCallback(&collectWakeCb, null);
-        if (!shards[0].registerWithBridge(&glueFlush))
+        if (!shards[0].registerWithBridge(&glueFlush, cfg.txSegmentOffload))
             return -4;
 
         ubyte[6] mac = device.macAddress();

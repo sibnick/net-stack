@@ -10,9 +10,15 @@
 module netkraft.plat.host.device;
 
 import core.stdc.errno : errno, EINVAL;
+import core.sys.posix.fcntl : fcntl, F_SETFD, FD_CLOEXEC;
 import core.sys.posix.sys.socket : socketpair, AF_UNIX, SOCK_DGRAM;
 import core.sys.posix.unistd : close;
 import netkraft.plat.host.tuntap;
+
+version (linux)
+    private enum int NK_SOCK_CLOEXEC = 0x80000;
+else
+    private enum int NK_SOCK_CLOEXEC = 0;
 
 @safe @nogc nothrow:
 
@@ -64,6 +70,7 @@ bool openTapDevice(ref NetDevice dev, const char[] name)
         errno = saved;
         return false;
     }
+    dev.close();
     dev.rxFd = fd;
     dev.txFd = fd;
     dev.kind = DeviceKind.tap;
@@ -75,8 +82,13 @@ bool openTapDevice(ref NetDevice dev, const char[] name)
 bool openLoopback(ref NetDevice dev)
 {
     int[2] sv = [-1, -1];
-    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0)
+    if (socketpair(AF_UNIX, SOCK_DGRAM | NK_SOCK_CLOEXEC, 0, sv) != 0)
         return false;
+    static if (NK_SOCK_CLOEXEC == 0)
+    {
+        fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+        fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+    }
     if (!setNonBlocking(sv[0]) || !setNonBlocking(sv[1]))
     {
         immutable int saved = errno;
@@ -85,6 +97,7 @@ bool openLoopback(ref NetDevice dev)
         errno = saved;
         return false;
     }
+    dev.close();
     dev.txFd = sv[0];
     dev.rxFd = sv[1];
     dev.kind = DeviceKind.loopback;

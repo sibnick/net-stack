@@ -28,11 +28,11 @@ state 9 established
 # RST from the peer: the connection is gone. The soft error reads back through recv; the close itself emits no frame and arms the quad ghost.
 ingest 30 525400123456525400aabbcc0800450000282329000040063f970a0002020a00020f75300050000003e9000007d150144000d6850000
 out none
-softerr 9 closed
+softerr 9 connReset
 ready 9 5
 state 9 closed
 recv 9
-err closed
+err connReset
 close 9 40
 err ok
 out none

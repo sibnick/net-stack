@@ -10,8 +10,9 @@
 /// packet-info header, so one read or write carries exactly one frame.
 module netkraft.plat.host.tuntap;
 
+import core.stdc.config : c_ulong;
 import core.stdc.errno : errno, EINTR, EAGAIN, EWOULDBLOCK, EINVAL;
-import core.sys.posix.fcntl : open, O_RDWR, O_NONBLOCK, F_SETFL, F_GETFL, fcntl;
+import core.sys.posix.fcntl : open, O_RDWR, O_CLOEXEC, O_NONBLOCK, F_SETFL, F_GETFL, fcntl;
 import core.sys.posix.unistd : read, write, close;
 
 @safe @nogc nothrow:
@@ -24,7 +25,7 @@ enum uint IFF_TAP = 0x0002;
 enum uint IFF_NO_PI = 0x1000;
 
 /// _IOW('T', 202, int): attach the descriptor to a named TAP interface.
-enum int TUNSETIFF = cast(int) 0x4004_54CA;
+enum c_ulong TUNSETIFF = 0x4004_54CAUL;
 
 /// Largest interface name the kernel accepts (IFNAMSIZ minus the NUL).
 enum size_t IFNAMSIZ_MAX = 15;
@@ -37,7 +38,7 @@ private struct IfReq
     ubyte[24] ifr_union;
 }
 
-extern (C) private int ioctl(int fd, int request, void* arg);
+extern (C) private int ioctl(int fd, c_ulong request, void* arg);
 
 /// Opens name in TAP mode and returns a descriptor >= 0. On failure
 /// returns -1 with errno set. The caller owns the descriptor.
@@ -48,7 +49,7 @@ extern (C) private int ioctl(int fd, int request, void* arg);
         errno = EINVAL;
         return -1;
     }
-    int fd = open(TUN_DEVICE_PATH.ptr, O_RDWR);
+    int fd = open(TUN_DEVICE_PATH.ptr, O_RDWR | O_CLOEXEC);
     if (fd < 0)
         return -1;
     IfReq ifr = IfReq.init;
@@ -94,30 +95,30 @@ extern (C) private int ioctl(int fd, int request, void* arg);
     }
 }
 
-/// Writes one frame. Retries short or interrupted writes. Returns
-/// false when the kernel rejected the frame; errno then holds the
-/// reason (EMSGSIZE above the device MTU, ENXIO while it is down).
+/// Writes one complete frame. TAP (IFF_NO_PI) and SOCK_DGRAM preserve
+/// message boundaries, so a partial or zero-byte write fails instead
+/// of splitting the frame or looping. Retries only on EINTR.
 @trusted bool writeFrame(int fd, const(ubyte)[] frame) // C write with checked use
 {
-    size_t off;
-    while (off < frame.length)
+    if (frame.length == 0)
+        return true;
+    while (true)
     {
-        ptrdiff_t n = write(fd, frame.ptr + off, frame.length - off);
+        ptrdiff_t n = write(fd, frame.ptr, frame.length);
         if (n < 0)
         {
             if (errno == EINTR)
                 continue;
             return false;
         }
-        off += cast(size_t) n;
+        return cast(size_t) n == frame.length;
     }
-    return true;
 }
 
 unittest
 {
     // The TUNSETIFF encoding must match <linux/if_tun.h>:
     // _IOW('T', 202, int) = dir write(1)<<30 | size 4<<16 | 'T'<<8 | 202.
-    static assert(TUNSETIFF == cast(int)(0x4000_0000u | (4u << 16) | ('T' << 8) | 202u));
+    static assert(TUNSETIFF == (0x4000_0000UL | (4UL << 16) | ('T' << 8) | 202UL));
     static assert(IfReq.sizeof == 40);
 }

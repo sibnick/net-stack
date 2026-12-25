@@ -110,6 +110,10 @@ bool isValidSocketLimits(SocketLimits limits)
 {
     if (limits.maxUdp == 0 || limits.maxTcp == 0)
         return false;
+    if (limits.maxUdp > uint.max - limits.maxTcp)
+        return false;
+    if (limits.maxUdp + limits.maxTcp > int.max)
+        return false;
     if (limits.listenBacklog == 0 || limits.listenBacklog > limits.maxTcp)
         return false;
     if (limits.txRingBytes == 0 || (limits.txRingBytes & (limits.txRingBytes - 1)) != 0)
@@ -136,6 +140,21 @@ bool isValidPolicy(DeterminizationPolicy policy)
             ? 1 : 0) + (policy.windows_arch ? 1 : 0);
     if (activeArchCount != 1)
         return false;
+    final switch (policy.targetArch)
+    {
+    case TargetArch.bsd:
+        if (!policy.bsd_arch)
+            return false;
+        break;
+    case TargetArch.linux:
+        if (!policy.linux_arch)
+            return false;
+        break;
+    case TargetArch.windows:
+        if (!policy.windows_arch)
+            return false;
+        break;
+    }
 
     if (policy.delackTimeoutMs == 0 || policy.delackTimeoutMs > 500)
         return false;
@@ -351,4 +370,16 @@ unittest
     bad = TestLimits;
     bad.maxTimeWait = 0;
     assert(!isValidSocketLimits(bad));
+    bad = TestLimits;
+    bad.maxUdp = uint.max;
+    bad.maxTcp = 1;
+    assert(!isValidSocketLimits(bad));
+    bad = TestLimits;
+    bad.maxUdp = int.max;
+    bad.maxTcp = 1;
+    assert(!isValidSocketLimits(bad));
+
+    DeterminizationPolicy badPol = defaultPolicy;
+    badPol.targetArch = TargetArch.linux;
+    assert(!isValidPolicy(badPol));
 }

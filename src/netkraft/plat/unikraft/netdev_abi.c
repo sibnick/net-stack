@@ -1,5 +1,6 @@
 /* Header-backed adapters for the Unikraft uknetdev and uk_netbuf APIs. */
 #include <errno.h>
+#include <stdint.h>
 #include <uk/alloc.h>
 #include <uk/netbuf.h>
 #include <uk/netdev.h>
@@ -95,7 +96,10 @@ int netkraft_ffm_wait_shard(int shard, int64_t timeout_ns) {
   if (rc < 0)
     return -1;
 
-  deadline = ukplat_monotonic_clock() + (__nsec)timeout_ns;
+  __nsec now = ukplat_monotonic_clock();
+  deadline = ((__nsec)timeout_ns > UINT64_MAX - now)
+                 ? UINT64_MAX
+                 : now + (__nsec)timeout_ns;
   uk_waitq_wait_event_deadline(
       &g_nk_rx_wq[shard],
       __atomic_load_n(&g_nk_rx_event[shard], __ATOMIC_ACQUIRE) != 0,
@@ -332,6 +336,8 @@ void *netkraft_uk_netbuf_alloc(void *allocator, size_t len, uint16_t headroom,
                                uint16_t alignment) {
   size_t bufalign = alignment ? alignment : sizeof(void *);
 
+  if (len > SIZE_MAX - headroom)
+    return NULL;
   return uk_netbuf_alloc_buf(allocator, len + headroom, bufalign, headroom, 0,
                              NULL);
 }

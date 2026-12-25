@@ -192,6 +192,8 @@ enum SocketError : ubyte
     invalid,
     full,
     messageTooBig, // datagram exceeds UDP_MAX_DATAGRAM
+    addrInUse,
+    connReset,
 }
 
 /// socket() type argument. stream maps to TCP, dgram to UDP.
@@ -1124,7 +1126,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     return SocketError.full;
             }
             else if (tcpPortTaken(chosen))
-                return SocketError.full;
+                return SocketError.addrInUse;
             s.localIp = ip;
             s.localPort = chosen;
             s.didBind = true;
@@ -1579,6 +1581,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             if (s.state == TcpState.ESTABLISHED || s.state == TcpState.CLOSE_WAIT)
             {
+                // RFC 1122 4.2.2.13: abort with RST when closing with unread RX data.
+                if (s.rxCount > 0)
+                {
+                    sendSlotSegment(*s, TCP_RST | TCP_ACK, s.sndNxt.raw,
+                            s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+                    txLen = flen;
+                    releaseSlot(tidx);
+                    return SocketError.ok;
+                }
                 // Ticket 2b0ac86a6b: the ring holds bytes that have not
                 // reached the wire. A FIN at snd_nxt would jump ahead of
                 // that data, and no flush path carries the bytes after
@@ -1719,7 +1730,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte bits = 0;
         if (s.softError != SocketError.ok)
             bits |= READY_READABLE | READY_ERROR; // drain the error
-        else if (s.state == TcpState.ESTABLISHED && s.txCount < s.txRing.length)
+        else if ((s.state == TcpState.ESTABLISHED || s.state == TcpState.CLOSE_WAIT)
+                && !s.finSent && !s.finPending && s.txCount < s.txRing.length)
             bits |= READY_WRITABLE; // send would buffer now
         if (s.rxCount > 0 || s.eofSeen)
             bits |= READY_READABLE;
@@ -1840,6 +1852,33 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int tidx;
         if (resolveTcp(fd, tidx))
             return tslots[tidx].softError;
+        return SocketError.ok;
+    }
+
+    /// Reads and clears SO_ERROR (POSIX getsockopt(SOL_SOCKET, SO_ERROR)).
+    SocketError takeSoftError(int fd)
+    {
+        int tidx;
+        if (resolveTcp(fd, tidx))
+        {
+            immutable SocketError e = tslots[tidx].softError;
+            tslots[tidx].softError = SocketError.ok;
+            return e;
+        }
+        return SocketError.ok;
+    }
+
+    /// Marks the receive half closed (shutdown(fd, SHUT_RD)).
+    SocketError shutdownRead(int fd)
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[tidx];
+        if (!s.hasPeer)
+            return SocketError.invalid;
+        s.eofSeen = true;
+        markEvent(FD_TCP_BASE + tidx);
         return SocketError.ok;
     }
 
@@ -4113,7 +4152,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     return 0;
                 }
                 s.softError = s.state == TcpState.SYN_SENT
-                    ? SocketError.connRefused : SocketError.closed;
+                    ? SocketError.connRefused : SocketError.connReset;
                 s.state = TcpState.CLOSED;
                 s.rxHead = 0;
                 s.rxCount = 0;
@@ -4806,6 +4845,9 @@ struct PosixGlueOps
     bool function(void* ctx, int fd, out ubyte[4] peerIp, out ushort peerPort) @trusted peerOfFn;
     bool function(void* ctx, int fd) @trusted isOpenFn;
     SocketError function(void* ctx, int fd) @trusted softErrorFn;
+    SocketError function(void* ctx, int fd) @trusted takeSoftErrorFn;
+    SocketError function(void* ctx, int fd) @trusted shutdownReadFn;
+    SocketError function(void* ctx, int fd, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen) @trusted shutdownWriteFn;
     ubyte function(void* ctx, int fd) @trusted readyFn;
     bool function(void* ctx, int fd, void* handle) @trusted setOsSockHandleFn;
     void* function(void* ctx, int fd) @trusted osSockHandleOfFn;
@@ -4856,6 +4898,13 @@ immutable(PosixGlueOps)* posixGlueOpsFor(SocketLimits L)() @trusted @nogc nothro
         return (cast(Tbl*) ctx).isOpen(fd);
     }, function SocketError(void* ctx, int fd) @trusted {
         return (cast(Tbl*) ctx).softError(fd);
+    }, function SocketError(void* ctx, int fd) @trusted {
+        return (cast(Tbl*) ctx).takeSoftError(fd);
+    }, function SocketError(void* ctx, int fd) @trusted {
+        return (cast(Tbl*) ctx).shutdownRead(fd);
+    }, function SocketError(void* ctx, int fd, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t txLen) @trusted {
+        return (cast(Tbl*) ctx).shutdownWrite(fd, nowMs, txFrameBuf, txLen);
     }, function ubyte(void* ctx, int fd) @trusted {
         return (cast(Tbl*) ctx).ready(fd);
     }, function bool(void* ctx, int fd, void* handle) @trusted {
@@ -5018,7 +5067,9 @@ enum : int
     E_BADF = 9,
     E_AGAIN = 11,
     E_NOMEM = 12,
+    E_FAULT = 14,
     E_INVAL = 22,
+    E_PIPE = 32,
     E_NOBUFS = 105,
     E_NOTSOCK = 88,
     E_MSGSIZE = 90,
@@ -5055,6 +5106,10 @@ int errnoOf(in SocketError e) pure @nogc nothrow
         return E_NOBUFS;
     case SocketError.messageTooBig:
         return E_MSGSIZE;
+    case SocketError.addrInUse:
+        return E_ADDRINUSE;
+    case SocketError.connReset:
+        return E_CONNRESET;
     }
 }
 
@@ -5726,6 +5781,8 @@ int bridgeAccept6(int fd, ubyte* peerIp6, int* peerPort) @trusted @nogc nothrow
 
 int bridgeGetSockName6(int fd, ubyte* ip6, int* port) @trusted @nogc nothrow
 {
+    if (ip6 is null || port is null)
+        return -E_FAULT;
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null)
         return -E_BADF;
@@ -5740,6 +5797,8 @@ int bridgeGetSockName6(int fd, ubyte* ip6, int* port) @trusted @nogc nothrow
 
 int bridgeGetPeerName6(int fd, ubyte* ip6, int* port) @trusted @nogc nothrow
 {
+    if (ip6 is null || port is null)
+        return -E_FAULT;
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null)
         return -E_BADF;
@@ -5898,6 +5957,8 @@ int bridgeConnect(int fd, const(ubyte)* ip, int port, ulong curMs) @trusted @nog
 /// Sends bytes on fd through its owning shard and per-shard TX scratch buffer.
 long bridgeSendTo(int fd, const(ubyte)* ip, int port, const(ubyte)* data, size_t len, ulong curMs) @trusted @nogc nothrow
 {
+    if (len > 0 && data is null)
+        return -E_FAULT;
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null)
         return -E_BADF;
@@ -5905,7 +5966,7 @@ long bridgeSendTo(int fd, const(ubyte)* ip, int port, const(ubyte)* data, size_t
     if (ip !is null)
         a = fromPtr(ip);
     size_t written, txLen;
-    const(ubyte)[] slice = (data !is null && len > 0) ? data[0 .. len] : null;
+    const(ubyte)[] slice = len > 0 ? data[0 .. len] : null;
     immutable SocketError e = b.ops.sendToFn(b.ctx, fd, a, cast(ushort) port,
             slice, curMs, b.txScratch[], written, txLen);
     pushShard(b, txLen);
@@ -5915,13 +5976,15 @@ long bridgeSendTo(int fd, const(ubyte)* ip, int port, const(ubyte)* data, size_t
 /// Receives bytes from fd through its owning shard.
 long bridgeRecvFrom(int fd, ubyte* buf, size_t len, ubyte* srcIp, int* srcPort) @trusted @nogc nothrow
 {
+    if (len > 0 && buf is null)
+        return -E_FAULT;
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null)
         return -E_BADF;
     size_t n;
     ubyte[4] sip;
     ushort sport;
-    ubyte[] slice = (buf !is null && len > 0) ? buf[0 .. len] : null;
+    ubyte[] slice = len > 0 ? buf[0 .. len] : null;
     immutable SocketError e = b.ops.recvFromFn(b.ctx, fd, slice, n, sip, sport);
     if (e == SocketError.ok)
     {
@@ -5934,6 +5997,32 @@ long bridgeRecvFrom(int fd, ubyte* buf, size_t len, ubyte* srcIp, int* srcPort) 
     if (e == SocketError.closed && b.ops.atEofFn(b.ctx, fd))
         return 0;
     return errOf(e);
+}
+
+/// shutdown(2) through its owning shard (how: 0=RD, 1=WR, 2=RDWR).
+int bridgeShutdown(int fd, int how, ulong curMs) @trusted @nogc nothrow
+{
+    if (how < 0 || how > 2)
+        return -E_INVAL;
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    SocketError e = SocketError.ok;
+    if (how == 0 || how == 2)
+    {
+        e = b.ops.shutdownReadFn(b.ctx, fd);
+        if (e != SocketError.ok)
+            return errOf(e);
+    }
+    if (how == 1 || how == 2)
+    {
+        size_t txLen;
+        e = b.ops.shutdownWriteFn(b.ctx, fd, curMs, b.txScratch[], txLen);
+        pushShard(b, txLen);
+        if (e != SocketError.ok)
+            return errOf(e);
+    }
+    return 0;
 }
 
 /// Closes fd through its owning shard and flushes any FIN/RST frame.
@@ -5951,6 +6040,8 @@ int bridgeClose(int fd, ulong curMs) @trusted @nogc nothrow
 /// Reads the local endpoint of fd through its owning shard.
 int bridgeGetSockName(int fd, ubyte* ip, int* port) @trusted @nogc nothrow
 {
+    if (ip is null || port is null)
+        return -E_FAULT;
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null)
         return -E_BADF;
@@ -5966,6 +6057,8 @@ int bridgeGetSockName(int fd, ubyte* ip, int* port) @trusted @nogc nothrow
 /// Reads the peer endpoint of fd through its owning shard.
 int bridgeGetPeerName(int fd, ubyte* ip, int* port) @trusted @nogc nothrow
 {
+    if (ip is null || port is null)
+        return -E_FAULT;
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null)
         return -E_BADF;
@@ -5978,13 +6071,13 @@ int bridgeGetPeerName(int fd, ubyte* ip, int* port) @trusted @nogc nothrow
     return 0;
 }
 
-/// Reads positive SO_ERROR for fd, or a negative errno if fd is invalid.
+/// Reads and clears positive SO_ERROR for fd, or a negative errno if fd is invalid.
 int bridgeGetSockOptError(int fd) @trusted @nogc nothrow
 {
     PosixShardBinding* b = bindingForFd(fd);
     if (b is null || !b.ops.isOpenFn(b.ctx, fd))
         return -E_BADF;
-    return errnoOf(b.ops.softErrorFn(b.ctx, fd));
+    return errnoOf(b.ops.takeSoftErrorFn(b.ctx, fd));
 }
 
 /// Stores the opaque OS socket handle inside fd's owning shard slot.
@@ -6164,6 +6257,11 @@ version (Unikraft)
             ubyte* srcIp, int* srcPort) @trusted
     {
         return bridgeRecvFrom(fd, buf, len, srcIp, srcPort);
+    }
+
+    extern (C) int netkraft_posix_shutdown(int fd, int how) @trusted
+    {
+        return bridgeShutdown(fd, how, nowMs());
     }
 
     extern (C) int netkraft_posix_close(int fd) @trusted
