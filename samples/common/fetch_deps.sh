@@ -17,7 +17,8 @@ DEPS_DIR=${NETKRAFT_DEPS_DIR:-"$SAMPLES_DIR/.deps"}
 PATCHES_DIR="$COMMON_DIR/patches"
 UK_DIR=${UK_ROOT:-"$REPO_ROOT/.unikraft/unikraft"}
 
-# Pinned commits for upstream libraries.
+# Pinned commits for Unikraft core and upstream libraries.
+UK_REV=942b05f4ef2d739cb7f01feff5212de48aa82818       # sibnick/unikraft integration/smp-scalability
 ELFLOADER_REV=0cd7a2b2c4d5ece85647c0c9903b50426e849420  # unikraft/app-elfloader staging
 LIBELF_REV=c03d4ceb22a2b9e9799238f9c277a14284d313ad     # unikraft/lib-libelf staging
 MUSL_REV=5fed64ecd7f8abb29df444c73df6d797d4efa18f       # unikraft/lib-musl staging
@@ -45,13 +46,18 @@ apply_patch_dir() {
 	done
 }
 
-# Ensure Unikraft core exists and carries the shared core patches.
+# Ensure Unikraft core exists at the pinned sibnick/unikraft commit.
 ensure_unikraft() {
 	if [ ! -d "$UK_DIR/.git" ]; then
 		mkdir -p "$(dirname -- "$UK_DIR")"
 		git clone -q https://github.com/sibnick/unikraft.git "$UK_DIR"
 	fi
-	apply_patch_dir "$UK_DIR" "$PATCHES_DIR/unikraft"
+	if ! git -C "$UK_DIR" rev-parse --verify -q "$UK_REV^{commit}" >/dev/null 2>&1; then
+		git -C "$UK_DIR" fetch origin integration/smp-scalability
+	fi
+	if [ "$(git -C "$UK_DIR" rev-parse HEAD)" != "$UK_REV" ]; then
+		git -C "$UK_DIR" checkout -q "$UK_REV"
+	fi
 	echo "netkraft-common: unikraft core at $UK_DIR ($(git -C "$UK_DIR" rev-parse --short HEAD))"
 }
 
