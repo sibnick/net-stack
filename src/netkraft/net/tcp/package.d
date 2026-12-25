@@ -86,14 +86,14 @@ struct Sink
     char[262_144] buf;
     uint len;
 
-    void put(string s) pure @nogc nothrow
+    void put(const(char)[] s) pure @nogc nothrow
     {
         foreach (c; s)
             if (len < buf.length)
                 buf[len++] = c;
     }
 
-    void putl(string s) pure @nogc nothrow
+    void putl(const(char)[] s) pure @nogc nothrow
     {
         put(s);
         put("\n");
@@ -119,9 +119,9 @@ struct Sink
             buf[len++] = c;
     }
 
-    string text() @trusted @nogc nothrow
+    const(char)[] text() const return pure @nogc nothrow
     {
-        return cast(string) buf[0 .. len];
+        return buf[0 .. len];
     }
 }
 
@@ -3105,7 +3105,7 @@ struct Model
         if (ri < SYNTH_R_ID.length && failLogLen + 220 < failLog.length)
         {
             char[12] nb;
-            void cat(string s)
+            void cat(const(char)[] s)
             {
                 foreach (c; s)
                     failLog[failLogLen++] = c;
@@ -4083,7 +4083,7 @@ struct Buf
     char[4096] b;
     uint n;
 
-    void put(string s) pure @nogc nothrow
+    void put(const(char)[] s) pure @nogc nothrow
     {
         foreach (c; s)
             if (n < b.length)
@@ -4110,9 +4110,9 @@ struct Buf
             putc(tmp[--m]);
     }
 
-    string s() @trusted @nogc nothrow
+    const(char)[] s() const return pure @nogc nothrow
     {
-        return cast(string) b[0 .. n];
+        return b[0 .. n];
     }
 }
 
@@ -4161,7 +4161,7 @@ void fmtValue(ref Model m, ref Buf dst, Value v, uint depth) @nogc nothrow
         if (np > MMAX)
             np = MMAX;
         Buf[MMAX] pb;
-        string[MMAX] parts;
+        const(char)[][MMAX] parts;
         foreach (i; 0 .. np)
         {
             pb[i].put("(P ");
@@ -4173,7 +4173,7 @@ void fmtValue(ref Model m, ref Buf dst, Value v, uint depth) @nogc nothrow
         }
         foreach (i; 1 .. np)
         {
-            string key = parts[i];
+            const(char)[] key = parts[i];
             uint j = i;
             while (j > 0 && parts[j - 1] > key)
             {
@@ -4199,7 +4199,7 @@ void fmtValue(ref Model m, ref Buf dst, Value v, uint depth) @nogc nothrow
         {
             dst.put("(R");
             enum uint RMAX = 64;
-            string[RMAX] parts;
+            const(char)[][RMAX] parts;
             Buf[RMAX] pb;
             uint nf = v.seqLen > RMAX ? RMAX : v.seqLen;
             foreach (k; 0 .. nf)
@@ -4215,7 +4215,7 @@ void fmtValue(ref Model m, ref Buf dst, Value v, uint depth) @nogc nothrow
             // stable sort by text
             foreach (i; 1 .. nf)
             {
-                string key = parts[i];
+                const(char)[] key = parts[i];
                 uint j = i;
                 while (j > 0 && parts[j - 1] > key)
                 {
@@ -4251,9 +4251,8 @@ void fmtValue(ref Model m, ref Buf dst, Value v, uint depth) @nogc nothrow
     dst.put(")");
 }
 
-string fmt(Model* m, Value v) @nogc nothrow
+const(char)[] fmt(Model* m, Value v, return ref Buf b) @nogc nothrow
 {
-    Buf b;
     fmtValue(*m, b, v, 0);
     return b.s();
 }
@@ -4283,7 +4282,7 @@ string fmt(Model* m, Value v) @nogc nothrow
 // (L x y), (R (f v) ...), (M (P k v) ...).
 // ---------------------------------------------------------------------------
 
-string numBuf(int x, ref char[12] b) @trusted pure @nogc nothrow
+const(char)[] numBuf(int x, return ref char[12] b) pure @nogc nothrow
 {
     bool neg = x < 0;
     uint u = neg ? cast(uint)(-(x + 1)) + 1U : cast(uint) x;
@@ -4296,7 +4295,7 @@ string numBuf(int x, ref char[12] b) @trusted pure @nogc nothrow
     while (u != 0);
     if (neg)
         b[--i] = '-';
-    return cast(string) b[i .. $];
+    return b[i .. $];
 }
 
 int tokenize(string line, ref string[20000] toks) pure @nogc nothrow
@@ -4610,7 +4609,7 @@ bool runTraceObserved(string text, ref Sink diag, TraceStepHook hook, void* hook
                 Buf wb, gb;
                 fmtValue(m, wb, want, 0);
                 fmtValue(m, gb, m.lastRet, 0);
-                string got = gb.s();
+                const(char)[] got = gb.s();
                 if (want.kind == Value.Kind.unknown || wb.s() != got)
                 {
                     diag.put("mismatch return for ");

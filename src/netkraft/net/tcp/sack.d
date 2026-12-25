@@ -12,6 +12,7 @@ module netkraft.net.tcp.sack;
 
 import netkraft.net.tcp.options : SackBlock, MAX_SACK_BLOCKS;
 import netkraft.net.tcp.seq : SeqForeign;
+import netkraft.util.checked : addSat;
 
 @safe @nogc nothrow pure:
 
@@ -28,12 +29,13 @@ struct SackScoreboard
 
     /// Record one received SACK block. Overlapping and touching
     /// blocks merge (RFC 2018 edge semantics). Returns false when the
-    /// block is empty (left == right) or ordered backwards.
+    /// block is empty (left == right), ordered backwards, or at the
+    /// half-space ambiguity (right - left == 2^31).
     bool insert(uint left, uint right) pure @nogc nothrow
     {
         immutable SeqForeign l = seqf(left);
         immutable SeqForeign r = seqf(right);
-        if (l == r || r.lt(l))
+        if (!l.lt(r))
             return false;
         // pos: the first block whose left edge is not older than l.
         uint pos = 0;
@@ -89,6 +91,9 @@ struct SackScoreboard
         {
             if (n == MAX_SACK_BLOCKS)
             {
+                // Ignore blocks older than the leftmost block when full.
+                if (pos == 0)
+                    return true;
                 // No room: drop the leftmost (oldest) block, then
                 // recompute pos (RFC 6675: the rightmost block is
                 // never discarded).
@@ -149,7 +154,7 @@ struct SackScoreboard
     {
         uint t = 0;
         foreach (k; 0 .. n)
-            t += seqf(blocks[k].left).forward(seqf(blocks[k].right));
+            t = addSat(t, seqf(blocks[k].left).forward(seqf(blocks[k].right)));
         return t;
     }
 
@@ -179,15 +184,19 @@ struct SackScoreboard
 /// recently transmitted block first, so the option may arrive
 /// unsorted and overlapping; the scoreboard insert merges either
 /// shape. Ticket deffa899f5 dropped the sorted-order requirement.
-bool sackBlocksAcceptable(const SackBlock[] blocks, uint rcvNxt) pure @nogc nothrow
+bool sackBlocksAcceptable(const SackBlock[] blocks, uint rcvNxt,
+        bool hasSndMax = false, uint sndMax = 0) pure @nogc nothrow
 {
     immutable SeqForeign n = seqf(rcvNxt);
+    immutable SeqForeign hi = seqf(sndMax);
     foreach (b; blocks)
     {
         immutable SeqForeign l = seqf(b.left);
         immutable SeqForeign r = seqf(b.right);
-        if (l.lt(n) || r.leq(l))
-            return false; // edge below the ACK or reversed
+        if (l.lt(n) || !l.lt(r))
+            return false; // edge below the ACK, reversed, or half-space ambiguous
+        if (hasSndMax && r.gt(hi))
+            return false; // right edge past snd_max
     }
     return true;
 }
@@ -304,4 +313,27 @@ unittest
     assert(!sackBlocksAcceptable(stale[], 1000)); // left below rcv_nxt
     SackBlock[1] rev = [SackBlock(3000, 2000)];
     assert(!sackBlocksAcceptable(rev[], 1000));
+    SackBlock[1] half = [SackBlock(0, 0x8000_0000u)];
+    assert(!sackBlocksAcceptable(half[], 0));
+    assert(sackBlocksAcceptable(good[], 1000, true, 5000));
+    assert(!sackBlocksAcceptable(good[], 1000, true, 4999));
+}
+
+@("SackScoreboard rejects half-space blocks, ignores older on full, and saturates")
+unittest
+{
+    SackScoreboard s;
+    assert(!s.insert(0, 0x8000_0000u));
+    assert(s.n == 0);
+    // Fill scoreboard with [2000,2500] .. [5000,5500].
+    foreach (k; 0 .. MAX_SACK_BLOCKS)
+        assert(s.insert(2000 + 1000 * k, 2500 + 1000 * k));
+    // Older block at pos == 0 must not evict an existing block.
+    assert(s.insert(500, 800));
+    assert(s.n == MAX_SACK_BLOCKS && s.blocks[0].left == 2000);
+    // sackedBytes saturates instead of wrapping uint.
+    SackScoreboard big;
+    assert(big.insert(0, 0x7FFF_FFFFu));
+    assert(big.insert(0x8000_0000u, 0xFFFF_FFFFu));
+    assert(big.sackedBytes() == 0xFFFF_FFFEu);
 }

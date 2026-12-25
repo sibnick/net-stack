@@ -123,10 +123,11 @@ bool parseOptions(const(ubyte)[] opts, ref RcvOptions rcv) pure @nogc nothrow
             }
             break;
         case TCPOPT_WS:
-            if (len == TCPWS_LEN && o[2] <= TCP_MAXWINSCALE)
+            if (len == TCPWS_LEN)
             {
+                // RFC 7323 2.3: clamp shift counts above 14 to 14.
                 rcv.hasWs = true;
-                rcv.ws = o[2];
+                rcv.ws = o[2] > TCP_MAXWINSCALE ? cast(ubyte) TCP_MAXWINSCALE : o[2];
             }
             else
                 rcv.wsIgnored = true;
@@ -175,10 +176,11 @@ bool parseOptions(const(ubyte)[] opts, ref RcvOptions rcv) pure @nogc nothrow
 /// Returns true when the segment may be processed, and updates
 /// `recentSeq` / the window per the RFC when it is acceptable.
 bool pawsAccept(ref uint recentSeq, ref bool recentOpen, ref ulong recentOpenedAt,
-        bool hasTs, uint tsval, ulong nowTicks, ulong ageLimitTicks) pure @nogc nothrow
+        bool hasTs, uint tsval, ulong nowTicks, ulong ageLimitTicks,
+        bool tsNegotiated = false, bool seqAllowsUpdate = true) pure @nogc nothrow
 {
     if (!hasTs)
-        return true; // no information: accept (RFC 7323 4.2.4.2 case 1)
+        return !tsNegotiated; // RFC 7323 3.2: drop when timestamps negotiated
     immutable bool expired = !recentOpen || ageTicks(elapsed(recentOpenedAt,
             nowTicks)) > ageLimitTicks;
     if (recentOpen && expired)
@@ -198,11 +200,10 @@ bool pawsAccept(ref uint recentSeq, ref bool recentOpen, ref ulong recentOpenedA
         recentOpen = true;
         recentOpenedAt = nowTicks;
     }
-    else if (!SeqForeign(tsval).lt(SeqForeign(recentSeq)))
+    else if (seqAllowsUpdate && !SeqForeign(tsval).lt(SeqForeign(recentSeq)))
     {
-        // Equal or younger inside the window: accept, move ts_recent,
-        // and refresh the age clock (ticket b8c0db3996): age measures
-        // silence, not connection life.
+        // Equal or younger inside the window when SEG.SEQ allows
+        // update (RFC 7323 4.3): advance ts_recent and refresh age.
         recentSeq = tsval;
         recentOpenedAt = nowTicks;
     }
@@ -327,10 +328,10 @@ uint writeOptions(const OutOptions o, ref ubyte[] buf) pure @nogc nothrow
 /// (1073676288), which fits a uint. A caller that hands in a
 /// pre-scaled window would cross the uint bound; mulExact halts there
 /// instead of wrapping (ticket 512f86486d).
-uint scaleWindow(uint hdrWindow, uint scale) pure @nogc nothrow
+uint scaleWindow(ushort hdrWindow, uint scale) pure @nogc nothrow
 {
     immutable uint s = scale > TCP_MAXWINSCALE ? TCP_MAXWINSCALE : scale;
-    return mulExact(hdrWindow, 1u << s);
+    return mulExact(cast(uint) hdrWindow, 1u << s);
 }
 
 private ushort rd16(const(ubyte)[] b) pure @nogc nothrow
@@ -385,12 +386,10 @@ unittest
 @("parseOptions ignores malformed options per RFC 1323/2018/7323")
 unittest
 {
-    // WS with length 4 (RFC 7323 2: ignore), WS value 15 (above 14:
-    // ignore), TS with length 8 (RFC 7323 4.2.3: ignore), SACK with
-    // length 7 (RFC 2018: ignore).
-    immutable ubyte[24] o = [
+    // WS with length 4 (RFC 7323 2: ignore), TS with length 8 (RFC 7323
+    // 4.2.3: ignore), SACK with length 7 (RFC 2018: ignore).
+    immutable ubyte[20] o = [
         3, 4, 7, 0, // bad WS length
-        3, 3, 15, 1, // WS 15
         8, 8, 1, 2, 3, 4, 5, 6, // bad TS length
         5, 7, 0, 0, 0, 0, 0,
         1 // bad SACK length (7 is not 2 + 4 n)
@@ -400,6 +399,12 @@ unittest
     assert(!r.hasWs && r.wsIgnored);
     assert(!r.hasTs && r.tsIgnored);
     assert(r.nSack == 0 && r.sackIgnored);
+
+    // RFC 7323 2.3: WS value above 14 clamps to 14.
+    immutable ubyte[4] wsClamp = [3, 3, 15, 1];
+    RcvOptions rc;
+    assert(parseOptions(wsClamp[], rc));
+    assert(rc.hasWs && rc.ws == TCP_MAXWINSCALE && !rc.wsIgnored);
 }
 
 @("parseOptions skips unknown option kinds per RFC 793 3.1")
@@ -540,6 +545,11 @@ unittest
     opened = 0;
     recent = 5000;
     assert(pawsAccept(recent, open_, opened, true, 4000, fourMin + 1, fourMin));
+    assert(recent == 4000);
+    // RFC 7323 3.2: timestamp-less segment rejected when negotiated.
+    assert(!pawsAccept(recent, open_, opened, false, 0, fourMin + 2, fourMin, true));
+    // RFC 7323 4.3: out-of-order segment passes PAWS without updating ts_recent.
+    assert(pawsAccept(recent, open_, opened, true, 4500, fourMin + 3, fourMin, true, false));
     assert(recent == 4000);
 }
 

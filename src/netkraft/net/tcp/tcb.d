@@ -368,7 +368,8 @@ bool recvInvariantsHold(ref const(TcpCb) cb) pure @nogc nothrow
     if (cb.rcv_nxt.gt(cb.rcv_adv))
         return false;
     immutable uint gap = cb.rcv_nxt.forward(cb.rcv_adv);
-    return gap <= TCP_MAXWIN;
+    immutable uint scale = cb.rcv_scale > TCP_MAXWINSCALE ? TCP_MAXWINSCALE : cb.rcv_scale;
+    return gap <= (cast(uint) TCP_MAXWIN << scale);
 }
 
 // ---------------------------------------------------------------------------
@@ -473,4 +474,12 @@ unittest
     // A bad state where snd_nxt runs ahead of snd_max must not hold.
     cb.snd_nxt = cb.snd_max.add(1);
     assert(!sendInvariantsHold(cb));
+
+    // Receive window bound scales with rcv_scale (clamped to TCP_MAXWINSCALE).
+    cb.rcv_scale = 7;
+    cb.rcv_nxt = SeqForeign(1000);
+    cb.rcv_adv = cb.rcv_nxt.add(TCP_MAXWIN << 7);
+    assert(recvInvariantsHold(cb));
+    cb.rcv_adv = cb.rcv_nxt.add((TCP_MAXWIN << 7) + 1);
+    assert(!recvInvariantsHold(cb));
 }

@@ -290,7 +290,7 @@ ArpPacketResult processArpPacket(ref ArpCache cache, const(ubyte)[] arpPayload,
     if ((hdr.spa[0] == 0 && hdr.spa[1] == 0 && hdr.spa[2] == 0 && hdr.spa[3] == 0)
             || (hdr.spa[0] == 255 && hdr.spa[1] == 255 && hdr.spa[2] == 255 && hdr.spa[3] == 255)
             || (hdr.spa[0] & 0xF0) == 0xE0
-            || hdr.spa == localIp)
+            || (hdr.spa == localIp && hdr.sha != localMac))
         return ArpPacketResult.invalid;
 
     bool targetIsLocal = (hdr.tpa == localIp);
