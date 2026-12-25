@@ -1,49 +1,59 @@
-# NetKraft: Formally Grounded, High-Performance TCP/IP Stack for Unikraft
+# NetKraft: Formally Grounded TCP/IP Stack for Unikraft
 
-NetKraft is a clean-slate, deterministic TCP/IP network stack engineered for the [Unikraft](https://unikraft.org/) unikernel ecosystem. It is implemented in **D (`-betterC`)**, utilizing compile-time metaprogramming to project formal relational models from the **Cambridge Netsem HOL4/Lem specification** directly into zero-allocation, POSIX-compatible systems code.
+NetKraft is a deterministic, dual-stack TCP/IP network stack built for the [Unikraft](https://unikraft.org/) unikernel ecosystem. It uses **D (`-betterC`)** and compile-time metaprogramming to project formal models from the **Cambridge Netsem HOL4/Lem specification** and normative **IPv6/NDP Lem specifications** into zero-allocation, POSIX-compatible systems code.
 
-The project aims for architectural simplicity, provable operational correctness, and eventual **feature and performance parity with BSD-derived user-space network engines (such as F-Stack)**.
+The project targets simple architecture, verifiable protocol correctness, and **feature and performance parity with BSD-derived user-space network stacks (such as F-Stack)**.
 
 ---
 
 ## 1. Architectural Highlights
 
-* **Host Platform:** Unikraft OS (POSIX-compliant interface layers: `posix-socket`, `posix-time`, `uknetdev`).
-* **Implementation Language:** D language compiled strictly with `-betterC`, enforcing `@nogc`, `nothrow`, and targeting `@safe` modules across protocol logic.
-* **Formal Core:** Formal protocol transition rules, sequence-space invariants, and socket semantics are modeled after the Cambridge Netsem HOL4/Lem specification and synthesized via compile-time function evaluation (CTFE).
-* **Memory & Concurrency Model:** Run-to-completion, zero-copy packet slicing, ring-buffer packet staging, and compile-time determinized jump tables with zero reliance on garbage collection or Druntime.
-* **Target Objective:** Full BSD Sockets compatibility with throughput and feature parity comparable to FreeBSD/F-Stack architectures.
+* **Platforms:** Unikraft OS (`posix-socket`, `posix-poll`, `uknetdev`, `ukalloc`) and a Linux host platform (`netkraft.plat.host`) for TAP and loopback development.
+* **Implementation Language:** D compiled with `-betterC`. Protocol modules enforce `@nogc`, `nothrow`, and `@safe`. Overflow-checked integer arithmetic (`netkraft.util.checked`) is active by default.
+* **Formal Core:** Compile-time function evaluation (CTFE) synthesizes TCP transition rules from the Cambridge Netsem HOL4/Lem specification and IPv6/NDP/extension-header tables from `spec/ipv6/`. Symbolic DDoS security proofs live in `spec/security/`.
+* **Memory and Concurrency:** Run-to-completion execution, zero-copy packet slicing, tiered RX rings, and lock-free per-queue `SocketShardT` SMP sharding with no garbage collector or Druntime.
+* **Integration Paths:** Built-in auto-starting runtime (`CONFIG_LIBNETKRAFT_AUTO_RUNTIME`) for POSIX and ELF-loader guests, a versioned direct FFM C ABI (`netkraft.ffm`) with Java 25 bindings, and bare-metal D/C poll loops.
 
 ---
 
 ## 2. Project Architecture
 
-The repository is structured to isolate compile-time meta-synthesis from low-level Unikraft hardware and driver shims:
+The repository separates compile-time synthesis, protocol engines, and platform shims:
 
 ```
-├── spec/                 # Formal model artifacts & intermediate ASTs (HOL4/Lem)
-│   ├── ast/              # Typed protocol IR, synthesis slice, and generated tables
+├── spec/                 # Formal model artifacts, specs, and security proofs
+│   ├── ast/              # Generated TCP and IPv6 IR JSON and CTFE synth tables
+│   ├── ipv6/             # Normative Lem specs for NDP, DAD, and IPv6 extension headers
 │   ├── parser/           # Native D Lem lexer, parser, typechecker, and synthesizer
+│   ├── security/         # ProVerif and Tamarin symbolic DDoS security proofs
 │   ├── scripts/          # Legacy diagnostic extraction scripts
 │   └── upstream/         # Pinned Netsem Lem sources and support modules
 ├── src/
-│   └── netkraft/         # All D modules: one netkraft.* module root
-│       ├── meta/         # CTFE synthesis engine, flat codegen, rule verifiers
-│       ├── proto/        # Shared protocol types, defined once (ticket 07e47731ca)
+│   └── netkraft/         # All D modules under one netkraft.* root
+│       ├── ffm/          # Direct Foreign Function & Memory (FFM v3) C ABI
+│       ├── meta/         # CTFE synthesis engine, flat lowering, and static config
+│       ├── proto/        # Shared protocol types, defined once
 │       ├── net/
 │       │   ├── classify.d   # Zero-copy early packet classifier and PolicyState
+│       │   ├── dual_stack.d # Dual-stack IPv4/IPv6 dispatch and address helpers
+│       │   ├── flow_steer.d # Multi-queue 4-tuple flow steering
 │       │   ├── flow_table.d # Fixed-size 4-tuple open-addressed flow table
-│       │   ├── wire/     # Low-level headers, bitfields, endianness, zero-copy slices
-│       │   ├── ipv4/     # IPv4, ICMP, and ARP engines
-│       │   ├── tcp/      # Flat CTFE TCP state machine, timers, reassembly, congestion control
+│       │   ├── wire/     # Ethernet/IPv4/IPv6/TCP/UDP headers, checksums, zero-copy slices
+│       │   ├── ipv4/     # IPv4, ICMP, ARP, routing, and PMTU engines
+│       │   ├── ipv6/     # IPv6, ICMPv6, NDP, routing, and PMTU engines
+│       │   ├── tcp/      # Flat CTFE TCP state machine, timers, reassembly, SACK, CC
 │       │   └── udp/      # UDP endpoint handling
-│       ├── posix/        # POSIX socket shims, SocketLimits, O(1) index, 2MSL TIME_WAIT
-│       └── plat/
-│           ├── host/     # Linux TAP/loopback device layer, HostRuntime, sample apps
-│           └── unikraft/ # uknetdev shims, ukalloc wrappers, platform clock
-├── samples/              # Host server, ENA-sharded HTTP, HTTP-parity, nginx, Spring Boot
-├── tests/                # 14 Netsem traces, 7 RFC packet traces, DDoS/flat tests, wire suites
-├── Makefile              # Host build, test, and conformance system
+│       ├── posix/        # POSIX socket shims, epoll, SocketShardT, 2MSL TIME_WAIT
+│       ├── plat/
+│       │   ├── host/     # Linux TAP/loopback device layer, HostRuntime, sample apps
+│       │   └── unikraft/ # uknetdev shims, ukalloc, clock, posix_netsock, auto-runtime, FFM glue
+│       └── util/         # Overflow-checked integer arithmetic (checked.d)
+├── bindings/
+│   └── java/             # Java 25 FFM bindings (core, Netty 4.2, Vert.x 5)
+├── samples/              # Shared kit (common/), host server, ELF-loader, nginx, and ENA apps
+├── tests/                # 21 Netsem traces, 7 RFC packet traces, unit/SMP/QEMU/wire suites
+├── docs/                 # Output, send, timer, time-passage, and shared-state design notes
+├── Makefile              # Host build, test, sanitizer, and conformance system
 ├── Makefile.uk           # Unikraft external library build rules
 ├── Config.uk             # Unikraft Kconfig option definitions
 └── README.md
@@ -51,55 +61,58 @@ The repository is structured to isolate compile-time meta-synthesis from low-lev
 
 ---
 
-## 3. Technology Stack & Key Concepts
+## 3. Technology Stack and Key Concepts
 
-### D (`-betterC`) & `@safe` Systems Discipline
-NetKraft links directly against Unikraft's `nolibc` / Musl layers without bundling the D runtime library (`Druntime`):
-* **CTFE Allocation vs. Runtime Zero-Allocation:** Dynamic memory allocation, string generation, and associative arrays are utilized strictly at *compile time* to process protocol ASTs. The generated binary contains only flat branch cascades, static lookup structures, and linear struct transformations.
-* **Memory Safety:** Modules prioritize `@safe` constructs by bounding raw pointer usage to the `plat/unikraft` driver edge. Packet bodies are passed through memory-safe `ubyte[]` slices.
+### D (`-betterC`) and `@safe` Systems Discipline
+NetKraft links directly against Unikraft `nolibc` or `musl` without the D runtime library (`Druntime`):
+* **Compile-Time Work vs. Zero-Allocation Runtime:** CTFE handles AST parsing and table generation at compile time. The compiled binary contains flat branch cascades, static tables, and linear struct updates.
+* **Memory and Arithmetic Safety:** Protocol modules use `@safe` code and `ubyte[]` packet slices. Raw pointer access stays inside `plat/unikraft` and `plat/host` shims. `netkraft.util.checked` halts on integer overflow by default.
 
-### Formal HOL4 Metaprogramming Pipeline
-Rather than hand-writing intricate and error-prone RFC state machines:
-1. Behavioral transition rules ($h \xrightarrow{\ell} h'$) and TCP Control Block fields are mapped from the Netsem HOL4/Lem formalization into an intermediate declarative DSL.
-2. CTFE engine parses these definitions at compile time, resolving non-determinism via explicit configuration parameters (e.g., target architecture heuristics, deterministic Initial Sequence Number hooks, and explicit ACK scheduling policies).
-3. Metaprogramming generates exhaustive, jump-table-optimized state transitions, verifying that state-event combinations are fully resolved at build time.
-4. Flat lowering (`netkraft.meta.flat`) projects HOL4 `deliver_in`, output, and timer rules onto caller-owned socket structs with zero `__gshared` state and small stack frames.
+### Formal HOL4/Lem Metaprogramming Pipeline
+NetKraft generates core state machines from formal Lem specifications instead of hand-written transitions:
+1. The native D Lem parser (`spec/parser/`) parses and typechecks the pinned Netsem TCP modules (`spec/upstream/`) and the IPv6 modules (`spec/ipv6/`).
+2. Make regenerates `spec/ast/` artifacts automatically when any Lem source or parser file changes. `make test-lem` verifies byte-identity with `--verify`.
+3. CTFE resolves protocol non-determinism through explicit configuration parameters such as ISN hooks and ACK policies.
+4. Flat lowering (`netkraft.meta.flat`) projects HOL4 `deliver_in`, output, and timer rules onto caller-owned socket structs with zero `__gshared` state and bounded stack frames.
+
+### Dual-Stack IPv4 and IPv6
+NetKraft supports both IPv4 and IPv6 through `netkraft.net.dual_stack`:
+* **IPv4:** ARP cache and proactive requests, ICMP echo and errors, routing, and PMTU discovery.
+* **IPv6:** ICMPv6, RFC 4861 Neighbor Discovery (NDP), RFC 4862 Duplicate Address Detection (DAD), RFC 8200 extension-header walks, RFC 5095 RH0 drops, routing, and PMTU discovery.
+* Enable dual-stack support in Unikraft guests with `CONFIG_LIBNETKRAFT_IPV6=y`.
 
 ### DDoS Defense and Traffic Prioritization
-NetKraft links the NIC driver shim to the application layer through a fixed-capacity `PolicyState`:
-* **Zero-copy early drop:** `netkraft.net.classify` inspects the first 64 to 128 bytes in `NetdevShim.pollRx` and drops bad frames before ring copies.
-* **Tiered RX rings and `txImmediate`:** `NetdevShim` drains packets into `control`, `high`, `normal`, and `low` rings and sends small responses without TX staging.
-* **Stateless authentication:** Three SipHash-2-4 gates verify UDP fast-path tokens, TCP SYN cookies with flow promotion or bans, and IP-invariant QUIC DCID tier tags.
-
-### Roadmap to F-Stack Parity
-F-Stack achieves high throughput by pairing DPDK with the FreeBSD network subsystem. NetKraft targets equivalent feature completeness and execution speed directly within a micro-unikernel envelope:
-* Layer 2/3: ARP resolution, ICMP diagnostics, IPv4 routing tables, MTU path discovery.
-* Layer 4: Full RFC 793 / 1323 / 2018 TCP semantics (Window Scaling, SACK, Fast Retransmit, Retransmission Timeouts).
-* Congestion Control: Pluggable NewReno, CUBIC, and BBR algorithms.
-* Sockets API: Fully compliant non-blocking and epoll-ready POSIX interfaces for Unikraft web servers, databases, and microservices.
+NetKraft connects the NIC driver shim to the stack through a fixed-capacity `PolicyState`:
+* **Zero-copy early drop:** `netkraft.net.classify` inspects the first 64 to 128 bytes in `NetdevShim.pollRx` and drops invalid frames before ring copies.
+* **Tiered RX rings and `txImmediate`:** `NetdevShim` sorts frames into `control`, `high`, `normal`, and `low` rings and transmits small replies without TX staging.
+* **Stateless authentication:** Three SipHash-2-4 gates verify UDP fast-path tokens, TCP SYN cookies with flow promotion or bans, and IP-invariant QUIC DCID tier tags and Retry tokens.
+* **Symbolic security proofs:** ProVerif and Tamarin models in `spec/security/` verify unforgeability, key-rotation isolation, replay windows, and QUIC roaming unlinkability (`make test-security-spec`).
 
 ### NIC Checksum and Segment Offload
-NetKraft negotiates offloads with the driver once at bring-up and falls
-back to software paths when a feature is absent.
-* **Checksum offload:** the stack marks TX frames partial only when the
-  device advertises `UK_NETDEV_F_PARTIAL_CSUM`. The TX seed covers the
-  pseudo-header and the transport length, per emitted segment. On RX the
-  stack skips the software verify only for frames flagged `DATA_VALID`
-  by the netdev shim.
-* **TSO4/GSO emission:** when the device advertises `UK_NETDEV_F_TSO4`,
-  the POSIX send path emits one GSO netbuf with `gso_size` and
-  `header_len` set instead of per-MSS software segments. A GSO frame
-  never carries FIN; the last bytes ride a non-GSO frame. With the
-  feature off, software segmentation stays byte-identical, which
-  `make test-flat-equiv` enforces.
+NetKraft negotiates offloads with the NIC driver once at bring-up and falls back to software paths when a feature is absent:
+* **Checksum offload:** The stack marks TX frames partial only when the device advertises `UK_NETDEV_F_PARTIAL_CSUM`. The TX seed covers the pseudo-header and transport length per emitted segment. On RX, the stack skips software verification only for frames flagged `DATA_VALID`.
+* **TSO4/GSO emission:** When the device advertises `UK_NETDEV_F_TSO4`, the POSIX send path emits one GSO netbuf with `gso_size` and `header_len` set instead of per-MSS software segments. A GSO frame never carries `FIN`. With the feature off, software segmentation stays byte-identical, which `make test-flat-equiv` checks.
+
+### Built-In Auto-Runtime and Direct FFM ABI
+Applications on Unikraft can use `CONFIG_LIBNETKRAFT_AUTO_RUNTIME=y` (`src/netkraft/plat/unikraft/runtime.d`). A C constructor starts the stack before `main()`, so guest applications need no custom `runtime.d`:
+* **`CONFIG_LIBNETKRAFT_MODE_INLINE_EPOLL`:** Single-shard inline epoll drain with zero pump thread. This gives the lowest latency for single-worker event loops such as nginx, Go, Node.js, and Python.
+* **`CONFIG_LIBNETKRAFT_MODE_FFM_MQ`:** Auto-negotiates 1 to 4 hardware queues into lock-free `SocketShardT` instances, publishes the versioned FFM v3 ABI table via `NETKRAFT_FFM_TABLE`, and runs a POSIX fallback pump thread that parks once FFM activates.
+* **Java 25 FFM Bindings (`bindings/java/`):** Calls `struct netkraft_ffm_abi` directly via `Linker.Option.critical(true)` and bypasses POSIX sockets and epoll. Modules include `netkraft-ffm-core`, `netkraft-ffm-netty` (Netty 4.2), and `netkraft-ffm-vertx` (Vert.x 5).
+
+### Protocol and F-Stack Parity Scope
+NetKraft targets FreeBSD/F-Stack feature completeness and execution speed inside a micro-unikernel envelope:
+* **Layer 2/3:** ARP, NDP, DAD, ICMP, ICMPv6, IPv4 and IPv6 routing, and PMTU discovery.
+* **Layer 4:** RFC 9293 / 793 / 1323 / 2018 TCP semantics (Window Scaling, SACK, Fast Retransmit, RTO, Keepalive, Persist, 2MSL `TIME_WAIT`) and UDP.
+* **Congestion Control:** Pluggable NewReno, CUBIC, and BBR algorithms.
+* **Sockets and Scaling:** Non-blocking and epoll-ready POSIX sockets, per-queue SMP sharding, and direct FFM transport bindings.
 
 ---
 
-## 4. Repository & Collaboration (Fossil SCM)
+## 4. Repository and Collaboration (Fossil SCM)
 
-This project uses **Fossil SCM** for unified version control, bug ticketing, design documentation, and internal wikis.
+This project uses **Fossil SCM** for version control, issue tracking, design documentation, and wikis.
 
-### Cloning & Opening the Repository
+### Cloning and Opening the Repository
 ```bash
 # Clone the repository
 fossil clone https://<your-fossil-server>/netkraft netkraft.fossil
@@ -116,71 +129,72 @@ fossil open ../netkraft.fossil
 * Launch embedded web interface (tickets, timeline, wiki): `fossil ui`
 
 ### Optional: Publish a Git Mirror to GitHub
-Fossil is the source of truth. The Git mirror is a one-way export for
-GitHub publishing. Never commit into the mirror.
+Fossil is the source of truth. The Git mirror is a one-way export for GitHub publishing. Never commit into the mirror.
 
 Run the helper script from the repository root:
 ```bash
-# Sync Fossil, export new check-ins, push, and repair mirror state
+# Sync Fossil, export new check-ins and tags, push, and repair mirror state
 scripts/git_export.sh
 ```
-The script runs `fossil sync`, then `fossil git export ../git-mirror
---mainbranch main --autopush git@github.com:sibnick/net-stack.git`.
-Fossil trunk becomes the Git `main` branch. The export does not update
-the mirror index or `refs/remotes/origin/*`, so the script repairs them
-with `git reset` and `git fetch` after the push. It ends with
-`fossil git status`.
-
-For a later incremental export, plain `fossil git export` is enough. The
-script remembers the mirror path and the push URL.
+The script runs `fossil sync`, exports new check-ins with `fossil git export ../git-mirror --mainbranch main --autopush git@github.com:sibnick/net-stack.git`, verifies that all Fossil tags reached the mirror, repairs mirror refs with `git fetch` and `git reset`, and prints `fossil git status`.
 
 ---
 
-## 5. Development & Toolchain Prerequisites
+## 5. Development and Toolchain Prerequisites
 
-* **D Compiler:** LDC (`ldc2`) >= 1.35.0 (recommended for optimized LLVM code generation and complete BetterC support). Verified with 1.36.0 and 1.43.0. When installed with the dlang.org installer, activate the compiler before building, for example `source ~/dlang/ldc-1.43.0/activate`.
-* **Unikraft Toolchain:** `kraft` CLI or manual Unikraft build architecture with GNU Make.
+* **D Compiler:** LDC (`ldc2`) >= 1.35.0. Verified with 1.36.0 and 1.43.0. Activate the compiler before building when using the dlang.org installer, for example `source ~/dlang/ldc-1.43.0/activate`.
+* **Unikraft Toolchain:** GNU Make and the pinned Unikraft tree (`.unikraft/unikraft`), or `kraft` CLI.
 * **Version Control:** Fossil SCM (`fossil` >= 2.20).
-* **Host Tooling:** QEMU/KVM for local guest execution; standard POSIX build utilities.
+* **Host Tooling:** QEMU/KVM for guest execution, Podman for Phase 7 wire suites, and standard POSIX build utilities.
 
-### Building Initial Targets
+### Building and Testing Targets
 ```bash
 # Build the -betterC static library (build/libnetkraft.a)
 make
 
-# Build with plain wrapping arithmetic instead of the default checked
-# arithmetic (netkraft.util.checked; for performance A/B runs only)
+# Build with plain wrapping arithmetic for performance A/B runs only
 make CHECKED_INT=off
 
-# Verify CTFE state generation and run meta compiler unit tests
-make test-meta
+# Run the full host build and unittest gate
+make test
 
-# Run the 11-group hermetic conformance suite
+# Run the 12-group hermetic conformance suite
 make conformance
 
 # Run the flat CTFE equivalence gate
 make test-flat-equiv
 
-# Run Phase 7 external wire conformance suites
+# Run ProVerif and Tamarin symbolic DDoS security proofs
+make test-security-spec
+
+# Run host sanitizers (TSan on multi-threaded sharding, ASan on full unittests)
+make test-tsan
+make test-asan
+
+# Run Phase 7 external wire conformance suites (tapnet, packetdrill, tcpreq, scapy)
 make conformance-external
 
-# Build and boot the Unikraft guest image in QEMU
-make test-unikraft UK_ROOT=/path/to/unikraft
-make test-qemu UK_ROOT=/path/to/unikraft
-make test-qemu-ddos UK_ROOT=/path/to/unikraft
+# Run the frame mutation fuzzer (plain or ASan-instrumented)
+make test-fuzz
+make test-fuzz-asan
+
+# Build and boot Unikraft guest gates in QEMU (single-vCPU, 2-vCPU SMP, and DDoS priority)
+make test-unikraft
+make test-qemu
+make test-qemu-smp
+make test-qemu-ddos
 ```
 
-### Running without Unikraft (host platform)
-The `netkraft.plat.host` modules run the stack on a Linux host. This
-shortens the development cycle: no Unikraft build, no QEMU boot. The
-sample server serves TCP echo, UDP echo (port 7), and a fixed HTTP
-responder (port 80).
+Every Makefile in the repository defaults `UK_ROOT` to `.unikraft/unikraft`. Pass `UK_ROOT=/path/to/unikraft` to build against another Unikraft checkout.
+
+### Running Without Unikraft (Host Platform)
+The `netkraft.plat.host` modules run the stack on Linux without a Unikraft build or QEMU boot. The sample server provides TCP echo (port 7), UDP echo (port 7), and a fixed HTTP responder (port 80).
 
 ```bash
 # Build the sample server
 make host
 
-# Talk to real peers through a TAP interface (needs CAP_NET_ADMIN)
+# Talk to real peers through a TAP interface (requires CAP_NET_ADMIN)
 sudo ip tuntap add dev nktap0 mode tap user $USER
 sudo ip addr add 10.88.0.1/24 dev nktap0
 sudo ip link set nktap0 up
@@ -192,64 +206,44 @@ curl http://10.88.0.2/    # HTTP responder
 ./build/netkraft_host
 ```
 
-Library users drive `HostRuntime` directly: it owns `Ipv4Stack` and
-`SocketTable`, pumps one device per poll round, and sinks every
-produced frame to a caller callback. `tests/netkraft/host_smoke.d`
-shows the pattern with a loopback device and a virtual clock. The
-tapnet conformance harness builds on the same modules.
+Library users drive `HostRuntime` directly. It owns `Ipv4Stack` and `SocketTable`, pumps one device per poll round, and passes each emitted frame to a caller callback. See `tests/netkraft/host_smoke.d` for an example with a loopback device and a virtual clock.
 
-### Unikraft samples (samples/ena-sharded, samples/http-serve)
-`samples/ena-sharded` is the multi-queue ENA HTTP server used for EC2
-gate runs. It steers flows to per-queue `SocketTable` shards and pumps
-each shard in run-to-completion order. `samples/http-serve` is the
-single-queue HTTP-parity server, with a QEMU shape and an ENA shape
-(`UK_DEFCONFIG=defconfig-ena`).
+### Unikraft Samples and Java FFM Bindings
+The `samples/` directory provides three integration patterns:
+* **ELF-loader guests** (`samples/go-gin`, `samples/go-httpbin`, `samples/nodejs`, `samples/python-tornado`, `samples/spring-boot`): Use `samples/common/elfloader.mk` and `CONFIG_LIBNETKRAFT_AUTO_RUNTIME=y` to run unmodified Linux PIE binaries and runtimes with IPv4 and IPv6.
+* **Native Unikraft apps** (`samples/nginx`, plus cloud configs for EC2 and GCP): Link C libraries directly into Unikraft through `samples/common/unikraft.mk` and `CONFIG_LIBNETKRAFT_AUTO_RUNTIME=y`.
+* **Custom bare-metal D/C apps** (`samples/ena-sharded`, `samples/http-serve`, `samples/tfb-ena`): Drive `SocketTableT` or `SocketShardT` directly with `CONFIG_LIBNETKRAFT_AUTO_RUNTIME=n`. ENA samples read `ENA_ROOT`, which defaults to a sibling `Unikraft-ENA` checkout.
 
-Build them inside the repo checkout:
-
+Build and run examples:
 ```bash
-make -C samples/ena-sharded   # needs the ENA driver tree
+# ELF-loader sample workflow (example: go-gin)
+make -C samples/go-gin deps
+samples/go-gin/build_rootfs.sh
+make -C samples/go-gin initrd
+make -C samples/go-gin -j$(nproc)
+samples/go-gin/run_qemu.sh
+
+# Bare-metal HTTP and ENA-sharded samples
 make -C samples/http-serve
+make -C samples/ena-sharded
+
+# Java 25 FFM bindings (core, Netty 4.2, Vert.x 5)
+cd bindings/java && ./gradlew build bundleJar
 ```
 
-Every Makefile in the repo defaults `UK_ROOT` to the pinned Unikraft
-tree under `.unikraft/unikraft` (ticket 41f6a196e6). Set
-`UK_ROOT=/path/to/unikraft` to build against another checkout. The ENA
-samples also read `ENA_ROOT`, which defaults to a sibling
-`Unikraft-ENA` checkout.
+See `skills/netkraft-app-porting/SKILL.md` for a full porting and benchmarking guide.
 
-### Unikraft queue and core ownership
+### Unikraft Queue, Sharding, and SMP Ownership
+By default, `NetdevShim.init()` requests one RX queue and one TX queue. Pass queue counts after the descriptor sizes to request more queues. Bind per-queue `ukallocpool` instances with `bindRxQueuePool()` and `bindTxQueuePool()` before `init()` so each poller core allocates without shared allocator locks. Unbound queues fall back to the shim allocator.
 
-By default, `NetdevShim.init()` requests one RX queue and one TX queue.
-Pass queue counts after the descriptor sizes to request more queues.
-The shim checks the advertised limits and configures every queue ID.
-`pollRx()` polls queues in round-robin order from one caller.
-For each RX packet, the shim copies bytes into its packet ring.
-It then frees the received `uk_netbuf` on that caller's core.
-TX packets use the shim allocator, or the pool bound to the leading TX queue.
-If `tx_one` accepts a packet, the driver owns it and frees it after completion.
-If all selected queues reject it, NetKraft frees the packet.
-
-Bind a per-queue pool with `bindRxQueuePool()` and `bindTxQueuePool()` before
-`init()`. Each bound RX queue refills from its own pool and each bound TX
-queue stages frames in its own pool, so a poller core allocates without
-touching shared allocator locks (unikraft `ukallocpool` ownership rules).
-Unbound queues fall back to the shim allocator.
-
-All queues share one packet ring and one socket table.
-Poll them from one pump thread until per-queue stack state and ownership controls exist.
-Do not run multiple pollers against this shared state.
-Track A plans one I/O core per NIC queue pair.
-Pin application workers to separate cores.
-Use cooperative pinned threads without preemption.
-This is the target layout, not the current NetKraft SMP implementation.
-
-Unikraft's virtio-net driver reports one queue pair and rejects configurations
-other than 1/1. Local virtio tests can therefore check only one pair.
-Multi-queue ENA validation needs an ENA device and the external ENA driver.
+For multi-core SMP workloads, NetKraft pairs each hardware queue (`NetdevQueueT`) with a private `SocketShardT` (`src/netkraft/posix/shard.d`):
+* Each shard owns a disjoint descriptor range, a private IPv4 stack, TCP and UDP endpoints, and a `SocketTableT`.
+* One pinned pump thread or FFM shard worker drives each shard without locks.
+* `netkraft.net.flow_steer` steers 4-tuple flows across shards. `ArpPropagationBus` propagates learned ARP entries between shards through lock-free `ArpSpscRing` queues.
+* Verify SMP sharding locally with `make test-sharding`, `make test-tsan`, and `make test-qemu-smp` (2 vCPUs). Multi-queue hardware validation uses `samples/ena-sharded` or `samples/tfb-ena` on an ENA device.
 
 ---
 
 ## 6. License
 
-This project is licensed under the terms of the BSD 3-Clause License. See `LICENSE` for details.
+This project is licensed under the BSD 3-Clause License.
