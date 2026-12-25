@@ -7,11 +7,15 @@ module netkraft.net.classify;
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, nextPow2AtLeast;
 import netkraft.net.wire.checksum : internetChecksum, transportChecksum;
 import netkraft.net.wire.endian : readU16BE, readU32BE, writeU16BE, writeU32BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader, ICMP_DEST_UNREACH, ICMP_TIME_EXCEEDED,
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, EthHeader, ICMP_DEST_UNREACH, ICMP_TIME_EXCEEDED,
     IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_ACK,
     TCP_HLEN_MIN, TCP_SYN, TcpHeader, UDP_HLEN,
     UdpHeader, parseEthHeader, parseIpv4Header, parseTcpHeader, parseUdpHeader,
     writeEthHeader, writeIpv4Header, writeTcpHeader, writeUdpHeader;
+import netkraft.net.wire.ipv6 : ICMPV6_DEST_UNREACH, ICMPV6_NEIGHBOR_ADVERT,
+    ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_PACKET_TOO_BIG, ICMPV6_REDIRECT,
+    ICMPV6_ROUTER_ADVERT, ICMPV6_ROUTER_SOLICIT, ICMPV6_TIME_EXCEEDED,
+    IPPROTO_ICMPV6, IPV6_HLEN, Ipv6Header, parseIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
@@ -148,9 +152,23 @@ ulong sipHash24(const(ubyte)[] msg, const ref ubyte[16] key) pure @nogc nothrow
 }
 
 /// Computes the 64-bit SipHash-2-4 MAC for a Phase 1 UDP fast-path token.
+/// Domain-separated by input length: 20 bytes for IPv4, 44 bytes for IPv6.
 ulong computeUdpTokenMac(const FlowTuple tuple, ubyte ver, ubyte tier, ushort keyId,
         uint timestampSec, const ref ubyte[16] key) pure @nogc nothrow
 {
+    if (tuple.isIpv6)
+    {
+        ubyte[44] input6;
+        input6[0 .. 16] = tuple.peerIp6[];
+        input6[16 .. 32] = tuple.localIp6[];
+        writeU16BE(input6[32 .. 34], tuple.peerPort);
+        writeU16BE(input6[34 .. 36], tuple.localPort);
+        input6[36] = ver;
+        input6[37] = tier;
+        writeU16BE(input6[38 .. 40], keyId);
+        writeU32BE(input6[40 .. 44], timestampSec);
+        return sipHash24(input6[], key);
+    }
     ubyte[20] input;
     writeU32BE(input[0 .. 4], tuple.peerIp);
     writeU32BE(input[4 .. 8], tuple.localIp);
@@ -477,22 +495,43 @@ ushort decodeSynCookieMss(ubyte idx) pure @safe @nogc nothrow
 }
 
 /// Computes a 32-bit SipHash-2-4 SYN cookie ISN carrying epoch, MSS index, and 24-bit MAC.
+/// Domain-separated: `"NKSC"` (22B) for IPv4, `"NK6C"` (46B) for IPv6.
 uint computeSynCookieIsn(const FlowTuple tuple, uint clientIsn, ubyte epoch5,
         ubyte mssIdx, const ref ubyte[16] key) pure @safe @nogc nothrow
 {
-    ubyte[22] input;
-    input[0] = cast(ubyte) 'N';
-    input[1] = cast(ubyte) 'K';
-    input[2] = cast(ubyte) 'S';
-    input[3] = cast(ubyte) 'C';
-    writeU32BE(input[4 .. 8], tuple.peerIp);
-    writeU32BE(input[8 .. 12], tuple.localIp);
-    writeU16BE(input[12 .. 14], tuple.peerPort);
-    writeU16BE(input[14 .. 16], tuple.localPort);
-    writeU32BE(input[16 .. 20], clientIsn);
-    input[20] = cast(ubyte)(epoch5 & 0x1F);
-    input[21] = cast(ubyte)(mssIdx & 0x07);
-    immutable ulong mac = sipHash24(input[], key);
+    ulong mac;
+    if (tuple.isIpv6)
+    {
+        ubyte[46] input6;
+        input6[0] = cast(ubyte) 'N';
+        input6[1] = cast(ubyte) 'K';
+        input6[2] = cast(ubyte) '6';
+        input6[3] = cast(ubyte) 'C';
+        input6[4 .. 20] = tuple.peerIp6[];
+        input6[20 .. 36] = tuple.localIp6[];
+        writeU16BE(input6[36 .. 38], tuple.peerPort);
+        writeU16BE(input6[38 .. 40], tuple.localPort);
+        writeU32BE(input6[40 .. 44], clientIsn);
+        input6[44] = cast(ubyte)(epoch5 & 0x1F);
+        input6[45] = cast(ubyte)(mssIdx & 0x07);
+        mac = sipHash24(input6[], key);
+    }
+    else
+    {
+        ubyte[22] input;
+        input[0] = cast(ubyte) 'N';
+        input[1] = cast(ubyte) 'K';
+        input[2] = cast(ubyte) 'S';
+        input[3] = cast(ubyte) 'C';
+        writeU32BE(input[4 .. 8], tuple.peerIp);
+        writeU32BE(input[8 .. 12], tuple.localIp);
+        writeU16BE(input[12 .. 14], tuple.peerPort);
+        writeU16BE(input[14 .. 16], tuple.localPort);
+        writeU32BE(input[16 .. 20], clientIsn);
+        input[20] = cast(ubyte)(epoch5 & 0x1F);
+        input[21] = cast(ubyte)(mssIdx & 0x07);
+        mac = sipHash24(input[], key);
+    }
     return (cast(uint)(epoch5 & 0x1F) << 27) | (cast(uint)(mssIdx & 0x07) << 24) | (
             cast(uint) mac & 0x00FF_FFFFU);
 }
@@ -1006,6 +1045,8 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
     immutable ushort et = eth.etherType();
     if (et == ETH_P_ARP)
         return finalizeVerdict(policy, ClassifyVerdict.control, nowMs);
+    if (et == ETH_P_IPV6)
+        return classifyIpv6Packet(policy, ps, headView, totalLen, nowMs);
     if (et != ETH_P_IP)
         return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
 
@@ -1289,6 +1330,175 @@ private size_t buildTestTcpFrame(const ref ubyte[4] srcIp, ushort sport,
     if (!writeTcpHeader(ts, th))
         return 0;
     return total;
+}
+
+/// Zero-copy IPv6 early packet classifier (called from `classifyPacket` on `ETH_P_IPV6`).
+private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy,
+        ref PacketSlice ps, const(ubyte)[] headView, size_t totalLen, ulong nowMs) @safe @nogc nothrow
+{
+    Ipv6Header ip6;
+    if (!parseIpv6Header(ps, ip6) || !ip6.isValid())
+        return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+
+    immutable size_t payLen = ip6.payloadLength();
+    if (totalLen < ETH_HLEN + IPV6_HLEN + payLen)
+        return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+
+    if (ip6.nextHeader == IPPROTO_ICMPV6)
+    {
+        ubyte icmpType;
+        if (ps.peekU8(icmpType) && (icmpType == ICMPV6_NEIGHBOR_SOLICIT
+                || icmpType == ICMPV6_NEIGHBOR_ADVERT
+                || icmpType == ICMPV6_ROUTER_SOLICIT
+                || icmpType == ICMPV6_ROUTER_ADVERT
+                || icmpType == ICMPV6_REDIRECT
+                || icmpType == ICMPV6_PACKET_TOO_BIG
+                || icmpType == ICMPV6_DEST_UNREACH
+                || icmpType == ICMPV6_TIME_EXCEEDED))
+            return finalizeVerdict(policy, ClassifyVerdict.control, nowMs);
+        return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
+    }
+
+    if (ip6.nextHeader == IPPROTO_TCP)
+    {
+        TcpHeader th;
+        if (!parseTcpHeader(ps, th) || !th.isValid())
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        if (th.isSyn() && th.isFin())
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+
+        FlowTuple tuple = FlowTuple.fromV6Bytes(ip6.dstAddr, th.dstPort(),
+                ip6.srcAddr, th.srcPort(), IPPROTO_TCP);
+        ClassifyVerdict fTier;
+        if (policy.lookupFlow(tuple, nowMs, fTier))
+        {
+            policy.stats.flowHits += 1;
+            return finalizeVerdict(policy, fTier, nowMs);
+        }
+        if (policy.synCookieEnabled && policy.loadLevel >= 2 && th.isAck()
+                && !th.isSyn() && !th.isRst())
+        {
+            ushort decodedMss;
+            if (verifySynCookie(policy, tuple, th.seqNum() - 1U,
+                    th.ackNum() - 1U, nowMs, decodedMss))
+            {
+                policy.stats.synCookieValid += 1;
+                return finalizeVerdict(policy, ClassifyVerdict.high, nowMs);
+            }
+            policy.stats.synCookieInvalid += 1;
+        }
+        if (policy.loadLevel >= 2 && th.isSyn() && !th.isAck())
+            return finalizeVerdict(policy, ClassifyVerdict.low, nowMs);
+        return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
+    }
+
+    if (ip6.nextHeader == IPPROTO_UDP)
+    {
+        UdpHeader uh;
+        if (!parseUdpHeader(ps, uh) || !uh.isValid())
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        // RFC 8200 §8.1: IPv6 UDP checksum of zero is invalid and MUST be discarded.
+        if (uh.checksum() == 0)
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+
+        immutable ushort udpLen = uh.length();
+        if (udpLen > payLen)
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+
+        FlowTuple tuple = FlowTuple.fromV6Bytes(ip6.dstAddr, uh.dstPort(),
+                ip6.srcAddr, uh.srcPort(), IPPROTO_UDP);
+        ClassifyVerdict fTier;
+        if (policy.lookupFlow(tuple, nowMs, fTier))
+        {
+            policy.stats.flowHits += 1;
+            return finalizeVerdict(policy, fTier, nowMs);
+        }
+
+        immutable size_t udpStart = ETH_HLEN + IPV6_HLEN + UDP_HLEN;
+        immutable size_t udpEnd = ETH_HLEN + IPV6_HLEN + udpLen;
+        immutable size_t viewEnd = udpEnd < headView.length ? udpEnd : headView.length;
+        if (policy.udpTokenEnabled && viewEnd >= udpStart + UDP_TOKEN_LEN)
+        {
+            const(ubyte)[] tok = headView[udpStart .. udpStart + UDP_TOKEN_LEN];
+            if (tok[0] == UDP_TOKEN_VERSION)
+            {
+                immutable ubyte tierRaw = tok[1];
+                if (tierRaw < ClassifyVerdict.control || tierRaw > ClassifyVerdict.low)
+                {
+                    policy.stats.tokenInvalid += 1;
+                    return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+                }
+                ushort keyId;
+                uint tsSec;
+                readU16BE(tok[2 .. 4], keyId);
+                readU32BE(tok[4 .. 8], tsSec);
+                immutable ulong macGot = readU64BE(tok[8 .. 16]);
+                immutable uint nowSec = cast(uint)(nowMs / 1000UL);
+                immutable bool tsOk = (tsSec <= nowSec && (nowSec - tsSec) <= policy.replayWindowSec)
+                    || (tsSec > nowSec && (tsSec - nowSec) <= policy.maxFutureSkewSec);
+                ubyte[16] key;
+                if (tsOk && policy.findActiveKey(keyId, nowMs, key))
+                {
+                    immutable ulong macExp = computeUdpTokenMac(tuple, tok[0], tierRaw, keyId, tsSec, key);
+                    if (ctEq64(macGot, macExp))
+                    {
+                        policy.stats.tokenValid += 1;
+                        return finalizeVerdict(policy, cast(ClassifyVerdict) tierRaw, nowMs);
+                    }
+                }
+                policy.stats.tokenInvalid += 1;
+                return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+            }
+        }
+        return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
+    }
+
+    return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
+}
+
+@("IPv6 early classification: NDP control, zero-csum UDP drop, SYN cookie domain separation")
+unittest
+{
+    PolicyState pol;
+    ubyte[16] k = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    pol.installKey(1, k);
+    pol.synCookieEnabled = true;
+    pol.udpTokenEnabled = true;
+    pol.loadLevel = 2;
+
+    ubyte[16] s6 = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    ubyte[16] d6 = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    // IPv6 SYN cookie verifies for exact tuple and is domain-separated from IPv4
+    auto tup6 = FlowTuple.fromV6Bytes(d6, 443, s6, 52000, IPPROTO_TCP);
+    uint cookie;
+    assert(generateSynCookie(pol, tup6, 0x1000, 1440, 1000, cookie));
+    ushort decMss;
+    assert(verifySynCookie(pol, tup6, 0x1000, cookie, 1000, decMss));
+    assert(decMss == 1440);
+
+    // NDP NS -> control verdict
+    ubyte[ETH_HLEN + IPV6_HLEN + 8] ndpFrame;
+    ndpFrame[12] = 0x86;
+    ndpFrame[13] = 0xDD;
+    ndpFrame[ETH_HLEN] = 0x60; // version 6
+    ndpFrame[ETH_HLEN + 5] = 8; // payloadLen = 8
+    ndpFrame[ETH_HLEN + 6] = IPPROTO_ICMPV6;
+    ndpFrame[ETH_HLEN + 7] = 255;
+    ndpFrame[ETH_HLEN + IPV6_HLEN] = ICMPV6_NEIGHBOR_SOLICIT;
+    assert(classifyPacket(pol, ndpFrame[], ndpFrame.length, 1000) == ClassifyVerdict.control);
+
+    // UDPv6 with zero checksum -> drop
+    ubyte[ETH_HLEN + IPV6_HLEN + UDP_HLEN] udp0;
+    udp0[12] = 0x86;
+    udp0[13] = 0xDD;
+    udp0[ETH_HLEN] = 0x60;
+    udp0[ETH_HLEN + 5] = UDP_HLEN;
+    udp0[ETH_HLEN + 6] = IPPROTO_UDP;
+    udp0[ETH_HLEN + 7] = 64;
+    udp0[ETH_HLEN + IPV6_HLEN + 4] = 0;
+    udp0[ETH_HLEN + IPV6_HLEN + 5] = UDP_HLEN; // length = 8, checksum = 0
+    assert(classifyPacket(pol, udp0[], udp0.length, 1000) == ClassifyVerdict.drop);
 }
 
 @("SipHash-2-4 matches official Aumasson-Bernstein 15-byte test vector")
