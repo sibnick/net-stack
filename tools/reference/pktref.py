@@ -1463,9 +1463,8 @@ def scenario_tcp_wire():
     r.ingest_tcp(250, 31337, 8080, 700001, 3010, FIN | ACK, 16384)
     r.state(9, "closeWait")
     r.eof(9, 1)
-    # READABLE (EOF) only: this layer reports send as closed once the
-    # peer FIN arrived, so WRITABLE stays clear in CLOSE-WAIT.
-    r.ready(9, 1)
+    # CLOSE_WAIT is readable at EOF and remains writable until local FIN.
+    r.ready(9, 3)
     r.recv_eof(9)
     r.close(9, 260)
     r.opened(9, 0)
@@ -1571,10 +1570,10 @@ def scenario_tcp_rst():
         " no frame and arms the quad ghost."
     )
     r.ingest_tcp(30, 30000, 80, 1001, 2001, RST | ACK, 16384)
-    r.softerr(9, "closed")
+    r.softerr(9, "connReset")
     r.ready(9, 5)
     r.state(9, "closed")
-    r.recv_err(9, "closed")
+    r.recv_err(9, "connReset")
     r.close(9, 40)
     r.opened(9, 0)
     lines.append("")

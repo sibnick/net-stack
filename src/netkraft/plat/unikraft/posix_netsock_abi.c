@@ -110,6 +110,8 @@ static struct nk_reuse_entry *nk_reuse_find(int nkfd)
 {
 	unsigned i;
 
+	if (!nk_reuse_ready || nkfd < 0)
+		return NULL;
 	for (i = 0; i < NK_REUSE_MAX; i++)
 		if (nk_reuse[i].nkfd == nkfd)
 			return &nk_reuse[i];
@@ -166,6 +168,7 @@ extern long netkraft_posix_sendto(int fd, const unsigned char *ip, int port,
                                   const unsigned char *data, size_t len);
 extern long netkraft_posix_recvfrom(int fd, unsigned char *buf, size_t len,
                                     unsigned char *src_ip, int *src_port);
+extern int netkraft_posix_shutdown(int fd, int how);
 extern int netkraft_posix_close(int fd);
 extern int netkraft_posix_getsockname(int fd, unsigned char *ip, int *port);
 extern int netkraft_posix_getpeername(int fd, unsigned char *ip, int *port);
@@ -1587,13 +1590,27 @@ static int nk_close(posix_sock *sock)
 	return rc;
 }
 
-static int nk_shutdown(posix_sock *sock, int how __unused)
-{
-	struct nk_track_args a = { sock };
+struct nk_shutdown_args {
+	posix_sock *sock;
+	int how;
+};
 
-	(void) how;
-	nk_shard_run(nk_shard(sock), op_track_publish, &a);
-	return 0;
+static long op_shutdown(void *p)
+{
+	struct nk_shutdown_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = netkraft_posix_shutdown(nk_fd(a->sock), a->how);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
+}
+
+static int nk_shutdown(posix_sock *sock, int how)
+{
+	struct nk_shutdown_args a = { sock, how };
+
+	return (int) nk_shard_run_io(nk_shard(sock), nk_fd(sock),
+				     op_shutdown, &a);
 }
 
 struct nk_name_args {
@@ -1846,18 +1863,24 @@ static int nk_setsockopt(posix_sock *sock, int level, int optname,
 {
 	struct nk_track_args a = { sock };
 
-	if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY &&
-	    optval != NULL && optlen >= (socklen_t) sizeof(int)) {
+	if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY) {
+		if (optval == NULL)
+			return -EFAULT;
+		if (optlen < (socklen_t) sizeof(int))
+			return -EINVAL;
 		struct nk_v6only_args va = { sock, *(const int *) optval };
 
 		return (int) nk_shard_run(nk_shard(sock), op_set_v6only, &va);
 	}
-	if (level == SOL_SOCKET && optname == SO_REUSEPORT &&
-	    optval != NULL && optlen >= (socklen_t) sizeof(int)) {
+	if (level == SOL_SOCKET && optname == SO_REUSEPORT) {
 		/* Table bookkeeping only, safe on the caller thread.
 		 * [Ticket b121c32b13] */
+		if (optval == NULL)
+			return -EFAULT;
+		if (optlen < (socklen_t) sizeof(int))
+			return -EINVAL;
 		const int *on = optval;
-		struct nk_reuse_entry *e;
+		struct nk_reuse_entry *e = NULL;
 		int rc = 0;
 
 		nk_meta_lock_acquire();
@@ -1927,7 +1950,7 @@ static long op_poll_masked(void *p)
 
 	(void) nk_track_locked(a->sock);
 	return (long) ((unsigned int) uk_posix_poll_one(nk_fd(a->sock)) &
-	               a->mask);
+	               (a->mask | NK_POLL_ERR | NK_POLL_HUP));
 }
 
 #if CONFIG_LIBPOSIX_SOCKET_POLLED

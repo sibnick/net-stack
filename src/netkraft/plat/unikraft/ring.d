@@ -68,6 +68,8 @@ struct PacketSlot
 }
 
 /// Power-of-two ring buffer for staging packets between driver and stack.
+/// Single-producer / single-consumer with external synchronization: callers
+/// must serialize concurrent push/pop/reset calls across threads.
 struct PacketRing(size_t Capacity = DEFAULT_RING_CAPACITY)
 {
     static assert(Capacity > 0 && (Capacity & (Capacity - 1)) == 0,

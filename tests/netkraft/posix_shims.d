@@ -2414,6 +2414,10 @@ unittest
             30000, 80, 1001, iss + 1, TCP_PSH | TCP_ACK, 4096, o1[],
             cast(const(ubyte)[]) "ok", f[]);
     assert(e.tbl.ingest(f[0 .. fn], 20, r[]) == 0);
+    // Drain unread RX data so close() sends FIN into TIME_WAIT instead of RST.
+    ubyte[8] rxTmp;
+    size_t rxN;
+    assert(e.tbl.recv(acc, rxTmp[], rxN) == SocketError.ok && rxN == 2);
     size_t txLen;
     assert(e.tbl.close(acc, 30, f[], txLen) == SocketError.ok);
     fn = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000, 80,

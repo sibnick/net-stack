@@ -3,7 +3,7 @@ module netkraft.plat.unikraft.netdev;
 
 import netkraft.net.classify : ClassifyVerdict, PolicyState, SYN_COOKIE_FRAME_LEN,
     buildStatelessQuicRetryFrame, buildStatelessSynCookieFrame, classifyPacket;
-import netkraft.net.wire.checksum : tcpChecksum, udpChecksum;
+import netkraft.net.wire.checksum : tcpChecksum, tcpv6Checksum, udpChecksum, udpv6Checksum;
 import netkraft.net.wire.headers : ETH_HLEN, IPV4_HLEN_MIN, IPPROTO_TCP,
     IPPROTO_UDP, TCP_HLEN_MIN, UDP_HLEN;
 import netkraft.plat.unikraft.alloc : UkAllocator, UkAllocOps;
@@ -120,49 +120,100 @@ private void completeRxPartialCsum(void* data, ushort len, ref ubyte flags) @tru
     if ((flags & UK_NETBUF_F_PARTIAL_CSUM) == 0)
         return;
     flags = cast(ubyte)(flags & ~UK_NETBUF_F_PARTIAL_CSUM);
-    if (data is null || len < ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN)
+    if (data is null || len < ETH_HLEN + UDP_HLEN)
         return;
     ubyte[] frame = (cast(ubyte*) data)[0 .. len];
-    if (frame[12] != 0x08 || frame[13] != 0x00 || (frame[ETH_HLEN] >> 4) != 4)
-        return; // not IPv4
-    immutable size_t ihlBytes = cast(size_t)(frame[14] & 0x0F) * 4;
-    if (ihlBytes < IPV4_HLEN_MIN || ETH_HLEN + ihlBytes + UDP_HLEN > len)
-        return;
-    immutable ushort totalLen = cast(ushort)((cast(ushort) frame[16] << 8) | frame[17]);
-    if (totalLen < ihlBytes || ETH_HLEN + totalLen > len)
-        return;
-    // IPv4 flags ride in the top three bits of byte 6: bit 0x20 is MF,
-    // the rest plus byte 7 carry the fragment offset.
-    if ((frame[ETH_HLEN + 6] & 0x20) != 0 || (frame[ETH_HLEN + 6] & 0x1F) != 0
-            || frame[ETH_HLEN + 7] != 0)
-        return; // fragment: the transport checksum model does not apply
-    immutable size_t l4 = ETH_HLEN + ihlBytes;
-    immutable size_t l4End = ETH_HLEN + totalLen;
-    immutable ubyte proto = frame[ETH_HLEN + 9];
-    ubyte[4] srcIp;
-    srcIp[] = frame[ETH_HLEN + 12 .. ETH_HLEN + 16];
-    ubyte[4] dstIp;
-    dstIp[] = frame[ETH_HLEN + 16 .. ETH_HLEN + 20];
-    if (proto == IPPROTO_TCP)
+    ushort ethType = cast(ushort)((cast(ushort) frame[12] << 8) | frame[13]);
+    size_t l3Off = ETH_HLEN;
+    // Unwrap a single 802.1Q VLAN tag if present.
+    if (ethType == 0x8100)
     {
-        if (l4End < l4 + TCP_HLEN_MIN)
+        if (len < ETH_HLEN + 4 + UDP_HLEN)
             return;
-        frame[l4 + 16 .. l4 + 18] = 0;
-        immutable ushort csum = tcpChecksum(srcIp, dstIp, frame[l4 .. l4End]);
-        frame[l4 + 16] = cast(ubyte)(csum >> 8);
-        frame[l4 + 17] = cast(ubyte) csum;
-        flags |= UK_NETBUF_F_DATA_VALID;
+        ethType = cast(ushort)((cast(ushort) frame[16] << 8) | frame[17]);
+        l3Off = ETH_HLEN + 4;
+    }
+    if (ethType == 0x0800)
+    {
+        if (len < l3Off + IPV4_HLEN_MIN + UDP_HLEN || (frame[l3Off] >> 4) != 4)
+            return;
+        immutable size_t ihlBytes = cast(size_t)(frame[l3Off] & 0x0F) * 4;
+        if (ihlBytes < IPV4_HLEN_MIN || l3Off + ihlBytes + UDP_HLEN > len)
+            return;
+        immutable ushort totalLen = cast(ushort)((cast(ushort) frame[l3Off + 2] << 8) | frame[l3Off + 3]);
+        if (totalLen < ihlBytes || l3Off + totalLen > len)
+            return;
+        // IPv4 flags ride in the top three bits of byte 6: bit 0x20 is MF,
+        // the rest plus byte 7 carry the fragment offset.
+        if ((frame[l3Off + 6] & 0x20) != 0 || (frame[l3Off + 6] & 0x1F) != 0
+                || frame[l3Off + 7] != 0)
+            return;
+        immutable size_t l4 = l3Off + ihlBytes;
+        immutable size_t l4End = l3Off + totalLen;
+        immutable ubyte proto = frame[l3Off + 9];
+        ubyte[4] srcIp;
+        srcIp[] = frame[l3Off + 12 .. l3Off + 16];
+        ubyte[4] dstIp;
+        dstIp[] = frame[l3Off + 16 .. l3Off + 20];
+        if (proto == IPPROTO_TCP)
+        {
+            if (l4End < l4 + TCP_HLEN_MIN)
+                return;
+            frame[l4 + 16 .. l4 + 18] = 0;
+            immutable ushort csum = tcpChecksum(srcIp, dstIp, frame[l4 .. l4End]);
+            frame[l4 + 16] = cast(ubyte)(csum >> 8);
+            frame[l4 + 17] = cast(ubyte) csum;
+            flags |= UK_NETBUF_F_DATA_VALID;
+            return;
+        }
+        if (proto == IPPROTO_UDP)
+        {
+            if (l4End < l4 + UDP_HLEN)
+                return;
+            frame[l4 + 6 .. l4 + 8] = 0;
+            immutable ushort csum = udpChecksum(srcIp, dstIp, frame[l4 .. l4End]);
+            frame[l4 + 6] = cast(ubyte)(csum >> 8);
+            frame[l4 + 7] = cast(ubyte) csum;
+            flags |= UK_NETBUF_F_DATA_VALID;
+        }
         return;
     }
-    if (proto == IPPROTO_UDP)
+    if (ethType == 0x86DD)
     {
-        if (l4End < l4 + UDP_HLEN)
+        enum size_t IPV6_HLEN = 40;
+        if (len < l3Off + IPV6_HLEN + UDP_HLEN || (frame[l3Off] >> 4) != 6)
             return;
-        frame[l4 + 6 .. l4 + 8] = 0;
-        immutable ushort csum = udpChecksum(srcIp, dstIp, frame[l4 .. l4End]);
-        frame[l4 + 6] = cast(ubyte)(csum >> 8);
-        frame[l4 + 7] = cast(ubyte) csum;
-        flags |= UK_NETBUF_F_DATA_VALID;
+        immutable ushort payloadLen = cast(ushort)((cast(ushort) frame[l3Off + 4] << 8) | frame[l3Off + 5]);
+        immutable size_t l4 = l3Off + IPV6_HLEN;
+        immutable size_t l4End = l4 + payloadLen;
+        if (l4End > len)
+            return;
+        immutable ubyte nextHdr = frame[l3Off + 6];
+        ubyte[16] srcIp6;
+        srcIp6[] = frame[l3Off + 8 .. l3Off + 24];
+        ubyte[16] dstIp6;
+        dstIp6[] = frame[l3Off + 24 .. l3Off + 40];
+        if (nextHdr == IPPROTO_TCP)
+        {
+            if (payloadLen < TCP_HLEN_MIN)
+                return;
+            frame[l4 + 16 .. l4 + 18] = 0;
+            immutable ushort csum = tcpv6Checksum(srcIp6, dstIp6, frame[l4 .. l4End]);
+            frame[l4 + 16] = cast(ubyte)(csum >> 8);
+            frame[l4 + 17] = cast(ubyte) csum;
+            flags |= UK_NETBUF_F_DATA_VALID;
+            return;
+        }
+        if (nextHdr == IPPROTO_UDP)
+        {
+            if (payloadLen < UDP_HLEN)
+                return;
+            frame[l4 + 6 .. l4 + 8] = 0;
+            immutable ushort csum = udpv6Checksum(srcIp6, dstIp6, frame[l4 .. l4End]);
+            frame[l4 + 6] = cast(ubyte)(csum >> 8);
+            frame[l4 + 7] = cast(ubyte) csum;
+            flags |= UK_NETBUF_F_DATA_VALID;
+        }
     }
 }
 
@@ -971,7 +1022,7 @@ struct NetdevShim
                             received++;
                     }
                     else
-                        ioError = true;
+                        classifierStats.rxClassifiedDrop++;
 
                     if (ops.freeNetbufFn !is null)
                         ops.freeNetbufFn(ops.devHandle, pkt);
@@ -1153,7 +1204,9 @@ struct NetdevShim
         // An open batch window defers the flush: the frame stays in
         // the ring, and endTxBatch sends the batch with one doorbell.
         // [Ticket 9708d7c1cd]
-        if (txBatchDepth == 0)
+        import core.atomic : MemoryOrder, atomicLoad;
+
+        if (atomicLoad!(MemoryOrder.acq)(*cast(shared int*) &txBatchDepth) == 0)
             flushAllTx(); // a refused batch stays staged for the pump
         return true;
     }
@@ -1164,10 +1217,12 @@ struct NetdevShim
     /// The caller must be the sole owner of the device for the whole
     /// window: callers hold shard 0's shim lock, the same lock that
     /// serializes every other submit path [Ticket 9708d7c1cd].
-    /// Windows nest; every close sends what the ring holds.
+    /// Windows nest; the final close sends what the ring holds.
     void beginTxBatch() @trusted
     {
-        txBatchDepth++;
+        import core.atomic : atomicOp;
+
+        atomicOp!"+="(*cast(shared int*) &txBatchDepth, 1);
     }
 
     /// Closes one batch window and sends whatever the staging ring
@@ -1186,9 +1241,20 @@ struct NetdevShim
 
     bool endTxBatch() @trusted
     {
-        if (txBatchDepth > 0)
-            txBatchDepth--;
-        if (!txDeferFlush && txRing.count() > 0)
+        import core.atomic : MemoryOrder, atomicLoad, cas;
+
+        auto depthPtr = cast(shared int*) &txBatchDepth;
+        int cur = atomicLoad!(MemoryOrder.acq)(*depthPtr);
+        while (cur > 0)
+        {
+            if (cas(depthPtr, cur, cur - 1))
+            {
+                cur -= 1;
+                break;
+            }
+            cur = atomicLoad!(MemoryOrder.acq)(*depthPtr);
+        }
+        if (cur == 0 && !txDeferFlush && txRing.count() > 0)
             return flushAllTx() > 0;
         return false;
     }
@@ -1456,9 +1522,6 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         rxRings.reset();
         rxRings.setWeights(rxRings.DEFAULT_HIGH_WEIGHT,
                 rxRings.DEFAULT_NORMAL_WEIGHT);
-        txQ[] = null;
-        txHead = 0;
-        txCountPut(0);
         policy = p;
         maxInspectPerPoll = inspectLimit;
         classifierStats = NetdevClassifierStats.init;
@@ -1479,9 +1542,6 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         rxRings.reset();
         rxRings.setWeights(rxRings.DEFAULT_HIGH_WEIGHT,
                 rxRings.DEFAULT_NORMAL_WEIGHT);
-        txQ[] = null;
-        txHead = 0;
-        txCountPut(0);
         classifierStats = NetdevClassifierStats.init;
         lastRxTsNs = 0;
         ioError = false;
@@ -1568,7 +1628,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     /// Returns the number of outgoing packets waiting in the TX ring.
     size_t txPending() const
     {
-        return txCount;
+        return txCountGet();
     }
 
     /// Returns classifier and ring counters for this queue.
@@ -1752,7 +1812,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
                         received++;
                 }
                 else
-                    ioError = true;
+                    classifierStats.rxClassifiedDrop++;
 
                 if (ops.freeNetbufFn !is null)
                     ops.freeNetbufFn(ops.devHandle, slot.pkt);
@@ -1808,7 +1868,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             auto sp = &slots[i];
             if (sp.data is null || sp.len == 0 || sp.len > MAX_PACKET_LEN)
             {
-                ioError = true;
+                classifierStats.rxClassifiedDrop++;
                 if (ops.freeNetbufFn !is null)
                     ops.freeNetbufFn(ops.devHandle, sp.pkt);
                 i++;
@@ -1835,7 +1895,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         {
             if (rest.data is null || rest.len == 0 || rest.len > MAX_PACKET_LEN)
             {
-                ioError = true;
+                classifierStats.rxClassifiedDrop++;
                 if (ops.freeNetbufFn !is null)
                     ops.freeNetbufFn(ops.devHandle, rest.pkt);
                 continue;
@@ -1952,8 +2012,11 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
         // flush loop. [Ticket d9e9369b56]
         lockTx();
         int rc = ops.txOneFn(ops.devHandle, qid, nb);
+        immutable bool ok = rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0;
+        if (ok)
+            kickTx();
         unlockTx();
-        if (rc >= 0 && (rc & UK_NETDEV_STATUS_SUCCESS) != 0)
+        if (ok)
             return true;
 
         if (ops.freeNetbufFn !is null)
@@ -1966,18 +2029,21 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     {
         if (!bound || pkt.length == 0 || pkt.length > TX_IMMEDIATE_MAX_BYTES)
         {
+            lockTx();
             classifierStats.txImmediateFailed++;
+            unlockTx();
             return false;
         }
         if (!transmitImmediateSlice(pkt))
         {
+            lockTx();
             classifierStats.txImmediateFailed++;
+            unlockTx();
             return false;
         }
-        // Ring the doorbell for this one-frame submit on a
-        // deferred-notify driver. [Ticket 9708d7c1cd]
-        kickTx();
+        lockTx();
         classifierStats.txImmediateSent++;
+        unlockTx();
         return true;
     }
 
@@ -2005,8 +2071,11 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             return false;
         if (offload.gsoTcp4)
         {
+            immutable ushort gsoHdr = gsoHeaderLen(pkt);
             if (!supportsSegmentOffload() || ops.netbufSetGsoFn is null
-                    || offload.gsoSize == 0 || pkt.length > GSO_FRAME_MAX || gsoHeaderLen(pkt) == 0)
+                    || offload.gsoSize < 64 || pkt.length > GSO_FRAME_MAX
+                    || gsoHdr == 0 || pkt.length <= gsoHdr
+                    || (offload.partialCsum && ops.netbufSetPartialCsumFn is null))
                 return false;
         }
         else if (pkt.length > MAX_PACKET_LEN)
@@ -2112,7 +2181,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
     // run before the gate (fullness checks, flush sizing), so every
     // access crosses the gate boundary atomically. [Ticket
     // d9e9369b56]
-    private size_t txCountGet() @trusted
+    private size_t txCountGet() const @trusted
     {
         import core.atomic : MemoryOrder, atomicLoad;
 
@@ -2198,11 +2267,12 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             popTxHead();
             freeNetbuf(nb);
         }
-        unlockTx();
         // One doorbell per submitted batch on a deferred-notify
-        // driver. [Ticket 9708d7c1cd]
+        // driver, issued under txGate so kickUnsupported stays safe.
+        // [Ticket 9708d7c1cd]
         if (sent > 0)
             kickTx();
+        unlockTx();
         return sent;
     }
 
@@ -2234,6 +2304,9 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             popTxHead();
             freeNetbuf(nb);
         }
+        txQ[] = null;
+        txHead = 0;
+        txCountPut(0);
         unlockTx();
     }
 }

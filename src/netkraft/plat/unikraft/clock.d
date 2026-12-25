@@ -4,7 +4,7 @@ module netkraft.plat.unikraft.clock;
 @safe @nogc nothrow:
 
 /// Function pointer type returning time in nanoseconds.
-alias ClockReadFn = ulong function() @nogc nothrow;
+alias ClockReadFn = ulong function() @safe @nogc nothrow;
 
 version (Unikraft)
 {
@@ -73,7 +73,7 @@ struct PlatformClock
     }
 
     /// Returns monotonic time in nanoseconds.
-    ulong monotonicNs() @trusted
+    ulong monotonicNs()
     {
         if (monotonicHook !is null)
             return monotonicHook();
@@ -96,7 +96,7 @@ struct PlatformClock
     }
 
     /// Returns wall-clock time in nanoseconds since the Unix epoch.
-    ulong wallNs() @trusted
+    ulong wallNs()
     {
         if (wallHook !is null)
             return wallHook();

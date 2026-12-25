@@ -98,6 +98,10 @@ int mapFfmSocketError(SocketError err) pure
             return -12; // -ENOMEM
         case SocketError.messageTooBig:
             return -90; // -EMSGSIZE
+        case SocketError.addrInUse:
+            return -98; // -EADDRINUSE
+        case SocketError.connReset:
+            return -104; // -ECONNRESET
     }
 }
 

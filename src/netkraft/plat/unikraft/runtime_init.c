@@ -116,6 +116,8 @@ static int nk_parse_cidr(const char *s, uint8_t ip[4], uint8_t mask[4])
 	ip_buf[ip_len] = '\0';
 	if (nk_parse_ipv4(ip_buf, ip) != 0)
 		return -1;
+	if (*(slash + 1) == '\0')
+		return -1;
 	for (const char *p = slash + 1; *p; p++) {
 		if (*p < '0' || *p > '9')
 			return -1;
