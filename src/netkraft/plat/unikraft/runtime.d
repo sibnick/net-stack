@@ -15,10 +15,12 @@ extern (C) void netkraft_runtime_einfo_ipv4(ubyte* ip, ubyte* mask, ubyte* gw, u
 extern (C) int netkraft_posix_selftest();
 extern (C) void netkraft_posix_lock();
 extern (C) void netkraft_posix_unlock();
+extern (C) void* netkraft_posix_wake_acquire(int fd);
+extern (C) void netkraft_posix_wake_commit(void* handle, int evset, int evclr);
 
 version (NETKRAFT_MODE_FFM_MQ)
 {
-    import core.atomic : atomicLoad, atomicStore, MemoryOrder;
+    import core.atomic : atomicLoad, atomicStore, cas, MemoryOrder;
     import netkraft.ffm.abi : FfmShardOpsT, ipv4ToBe;
     import netkraft.meta.config : SocketLimits;
     import netkraft.net.flow_steer : FlowSteerConfig;
@@ -35,8 +37,7 @@ version (NETKRAFT_MODE_FFM_MQ)
     private enum SocketLimits FfmShardLimits = SocketLimits(16, 512, 512, 4096, 4096, 512);
     alias FfmOps = FfmShardOpsT!FfmShardLimits;
 
-    extern (C) void* netkraft_posix_wake_acquire(int fd);
-    extern (C) void netkraft_posix_wake_commit(void* handle, int evset, int evclr);
+    extern (C) int netkraft_ffm_is_active();
     extern (C) void netkraft_uk_sched_yield() @nogc nothrow;
     private extern (C) int printf(const char*, ...);
 
@@ -61,6 +62,7 @@ version (NETKRAFT_MODE_FFM_MQ)
     private __gshared ArpPropagationBus arpBus = void;
     private __gshared WakeItem[FfmOps.FD_STRIDE] wakeBatch;
     private __gshared size_t wakeCount;
+    private shared uint ffmPollBusy = 0;
     private __gshared uint localIpBe;
     private __gshared ushort activeShards = 1;
 
@@ -167,12 +169,22 @@ version (NETKRAFT_MODE_FFM_MQ)
 
     extern (C) int netkraft_runtime_poll() @trusted
     {
+        if (!cas(&ffmPollBusy, 0u, 1u))
+            return 0;
+        scope (exit)
+            atomicStore!(MemoryOrder.rel)(ffmPollBusy, 0u);
+
         RxCtx rxCtx;
         rxCtx.shard = 0;
         rxCtx.work = 0;
-        wakeCount = 0;
 
         netkraft_posix_lock();
+        if (netkraft_ffm_is_active())
+        {
+            netkraft_posix_unlock();
+            return 0;
+        }
+        wakeCount = 0;
         rxCtx.nowMs = clock.monotonicMs();
         bool skipToUnlock = false;
 
@@ -482,10 +494,15 @@ else
         ];
     }
 
+    private struct InlineWakeItem
+    {
+        void* handle;
+        int evset;
+        int evclr;
+    }
+
     private __gshared int[table.NDESCRIPTORS] published;
     private __gshared ulong[table.NDESCRIPTORS] lastPulse;
-    private __gshared int[table.NDESCRIPTORS] dirtyFds;
-    private __gshared int[table.NDESCRIPTORS] dirtyLevel;
     private __gshared int[table.NDESCRIPTORS] activeFds;
     private __gshared int[table.NDESCRIPTORS] activePos;
     private __gshared int activeCount;
@@ -749,7 +766,10 @@ else
         if (hasPosixTxHold(0))
             flushPosixTxHold(0);
 
-        int dirtyN = 0;
+        InlineWakeItem[64] localWakes;
+        size_t localN = 0;
+        ulong[(table.NDESCRIPTORS + 63) / 64] seen;
+
         if (table.anyWakeEvents())
         {
             size_t cursor = 0;
@@ -758,56 +778,89 @@ else
                 int fd = table.nextWakeEvent(cursor);
                 if (fd < 0)
                     break;
-                table.clearWakeEvent(fd);
+                if (fd >= cast(int) table.NDESCRIPTORS)
+                {
+                    table.clearWakeEvent(fd);
+                    continue;
+                }
+                int cur = wakeEvents(table.ready(fd));
+                int prev = published[fd];
                 bool dipTx, dipRx;
+                // Only peek/clear when we have room to enqueue a commit.
+                if (localN >= localWakes.length)
+                    break;
+                table.clearWakeEvent(fd);
                 table.takeWakeDip(fd, dipTx, dipRx);
-                dirtyFds[dirtyN] = fd;
-                int ev = wakeEvents(table.ready(fd));
-                if (dipTx || dipRx)
-                    ev |= 0x4000_0000;
-                dirtyLevel[dirtyN] = ev;
-                dirtyN++;
+                seen[fd >> 6] |= 1UL << (fd & 63);
+                bool force = dipTx || dipRx;
+                if (!force && cur == prev)
+                    continue;
+                lastPulse[fd] = nowMs;
+                published[fd] = cur;
+                if (cur != 0)
+                    activeAdd(fd);
+                else
+                    activeRemove(fd);
+                int evclr = prev & ~cur;
+                int evset = cur;
+                if (evset != 0 || evclr != 0)
+                {
+                    void* handle = netkraft_posix_wake_acquire(fd);
+                    if (handle !is null)
+                    {
+                        localWakes[localN] = InlineWakeItem(handle, evset, evclr);
+                        localN++;
+                    }
+                }
             }
         }
 
         bool doRearm = (activeCount > 0 && nowMs - lastRearmMs >= 10);
         if (doRearm)
         {
-            lastRearmMs = nowMs;
-            for (int i = 0; i < activeCount; i++)
+            bool finishedRearm = true;
+            for (int i = activeCount - 1; i >= 0; i--)
             {
                 int fd = activeFds[i];
-                int ev = wakeEvents(table.ready(fd));
-                if (ev != published[fd] || (ev != 0 && nowMs - lastPulse[fd] >= 10))
+                if (fd < 0 || fd >= cast(int) table.NDESCRIPTORS)
+                    continue;
+                if ((seen[fd >> 6] & (1UL << (fd & 63))) != 0)
+                    continue;
+                int cur = wakeEvents(table.ready(fd));
+                int prev = published[fd];
+                if (cur != prev || (cur != 0 && nowMs - lastPulse[fd] >= 10))
                 {
-                    dirtyFds[dirtyN] = fd;
-                    dirtyLevel[dirtyN] = ev | 0x4000_0000;
-                    dirtyN++;
+                    if (localN >= localWakes.length)
+                    {
+                        finishedRearm = false;
+                        break;
+                    }
+                    lastPulse[fd] = nowMs;
+                    published[fd] = cur;
+                    if (cur != 0)
+                        activeAdd(fd);
+                    else
+                        activeRemove(fd);
+                    int evclr = prev & ~cur;
+                    int evset = cur;
+                    if (evset != 0 || evclr != 0)
+                    {
+                        void* handle = netkraft_posix_wake_acquire(fd);
+                        if (handle !is null)
+                        {
+                            localWakes[localN] = InlineWakeItem(handle, evset, evclr);
+                            localN++;
+                        }
+                    }
                 }
             }
+            if (finishedRearm)
+                lastRearmMs = nowMs;
         }
         netkraft_posix_unlock();
 
-        for (int i = 0; i < dirtyN; i++)
-        {
-            int fd = dirtyFds[i];
-            int raw = dirtyLevel[i];
-            bool force = (raw & 0x4000_0000) != 0;
-            int cur = raw & ~0x4000_0000;
-            int prev = published[fd];
-            if (!force && cur == prev)
-                continue;
-            lastPulse[fd] = nowMs;
-            published[fd] = cur;
-            if (cur != 0)
-                activeAdd(fd);
-            else
-                activeRemove(fd);
-            if (prev != 0)
-                netkraft_posix_wake(fd, 0, prev);
-            if (cur != 0)
-                netkraft_posix_wake(fd, cur, 0);
-        }
+        for (size_t i = 0; i < localN; i++)
+            netkraft_posix_wake_commit(localWakes[i].handle, localWakes[i].evset, localWakes[i].evclr);
 
         version (NETKRAFT_DIAG)
             diagWindow(nowMs);
