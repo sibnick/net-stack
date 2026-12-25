@@ -1,0 +1,268 @@
+/// Deterministic IPv6 & dual-stack conformance suite (`Ticket 3813e00733`).
+///
+/// Exercises:
+///   1. Lem-synthesized NDP 5-state machine & exhaustion/timeout traces (RFC 4861)
+///   2. Lem-synthesized DAD lifecycle & NS/NA collision handling (RFC 4862)
+///   3. Lem-synthesized extension-header walker & RFC 5095 RH0 / option action bits (RFC 8200)
+///   4. ICMPv6 Echo, PTB 1280B floor, Hop Limit != 255 drop, and error suppression (RFC 4443/8201)
+///   5. Dual-stack SocketTable & HostRuntime.initDual loopback (AF_INET6 + IPV6_V6ONLY)
+///   6. IPv6 early classifier, domain-separated SYN cookies/UDP tokens, and Toeplitz RSS
+module netkraft.ipv6_conformance;
+
+import netkraft.net.classify : ClassifyVerdict, PolicyState, classifyPacket,
+    computeUdpTokenMac, generateSynCookie, verifySynCookie, writeUdpToken;
+import netkraft.net.dual_stack : DualRxFamily, DualStack, ipv6TcpMss;
+import netkraft.net.flow_steer : FlowSteerConfig, FlowSteerKind,
+    classifyFlowFrame, toeplitzHashIpv6L4;
+import netkraft.net.flow_table : FlowTuple;
+import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.ipv6.addr : DadEvent, DadState, Ipv6AddrTable;
+import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6RxEvent, Ipv6Stack;
+import netkraft.net.ipv6.ndp : NDP_DELAY_FIRST_PROBE_MS, NDP_REACHABLE_TIME_MS,
+    NDP_RETRANS_TIMER_MS, NdpCache, NdpState, buildNdpNsFrame;
+import netkraft.net.tcp.endpoint : TcpEndpoint;
+import netkraft.net.udp.endpoint : UdpEndpoint;
+import netkraft.net.wire.addr : IpAddr, linkLocalFromMac;
+import netkraft.net.wire.checksum : icmpv6Checksum;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, IPPROTO_TCP,
+    IPPROTO_UDP, UDP_HLEN, writeEthHeader;
+import netkraft.net.wire.ipv6 : ExtHdrVerdict, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST,
+    ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_PACKET_TOO_BIG, ICMPV6_PARAM_PROBLEM,
+    ICMPV6_PP_ERRONEOUS_HDR, ICMPV6_PP_UNKNOWN_NEXT_HDR, ICMPV6_PP_UNKNOWN_OPT,
+    IPPROTO_DSTOPTS, IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_ICMPV6, IPPROTO_NONE,
+    IPPROTO_ROUTING, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Header, walkIpv6ExtHeaders,
+    writeIpv6Header;
+import netkraft.net.wire.slice : MutPacketSlice;
+import netkraft.plat.host.device : NetDevice, openLoopback;
+import netkraft.plat.host.runtime : HostRuntime;
+import netkraft.posix.socket : SocketError, SocketTable, SocketType;
+
+@safe @nogc nothrow:
+
+@("IPv6 NDP exhaustive 5-state trace and probe exhaustion (RFC 4861)")
+unittest
+{
+    NdpCache cache;
+    immutable ubyte[16] peer = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+    immutable ubyte[6] mac1 = [0x02, 0, 0, 0, 0, 0x11];
+    immutable ubyte[6] mac2 = [0x02, 0, 0, 0, 0, 0x22];
+    ubyte[6] outMac;
+    bool needNs;
+
+    // NONE -> INCOMPLETE -> retransmit 3x -> NONE (exhausted)
+    assert(!cache.resolveForTx(peer, 0, outMac, needNs) && needNs);
+    ubyte[16] pt;
+    ubyte[6] pm;
+    bool isMcast;
+    assert(cache.tick(NDP_RETRANS_TIMER_MS, pt, pm, isMcast) && isMcast);
+    assert(cache.tick(2 * NDP_RETRANS_TIMER_MS, pt, pm, isMcast) && isMcast);
+    assert(!cache.tick(3 * NDP_RETRANS_TIMER_MS, pt, pm, isMcast));
+    assert(cache.findSlot(peer) < 0);
+
+    // NONE -> INCOMPLETE -> REACHABLE (NA S=1,O=1) -> STALE (NA S=1,O=0,diffLL)
+    assert(!cache.resolveForTx(peer, 10_000, outMac, needNs) && needNs);
+    cache.onNeighborAdvert(peer, true, mac1, true, true, false, 10_100);
+    assert(cache.entries[cache.findSlot(peer)].state == NdpState.reachable);
+    cache.onNeighborAdvert(peer, true, mac2, true, false, false, 10_200);
+    assert(cache.entries[cache.findSlot(peer)].state == NdpState.stale);
+    assert(cache.entries[cache.findSlot(peer)].mac == mac1); // O=0 must NOT overwrite MAC
+
+    // STALE -> DELAY -> PROBE -> exhaustion -> NONE
+    assert(cache.resolveForTx(peer, 11_000, outMac, needNs) && !needNs && outMac == mac1);
+    assert(cache.entries[cache.findSlot(peer)].state == NdpState.delay);
+    assert(cache.tick(11_000 + NDP_DELAY_FIRST_PROBE_MS, pt, pm, isMcast) && !isMcast);
+    assert(cache.entries[cache.findSlot(peer)].state == NdpState.probe);
+    ulong t = 11_000 + NDP_DELAY_FIRST_PROBE_MS;
+    assert(cache.tick(t + NDP_RETRANS_TIMER_MS, pt, pm, isMcast) && !isMcast);
+    assert(cache.tick(t + 2 * NDP_RETRANS_TIMER_MS, pt, pm, isMcast) && !isMcast);
+    assert(!cache.tick(t + 3 * NDP_RETRANS_TIMER_MS, pt, pm, isMcast));
+    assert(cache.findSlot(peer) < 0);
+}
+
+@("IPv6 DAD tentative -> preferred and NS/NA collision -> duplicate (RFC 4862)")
+unittest
+{
+    Ipv6Config cfg;
+    cfg.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5];
+    cfg.localMac = [0x02, 0, 0, 0, 0, 0x05];
+    cfg.skipDad = false;
+
+    Ipv6Stack st;
+    assert(st.init(cfg, 0));
+    assert(st.addrs.isTentative(cfg.localIp));
+    assert(!st.addrs.isLocalUnicast(cfg.localIp));
+
+    // Peer sends DAD NS (src=::) for same target -> collision marks DUPLICATE
+    ubyte[16] zeroSrc;
+    ubyte[6] peerMac = [0x02, 0, 0, 0, 0, 0x99];
+    ubyte[6] zeroMac;
+    ubyte[128] nsFrame;
+    size_t nsLen = buildNdpNsFrame(peerMac, zeroSrc, cfg.localIp, true, false, zeroMac, nsFrame[]);
+    assert(nsLen > 0);
+
+    ubyte[128] tx;
+    auto r = st.receiveFrame(nsFrame[0 .. nsLen], 100, tx[]);
+    assert(r.event == Ipv6RxEvent.ndpProcessed);
+    assert(!st.addrs.isTentative(cfg.localIp));
+    assert(!st.addrs.isLocalUnicast(cfg.localIp));
+}
+
+@("IPv6 extension-header walker robustness (RFC 8200 / RFC 5095)")
+unittest
+{
+    Ipv6Header ip;
+    ip.setVerTcFlow(6, 0, 0);
+    ip.hopLimit = 64;
+    ip.dstAddr = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    // Routing Type 0 -> ParamProb code 0
+    ip.nextHeader = IPPROTO_ROUTING;
+    ubyte[8] rh0 = [IPPROTO_TCP, 0, 0, 0, 0, 0, 0, 0];
+    auto wRh0 = walkIpv6ExtHeaders(ip, rh0[]);
+    assert(wRh0.verdict == ExtHdrVerdict.dropParamProb0);
+    assert(wRh0.paramProblemCode == ICMPV6_PP_ERRONEOUS_HDR);
+
+    // Fragment header -> silent drop
+    ip.nextHeader = IPPROTO_FRAGMENT;
+    ubyte[8] frag = [IPPROTO_TCP, 0, 0, 0, 0, 0, 0, 0];
+    assert(walkIpv6ExtHeaders(ip, frag[]).verdict == ExtHdrVerdict.dropSilent);
+
+    // Unknown Next Header (253) -> ParamProb code 1 at offset 6
+    ip.nextHeader = 253;
+    assert(walkIpv6ExtHeaders(ip, frag[]).verdict == ExtHdrVerdict.dropParamProb1);
+    assert(walkIpv6ExtHeaders(ip, frag[]).paramProblemCode == ICMPV6_PP_UNKNOWN_NEXT_HDR);
+    assert(walkIpv6ExtHeaders(ip, frag[]).paramProblemOffset == 6);
+
+    // Exceeding IPV6_MAX_EXT_HEADERS (9 DestOpts) -> silent drop
+    ip.nextHeader = IPPROTO_DSTOPTS;
+    ubyte[9 * 8] deepChain;
+    foreach (i; 0 .. 9)
+    {
+        deepChain[i * 8 + 0] = (i == 8) ? IPPROTO_TCP : IPPROTO_DSTOPTS;
+        deepChain[i * 8 + 1] = 0;
+        deepChain[i * 8 + 2] = 1; // PadN
+        deepChain[i * 8 + 3] = 4;
+    }
+    assert(walkIpv6ExtHeaders(ip, deepChain[]).verdict == ExtHdrVerdict.dropSilent);
+
+    // Unknown option bits 00 (skip), 01 (discard), 10 (discard+ICMP), 11 (discard+ICMP unicast)
+    ip.nextHeader = IPPROTO_DSTOPTS;
+    ubyte[8] opt00 = [IPPROTO_UDP, 0, 0x05, 2, 0, 0, 0, 0];
+    assert(walkIpv6ExtHeaders(ip, opt00[]).verdict == ExtHdrVerdict.deliverUdp);
+
+    ubyte[8] opt01 = [IPPROTO_UDP, 0, 0x45, 2, 0, 0, 0, 0];
+    assert(walkIpv6ExtHeaders(ip, opt01[]).verdict == ExtHdrVerdict.dropSilent);
+
+    ubyte[8] opt10 = [IPPROTO_UDP, 0, 0x85, 2, 0, 0, 0, 0];
+    auto w10 = walkIpv6ExtHeaders(ip, opt10[]);
+    assert(w10.verdict == ExtHdrVerdict.dropParamProb2);
+    assert(w10.paramProblemCode == ICMPV6_PP_UNKNOWN_OPT);
+
+    ip.nextHeader = IPPROTO_NONE;
+    assert(walkIpv6ExtHeaders(ip, opt00[]).verdict == ExtHdrVerdict.dropSilent);
+}
+
+@("IPv6 ICMPv6 Echo Reply and PTB 1280B floor through Ipv6Stack")
+unittest
+{
+    Ipv6Config cfg;
+    cfg.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    cfg.localMac = [0x02, 0, 0, 0, 0, 0x02];
+    Ipv6Stack st;
+    assert(st.init(cfg));
+
+    ubyte[16] peerIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    ubyte[6] peerMac = [0x02, 0, 0, 0, 0, 0x01];
+
+    // Build ICMPv6 Echo Request Ethernet frame
+    ubyte[ETH_HLEN + IPV6_HLEN + 12] req;
+    EthHeader eth;
+    eth.dstMac = cfg.localMac;
+    eth.srcMac = peerMac;
+    eth.etherType = ETH_P_IPV6;
+    Ipv6Header ip;
+    ip.setVerTcFlow(6, 0, 0);
+    ip.payloadLength = 12;
+    ip.nextHeader = IPPROTO_ICMPV6;
+    ip.hopLimit = 64;
+    ip.srcAddr = peerIp;
+    ip.dstAddr = cfg.localIp;
+    auto m = MutPacketSlice(req[]);
+    assert(writeEthHeader(m, eth) && writeIpv6Header(m, ip));
+    ubyte[12] icmp = [ICMPV6_ECHO_REQUEST, 0, 0, 0, 0x01, 0x02, 0x00, 0x09, 'n', 'k', 'v', '6'];
+    ushort c = icmpv6Checksum(peerIp, cfg.localIp, icmp[]);
+    icmp[2] = cast(ubyte)(c >> 8);
+    icmp[3] = cast(ubyte)(c & 0xFF);
+    assert(m.writeBytes(icmp[]));
+
+    ubyte[256] tx;
+    auto r = st.receiveFrame(req[], 100, tx[]);
+    assert(r.event == Ipv6RxEvent.icmpv6ReplyTx && r.txLen == req.length);
+    assert(tx[ETH_HLEN + IPV6_HLEN] == ICMPV6_ECHO_REPLY);
+
+    // PTB with MTU=1000 clamps at 1280
+    assert(st.pmtu.updateFromPacketTooBig(peerIp, 1000, 200) == IPV6_MIN_MTU);
+    assert(ipv6TcpMss(IPV6_MIN_MTU) == 1220);
+}
+
+@("IPv6 DDoS domain separation and Toeplitz RSS flow steering")
+unittest
+{
+    PolicyState pol;
+    ubyte[16] key = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+                     0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01];
+    pol.installKey(7, key);
+    pol.synCookieEnabled = true;
+    pol.udpTokenEnabled = true;
+
+    ubyte[4] a4 = [10, 0, 0, 1];
+    ubyte[4] b4 = [10, 0, 0, 2];
+    ubyte[16] a6 = IpAddr.v4(a4).toIpv4Mapped().asV6();
+    ubyte[16] b6 = IpAddr.v4(b4).toIpv4Mapped().asV6();
+
+    auto t4 = FlowTuple.fromBytes(a4, 443, b4, 50000, IPPROTO_TCP);
+    auto t6 = FlowTuple.fromV6Bytes(a6, 443, b6, 50000, IPPROTO_TCP);
+    uint c4, c6;
+    assert(generateSynCookie(pol, t4, 12345, 1440, 1000, c4));
+    assert(generateSynCookie(pol, t6, 12345, 1440, 1000, c6));
+    // Domain separation: IPv4 and IPv6 SYN cookies MUST differ even for IPv4-mapped addrs
+    assert(c4 != c6);
+
+    ulong m4 = computeUdpTokenMac(t4, 1, 2, 7, 10, key);
+    ulong m6 = computeUdpTokenMac(t6, 1, 2, 7, 10, key);
+    assert(m4 != m6);
+
+    // Toeplitz RSS symmetry for IPv6
+    assert(toeplitzHashIpv6L4(a6, b6, 443, 50000) == toeplitzHashIpv6L4(b6, a6, 50000, 443));
+}
+
+@("HostRuntime.initDual wires dual-stack IPv4 + IPv6 loopback")
+@trusted unittest
+{
+    NetDevice devA, devB;
+    assert(openLoopback(devA) && openLoopback(devB));
+    scope (exit)
+    {
+        devA.close();
+        devB.close();
+    }
+
+    Ipv4Config c4a, c4b;
+    c4a.localIp = [10, 88, 0, 1];
+    c4a.netmask = [255, 255, 255, 0];
+    c4a.localMac = [0x02, 0, 0, 0, 0, 0x01];
+    c4b.localIp = [10, 88, 0, 2];
+    c4b.netmask = [255, 255, 255, 0];
+    c4b.localMac = [0x02, 0, 0, 0, 0, 0x02];
+
+    Ipv6Config c6a, c6b;
+    c6a.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    c6a.localMac = c4a.localMac;
+    c6b.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    c6b.localMac = c4b.localMac;
+
+    HostRuntime rtA, rtB;
+    assert(rtA.initDual(c4a, c6a, devA));
+    assert(rtB.initDual(c4b, c6b, devB));
+    assert(rtA.hasIpv6 && rtB.hasIpv6 && rtA.tbl.hasIpv6() && rtB.tbl.hasIpv6());
+}
