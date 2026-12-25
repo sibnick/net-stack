@@ -14,9 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 
 public final class NetKraftIoHandler implements IoHandler {
-    private static final int MAX_FDS = 4096;
     private static final int MAX_EVENTS = 256;
-    private static final int MAX_PENDING_READS = 512;
     private static final int HEAP_SCRATCH_BYTES = 65536;
     private static final int IDLE_TIME_CHECK_STRIDE = 64;
     private static final int BUSY_YIELD_STRIDE = 64;
@@ -26,19 +24,18 @@ public final class NetKraftIoHandler implements IoHandler {
     private static final AtomicBoolean ACTIVATED = new AtomicBoolean(false);
 
     private final int shardId;
+    private final int fdStride;
+    private final int fdBase;
     private final Arena arena;
     private final MemorySegment eventsSeg;
-    private final long eventsAddr;
     private final MemorySegment peerIpSeg;
-    private final long peerIpAddr;
     private final MemorySegment peerPortSeg;
-    private final long peerPortAddr;
     private final MemorySegment heapScratchSeg;
-    private final long heapScratchAddr;
 
-    private final NetKraftIoHandle[] byFd = new NetKraftIoHandle[MAX_FDS];
-    private final int[] pendingReadFds = new int[MAX_PENDING_READS];
-    private final boolean[] pendingReadMark = new boolean[MAX_FDS];
+    private final NetKraftIoHandle[] byFd;
+    private final int[] pendingReadFds;
+    private final int[] pendingReadSwap;
+    private final boolean[] pendingReadMark;
     private int pendingReadCount = 0;
 
     private volatile Thread ioThread;
@@ -51,15 +48,29 @@ public final class NetKraftIoHandler implements IoHandler {
     public NetKraftIoHandler(int shardId) {
         NetKraftFfm.ensureAvailable();
         this.shardId = shardId;
+        this.fdStride = Math.max(1, NetKraftFfm.fdStride());
+        this.fdBase = shardId * this.fdStride;
+        this.byFd = new NetKraftIoHandle[this.fdStride];
+        this.pendingReadFds = new int[this.fdStride];
+        this.pendingReadSwap = new int[this.fdStride];
+        this.pendingReadMark = new boolean[this.fdStride];
         this.arena = Arena.ofShared();
         this.eventsSeg = arena.allocate((long) MAX_EVENTS * 8L, 8L);
-        this.eventsAddr = eventsSeg.address();
         this.peerIpSeg = arena.allocate(ValueLayout.JAVA_INT);
-        this.peerIpAddr = peerIpSeg.address();
         this.peerPortSeg = arena.allocate(ValueLayout.JAVA_INT);
-        this.peerPortAddr = peerPortSeg.address();
         this.heapScratchSeg = arena.allocate(HEAP_SCRATCH_BYTES, 8L);
-        this.heapScratchAddr = heapScratchSeg.address();
+    }
+
+    private int localIdx(int fd) {
+        int idx = fd - fdBase;
+        return (idx >= 0 && idx < fdStride) ? idx : -1;
+    }
+
+    private long liveAddr(MemorySegment seg) {
+        if (!arena.scope().isAlive()) {
+            throw new IllegalStateException("NetKraftIoHandler destroyed");
+        }
+        return seg.address();
     }
 
     public int shardId() { return shardId; }
@@ -75,40 +86,43 @@ public final class NetKraftIoHandler implements IoHandler {
         }
     }
 
-    long peerIpAddr() { return peerIpAddr; }
-    long peerPortAddr() { return peerPortAddr; }
+    long peerIpAddr() { return liveAddr(peerIpSeg); }
+    long peerPortAddr() { return liveAddr(peerPortSeg); }
     MemorySegment peerIpSeg() { return peerIpSeg; }
     MemorySegment peerPortSeg() { return peerPortSeg; }
     MemorySegment heapScratchSeg() { return heapScratchSeg; }
-    long heapScratchAddr() { return heapScratchAddr; }
+    long heapScratchAddr() { return liveAddr(heapScratchSeg); }
     int heapScratchSize() { return HEAP_SCRATCH_BYTES; }
     boolean inPollBatch() { return inPollBatch; }
     void markTxDirty() { txDirty = true; }
 
     void bindFd(int fd, NetKraftIoHandle handle) {
-        if (fd >= 0 && fd < MAX_FDS) {
-            byFd[fd] = handle;
+        int idx = localIdx(fd);
+        if (idx >= 0) {
+            byFd[idx] = handle;
         } else {
-            throw new IllegalArgumentException("NetKraft fd out of range: " + fd);
+            throw new IllegalArgumentException("NetKraft fd out of range for shard " + shardId + ": " + fd);
         }
     }
 
     void unbindFd(int fd, NetKraftIoHandle handle) {
-        if (fd >= 0 && fd < MAX_FDS) {
-            if (byFd[fd] == handle) {
-                byFd[fd] = null;
+        int idx = localIdx(fd);
+        if (idx >= 0) {
+            if (byFd[idx] == handle) {
+                byFd[idx] = null;
             }
-            pendingReadMark[fd] = false;
+            pendingReadMark[idx] = false;
         }
     }
 
     void markPendingRead(int fd) {
-        if (fd < 0 || fd >= MAX_FDS || pendingReadMark[fd]) {
+        int idx = localIdx(fd);
+        if (idx < 0 || pendingReadMark[idx]) {
             return;
         }
-        if (pendingReadCount < MAX_PENDING_READS) {
-            pendingReadMark[fd] = true;
-            pendingReadFds[pendingReadCount++] = fd;
+        if (pendingReadCount < pendingReadFds.length) {
+            pendingReadMark[idx] = true;
+            pendingReadFds[pendingReadCount++] = idx;
         }
     }
 
@@ -127,6 +141,9 @@ public final class NetKraftIoHandler implements IoHandler {
 
     @Override
     public int run(IoHandlerContext context) {
+        if (!arena.scope().isAlive()) {
+            return 0;
+        }
         ioThread = Thread.currentThread();
         int handled = 0;
         inPollBatch = true;
@@ -134,12 +151,11 @@ public final class NetKraftIoHandler implements IoHandler {
             if (pendingReadCount > 0) {
                 int count = pendingReadCount;
                 pendingReadCount = 0;
-                int[] batch = new int[count];
-                System.arraycopy(pendingReadFds, 0, batch, 0, count);
+                System.arraycopy(pendingReadFds, 0, pendingReadSwap, 0, count);
                 for (int i = 0; i < count; i++) {
-                    int fd = batch[i];
-                    pendingReadMark[fd] = false;
-                    NetKraftIoHandle h = byFd[fd];
+                    int idx = pendingReadSwap[i];
+                    pendingReadMark[idx] = false;
+                    NetKraftIoHandle h = byFd[idx];
                     if (h != null) {
                         h.onReadable();
                         handled++;
@@ -147,16 +163,21 @@ public final class NetKraftIoHandler implements IoHandler {
                 }
             }
 
-            int n = NetKraftFfm.pollEventsShard(shardId, eventsAddr, MAX_EVENTS);
+            int n = NetKraftFfm.pollEventsShard(shardId, liveAddr(eventsSeg), MAX_EVENTS);
             if (n > 0) {
                 for (int i = 0; i < n; i++) {
                     int fd = eventsSeg.get(ValueLayout.JAVA_INT_UNALIGNED, (long) i * 8L);
                     int mask = eventsSeg.get(ValueLayout.JAVA_INT_UNALIGNED, (long) i * 8L + 4L);
-                    if (fd < 0 || fd >= MAX_FDS) continue;
-                    NetKraftIoHandle h = byFd[fd];
+                    int idx = localIdx(fd);
+                    if (idx < 0) continue;
+                    NetKraftIoHandle h = byFd[idx];
                     if (h == null) continue;
-                    if ((mask & (NetKraftFfm.READY_READABLE | NetKraftFfm.READY_ERROR)) != 0) {
+                    if ((mask & NetKraftFfm.READY_READABLE) != 0) {
                         h.onReadable();
+                        handled++;
+                    }
+                    if ((mask & NetKraftFfm.READY_ERROR) != 0) {
+                        h.onError();
                         handled++;
                     }
                     if ((mask & NetKraftFfm.READY_WRITABLE) != 0 && h.wantsWrite()) {

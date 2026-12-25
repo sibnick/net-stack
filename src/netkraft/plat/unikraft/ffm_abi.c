@@ -36,17 +36,58 @@ int netkraft_ffm_is_active(void)
 	return __atomic_load_n(&g_nk_ffm_active, __ATOMIC_ACQUIRE);
 }
 
+#define NK_FFM_V1_SIZE (16u + 16u * sizeof(void *))
+#define NK_FFM_V2_SIZE (16u + 20u * sizeof(void *))
+#define NK_FFM_V3_SIZE (16u + 22u * sizeof(void *))
+
 int netkraft_ffm_register(const struct netkraft_ffm_abi *ops)
 {
+	size_t copy_size;
+	uint32_t eff_version;
+
 	if (!ops)
 		return -1;
-	memcpy(&g_nk_ffm_abi, ops, sizeof(g_nk_ffm_abi));
+	if (__atomic_load_n(&g_nk_ffm_registered, __ATOMIC_ACQUIRE))
+		return -1;
+
+	if (ops->struct_size == 0) {
+		if (ops->version == NK_FFM_VERSION_1) {
+			copy_size = NK_FFM_V1_SIZE;
+			eff_version = NK_FFM_VERSION_1;
+		} else if (ops->version == NK_FFM_VERSION_2) {
+			copy_size = NK_FFM_V2_SIZE;
+			eff_version = NK_FFM_VERSION_2;
+		} else if (ops->version == 0 || ops->version == NK_FFM_VERSION_3) {
+			copy_size = NK_FFM_V3_SIZE;
+			eff_version = NK_FFM_VERSION_3;
+		} else {
+			return -1;
+		}
+	} else {
+		if (ops->struct_size > sizeof(g_nk_ffm_abi))
+			return -1;
+		if (ops->struct_size == NK_FFM_V1_SIZE) {
+			eff_version = NK_FFM_VERSION_1;
+		} else if (ops->struct_size == NK_FFM_V2_SIZE) {
+			eff_version = NK_FFM_VERSION_2;
+		} else if (ops->struct_size == NK_FFM_V3_SIZE) {
+			eff_version = NK_FFM_VERSION_3;
+		} else {
+			return -1;
+		}
+		if (ops->version != 0 && ops->version != eff_version)
+			return -1;
+		copy_size = ops->struct_size;
+	}
+
+	memset(&g_nk_ffm_abi, 0, sizeof(g_nk_ffm_abi));
+	memcpy(&g_nk_ffm_abi, ops, copy_size);
 	if (g_nk_ffm_abi.magic == 0)
 		g_nk_ffm_abi.magic = NK_FFM_MAGIC;
 	if (g_nk_ffm_abi.version == 0)
-		g_nk_ffm_abi.version = NK_FFM_VERSION;
+		g_nk_ffm_abi.version = eff_version;
 	if (g_nk_ffm_abi.struct_size == 0)
-		g_nk_ffm_abi.struct_size = (uint32_t)sizeof(struct netkraft_ffm_abi);
+		g_nk_ffm_abi.struct_size = (uint32_t)copy_size;
 	if (!g_nk_ffm_abi.activate)
 		g_nk_ffm_abi.activate = netkraft_ffm_activate_impl;
 	__atomic_store_n(&g_nk_ffm_registered, 1, __ATOMIC_RELEASE);

@@ -16,6 +16,8 @@ import io.netty.channel.IoRegistration;
 import io.netty.channel.MessageSizeEstimator;
 import io.netty.channel.RecvByteBufAllocator;
 import io.netty.channel.WriteBufferWaterMark;
+import io.netty.channel.socket.ChannelInputShutdownEvent;
+import io.netty.channel.socket.ChannelInputShutdownReadComplete;
 import io.netty.channel.socket.ServerSocketChannel;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.SocketChannelConfig;
@@ -54,16 +56,6 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
     }
 
     public int shardId() { return shardId; }
-
-    @Override
-    public EventLoop eventLoop() {
-        EventLoop loop = super.eventLoop();
-        if (loop != null && loop.parent() instanceof NetKraftEventLoopGroup group
-                && shardId >= 0 && shardId < group.shardCount()) {
-            return group.shardLoop(shardId);
-        }
-        return loop;
-    }
 
     @Override public ServerSocketChannel parent() { return (ServerSocketChannel) super.parent(); }
     @Override public SocketChannelConfig config() { return config; }
@@ -114,70 +106,118 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
     }
 
     private void onReadable() {
-        if (!isActive() || !readPending) {
+        if (!isActive() || inputShutdown || !readPending) {
             return;
         }
         RecvByteBufAllocator.Handle allocHandle = unsafe().recvBufAllocHandle();
         allocHandle.reset(config);
         ByteBufAllocator allocator = config.getAllocator();
-        boolean close = false;
+        boolean closedByPeer = false;
+        Throwable readErr = null;
         long lastRead = 0L;
         boolean readAny = false;
+        boolean continueReading = false;
         try {
             do {
                 ByteBuf buf = allocHandle.allocate(allocator);
-                int writable = buf.writableBytes();
-                long n;
-                if (buf.hasMemoryAddress()) {
-                    n = NetKraftFfm.recv(fd, buf.memoryAddress() + buf.writerIndex(), writable);
-                } else {
-                    int cap = Math.min(writable, handler.heapScratchSize());
-                    n = NetKraftFfm.recv(fd, handler.heapScratchAddr(), cap);
-                    if (n > 0L) {
-                        byte[] tmp = handler.heapScratchSeg().asSlice(0L, n).toArray(ValueLayout.JAVA_BYTE);
-                        buf.writeBytes(tmp);
-                    }
-                }
-                if (n > 0L) {
+                boolean fired = false;
+                try {
+                    int writable = buf.writableBytes();
+                    long n;
                     if (buf.hasMemoryAddress()) {
-                        buf.writerIndex(buf.writerIndex() + (int) n);
+                        n = NetKraftFfm.recv(fd, buf.memoryAddress() + buf.writerIndex(), writable);
+                    } else {
+                        if (handler == null) {
+                            throw new IOException("NetKraftSocketChannel is not registered with an IoHandler");
+                        }
+                        int cap = Math.min(writable, handler.heapScratchSize());
+                        n = NetKraftFfm.recv(fd, handler.heapScratchAddr(), cap);
+                        if (n > 0L) {
+                            byte[] tmp = handler.heapScratchSeg().asSlice(0L, n).toArray(ValueLayout.JAVA_BYTE);
+                            buf.writeBytes(tmp);
+                        }
                     }
-                    lastRead = n;
-                    readAny = true;
-                    allocHandle.incMessagesRead(1);
-                    allocHandle.lastBytesRead((int) n);
-                    pipeline().fireChannelRead(buf);
-                } else {
-                    buf.release();
-                    lastRead = n;
-                    if (n == 0L || n != NetKraftFfm.EAGAIN) {
-                        close = true;
+                    if (n > 0L) {
+                        if (buf.hasMemoryAddress()) {
+                            buf.writerIndex(buf.writerIndex() + (int) n);
+                        }
+                        lastRead = n;
+                        readAny = true;
+                        allocHandle.incMessagesRead(1);
+                        allocHandle.lastBytesRead((int) n);
+                        fired = true;
+                        pipeline().fireChannelRead(buf);
+                    } else {
+                        buf.release();
+                        fired = true;
+                        lastRead = n;
+                        if (n == 0L) {
+                            closedByPeer = true;
+                        } else if (n != NetKraftFfm.EAGAIN) {
+                            readErr = new IOException("NetKraftFfm.recv failed: " + n);
+                        }
+                        break;
                     }
-                    break;
+                } finally {
+                    if (!fired) {
+                        buf.release();
+                    }
                 }
-            } while (allocHandle.continueReading() && readPending && isActive());
+                continueReading = allocHandle.continueReading();
+            } while (continueReading && readPending && isActive() && !inputShutdown);
+        } catch (Throwable t) {
+            readErr = t;
         } finally {
             allocHandle.readComplete();
+            if (!config.isAutoRead()) {
+                readPending = false;
+            }
             if (readAny) {
                 pipeline().fireChannelReadComplete();
             }
         }
 
-        if (close) {
-            inputShutdown = true;
+        if (readErr != null) {
+            pipeline().fireExceptionCaught(readErr);
             unsafe().close(voidPromise());
-        } else if (lastRead > 0L && readPending && isActive() && handler != null) {
+        } else if (closedByPeer) {
+            inputShutdown = true;
+            if (config.isAllowHalfClosure()) {
+                readPending = false;
+                pipeline().fireUserEventTriggered(ChannelInputShutdownEvent.INSTANCE);
+                pipeline().fireUserEventTriggered(ChannelInputShutdownReadComplete.INSTANCE);
+            } else {
+                unsafe().close(voidPromise());
+            }
+        } else if (continueReading && lastRead > 0L && readPending && isActive() && handler != null) {
             handler.markPendingRead(fd);
+        }
+    }
+
+    private void onError() {
+        if (!isActive()) {
+            return;
+        }
+        if (readPending && !inputShutdown) {
+            onReadable();
+        }
+        if (isActive()) {
+            pipeline().fireExceptionCaught(new IOException("NetKraft socket error on fd " + fd));
+            unsafe().close(voidPromise());
         }
     }
 
     @Override
     protected void doWrite(ChannelOutboundBuffer in) throws Exception {
+        if (outputShutdown) {
+            throw new IOException("Channel output is shut down");
+        }
         writePending = false;
         int flushNow = (handler != null && handler.inPollBatch()) ? 0 : 1;
-        for (;;) {
+        int writeSpinCount = Math.max(1, config.getWriteSpinCount());
+        for (int spin = 0; spin < writeSpinCount; spin++) {
             Object msg = in.current();
-            if (msg == null) break;
+            if (msg == null) return;
             if (!(msg instanceof ByteBuf buf)) {
                 throw new UnsupportedOperationException("Unsupported outbound message: " + msg);
             }
@@ -190,6 +230,9 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
             if (buf.hasMemoryAddress()) {
                 written = NetKraftFfm.send(fd, buf.memoryAddress() + buf.readerIndex(), readable, flushNow);
             } else {
+                if (handler == null) {
+                    throw new IOException("NetKraftSocketChannel is not registered with an IoHandler");
+                }
                 int cap = Math.min(readable, handler.heapScratchSize());
                 MemorySegment seg = handler.heapScratchSeg();
                 buf.getBytes(buf.readerIndex(), seg.asByteBuffer().limit(cap));
@@ -200,12 +243,15 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
                     handler.markTxDirty();
                 }
                 in.removeBytes(written);
-            } else if (written == NetKraftFfm.EAGAIN) {
+            } else if (written == 0L || written == NetKraftFfm.EAGAIN) {
                 writePending = true;
-                break;
+                return;
             } else {
                 throw new IOException("NetKraftFfm.send failed: " + written);
             }
+        }
+        if (in.current() != null) {
+            writePending = true;
         }
     }
 
@@ -245,6 +291,7 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
     @Override public ChannelFuture shutdownInput() { return shutdownInput(newPromise()); }
     @Override public ChannelFuture shutdownInput(ChannelPromise promise) {
         inputShutdown = true;
+        readPending = false;
         promise.setSuccess();
         return promise;
     }
@@ -253,6 +300,10 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
     @Override public ChannelFuture shutdownOutput() { return shutdownOutput(newPromise()); }
     @Override public ChannelFuture shutdownOutput(ChannelPromise promise) {
         outputShutdown = true;
+        // ABI v3 has no SHUT_WR entry point; doWrite() rejects further writes.
+        if (inputShutdown) {
+            return close(promise);
+        }
         promise.setSuccess();
         return promise;
     }
@@ -351,7 +402,7 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
         @Override public int fd() { return fd; }
         @Override public void onReadable() { NetKraftSocketChannel.this.onReadable(); }
         @Override public void onWritable() { NetKraftSocketChannel.this.onWritable(); }
-        @Override public void onError() { NetKraftSocketChannel.this.onReadable(); }
+        @Override public void onError() { NetKraftSocketChannel.this.onError(); }
         @Override public boolean wantsWrite() { return writePending; }
         @Override public void onIoRegistered(NetKraftIoHandler h) { handler = h; }
     }

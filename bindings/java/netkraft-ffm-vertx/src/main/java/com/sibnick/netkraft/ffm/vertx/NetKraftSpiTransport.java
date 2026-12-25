@@ -20,6 +20,7 @@ import io.vertx.core.net.TcpOption;
 import io.vertx.core.spi.transport.Transport;
 
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class NetKraftSpiTransport implements Transport {
     public static final NetKraftSpiTransport INSTANCE = new NetKraftSpiTransport();
@@ -33,19 +34,27 @@ public final class NetKraftSpiTransport implements Transport {
 
     @Override
     public IoHandlerFactory ioHandlerFactory() {
-        return ioExecutor -> new NetKraftIoHandler(0);
+        AtomicInteger nextShard = new AtomicInteger(0);
+        return ioExecutor -> {
+            int count = Math.max(1, NetKraftFfm.shardCount());
+            int shard = Math.floorMod(nextShard.getAndIncrement(), count);
+            return new NetKraftIoHandler(shard);
+        };
     }
 
     @Override
     public EventLoopGroup eventLoopGroup(int type, int nThreads, ThreadFactory threadFactory, int ioRatio) {
-        if (sharedGroup != null) {
-            return sharedGroup;
+        NetKraftEventLoopGroup g = sharedGroup;
+        if (g != null && !g.isShuttingDown() && !g.isTerminated()) {
+            return g;
         }
         synchronized (this) {
-            if (sharedGroup == null) {
-                sharedGroup = NetKraftEventLoopGroup.create(NetKraftFfm.shardCount(), threadFactory);
+            g = sharedGroup;
+            if (g == null || g.isShuttingDown() || g.isTerminated()) {
+                g = NetKraftEventLoopGroup.create(NetKraftFfm.shardCount(), threadFactory);
+                sharedGroup = g;
             }
-            return sharedGroup;
+            return g;
         }
     }
 

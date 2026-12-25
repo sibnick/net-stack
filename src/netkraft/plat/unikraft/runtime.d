@@ -329,6 +329,8 @@ version (NETKRAFT_MODE_FFM_MQ)
 
     extern (C) int netkraft_ffm_listen(int fd, int backlog) @trusted @nogc nothrow
     {
+        if (atomicLoad!(MemoryOrder.acq)(shardsReady) != 0u)
+            return -16; // -EBUSY: secondary shards are already active
         immutable int s0 = shardOfFd(fd);
         if (s0 != 0) return -22;
         immutable int rc0 = FfmOps.listen(shards[0], fd, backlog);
@@ -338,11 +340,49 @@ version (NETKRAFT_MODE_FFM_MQ)
         for (int s = 1; s < cast(int) activeShards; s++)
         {
             immutable int lfd = FfmOps.socketTcp(shards[s]);
-            if (lfd < 0) return lfd;
+            if (lfd < 0)
+            {
+                for (int j = 1; j < s; j++)
+                {
+                    if (listenFds[j] >= 0)
+                    {
+                        FfmOps.close(shards[j], queues[j], listenFds[j], clock.monotonicMs());
+                        listenFds[j] = -1;
+                    }
+                }
+                listenFds[0] = -1;
+                return lfd;
+            }
             immutable int brc = FfmOps.bind(shards[s], lfd, ipv4ToBe(listenIp), cast(int) listenPort);
-            if (brc != 0) return brc;
+            if (brc != 0)
+            {
+                FfmOps.close(shards[s], queues[s], lfd, clock.monotonicMs());
+                for (int j = 1; j < s; j++)
+                {
+                    if (listenFds[j] >= 0)
+                    {
+                        FfmOps.close(shards[j], queues[j], listenFds[j], clock.monotonicMs());
+                        listenFds[j] = -1;
+                    }
+                }
+                listenFds[0] = -1;
+                return brc;
+            }
             immutable int lrc = FfmOps.listen(shards[s], lfd, backlog);
-            if (lrc != 0) return lrc;
+            if (lrc != 0)
+            {
+                FfmOps.close(shards[s], queues[s], lfd, clock.monotonicMs());
+                for (int j = 1; j < s; j++)
+                {
+                    if (listenFds[j] >= 0)
+                    {
+                        FfmOps.close(shards[j], queues[j], listenFds[j], clock.monotonicMs());
+                        listenFds[j] = -1;
+                    }
+                }
+                listenFds[0] = -1;
+                return lrc;
+            }
             listenFds[s] = lfd;
         }
         atomicStore!(MemoryOrder.rel)(shardsReady, 1u);
@@ -367,6 +407,7 @@ version (NETKRAFT_MODE_FFM_MQ)
     {
         immutable int s = shardOfFd(fd);
         if (s < 0) return -22;
+        // ABI v3 flush_tx() carries no shard argument, so flush this shard now.
         return FfmOps.send(shards[s], queues[s], fd, data, len, clock.monotonicMs(), 1);
     }
 

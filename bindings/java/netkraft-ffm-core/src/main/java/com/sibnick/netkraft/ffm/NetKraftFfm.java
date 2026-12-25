@@ -68,6 +68,20 @@ public final class NetKraftFfm {
                 Linker.Option.critical(true));
     }
 
+    private static MethodHandle bindNormal(Linker linker, long addr, FunctionDescriptor desc) {
+        return linker.downcallHandle(
+                MemorySegment.ofAddress(addr),
+                desc);
+    }
+
+    private static MethodHandle require(MethodHandle handle) {
+        if (handle == null) {
+            ensureAvailable();
+            throw new IllegalStateException("NetKraft FFM handle is unavailable");
+        }
+        return handle;
+    }
+
     static {
         Throwable cause = null;
         int abiVer = 0;
@@ -125,7 +139,7 @@ public final class NetKraftFfm {
             ping = bindCritical(linker, fns[0], FunctionDescriptor.of(ValueLayout.JAVA_LONG,
                     ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
             clockMs = bindCritical(linker, fns[2], FunctionDescriptor.of(ValueLayout.JAVA_LONG));
-            activate = bindCritical(linker, fns[3], FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            activate = bindNormal(linker, fns[3], FunctionDescriptor.of(ValueLayout.JAVA_INT));
             localIp = bindCritical(linker, fns[4], FunctionDescriptor.of(ValueLayout.JAVA_INT));
             socketTcp = bindCritical(linker, fns[5], FunctionDescriptor.of(ValueLayout.JAVA_INT));
             bind = bindCritical(linker, fns[6], FunctionDescriptor.of(ValueLayout.JAVA_INT,
@@ -136,16 +150,16 @@ public final class NetKraftFfm {
                     ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
             recv = bindCritical(linker, fns[9], FunctionDescriptor.of(ValueLayout.JAVA_LONG,
                     ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
-            send = bindCritical(linker, fns[10], FunctionDescriptor.of(ValueLayout.JAVA_LONG,
+            send = bindNormal(linker, fns[10], FunctionDescriptor.of(ValueLayout.JAVA_LONG,
                     ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
-            close = bindCritical(linker, fns[11], FunctionDescriptor.of(ValueLayout.JAVA_INT,
+            close = bindNormal(linker, fns[11], FunctionDescriptor.of(ValueLayout.JAVA_INT,
                     ValueLayout.JAVA_INT));
             ready = bindCritical(linker, fns[12], FunctionDescriptor.of(ValueLayout.JAVA_INT,
                     ValueLayout.JAVA_INT));
-            flushTx = bindCritical(linker, fns[13], FunctionDescriptor.of(ValueLayout.JAVA_INT));
-            pollEvents = bindCritical(linker, fns[14], FunctionDescriptor.of(ValueLayout.JAVA_INT,
+            flushTx = bindNormal(linker, fns[13], FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            pollEvents = bindNormal(linker, fns[14], FunctionDescriptor.of(ValueLayout.JAVA_INT,
                     ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
-            idleYield = bindCritical(linker, fns[15], FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            idleYield = bindNormal(linker, fns[15], FunctionDescriptor.of(ValueLayout.JAVA_INT));
 
             if (version >= VERSION_2) {
                 MethodHandle shardCount = bindCritical(linker, fns[16],
@@ -154,7 +168,7 @@ public final class NetKraftFfm {
                         FunctionDescriptor.of(ValueLayout.JAVA_INT));
                 shardListenFd = bindCritical(linker, fns[18],
                         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                pollEventsShard = bindCritical(linker, fns[19],
+                pollEventsShard = bindNormal(linker, fns[19],
                         FunctionDescriptor.of(ValueLayout.JAVA_INT,
                                 ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
                 sc = (int) shardCount.invokeExact();
@@ -163,10 +177,9 @@ public final class NetKraftFfm {
                 if (fs < 1) fs = 4096;
             }
             if (version >= VERSION_3) {
-                waitShard = linker.downcallHandle(
-                        MemorySegment.ofAddress(fns[20]),
+                waitShard = bindNormal(linker, fns[20],
                         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
-                wakeupShard = bindCritical(linker, fns[21],
+                wakeupShard = bindNormal(linker, fns[21],
                         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             }
             abiVer = version;
@@ -218,49 +231,51 @@ public final class NetKraftFfm {
     }
 
     public static long ping(long a, long b) {
-        try { return (long) PING.invokeExact(a, b); } catch (Throwable t) { throw propagate(t); }
+        try { return (long) require(PING).invokeExact(a, b); } catch (Throwable t) { throw propagate(t); }
     }
     public static long clockMs() {
-        try { return (long) CLOCK_MS.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+        try { return (long) require(CLOCK_MS).invokeExact(); } catch (Throwable t) { throw propagate(t); }
     }
     public static int activate() {
-        try { return (int) ACTIVATE.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(ACTIVATE).invokeExact(); } catch (Throwable t) { throw propagate(t); }
     }
     public static int localIpBe() {
-        try { return (int) LOCAL_IP.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(LOCAL_IP).invokeExact(); } catch (Throwable t) { throw propagate(t); }
     }
     public static int socketTcp() {
-        try { return (int) SOCKET_TCP.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(SOCKET_TCP).invokeExact(); } catch (Throwable t) { throw propagate(t); }
     }
     public static int bind(int fd, int ipBe, int port) {
-        try { return (int) BIND.invokeExact(fd, ipBe, port); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(BIND).invokeExact(fd, ipBe, port); } catch (Throwable t) { throw propagate(t); }
     }
     public static int listen(int fd, int backlog) {
-        try { return (int) LISTEN.invokeExact(fd, backlog); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(LISTEN).invokeExact(fd, backlog); } catch (Throwable t) { throw propagate(t); }
     }
     public static int accept(int fd, long peerIpAddr, long peerPortAddr) {
-        try { return (int) ACCEPT.invokeExact(fd, peerIpAddr, peerPortAddr); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(ACCEPT).invokeExact(fd, peerIpAddr, peerPortAddr); } catch (Throwable t) { throw propagate(t); }
     }
     public static long recv(int fd, long bufAddr, long len) {
-        try { return (long) RECV.invokeExact(fd, bufAddr, len); } catch (Throwable t) { throw propagate(t); }
+        if (len < 0L) throw new IllegalArgumentException("Negative recv length: " + len);
+        try { return (long) require(RECV).invokeExact(fd, bufAddr, len); } catch (Throwable t) { throw propagate(t); }
     }
     public static long send(int fd, long bufAddr, long len, int flushNow) {
-        try { return (long) SEND.invokeExact(fd, bufAddr, len, flushNow); } catch (Throwable t) { throw propagate(t); }
+        if (len < 0L) throw new IllegalArgumentException("Negative send length: " + len);
+        try { return (long) require(SEND).invokeExact(fd, bufAddr, len, flushNow); } catch (Throwable t) { throw propagate(t); }
     }
     public static int close(int fd) {
-        try { return (int) CLOSE.invokeExact(fd); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(CLOSE).invokeExact(fd); } catch (Throwable t) { throw propagate(t); }
     }
     public static int ready(int fd) {
-        try { return (int) READY.invokeExact(fd); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(READY).invokeExact(fd); } catch (Throwable t) { throw propagate(t); }
     }
     public static int flushTx() {
-        try { return (int) FLUSH_TX.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(FLUSH_TX).invokeExact(); } catch (Throwable t) { throw propagate(t); }
     }
     public static int pollEvents(long outPairsAddr, int maxEvents) {
-        try { return (int) POLL_EVENTS.invokeExact(outPairsAddr, maxEvents); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(POLL_EVENTS).invokeExact(outPairsAddr, maxEvents); } catch (Throwable t) { throw propagate(t); }
     }
     public static int idleYield() {
-        try { return (int) IDLE_YIELD.invokeExact(); } catch (Throwable t) { throw propagate(t); }
+        try { return (int) require(IDLE_YIELD).invokeExact(); } catch (Throwable t) { throw propagate(t); }
     }
     public static int shardListenFd(int shard) {
         if (SHARD_LISTEN_FD == null) return -1;
@@ -271,13 +286,13 @@ public final class NetKraftFfm {
     public static int waitShard(int shard, long timeoutNs) {
         if (WAIT_SHARD == null) return -1;
         try { return (int) WAIT_SHARD.invokeExact(shard, timeoutNs); }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        catch (Throwable t) { throw propagate(t); }
     }
 
     public static int wakeupShard(int shard) {
         if (WAKEUP_SHARD == null) return -1;
         try { return (int) WAKEUP_SHARD.invokeExact(shard); }
-        catch (Throwable t) { throw new RuntimeException(t); }
+        catch (Throwable t) { throw propagate(t); }
     }
 
     public static int pollEventsShard(int shard, long outPairsAddr, int maxEvents) {
