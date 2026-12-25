@@ -19,4 +19,103 @@ config LIBNETKRAFT_FFM
 	  Publish the versioned netkraft_ffm_abi table via NETKRAFT_FFM_TABLE
 	  so Java 25 FFM and other direct FFI runtimes can bypass POSIX
 	  socket and epoll layers.
-endif
+
+menuconfig LIBNETKRAFT_AUTO_RUNTIME
+	bool "Enable built-in auto-starting NetKraft runtime"
+	default n
+	select LIBPOSIX_SOCKET_POLLED
+	help
+	  Compile and auto-start NetKraft's shared runtime before main()
+	  via a C constructor. Applications using POSIX sockets (nginx,
+	  app-elfloader guests) or Java FFM need no custom runtime.d.
+	  Leave disabled for custom bare-metal apps (e.g. ena-sharded).
+
+if LIBNETKRAFT_AUTO_RUNTIME
+
+choice LIBNETKRAFT_RUNTIME_MODE
+	prompt "Runtime execution mode"
+	default LIBNETKRAFT_MODE_INLINE_EPOLL
+
+config LIBNETKRAFT_MODE_INLINE_EPOLL
+	bool "Single-shard inline epoll drain (zero pump thread)"
+	help
+	  Register shard 0's drain round with netkraft_posix_set_poll_hook
+	  so epoll_wait drives the stack inline. Lowest latency for
+	  single-worker event loops (nginx, Go, Node.js).
+
+config LIBNETKRAFT_MODE_FFM_MQ
+	bool "Multi-shard hardware-MQ with FFM v3 ABI and POSIX fallback pump"
+	select LIBNETKRAFT_FFM
+	help
+	  Auto-negotiate 1..4 hardware queues into lock-free SocketShardT
+	  instances, publish the FFM v3 ABI table via NETKRAFT_FFM_TABLE,
+	  and run a POSIX fallback pump thread that parks once FFM activates.
+endchoice
+
+config LIBNETKRAFT_SERVE_LIMITS
+	bool "Use ServeLimits (2048 TCP descriptors, 1024 listen backlog)"
+	default n
+	help
+	  Instantiate SocketTableT with ServeLimits instead of RuntimeLimits.
+	  Use this for high-concurrency HTTP workloads.
+
+config LIBNETKRAFT_IPV6
+	bool "Enable dual-stack IPv6 (NDP and AF_INET6)"
+	default n
+	help
+	  Bring up Ipv6Stack alongside Ipv4Stack, link it into SocketTableT,
+	  and emit proactive NDP Neighbor Solicitations for the gateway.
+
+config LIBNETKRAFT_ARP_GCP_STATIC
+	bool "Use GCP encoded-MAC static ARP entries"
+	default n
+	help
+	  Seed static ARP entries using GCP's 42:01:<gateway-ipv4> MAC format
+	  for the gateway and peer instead of sending a proactive ARP request.
+
+config LIBNETKRAFT_DEFER_TX_FLUSH
+	bool "Defer per-syscall TX flushes (batch up to 16 frames)"
+	default y
+	help
+	  Defer endTxBatch() flushes in inline-epoll mode so glueFlush
+	  batches up to 16 frames and the poll round flushes any tail frames.
+
+config LIBNETKRAFT_DRIVER_RING_SIZE
+	bool "Use driver-reported RX/TX ring sizes (e.g. GCP gVNIC)"
+	default n
+	help
+	  Pass (0, 0) to device.init() so the driver chooses its default
+	  ring size instead of NetKraft's 64-descriptor default.
+
+config LIBNETKRAFT_SELFTEST
+	bool "Run POSIX socket selftest at boot"
+	default y
+	help
+	  Run netkraft_posix_selftest() during runtime initialization.
+
+config LIBNETKRAFT_DIAG
+	bool "Enable counters-only tail-latency diagnostics"
+	default n
+	help
+	  Print periodic 2-second poll/RX/TX/dwell counters without
+	  per-event serial logging.
+
+config LIBNETKRAFT_DEFAULT_IPV4
+	string "Default guest IPv4 address (overridden by uknetdev einfo)"
+	default "10.0.2.15"
+
+config LIBNETKRAFT_DEFAULT_NETMASK
+	string "Default guest IPv4 netmask (overridden by uknetdev einfo)"
+	default "255.255.255.0"
+
+config LIBNETKRAFT_DEFAULT_GATEWAY
+	string "Default guest IPv4 gateway (overridden by uknetdev einfo)"
+	default "10.0.2.2"
+
+config LIBNETKRAFT_DEFAULT_PEER_IPV4
+	string "Default peer IPv4 for GCP static ARP"
+	default "10.150.0.11"
+	depends on LIBNETKRAFT_ARP_GCP_STATIC
+
+endif # LIBNETKRAFT_AUTO_RUNTIME
+endif # LIBNETKRAFT

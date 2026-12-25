@@ -1,0 +1,36 @@
+diff --git a/vdso/vsyscall.c b/vdso/vsyscall.c
+index 28fa610..76b755a 100644
+--- a/vdso/vsyscall.c
++++ b/vdso/vsyscall.c
+@@ -2,19 +2,28 @@
+ #include <uk/plat/syscall.h>
+ #include <uk/assert.h>
+ #include <uk/essentials.h>
++#include <uk/lcpu.h>
++#include <uk/thread.h>
+ 
+ long __kernel_vsyscall(long syscall_nr, long arg0, long arg1, long arg2, long arg3, long arg4, long arg5)
+ {
+-	struct ukarch_sysregs sysregs;
++	__uptr saved_tlsp = uk_lcpu_tlsp_get();
++	struct uk_thread *t = uk_thread_current();
+ 	long ret;
+ 
+-	ukarch_sysregs_switch_uk_tls(&sysregs);
++	if (t) {
++		uk_lcpu_tlsp_set(t->uktlsp);
++		t->tlsp = t->uktlsp;
++	}
+ 
+ 	ret = uk_syscall6_r(syscall_nr,
+ 			    arg0, arg1, arg2,
+ 			    arg3, arg4, arg5);
+ 
+-	ukarch_sysregs_switch_ul_tls(&sysregs);
++	if (t) {
++		t->tlsp = saved_tlsp;
++		uk_lcpu_tlsp_set(saved_tlsp);
++	}
+ 
+ 	return ret;
+ }
