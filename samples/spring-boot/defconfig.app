@@ -1,0 +1,12 @@
+# Spring Boot WebFlux + NetKraft FFM v3 sample overrides
+# (merged onto samples/common/defconfig.elfloader).
+CONFIG_APPELFLOADER_VFSEXEC_PATH="/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
+CONFIG_APPELFLOADER_VDSO=n
+CONFIG_LIBSYSCALL_SHIM_LEGACY_VERBOSE=y
+CONFIG_LIBPOSIX_ENVIRON_ENVP4="LD_LIBRARY_PATH=/usr/lib/jvm/java-25-openjdk-amd64/lib:/usr/lib/jvm/java-25-openjdk-amd64/lib/server"
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI_INITRD=y
+CONFIG_LIBUKNETDEV=y
+CONFIG_LIBUKNETDEV_MAXNBQUEUES=4
+CONFIG_LIBNETKRAFT_MODE_FFM_MQ=y
+CONFIG_LIBNETKRAFT_FFM=y
+CONFIG_LIBPOSIX_POLL_YIELD=y

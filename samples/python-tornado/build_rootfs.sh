@@ -52,30 +52,6 @@ chmod 0755 "$ROOTFS/usr/bin/python3" "$ROOTFS/lib/ld-musl-x86_64.so.1"
 install -m 0644 "$APP_PY" "$ROOTFS/app/server.py"
 ln -sf /usr/bin/python3 "$ROOTFS/proc/self/exe"
 
-cat > "$ROOTFS/etc/hostname" <<-'EOF'
-	netkraft
-	EOF
-cat > "$ROOTFS/etc/hosts" <<-'EOF'
-	127.0.0.1	localhost
-	::1		localhost
-	10.0.2.15	netkraft
-	fd00::15	netkraft
-	10.0.2.2	host.guest
-	fd00::2		host.guest
-	EOF
-cat > "$ROOTFS/etc/resolv.conf" <<-'EOF'
-	nameserver 10.0.2.3
-	EOF
-cat > "$ROOTFS/etc/nsswitch.conf" <<-'EOF'
-	passwd:		files
-	group:		files
-	hosts:		files dns
-	EOF
-cat > "$ROOTFS/etc/passwd" <<-'EOF'
-	root:x:0:0:root:/root:/bin/sh
-	EOF
-cat > "$ROOTFS/etc/group" <<-'EOF'
-	root:x:0:
-	EOF
+"$SAMPLE_DIR/../common/rootfs_etc.sh" "$ROOTFS"
 
 du -sh "$ROOTFS"
