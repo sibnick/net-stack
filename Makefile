@@ -80,7 +80,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
 
 all: $(LIB_TARGET)
 
@@ -175,6 +175,12 @@ test-rfc-vectors:
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/posix_shims.d tests/netkraft/smoke.d -of=$(RFC_BIN)
 	$(RFC_BIN)
 
+# Deterministic IPv6 and dual-stack conformance suite (ticket 3813e00733).
+test-ipv6:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/ipv6_conformance.d -of=$(BUILD_DIR)/netkraft_ipv6
+	$(BUILD_DIR)/netkraft_ipv6
+
 # Multi-queue flow steering and per-queue socket shard suite (ticket 14d9afcff4).
 test-sharding:
 	@mkdir -p $(BUILD_DIR)
@@ -247,7 +253,9 @@ conformance:
 	else echo "FAIL ddos-flood"; fail=1; fi; \
 	if $(MAKE) test-flat-equiv; then echo "PASS flat-equiv"; \
 	else echo "FAIL flat-equiv"; fail=1; fi; \
-	if [ $$fail -eq 0 ]; then echo "CONFORMANCE PASS (11 groups)"; \
+	if $(MAKE) test-ipv6; then echo "PASS ipv6"; \
+	else echo "FAIL ipv6"; fail=1; fi; \
+	if [ $$fail -eq 0 ]; then echo "CONFORMANCE PASS (12 groups)"; \
 	else echo "CONFORMANCE FAIL"; fi; \
 	exit $$fail
 

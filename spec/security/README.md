@@ -20,8 +20,10 @@ All SipHash-2-4 MACs use distinct domain tags or distinct input lengths:
 
 | Scheme | Domain Tag | Input Length | Source Function |
 | :--- | :--- | :--- | :--- |
-| Phase 1 UDP token | none | 20 bytes | `computeUdpTokenMac` |
-| Phase 2 TCP SYN cookie | `"NKSC"` | 22 bytes | `computeSynCookieIsn` |
+| Phase 1 UDP token (IPv4) | none | 20 bytes | `computeUdpTokenMac` |
+| Phase 1 UDP token (IPv6) | none | 44 bytes | `computeUdpTokenMac` |
+| Phase 2 TCP SYN cookie (IPv4) | `"NKSC"` | 22 bytes | `computeSynCookieIsn` |
+| Phase 2 TCP SYN cookie (IPv6) | `"NK6C"` | 46 bytes | `computeSynCookieIsn` |
 | Phase 3 QUIC DCID tag | `"NKQ1"` | 12 bytes | `computeQuicDcidMac` |
 | Phase 3 QUIC Retry token | `"NKQR"` | 23 to 43 bytes | `computeQuicRetryTokenMac` |
 
