@@ -230,8 +230,8 @@ private TcpCb cwndCb(uint cwnd, uint ssthresh) @nogc nothrow
     onTimeout(cb, st, CongestionAlgo.cubic, 1u, 3_006_477_106u, 20UL);
     // 3_006_477_106 * 17 / 20 == 2_555_505_540.
     assert(st.wmaxMss == 2_555_505_540u);
-    // 2_555_505_540 * 7 / 10 == 1_788_853_878.
-    assert(cb.snd_ssthresh == 1_788_853_878u);
+    // RFC 8312 4.6: ssthresh derives from current cwnd (3_006_477_106 * 7 / 10 == 2_104_533_974).
+    assert(cb.snd_ssthresh == 2_104_533_974u);
 }
 
 @system unittest

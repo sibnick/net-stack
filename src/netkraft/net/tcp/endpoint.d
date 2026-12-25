@@ -36,7 +36,7 @@ import netkraft.net.tcp.reassembly;
 import netkraft.net.tcp.sack;
 import netkraft.net.tcp.seq;
 import netkraft.net.tcp.tcb : TcpCb;
-import netkraft.net.wire.checksum : internetChecksum, verifyChecksum;
+import netkraft.net.wire.checksum : internetChecksum, transportChecksum, verifyChecksum;
 import netkraft.net.wire.headers;
 import netkraft.net.wire.slice : PacketSlice;
 import netkraft.plat.unikraft.clock;
@@ -134,6 +134,9 @@ RuleEvent classifyWire(const(ubyte)[] packet, out uint srcIp, out uint dstIp, ou
     immutable size_t ipHlen = ip.headerLength();
     if (ipHlen > packet.length || !verifyChecksum(packet[0 .. ipHlen]))
         return RuleEvent.other;
+    // Reject fragmented IPv4 datagrams before L4 parsing.
+    if (ip.moreFragments() || ip.fragOffset() != 0)
+        return RuleEvent.other;
     if (ip.protocol != IPPROTO_TCP)
         return RuleEvent.other;
     srcIp = readU32(ip.srcAddr);
@@ -148,6 +151,8 @@ RuleEvent classifyWire(const(ubyte)[] packet, out uint srcIp, out uint dstIp, ou
         return RuleEvent.other;
     immutable size_t tcpHlen = th.headerLength();
     if (tcpHlen > l4.length)
+        return RuleEvent.other;
+    if (transportChecksum(ip.srcAddr, ip.dstAddr, IPPROTO_TCP, l4) != 0)
         return RuleEvent.other;
     seg.hdr.srcPort = th.srcPort();
     seg.hdr.dstPort = th.dstPort();
@@ -261,7 +266,10 @@ struct TcpEndpointT(SocketLimits L = TestLimits)
             evs[i + 1] = model.listAt(iq, i);
         model.fields[HostField.iq] = model.mkList(evs[0 .. iq.seqLen + 1]);
         model.allowForall = true;
-        return deliverStep(&model);
+        immutable bool fired = deliverStep(&model);
+        if (!fired)
+            model.fields[HostField.iq] = iq;
+        return fired;
     }
 
     /// Receive-reassembly buffer and RFC state for local socket `sid`,
@@ -317,13 +325,14 @@ struct TcpEndpointT(SocketLimits L = TestLimits)
     /// PAWS check (RFC 7323 4.2.4.2) for one timestamp received on
     /// socket `sid` at the endpoint clock. Returns false for a stale
     /// timestamp; the window bookkeeping updates `rfcFor(sid)`.
-    bool pawsAcceptFor(uint sid, bool hasTs, uint tsval)
+    bool pawsAcceptFor(uint sid, bool hasTs, uint tsval,
+            bool tsNegotiated = false, bool seqAllowsUpdate = true)
     {
         EndpointRfc* r = rfcFor(sid);
         if (r is null)
             return true; // no slot: accept with nothing to record
         return pawsAccept(r.tsRecent, r.tsRecentOpen, r.tsRecentOpenedAt,
-                hasTs, tsval, nowTicks(), TCPTV_PAWS_MS);
+                hasTs, tsval, nowTicks(), TCPTV_PAWS_MS, tsNegotiated, seqAllowsUpdate);
     }
 
     /// Duplicate acknowledgement on socket `sid` for the congestion
@@ -420,10 +429,10 @@ struct TcpEndpointT(SocketLimits L = TestLimits)
             v[16] = model.none();
         if (data.length > MAX_SEGMENT_DATA)
             return Value.unknownV();
-        Value[MAX_SEGMENT_DATA] octets;
-        foreach (i, b; data)
-            octets[i] = model.mkNum(b);
-        v[17] = model.mkList(octets[0 .. data.length]);
+        Value octList = model.mkOctets(data, null);
+        if (octList.kind == Value.Kind.unknown)
+            return Value.unknownV();
+        v[17] = octList;
         Value rec = model.mkCtor("", nm[], v[]);
         Value[1] segA = [rec];
         Value tcp = model.mkCtor("TCP", null, segA[]);
@@ -481,6 +490,12 @@ private ubyte[40] buildWire(uint srcIp, uint dstIp, ushort srcPort, ushort dstPo
     ushort csum = internetChecksum(b[0 .. 20]);
     b[10] = cast(ubyte)(csum >> 8);
     b[11] = cast(ubyte)(csum & 0xFF);
+    // TCP pseudo-header checksum.
+    ubyte[4] srcBytes = b[12 .. 16];
+    ubyte[4] dstBytes = b[16 .. 20];
+    ushort tsum = transportChecksum(srcBytes, dstBytes, IPPROTO_TCP, b[20 .. 40]);
+    b[36] = cast(ubyte)(tsum >> 8);
+    b[37] = cast(ubyte)(tsum & 0xFF);
     return b;
 }
 
@@ -550,6 +565,19 @@ unittest
     assert(classifyWire(udp[], s, d, seg) == RuleEvent.other);
     // Truncated below the 20-byte IPv4 header.
     assert(classifyWire(good[0 .. 12], s, d, seg) == RuleEvent.other);
+    // Fragmented IPv4 datagram (MF bit set).
+    auto frag = good;
+    frag[6] = 0x20;
+    frag[10] = 0;
+    frag[11] = 0;
+    c = internetChecksum(frag[0 .. 20]);
+    frag[10] = cast(ubyte)(c >> 8);
+    frag[11] = cast(ubyte)(c & 0xFF);
+    assert(classifyWire(frag[], s, d, seg) == RuleEvent.other);
+    // Corrupt TCP checksum (flip a TCP window byte).
+    auto badTcp = good;
+    badTcp[35] ^= 0x01;
+    assert(classifyWire(badTcp[], s, d, seg) == RuleEvent.other);
 }
 
 @("deliver routes a raw martian-source packet to the compiled deliver_in_4 rule")
@@ -604,7 +632,7 @@ unittest
     hdr.dstPort = 9;
     hdr.window = 64;
     assert(!ep.deliverSegment(true, 10, 10, hdr, null)); // deliver_in_4 guard fails
-    assert(ep.model.fields[HostField.iq].seqLen == 1); // queue untouched
+    assert(ep.model.fields[HostField.iq].seqLen == 0); // restored on no-match
 }
 
 @("the platform clock drives model ticks (1 tick = 1 ms)")
@@ -675,8 +703,7 @@ unittest
 
 /// Builds an IPv4+TCP packet like buildWire plus a caller-supplied
 /// option area padded to a 4-byte boundary (data offset 6, total
-/// length 60). No TCP checksum check applies: classifyWire verifies
-/// only the IPv4 header checksum.
+/// length 60) with both IPv4 and TCP checksums populated.
 private ubyte[60] buildWireOpts(uint srcIp, uint dstIp, ushort srcPort,
         ushort dstPort, ubyte flags, uint seq, uint ack, ushort window, const(ubyte)[] opts) pure @nogc nothrow
 {
@@ -693,6 +720,13 @@ private ubyte[60] buildWireOpts(uint srcIp, uint dstIp, ushort srcPort,
     c[11] = cast(ubyte)(chk & 0xFF);
     c[40 .. 40 + opts.length] = opts;
     c[20 + 12] = cast(ubyte)((dataOff / 4) << 4); // TCP data offset
+    c[36] = 0;
+    c[37] = 0;
+    ubyte[4] srcBytes = c[12 .. 16];
+    ubyte[4] dstBytes = c[16 .. 20];
+    ushort tsum = transportChecksum(srcBytes, dstBytes, IPPROTO_TCP, c[20 .. 60]);
+    c[36] = cast(ubyte)(tsum >> 8);
+    c[37] = cast(ubyte)(tsum & 0xFF);
     return c;
 }
 
@@ -780,6 +814,28 @@ unittest
     assert(ep.pawsAcceptFor(3, false, 0)); // timestamp-less segment
     assert(ep.pawsAcceptFor(4, true, 5)); // separate slot, own window
     assert(ep.rfcFor(4).tsRecent == 5);
+    assert(!ep.pawsAcceptFor(3, false, 0, true)); // negotiated TS required
+    assert(ep.pawsAcceptFor(3, true, 2000, true, false)); // accepted without update
+    assert(ep.rfcFor(3).tsRecent == 1001);
+}
+
+@("deliver restores iq when an unmatched segment does not fire")
+unittest
+{
+    TcpEndpoint ep;
+    ep.setup("FreeBSD_4_6_RELEASE");
+    setLocalIp10Ifds(ep);
+    // Unmatched segment: local IP 10, port 9 with no listening socket.
+    auto unmatched = buildWire(0x0A00_0002u, 10, 1234, 9, TCP_FL_ACK, 1, 1, 64);
+    foreach (_; 0 .. 20)
+    {
+        assert(!ep.deliver(unmatched[]));
+        assert(ep.model.fields[HostField.iq].seqLen == 0);
+    }
+    // Martian source still fires deliver_in_4 after 20 unmatched segments.
+    auto martian = buildWire(0xE000_0001u, 10, 7, 9, TCP_FL_ACK, 1, 0, 64);
+    assert(ep.deliver(martian[]));
+    assert(ep.model.ruleId == "deliver_in_4");
 }
 
 @("ccOnDupAck runs the policy-selected controller")
