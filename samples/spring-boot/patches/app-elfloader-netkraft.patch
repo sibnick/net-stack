@@ -1,5 +1,5 @@
 diff --git a/Config.uk b/Config.uk
-index d8a60d6..f82b0a6 100644
+index d8a60d6..9a4a1a1 100644
 --- a/Config.uk
 +++ b/Config.uk
 @@ -23,6 +23,22 @@ config APPELFLOADER_DEPENDENCIES
@@ -8,13 +8,13 @@ index d8a60d6..f82b0a6 100644
  
 +# Invisible option: NetKraft sample wiring (net-stack samples/spring-boot).
 +# The guest's only AF_INET driver is the one NetKraft registers through
-+# posix_netsock_abi.c. fetch_deps.sh applies this patch; the D pump lives
-+# in runtime.d next to the sample Makefile and is copied into the app
-+# base before the build.
++# posix_netsock_abi.c, and Java 25 WebFlux talks directly to NetKraft's
++# multi-shard FFM v3 ABI once NETKRAFT_FFM_TABLE is published.
 +config APPELFLOADER_NETKRAFT
 +	bool
 +	default y
 +	select LIBNETKRAFT
++	select LIBNETKRAFT_FFM
 +	select LIBPOSIX_SOCKET
 +	select LIBPOSIX_POLL
 +	# Hidden symbol: it gives posix socket files a polled event
@@ -26,7 +26,7 @@ index d8a60d6..f82b0a6 100644
  # to avoid duplication of build conditions in the Makefile
  config APPELFLOADER_ELF_BINFMT
 diff --git a/Makefile.uk b/Makefile.uk
-index 165e318..42157a8 100644
+index 165e318..8c7e421 100644
 --- a/Makefile.uk
 +++ b/Makefile.uk
 @@ -7,6 +7,17 @@ APPELFLOADER_SRCS-y += $(APPELFLOADER_BASE)/elf_load.c
@@ -42,7 +42,7 @@ index 165e318..42157a8 100644
 +# copied in by the sample Makefile before every build.
 +$(APPELFLOADER_BUILD)/runtime.o: $(APPELFLOADER_BASE)/runtime.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')
 +	@mkdir -p $(@D)
-+	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
++	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O3 -w -d-version=Unikraft -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
 +
  APPELFLOADER_SRCS-$(CONFIG_APPELFLOADER_VDSO) += $(APPELFLOADER_BUILD)/vdso-image.c
  APPELFLOADER_SRCS-$(CONFIG_APPELFLOADER_VDSO) += $(APPELFLOADER_BASE)/vdso/vsyscall.c
@@ -81,51 +81,160 @@ index 93f4cad..c272f86 100644
  	 * or compiled-in settings
 diff --git a/netkraft_glue.c b/netkraft_glue.c
 new file mode 100644
-index 0000000..364b094
+index 0000000..c5d8e01
 --- /dev/null
 +++ b/netkraft_glue.c
-@@ -0,0 +1,85 @@
-+/* NetKraft sample hook for app-elfloader (net-stack samples/spring-boot).
+@@ -0,0 +1,207 @@
++/* NetKraft FFM v3 sample hook for app-elfloader (net-stack samples/spring-boot).
 + *
-+ * Starts the NetKraft D stack and a pump thread before the guest ELF
-+ * is loaded. The pump drains the netdev RX ring, ticks the socket
-+ * timer clock, flushes output frames, and raises posix readiness
-+ * events so JVM threads blocked in epoll_wait(2) wake up when the
-+ * stack state changes. The D side lives in runtime.d; it exports the
-+ * two entry points declared below.
-+ *
-+ * The pump is a pthread, so it has a full posix context (the
-+ * deferred exception handler needs one). execve() of the guest runs
-+ * pprocess_cleanup() on the process, which releases every sibling
-+ * posix thread. The pump is exempt: it marks itself a kernel worker
-+ * (uk_posix_pthread_set_worker), which pprocess_cleanup() spares.
-+ * It then lives on as a thread of the guest process and keeps the
-+ * stack running. */
++ * Brings up the dynamic 1..4-queue NetKraft D stack, publishes the FFM v3
++ * function-pointer table via NETKRAFT_FFM_TABLE, and runs a POSIX fallback
++ * pump that parks itself once the JVM activates NetKraft FFM. */
 +#include <uk/config.h>
++#include <uk/netdev.h>
 +#include <uk/print.h>
 +
 +#include <pthread.h>
-+#include <unistd.h>
 +#include <sched.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "netkraft/ffm/ffm_abi.h"
 +
 +extern int netkraft_spring_init(void);
-+extern void netkraft_spring_fallback_poll(void);
++extern int netkraft_spring_poll(void);
 +extern int uk_posix_pthread_set_worker(void);
 +
-+#define PUMP_INTERVAL_US 1000
++extern int64_t netkraft_ffm_ping(int64_t a, int64_t b);
++extern int64_t netkraft_ffm_sum_bytes(const uint8_t *data, size_t len);
++extern int64_t netkraft_ffm_clock_ms(void);
++extern uint32_t netkraft_ffm_local_ip(void);
++extern int netkraft_ffm_socket_tcp(void);
++extern int netkraft_ffm_bind(int fd, uint32_t ip_be, int port);
++extern int netkraft_ffm_listen(int fd, int backlog);
++extern int netkraft_ffm_accept(int fd, uint32_t *peer_ip_be, int *peer_port);
++extern int64_t netkraft_ffm_recv(int fd, uint8_t *buf, size_t len);
++extern int64_t netkraft_ffm_send(int fd, const uint8_t *data, size_t len, int flush_now);
++extern int netkraft_ffm_close(int fd);
++extern int netkraft_ffm_ready(int fd);
++extern int netkraft_ffm_flush_tx(void);
++extern int netkraft_ffm_poll_events(int *out_pairs, int max_events);
++extern int netkraft_ffm_idle_yield(void);
++extern int netkraft_ffm_shard_count(void);
++extern int netkraft_ffm_fd_stride(void);
++extern int netkraft_ffm_shard_listen_fd(int shard);
++extern int netkraft_ffm_poll_events_shard(int shard, int *out_pairs, int max_events);
++extern int netkraft_ffm_wait_shard(int shard, int64_t timeout_ns);
++extern int netkraft_ffm_wakeup_shard(int shard);
++
++#define PUMP_IDLE_US 100
++#define PUMP_ERR_US 1000
++#define PUMP_FFM_PARK_US 50000
++#define PUMP_STACK_BYTES (4 * 1024 * 1024)
++
++static int parse_ipv4(const char *s, uint8_t out[4])
++{
++	unsigned int val = 0;
++	int oct = 0, digits = 0;
++	if (!s || !*s) return -1;
++	for (const char *p = s; *p; p++) {
++		if (*p >= '0' && *p <= '9') {
++			val = val * 10u + (unsigned int)(*p - '0');
++			if (val > 255u) return -1;
++			digits++;
++		} else if (*p == '.') {
++			if (digits == 0 || oct >= 3) return -1;
++			out[oct++] = (uint8_t)val;
++			val = 0;
++			digits = 0;
++		} else {
++			return -1;
++		}
++	}
++	if (digits == 0 || oct != 3) return -1;
++	out[3] = (uint8_t)val;
++	return 0;
++}
++
++static int parse_cidr(const char *s, uint8_t ip[4], uint8_t mask[4])
++{
++	const char *slash = s ? strchr(s, '/') : NULL;
++	char ip_buf[16];
++	unsigned int prefix = 0;
++	if (!slash) return -1;
++	size_t ip_len = (size_t)(slash - s);
++	if (ip_len == 0 || ip_len >= sizeof(ip_buf)) return -1;
++	memcpy(ip_buf, s, ip_len);
++	ip_buf[ip_len] = '\0';
++	if (parse_ipv4(ip_buf, ip) != 0) return -1;
++	for (const char *p = slash + 1; *p; p++) {
++		if (*p < '0' || *p > '9') return -1;
++		prefix = prefix * 10u + (unsigned int)(*p - '0');
++		if (prefix > 32u) return -1;
++	}
++	uint32_t m = (prefix == 0u) ? 0u : (~0u << (32u - prefix));
++	mask[0] = (uint8_t)((m >> 24) & 0xffu);
++	mask[1] = (uint8_t)((m >> 16) & 0xffu);
++	mask[2] = (uint8_t)((m >> 8) & 0xffu);
++	mask[3] = (uint8_t)(m & 0xffu);
++	return 0;
++}
++
++void netkraft_spring_einfo_ipv4(uint8_t ip[4], uint8_t mask[4], uint8_t gw[4])
++{
++	struct uk_netdev *dev;
++	int ip_overridden = 0;
++	uint8_t parsed_ip[4], parsed_mask[4], parsed_gw[4];
++
++	ip[0] = 10; ip[1] = 0; ip[2] = 2; ip[3] = 15;
++	mask[0] = 255; mask[1] = 255; mask[2] = 255; mask[3] = 0;
++	gw[0] = 10; gw[1] = 0; gw[2] = 2; gw[3] = 2;
++
++	dev = uk_netdev_get(0);
++	if (dev) {
++		const char *cidr = uk_netdev_einfo_get(dev, UK_NETDEV_IPV4_CIDR);
++		if (cidr && parse_cidr(cidr, parsed_ip, parsed_mask) == 0) {
++			memcpy(ip, parsed_ip, 4);
++			memcpy(mask, parsed_mask, 4);
++			ip_overridden = 1;
++		} else {
++			const char *addr = uk_netdev_einfo_get(dev, UK_NETDEV_IPV4_ADDR);
++			const char *nmask = uk_netdev_einfo_get(dev, UK_NETDEV_IPV4_MASK);
++			if (addr && parse_ipv4(addr, parsed_ip) == 0) {
++				memcpy(ip, parsed_ip, 4);
++				ip_overridden = 1;
++			}
++			if (nmask && parse_ipv4(nmask, parsed_mask) == 0)
++				memcpy(mask, parsed_mask, 4);
++		}
++		const char *gw_str = uk_netdev_einfo_get(dev, UK_NETDEV_IPV4_GW);
++		if (gw_str && parse_ipv4(gw_str, parsed_gw) == 0) {
++			memcpy(gw, parsed_gw, 4);
++		} else if (ip_overridden) {
++			gw[0] = ip[0]; gw[1] = ip[1]; gw[2] = ip[2]; gw[3] = 1;
++		}
++	}
++}
 +
 +static void *pump_main(void *arg __attribute__((unused)))
 +{
-+	/* Survive the guest execve(): pprocess_cleanup() spares
-+	 * threads marked as workers. The pump stays a posix thread
-+	 * of the (now guest) process, so its posix context stays
-+	 * valid and it keeps serving the stack. */
 +	if (uk_posix_pthread_set_worker() != 0)
 +		uk_pr_warn("netkraft-spring: worker marking failed\n");
 +
 +	while (1) {
-+		netkraft_spring_fallback_poll();
-+		usleep(PUMP_INTERVAL_US); /* Yields to the JVM threads. */
++		if (netkraft_ffm_is_active()) {
++			usleep(PUMP_FFM_PARK_US);
++			continue;
++		}
++		int rv = netkraft_spring_poll();
++		if (rv < 0)
++			usleep(PUMP_ERR_US);
++		else if (rv == 0)
++			usleep(PUMP_IDLE_US);
++		else
++			sched_yield();
 +	}
 +	return NULL;
 +}
@@ -135,39 +244,51 @@ index 0000000..364b094
 +	pthread_t pump_thread;
 +	pthread_attr_t pump_attr;
 +
-+	/* Bring up the stack first: netdev bind, address config, posix
-+	 * socket driver registration, ARP warm-up, selftest. Without
-+	 * this the pump polls an uninitialized stack and every guest
-+	 * socket() fails with -EAFNOSUPPORT. */
 +	if (netkraft_spring_init() != 0) {
 +		uk_pr_err("netkraft-spring: stack init failed\n");
 +		return -1;
 +	}
-+
-+	/* The pump runs the whole D packet path (ingest, TCP state
-+	 * machine, timers). musl's default thread stack (~84 KiB
-+	 * usable) overflows once real traffic arrives: the fault lands
-+	 * on the stack guard page and panics the kernel. Give it 4 MiB. */
-+	if (pthread_attr_init(&pump_attr) != 0) {
-+		uk_pr_err("netkraft-spring: pump attr init failed\n");
++	if (pthread_attr_init(&pump_attr) != 0)
++		return -3;
++	if (pthread_attr_setstacksize(&pump_attr, PUMP_STACK_BYTES) != 0) {
++		pthread_attr_destroy(&pump_attr);
 +		return -3;
 +	}
-+	if (pthread_attr_setstacksize(&pump_attr, 4 * 1024 * 1024) != 0) {
-+		uk_pr_err("netkraft-spring: pump stack size failed\n");
-+		return -3;
-+	}
-+
 +	if (pthread_create(&pump_thread, &pump_attr, pump_main, NULL) != 0) {
-+		uk_pr_err("netkraft-spring: pump thread create failed\n");
++		pthread_attr_destroy(&pump_attr);
 +		return -2;
 +	}
++	pthread_attr_destroy(&pump_attr);
 +	pthread_detach(pump_thread);
-+	/* Run the pump now: the cooperative scheduler will not pick it
-+	 * until we yield, and the guest execve() releases threads that
-+	 * never ran and never marked themselves workers. Yield once so
-+	 * the pump reaches its worker marking. */
 +	sched_yield();
-+	uk_pr_info("netkraft-spring: pump running\n");
++
++	const struct netkraft_ffm_abi ops = {
++		.ping = netkraft_ffm_ping,
++		.sum_bytes = netkraft_ffm_sum_bytes,
++		.clock_ms = netkraft_ffm_clock_ms,
++		.local_ip = netkraft_ffm_local_ip,
++		.socket_tcp = netkraft_ffm_socket_tcp,
++		.bind = netkraft_ffm_bind,
++		.listen = netkraft_ffm_listen,
++		.accept = netkraft_ffm_accept,
++		.recv = netkraft_ffm_recv,
++		.send = netkraft_ffm_send,
++		.close = netkraft_ffm_close,
++		.ready = netkraft_ffm_ready,
++		.flush_tx = netkraft_ffm_flush_tx,
++		.poll_events = netkraft_ffm_poll_events,
++		.idle_yield = netkraft_ffm_idle_yield,
++		.shard_count = netkraft_ffm_shard_count,
++		.fd_stride = netkraft_ffm_fd_stride,
++		.shard_listen_fd = netkraft_ffm_shard_listen_fd,
++		.poll_events_shard = netkraft_ffm_poll_events_shard,
++		.wait_shard = netkraft_ffm_wait_shard,
++		.wakeup_shard = netkraft_ffm_wakeup_shard,
++	};
++	if (netkraft_ffm_register(&ops) != 0 || netkraft_ffm_publish_env() != 0) {
++		uk_pr_err("netkraft-spring: failed to publish FFM table\n");
++		return -4;
++	}
++	uk_pr_info("netkraft-spring: pump running (FFM v3 published)\n");
 +	return 0;
 +}
-\ No newline at end of file

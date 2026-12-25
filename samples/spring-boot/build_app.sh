@@ -7,9 +7,16 @@
 set -eu
 
 SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(CDPATH= cd -- "$SAMPLE_DIR/../.." && pwd)
 APP_DIR="$SAMPLE_DIR/app"
 
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-25-openjdk-amd64}"
+
+# Publish the local NetKraft FFM Netty bindings to ~/.m2/repository so Maven
+# resolves com.sibnick.netkraft:netkraft-ffm-netty:0.1.0-SNAPSHOT.
+if [ -x "$REPO_DIR/bindings/java/gradlew" ]; then
+	(cd "$REPO_DIR/bindings/java" && ./gradlew -q :netkraft-ffm-core:publishToMavenLocal :netkraft-ffm-netty:publishToMavenLocal)
+fi
 
 if [ -n "${MVN:-}" ]; then
 	mvn_bin="$MVN"

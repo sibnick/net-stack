@@ -19,7 +19,7 @@ INITRD="${INITRD:-$SAMPLE_DIR/workdir/initrd.cpio}"
 HOST_PORT="${HOST_PORT:-8080}"
 MEM="${MEM:-3072}"
 
-JAVA_ARGS="${JAVA_ARGS:-java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=1 -XX:-UsePerfData -Xmx768m -Xss512k -Djava.net.preferIPv4Stack=true -Djava.security.egd=file:/dev/urandom -jar /app/netkraft-demo.jar}"
+JAVA_ARGS="${JAVA_ARGS:-java --enable-native-access=ALL-UNNAMED -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=1 -XX:-UsePerfData -Xmx768m -Xss512k -Djava.net.preferIPv4Stack=true -Djava.security.egd=file:/dev/urandom -jar /app/netkraft-demo.jar}"
 
 KERNEL=$(find "$BUILD_DIR" -maxdepth 1 -name '*qemu-x86_64' \
 	-not -name '*.*' -type f | head -n 1)
