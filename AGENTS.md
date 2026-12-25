@@ -267,4 +267,5 @@ Detailed reference documents are available in the `skills/` directory:
 | **Fossil Unversioned** | `skills/fossil-unversioned/SKILL.md` | Storing build logs, test outputs, and binaries in `fossil uv`. |
 | **Fossil Git Sync** | `skills/fossil-git-sync/SKILL.md` | Mirroring Fossil repository to Git / GitHub. |
 | **STE Writing** | `skills/ste-writing/SKILL.md` | ASD-STE100 writing guidelines and slop-removal linter. |
+| **NetKraft App Porting** | `skills/netkraft-app-porting/SKILL.md` | Porting Linux or native Unikraft apps onto Unikraft + NetKraft using `CONFIG_LIBNETKRAFT_AUTO_RUNTIME` and `samples/common/`. |
 
