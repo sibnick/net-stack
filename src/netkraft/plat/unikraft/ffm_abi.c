@@ -39,6 +39,7 @@ int netkraft_ffm_is_active(void)
 #define NK_FFM_V1_SIZE (16u + 16u * sizeof(void *))
 #define NK_FFM_V2_SIZE (16u + 20u * sizeof(void *))
 #define NK_FFM_V3_SIZE (16u + 22u * sizeof(void *))
+#define NK_FFM_V4_SIZE (16u + 24u * sizeof(void *))
 
 int netkraft_ffm_register(const struct netkraft_ffm_abi *ops)
 {
@@ -57,9 +58,12 @@ int netkraft_ffm_register(const struct netkraft_ffm_abi *ops)
 		} else if (ops->version == NK_FFM_VERSION_2) {
 			copy_size = NK_FFM_V2_SIZE;
 			eff_version = NK_FFM_VERSION_2;
-		} else if (ops->version == 0 || ops->version == NK_FFM_VERSION_3) {
+		} else if (ops->version == NK_FFM_VERSION_3) {
 			copy_size = NK_FFM_V3_SIZE;
 			eff_version = NK_FFM_VERSION_3;
+		} else if (ops->version == 0 || ops->version == NK_FFM_VERSION_4) {
+			copy_size = NK_FFM_V4_SIZE;
+			eff_version = NK_FFM_VERSION_4;
 		} else {
 			return -1;
 		}
@@ -72,6 +76,8 @@ int netkraft_ffm_register(const struct netkraft_ffm_abi *ops)
 			eff_version = NK_FFM_VERSION_2;
 		} else if (ops->struct_size == NK_FFM_V3_SIZE) {
 			eff_version = NK_FFM_VERSION_3;
+		} else if (ops->struct_size == NK_FFM_V4_SIZE) {
+			eff_version = NK_FFM_VERSION_4;
 		} else {
 			return -1;
 		}

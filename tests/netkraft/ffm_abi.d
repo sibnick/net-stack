@@ -6,7 +6,7 @@ import core.stdc.string : memset;
 import netkraft.ffm.abi : beToIpv4, FfmAbiTable, FfmShardOpsT, ipv4ToBe,
     mapFfmSocketError, NK_FFM_MAGIC, NK_FFM_READY_ERROR, NK_FFM_READY_READABLE,
     NK_FFM_READY_WRITABLE, NK_FFM_V1_SIZE, NK_FFM_V2_SIZE, NK_FFM_V3_SIZE,
-    NK_FFM_VERSION_2, NK_FFM_VERSION_3;
+    NK_FFM_V4_SIZE, NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4;
 import netkraft.meta.config : TestLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
@@ -109,10 +109,12 @@ import netkraft.posix.socket : SocketError;
         static assert(NK_FFM_MAGIC == 0x4E4B46464D303031UL);
         static assert(NK_FFM_VERSION_2 == 2u);
         static assert(NK_FFM_VERSION_3 == 3u);
+        static assert(NK_FFM_VERSION_4 == 4u);
         static assert(NK_FFM_V1_SIZE == 144);
         static assert(NK_FFM_V2_SIZE == 176);
         static assert(NK_FFM_V3_SIZE == 192);
-        static assert(FfmAbiTable.sizeof == 192);
+        static assert(NK_FFM_V4_SIZE == 208);
+        static assert(FfmAbiTable.sizeof == 208);
         static assert(NK_FFM_READY_READABLE == 1);
         static assert(NK_FFM_READY_WRITABLE == 2);
         static assert(NK_FFM_READY_ERROR == 4);
@@ -216,5 +218,72 @@ import netkraft.posix.socket : SocketError;
         assert(q.flushedCount >= 2);
 
         assert(Ops.close(*sh, q, cfd, 14) == 0);
+    }
+
+    @("FFM ABI: FfmShardOpsT.shutdownWr emits FIN, blocks send, keeps recv open")
+    @trusted unittest
+    {
+        alias Ops = FfmShardOpsT!TestLimits;
+        auto sh = cast(SocketShardT!TestLimits*) malloc(SocketShardT!TestLimits.sizeof);
+        assert(sh !is null);
+        scope (exit)
+            free(sh);
+        memset(sh, 0, SocketShardT!TestLimits.sizeof);
+
+        Ipv4Config cfg;
+        cfg.localIp = GUEST_IP;
+        cfg.netmask = NETMASK;
+        cfg.gateway = PEER_IP;
+        cfg.localMac = GUEST_MAC;
+        assert((*sh).init(0, 1, cfg));
+        sh.stack.arp.update(PEER_IP, PEER_MAC, 1);
+
+        MockTxQueue q;
+        immutable int lfd = Ops.socketTcp(*sh);
+        assert(lfd >= 0);
+        assert(Ops.bind(*sh, lfd, ipv4ToBe(GUEST_IP), 3001) == 0);
+        assert(Ops.listen(*sh, lfd, 4) == 0);
+
+        ubyte[256] wire;
+        size_t n = buildTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 40002, 3001,
+                2000, 0, TCP_SYN, 4096, null, wire[]);
+        assert(n > 0);
+        size_t txLen = sh.ingest(wire[0 .. n], 10, sh.txBuf[]);
+        assert(txLen > 0 && sh.stageTxOrHold(q, txLen));
+        PacketSlice ps = PacketSlice(q.frames[0][ETH_HLEN + IPV4_HLEN_MIN .. q.lens[0]]);
+        TcpHeader synAck;
+        assert(parseTcpHeader(ps, synAck) && synAck.isSyn() && synAck.isAck());
+        immutable uint srvIsn = synAck.seqNum();
+
+        n = buildTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 40002, 3001,
+                2001, srvIsn + 1, TCP_ACK, 4096, null, wire[]);
+        sh.ingest(wire[0 .. n], 11, sh.txBuf[]);
+        uint peerIpBe = 0;
+        int peerPort = 0;
+        immutable int cfd = Ops.accept(*sh, lfd, &peerIpBe, &peerPort);
+        assert(cfd >= 0);
+
+        // SHUT_WR emits FIN|ACK and blocks subsequent writes with -EPIPE (-32).
+        immutable size_t beforeFin = q.stagedCount;
+        assert(Ops.shutdownWr(*sh, q, cfd, 12) == 0);
+        assert(q.stagedCount == beforeFin + 1);
+        PacketSlice finPs = PacketSlice(q.frames[beforeFin][ETH_HLEN + IPV4_HLEN_MIN .. q.lens[beforeFin]]);
+        TcpHeader finHdr;
+        assert(parseTcpHeader(finPs, finHdr) && finHdr.isFin() && finHdr.isAck());
+
+        static immutable ubyte[2] extra = ['N', 'O'];
+        assert(Ops.send(*sh, q, cfd, extra.ptr, extra.length, 13, 1) == -32);
+
+        // Peer data arriving in FIN_WAIT_1 is still readable via Ops.recv.
+        static immutable ubyte[4] tail = ['H', 'A', 'L', 'F'];
+        n = buildTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 40002, 3001,
+                2001, srvIsn + 2, cast(ubyte)(TCP_ACK | TCP_PSH), 4096, tail[], wire[]);
+        sh.ingest(wire[0 .. n], 14, sh.txBuf[]);
+        ubyte[16] rxBuf;
+        assert(Ops.recv(*sh, cfd, rxBuf.ptr, rxBuf.length) == 4);
+        assert(rxBuf[0 .. 4] == tail[]);
+
+        // Closing after shutdownWr succeeds without aborting the slot state.
+        assert(Ops.close(*sh, q, cfd, 15) == 0);
     }
 }

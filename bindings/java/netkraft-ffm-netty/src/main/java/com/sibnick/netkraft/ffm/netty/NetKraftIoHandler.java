@@ -189,7 +189,7 @@ public final class NetKraftIoHandler implements IoHandler {
 
             if (txDirty) {
                 txDirty = false;
-                NetKraftFfm.flushTx();
+                NetKraftFfm.flushTxShard(shardId);
             }
         } finally {
             inPollBatch = false;

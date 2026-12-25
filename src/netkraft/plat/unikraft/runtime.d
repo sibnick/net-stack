@@ -407,8 +407,25 @@ version (NETKRAFT_MODE_FFM_MQ)
     {
         immutable int s = shardOfFd(fd);
         if (s < 0) return -22;
-        // ABI v3 flush_tx() carries no shard argument, so flush this shard now.
-        return FfmOps.send(shards[s], queues[s], fd, data, len, clock.monotonicMs(), 1);
+        return FfmOps.send(shards[s], queues[s], fd, data, len, clock.monotonicMs(), flushNow);
+    }
+
+    extern (C) int netkraft_ffm_shutdown_wr(int fd) @trusted @nogc nothrow
+    {
+        immutable int s = shardOfFd(fd);
+        if (s < 0) return -22;
+        return FfmOps.shutdownWr(shards[s], queues[s], fd, clock.monotonicMs());
+    }
+
+    extern (C) int netkraft_ffm_flush_tx_shard(int shard) @trusted @nogc nothrow
+    {
+        if (shard < 0 || shard >= cast(int) activeShards) return -22;
+        if (shards[shard].txHoldLen > 0)
+        {
+            queues[shard].flushAllTx();
+            shards[shard].retryHeldTx(queues[shard]);
+        }
+        return cast(int) queues[shard].flushAllTx();
     }
 
     extern (C) int netkraft_ffm_close(int fd) @trusted @nogc nothrow

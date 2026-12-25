@@ -44,6 +44,8 @@ extern int netkraft_ffm_shard_listen_fd(int shard);
 extern int netkraft_ffm_poll_events_shard(int shard, int *out_pairs, int max_events);
 extern int netkraft_ffm_wait_shard(int shard, int64_t timeout_ns);
 extern int netkraft_ffm_wakeup_shard(int shard);
+extern int netkraft_ffm_flush_tx_shard(int shard);
+extern int netkraft_ffm_shutdown_wr(int fd);
 
 #define NK_PUMP_IDLE_US 100
 #define NK_PUMP_ERR_US 1000
@@ -252,12 +254,14 @@ static void __attribute__((constructor)) netkraft_auto_runtime_ctor(void)
 		.poll_events_shard = netkraft_ffm_poll_events_shard,
 		.wait_shard = netkraft_ffm_wait_shard,
 		.wakeup_shard = netkraft_ffm_wakeup_shard,
+		.flush_tx_shard = netkraft_ffm_flush_tx_shard,
+		.shutdown_wr = netkraft_ffm_shutdown_wr,
 	};
 	if (netkraft_ffm_register(&ops) != 0 || netkraft_ffm_publish_env() != 0) {
 		uk_pr_err("netkraft-runtime: failed to publish FFM table\n");
 		exit(1);
 	}
-	uk_pr_info("netkraft-runtime: multi-shard FFM v3 ready\n");
+	uk_pr_info("netkraft-runtime: multi-shard FFM v4 ready\n");
 #else
 	uk_pr_info("netkraft-runtime: stack up, drain runs inline from epoll_wait\n");
 #endif

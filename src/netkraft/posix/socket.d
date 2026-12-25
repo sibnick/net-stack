@@ -1387,6 +1387,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.wouldBlock; // handshake still open
         if (s.state != TcpState.ESTABLISHED && s.state != TcpState.CLOSE_WAIT)
             return SocketError.closed;
+        if (s.finPending || s.finSent)
+            return SocketError.closed;
         if (s.state == TcpState.CLOSE_WAIT)
             s.closeWaitSend = true;
         immutable size_t space = s.txRing.length - s.txCount;
@@ -1623,6 +1625,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 syncTimerBit(tidx);
                 return SocketError.ok;
             }
+            if (s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2
+                    || s.state == TcpState.LAST_ACK || s.state == TcpState.CLOSING)
+            {
+                s.appClosed = true;
+                s.osSockHandle = null;
+                return SocketError.ok;
+            }
             if (s.state == TcpState.SYN_SENT || s.state == TcpState.SYN_RECEIVED)
             {
                 sendSlotSegment(*s, TCP_RST, s.sndNxt.raw, 0, false, null,
@@ -1632,6 +1641,58 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         releaseSlot(tidx);
         return SocketError.ok;
+    }
+
+    /// shutdown(fd, SHUT_WR). Sends FIN (or defers it behind unsent TX bytes)
+    /// while keeping the socket open for reads and later close().
+    SocketError shutdownWrite(int fd, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[tidx];
+        if (!s.hasPeer)
+            return SocketError.invalid;
+        if (s.finSent || s.finPending)
+            return SocketError.ok;
+        if (s.state == TcpState.ESTABLISHED || s.state == TcpState.CLOSE_WAIT)
+        {
+            if (s.txCount > s.txSent)
+            {
+                s.finPending = true;
+                s.persistIntvlMs = POSIX_FIN_PUMP_MS;
+                s.finPumpProbes = 0;
+                s.tt_persist.arm(nowMs + POSIX_FIN_PUMP_MS);
+                noteDeadline(nowMs + POSIX_FIN_PUMP_MS);
+                syncTimerBit(tidx);
+                markEvent(FD_TCP_BASE + tidx);
+                return SocketError.ok;
+            }
+            size_t flen;
+            s.finSent = true;
+            sendSlotSegment(*s, TCP_FIN | TCP_ACK, s.sndNxt.raw,
+                    s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+            s.sndNxt = s.sndNxt.add(1);
+            txLen = flen;
+            s.state = s.state == TcpState.ESTABLISHED ? TcpState.FIN_WAIT_1 : TcpState.LAST_ACK;
+            s.tt_keep.clear();
+            s.tt_persist.clear();
+            s.persistIntvlMs = 0;
+            if (!s.tt_rexmt.armed)
+            {
+                armShimRexmt(s.tt_rexmt, RexmtMode.Rexmt, 0, nowMs);
+                noteDeadline(s.tt_rexmt.deadline);
+            }
+            syncTimerBit(tidx);
+            markEvent(FD_TCP_BASE + tidx);
+            return SocketError.ok;
+        }
+        if (s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2
+                || s.state == TcpState.LAST_ACK || s.state == TcpState.CLOSING
+                || s.state == TcpState.TIME_WAIT)
+            return SocketError.ok;
+        return SocketError.invalid;
     }
 
     /// Readiness snapshot for poll/epoll shims. The query never
