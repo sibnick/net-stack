@@ -20,7 +20,7 @@ public final class NetKraftIoHandler implements IoHandler {
     private static final int HEAP_SCRATCH_BYTES = 65536;
     private static final int IDLE_TIME_CHECK_STRIDE = 64;
     private static final int BUSY_YIELD_STRIDE = 64;
-    private static final long BUSY_POLL_WINDOW_NS = 5_000_000L;
+    private static final long BUSY_POLL_WINDOW_NS = 500_000L;
     private static final long MAX_PARK_NANOS = 200_000L;
 
     private static final AtomicBoolean ACTIVATED = new AtomicBoolean(false);
@@ -191,7 +191,14 @@ public final class NetKraftIoHandler implements IoHandler {
                     } else {
                         long park = Math.min(context.delayNanos(now), MAX_PARK_NANOS);
                         if (park > 0L) {
-                            LockSupport.parkNanos(park);
+                            if (NetKraftFfm.hasWaitShard()) {
+                                int wr = NetKraftFfm.waitShard(shardId, park);
+                                if (wr < 0) {
+                                    LockSupport.parkNanos(park);
+                                }
+                            } else {
+                                LockSupport.parkNanos(park);
+                            }
                         }
                     }
                 }
@@ -211,6 +218,9 @@ public final class NetKraftIoHandler implements IoHandler {
     public void wakeup() {
         Thread t = ioThread;
         if (t != null && Thread.currentThread() != t) {
+            if (NetKraftFfm.hasWaitShard()) {
+                NetKraftFfm.wakeupShard(shardId);
+            }
             LockSupport.unpark(t);
         }
     }

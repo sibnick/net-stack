@@ -3,6 +3,9 @@
 #include <uk/alloc.h>
 #include <uk/netbuf.h>
 #include <uk/netdev.h>
+#include <uk/plat/time.h>
+#include <uk/wait.h>
+#include <uk/wait_types.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
 
@@ -54,6 +57,60 @@ void netkraft_uk_netdev_info_get(void *dev, uint16_t *max_rx_queues,
   *features = info.features;
 }
 
+#define NK_MAX_RX_WAITQ 16
+static struct uk_netdev *g_nk_netdev = NULL;
+static uint16_t g_nk_nb_rx = 0;
+static struct uk_waitq g_nk_rx_wq[NK_MAX_RX_WAITQ];
+static volatile int g_nk_rx_event[NK_MAX_RX_WAITQ];
+
+static void netkraft_rx_irq_cb(struct uk_netdev *dev, uint16_t qid, void *argp) {
+  (void)dev;
+  (void)argp;
+  if (qid < NK_MAX_RX_WAITQ) {
+    __atomic_store_n(&g_nk_rx_event[qid], 1, __ATOMIC_RELEASE);
+    uk_waitq_wake_up(&g_nk_rx_wq[qid]);
+  }
+}
+
+int netkraft_ffm_wait_shard(int shard, int64_t timeout_ns) {
+  int rc;
+  __nsec deadline;
+  int woken;
+
+  if (!g_nk_netdev || shard < 0 || shard >= (int)g_nk_nb_rx ||
+      shard >= NK_MAX_RX_WAITQ)
+    return -1;
+  if (timeout_ns <= 0)
+    return 0;
+
+  if (__atomic_exchange_n(&g_nk_rx_event[shard], 0, __ATOMIC_SEQ_CST) != 0)
+    return 1;
+  rc = uk_netdev_rxq_intr_enable(g_nk_netdev, (uint16_t)shard);
+  if (rc == 1) {
+    uk_netdev_rxq_intr_disable(g_nk_netdev, (uint16_t)shard);
+    return 1;
+  }
+  if (rc < 0)
+    return -1;
+
+  deadline = ukplat_monotonic_clock() + (__nsec)timeout_ns;
+  uk_waitq_wait_event_deadline(
+      &g_nk_rx_wq[shard],
+      __atomic_load_n(&g_nk_rx_event[shard], __ATOMIC_ACQUIRE) != 0,
+      deadline);
+  woken = __atomic_exchange_n(&g_nk_rx_event[shard], 0, __ATOMIC_ACQ_REL);
+  uk_netdev_rxq_intr_disable(g_nk_netdev, (uint16_t)shard);
+  return woken ? 1 : 0;
+}
+
+int netkraft_ffm_wakeup_shard(int shard) {
+  if (shard < 0 || shard >= NK_MAX_RX_WAITQ)
+    return -1;
+  __atomic_store_n(&g_nk_rx_event[shard], 1, __ATOMIC_RELEASE);
+  uk_waitq_wake_up(&g_nk_rx_wq[shard]);
+  return 0;
+}
+
 int netkraft_uk_netdev_configure(void *dev, uint16_t rx_queues,
                                  uint16_t tx_queues, uint8_t lro) {
   const struct uk_netdev_conf conf = {
@@ -62,7 +119,12 @@ int netkraft_uk_netdev_configure(void *dev, uint16_t rx_queues,
       .lro = lro,
   };
 
-  return uk_netdev_configure(dev, &conf);
+  int rc = uk_netdev_configure(dev, &conf);
+  if (rc == 0) {
+    g_nk_netdev = dev;
+    g_nk_nb_rx = rx_queues;
+  }
+  return rc;
 }
 
 int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid, uint16_t nb_desc,
@@ -103,6 +165,12 @@ int netkraft_uk_netdev_rxq_configure(void *dev, uint16_t qid, uint16_t nb_desc,
   ctx->length = uk_netdev_mtu_get(dev) + 18;
   conf.alloc_rxpkts = netkraft_alloc_rxpkts;
   conf.alloc_rxpkts_argp = ctx;
+  if (qid < NK_MAX_RX_WAITQ) {
+    uk_waitq_init(&g_nk_rx_wq[qid]);
+    __atomic_store_n(&g_nk_rx_event[qid], 0, __ATOMIC_RELAXED);
+    conf.callback = netkraft_rx_irq_cb;
+    conf.callback_cookie = (void *)(uintptr_t)qid;
+  }
   rc = uk_netdev_rxq_configure(dev, qid, nb_desc, &conf);
   if (rc < 0)
     uk_free(heap, ctx);
@@ -125,7 +193,14 @@ int netkraft_uk_netdev_txq_configure(void *dev, uint16_t qid, uint16_t nb_desc,
   return uk_netdev_txq_configure(dev, qid, nb_desc, &conf);
 }
 
-int netkraft_uk_netdev_start(void *dev) { return uk_netdev_start(dev); }
+int netkraft_uk_netdev_start(void *dev) {
+  int rc = uk_netdev_start(dev);
+  if (rc == 0 && g_nk_netdev == dev) {
+    for (uint16_t q = 0; q < g_nk_nb_rx && q < NK_MAX_RX_WAITQ; q++)
+      uk_netdev_rxq_intr_disable(dev, q);
+  }
+  return rc;
+}
 
 int netkraft_uk_netdev_hwaddr_get(void *dev, uint8_t *address) {
   const struct uk_hwaddr *hwaddr = uk_netdev_hwaddr_get(dev);

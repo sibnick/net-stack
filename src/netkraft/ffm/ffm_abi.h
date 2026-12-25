@@ -17,7 +17,8 @@ extern "C" {
 #define NK_FFM_MAGIC           0x4E4B46464D303031ULL /* "NKFFM001" */
 #define NK_FFM_VERSION_1       1u
 #define NK_FFM_VERSION_2       2u
-#define NK_FFM_VERSION         NK_FFM_VERSION_2
+#define NK_FFM_VERSION_3       3u
+#define NK_FFM_VERSION         NK_FFM_VERSION_3
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 #define NK_FFM_READY_READABLE  1
@@ -63,6 +64,10 @@ struct netkraft_ffm_abi {
 	int (*fd_stride)(void);
 	int (*shard_listen_fd)(int shard);
 	int (*poll_events_shard)(int shard, int *out_pairs, int max_events);
+
+	/* Slot 20..21 (v3): NAPI-style adaptive RX wait and cross-thread wakeup */
+	int (*wait_shard)(int shard, int64_t timeout_ns);
+	int (*wakeup_shard)(int shard);
 };
 
 /* Registers the caller's FFM callback table inside libnetkraft.

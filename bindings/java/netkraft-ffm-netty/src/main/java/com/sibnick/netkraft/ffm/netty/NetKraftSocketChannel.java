@@ -55,6 +55,16 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
 
     public int shardId() { return shardId; }
 
+    @Override
+    public EventLoop eventLoop() {
+        EventLoop loop = super.eventLoop();
+        if (loop != null && loop.parent() instanceof NetKraftEventLoopGroup group
+                && shardId >= 0 && shardId < group.shardCount()) {
+            return group.shardLoop(shardId);
+        }
+        return loop;
+    }
+
     @Override public ServerSocketChannel parent() { return (ServerSocketChannel) super.parent(); }
     @Override public SocketChannelConfig config() { return config; }
     @Override public ChannelMetadata metadata() { return METADATA; }

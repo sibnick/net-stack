@@ -7,11 +7,8 @@ import io.netty.channel.EventLoop;
 import io.netty.channel.IoHandler;
 import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
-import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ThreadAwareExecutor;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -27,10 +24,12 @@ public final class NetKraftEventLoopGroup extends MultiThreadIoEventLoopGroup {
         private final int shardCount;
         private final AtomicInteger nextShard = new AtomicInteger(0);
         final NetKraftIoHandler[] handlers;
+        final EventLoop[] loops;
 
         ShardedFactory(int shardCount) {
             this.shardCount = shardCount;
             this.handlers = new NetKraftIoHandler[shardCount];
+            this.loops = new EventLoop[shardCount];
         }
 
         @Override
@@ -38,17 +37,14 @@ public final class NetKraftEventLoopGroup extends MultiThreadIoEventLoopGroup {
             int s = nextShard.getAndIncrement() % shardCount;
             NetKraftIoHandler h = new NetKraftIoHandler(s);
             handlers[s] = h;
+            loops[s] = (EventLoop) ioExecutor;
             return h;
         }
     }
 
     private NetKraftEventLoopGroup(int shardCount, ThreadFactory threadFactory, ShardedFactory factory) {
         super(shardCount, threadFactory, factory);
-        List<EventLoop> list = new ArrayList<>(shardCount);
-        for (EventExecutor exec : this) {
-            list.add((EventLoop) exec);
-        }
-        this.shardLoops = list.toArray(new EventLoop[0]);
+        this.shardLoops = factory.loops;
         this.shardHandlers = factory.handlers;
     }
 

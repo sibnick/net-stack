@@ -17,11 +17,13 @@ enum ulong NK_FFM_MAGIC = 0x4E4B46464D303031UL;
 /// ABI version constants.
 enum uint NK_FFM_VERSION_1 = 1u;
 enum uint NK_FFM_VERSION_2 = 2u;
-enum uint NK_FFM_VERSION = NK_FFM_VERSION_2;
+enum uint NK_FFM_VERSION_3 = 3u;
+enum uint NK_FFM_VERSION = NK_FFM_VERSION_3;
 
 /// Expected struct sizes in bytes on 64-bit targets.
 enum size_t NK_FFM_V1_SIZE = 16 + 16 * (void*).sizeof;
 enum size_t NK_FFM_V2_SIZE = 16 + 20 * (void*).sizeof;
+enum size_t NK_FFM_V3_SIZE = 16 + 22 * (void*).sizeof;
 
 /// Readiness bitmask constants shared with Java NetKraftFfm.
 enum int NK_FFM_READY_READABLE = 1;
@@ -55,15 +57,19 @@ extern (C) struct FfmAbiTable
     extern (C) int function() @nogc nothrow fdStride;
     extern (C) int function(int) @nogc nothrow shardListenFd;
     extern (C) int function(int, int*, int) @nogc nothrow pollEventsShard;
+    extern (C) int function(int, long) @nogc nothrow waitShard;
+    extern (C) int function(int) @nogc nothrow wakeupShard;
 }
 
-static assert(FfmAbiTable.sizeof == NK_FFM_V2_SIZE,
+static assert(FfmAbiTable.sizeof == NK_FFM_V3_SIZE,
         "FfmAbiTable size must match struct netkraft_ffm_abi in ffm_abi.h");
 static assert(FfmAbiTable.magic.offsetof == 0);
 static assert(FfmAbiTable.version_.offsetof == 8);
 static assert(FfmAbiTable.structSize.offsetof == 12);
 static assert(FfmAbiTable.ping.offsetof == 16);
 static assert(FfmAbiTable.pollEventsShard.offsetof == 16 + 19 * (void*).sizeof);
+static assert(FfmAbiTable.waitShard.offsetof == 16 + 20 * (void*).sizeof);
+static assert(FfmAbiTable.wakeupShard.offsetof == 16 + 21 * (void*).sizeof);
 
 /// Maps a NetKraft SocketError to a negative Linux errno code.
 int mapFfmSocketError(SocketError err) pure
