@@ -979,7 +979,7 @@ unittest
     static immutable ubyte[8] initCliScid = [
         0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28
     ];
-    ubyte[32] initPayload;
+    ubyte[1200] initPayload;
     size_t ipPos = 0;
     initPayload[ipPos++] = 0xC3;
     writeU32BE(initPayload[ipPos .. ipPos + 4], 1);
@@ -992,7 +992,7 @@ unittest
     ipPos += 8;
     initPayload[ipPos++] = 0;
 
-    ubyte[256] frame;
+    ubyte[1514] frame;
     // 100 packets: 5 paid QUIC short-header (3 on Wi-Fi, 2 roaming on 5G), 75 forged CIDs, 20 tokenless Initials.
     uint paidIdx = 0;
     uint initCount = 0;
@@ -1010,7 +1010,7 @@ unittest
         else if (initCount < 20 && i % 5 == 1)
         {
             immutable size_t n = buildUdpFrame(wifiIp, cast(ushort)(53000 + initCount),
-                    cfg.localIp, 443, initPayload[0 .. ipPos], frame[]);
+                    cfg.localIp, 443, initPayload[], frame[]);
             assert(sharedNic.rxWire.push(frame[0 .. n]));
             initCount++;
         }

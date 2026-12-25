@@ -280,6 +280,19 @@ ArpPacketResult processArpPacket(ref ArpCache cache, const(ubyte)[] arpPayload,
     if (hdr.hlen != 6 || hdr.plen != 4)
         return ArpPacketResult.invalid;
 
+    ushort oper = hdr.oper();
+    if (oper != ARP_OP_REQUEST && oper != ARP_OP_REPLY)
+        return ArpPacketResult.invalid;
+
+    static immutable ubyte[6] zeroMac = [0, 0, 0, 0, 0, 0];
+    if (hdr.sha == zeroMac || (hdr.sha[0] & 0x01) != 0)
+        return ArpPacketResult.invalid;
+    if ((hdr.spa[0] == 0 && hdr.spa[1] == 0 && hdr.spa[2] == 0 && hdr.spa[3] == 0)
+            || (hdr.spa[0] == 255 && hdr.spa[1] == 255 && hdr.spa[2] == 255 && hdr.spa[3] == 255)
+            || (hdr.spa[0] & 0xF0) == 0xE0
+            || hdr.spa == localIp)
+        return ArpPacketResult.invalid;
+
     bool targetIsLocal = (hdr.tpa == localIp);
     bool mergeFlag = false;
     if (cache.hasEntry(hdr.spa) || targetIsLocal)
@@ -288,7 +301,6 @@ ArpPacketResult processArpPacket(ref ArpCache cache, const(ubyte)[] arpPayload,
         mergeFlag = true;
     }
 
-    ushort oper = hdr.oper();
     if (oper == ARP_OP_REQUEST && targetIsLocal)
     {
         if (!buildArpFrame(ARP_OP_REPLY, localIp, localMac, hdr.spa, hdr.sha,

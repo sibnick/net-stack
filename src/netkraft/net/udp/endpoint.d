@@ -83,7 +83,6 @@ struct UdpRxResult
 /// One queued receive: source address (IPv4 or IPv6), source port, and payload copy.
 struct UdpPacket
 {
-align(1):
 @safe @nogc nothrow pure:
     ubyte[4] srcIp;
     ushort srcPort;
@@ -561,7 +560,8 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         }
 
         res.action = UdpRxAction.noPort;
-        if (!isZeroIp6(disp.ipHdr.srcAddr) && !isMulticastIp6(disp.ipHdr.dstAddr)
+        if (!isZeroIp6(disp.ipHdr.srcAddr) && !isMulticastIp6(disp.ipHdr.srcAddr)
+                && !isMulticastIp6(disp.ipHdr.dstAddr)
                 && rxFrame.length >= ETH_HLEN + IPV6_HLEN)
         {
             ubyte[6] peerMac = rxFrame[6 .. 12];
@@ -1194,7 +1194,7 @@ unittest
     // QUIC Initial #1 triggers stateless Retry without queueing into srv rxQueue.
     static immutable ubyte[8] origDcid = [1, 2, 3, 4, 5, 6, 7, 8];
     static immutable ubyte[8] cliScid = [9, 10, 11, 12, 13, 14, 15, 16];
-    ubyte[32] init1;
+    ubyte[1200] init1;
     size_t p = 0;
     init1[p++] = 0xC3;
     writeU32BE(init1[p .. p + 4], 1);
@@ -1210,7 +1210,7 @@ unittest
     ubyte[1514] rxBuf;
     ubyte[1514] txBuf;
     immutable size_t fLen = makeUdpFrame(env.localMac, env.peerMac, env.peerIp,
-            env.localIp, 54001, 443, init1[0 .. p], true, rxBuf[]);
+            env.localIp, 54001, 443, init1[], true, rxBuf[]);
     auto dres = env.stack.receiveFrame(rxBuf[0 .. fLen], 20_000UL, txBuf[]);
     auto res = env.udp.receive(env.stack, rxBuf[0 .. fLen], dres, 20_000UL, txBuf[]);
     assert(res.action == UdpRxAction.quicRetry);

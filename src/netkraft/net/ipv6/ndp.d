@@ -209,8 +209,12 @@ struct NdpCache
         }
 
         immutable auto tr = ndpStep(e.state, ev);
+        immutable bool shouldUpdateRouter = solicited
+            ? (tr.action == NdpAction.updateLlAndFlush || tr.action == NdpAction.armReachable || !hasTllao || sameLl || override_)
+            : (tr.action == NdpAction.updateLlAndFlush || tr.action == NdpAction.updateLlStale || override_ || sameLl);
         e.state = tr.nextState;
-        e.isRouter = isRouter;
+        if (shouldUpdateRouter)
+            e.isRouter = isRouter;
         e.lastUsedMs = nowMs;
 
         if (tr.action == NdpAction.updateLlAndFlush)
@@ -345,6 +349,7 @@ struct NdpCache
 
     private size_t findOrAllocSlot(const ref ubyte[16] ip) const
     {
+        size_t emptyIdx = entries.length;
         size_t oldestIdx = 0;
         ulong oldestTs = ulong.max;
         foreach (i, ref e; entries)
@@ -352,14 +357,18 @@ struct NdpCache
             if (e.state != NdpState.none && e.ip == ip)
                 return i;
             if (e.state == NdpState.none)
-                return i;
+            {
+                if (emptyIdx == entries.length)
+                    emptyIdx = i;
+                continue;
+            }
             if (e.lastUsedMs < oldestTs)
             {
                 oldestTs = e.lastUsedMs;
                 oldestIdx = i;
             }
         }
-        return oldestIdx;
+        return emptyIdx < entries.length ? emptyIdx : oldestIdx;
     }
 }
 

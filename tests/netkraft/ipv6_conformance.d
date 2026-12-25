@@ -115,12 +115,16 @@ unittest
     ip.hopLimit = 64;
     ip.dstAddr = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 
-    // Routing Type 0 -> ParamProb code 0
+    // Routing Type 0 with Segments Left > 0 -> ParamProb code 0 (RFC 5095 §3)
     ip.nextHeader = IPPROTO_ROUTING;
-    ubyte[8] rh0 = [IPPROTO_TCP, 0, 0, 0, 0, 0, 0, 0];
+    ubyte[8] rh0 = [IPPROTO_TCP, 0, 0, 1, 0, 0, 0, 0];
     auto wRh0 = walkIpv6ExtHeaders(ip, rh0[]);
     assert(wRh0.verdict == ExtHdrVerdict.dropParamProb0);
     assert(wRh0.paramProblemCode == ICMPV6_PP_ERRONEOUS_HDR);
+
+    // Routing Type 0 with Segments Left == 0 -> ignored and advanced
+    rh0[3] = 0;
+    assert(walkIpv6ExtHeaders(ip, rh0[]).verdict == ExtHdrVerdict.deliverTcp);
 
     // Fragment header -> silent drop
     ip.nextHeader = IPPROTO_FRAGMENT;

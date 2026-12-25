@@ -14,12 +14,14 @@ import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, Et
     parseTcpHeader, parseUdpHeader;
 import netkraft.net.wire.ipv6 : ICMPV6_DEST_UNREACH, ICMPV6_HLEN,
     ICMPV6_PACKET_TOO_BIG, ICMPV6_PARAM_PROBLEM, ICMPV6_TIME_EXCEEDED,
-    IPPROTO_ICMPV6, IPV6_HLEN, Ipv6Header, parseIpv6Header;
+    IPPROTO_DSTOPTS, IPPROTO_HOPOPTS, IPPROTO_ICMPV6, IPPROTO_ROUTING,
+    IPV6_HLEN, IPV6_MAX_EXT_HEADERS, Ipv6Header, parseIpv6Header;
 import netkraft.net.wire.slice : PacketSlice;
 
 @safe @nogc nothrow pure:
 
 /// Default hash seed for five-tuple shard selection.
+/// Production boots should override FlowSteerConfig.seed with CSPRNG entropy.
 enum ulong DEFAULT_FLOW_STEER_SEED = 0x9E37_79B9_7F4A_7C15UL;
 
 /// Maximum shard count supported by the steering layer.
@@ -584,8 +586,30 @@ private FlowSteerResult classifyIpv6FlowFrame(ref PacketSlice ps, size_t frameLe
     immutable size_t l4Avail = ps.remaining() < payLen ? ps.remaining() : payLen;
     const(ubyte)[] l4 = ps.data()[0 .. l4Avail];
     PacketSlice l4Slice = PacketSlice(l4);
+    ubyte nextHdr = ip6.nextHeader;
 
-    if (ip6.nextHeader == IPPROTO_TCP)
+    // Walk Hop-by-Hop, Destination Options, and zero-Segments-Left Routing
+    // headers so extension headers do not steer flows to shard 0.
+    foreach (_step; 0 .. IPV6_MAX_EXT_HEADERS)
+    {
+        if (nextHdr != IPPROTO_HOPOPTS && nextHdr != IPPROTO_DSTOPTS
+                && nextHdr != IPPROTO_ROUTING)
+            break;
+        if (l4Slice.remaining() < 8)
+            break;
+        const(ubyte)[] extHdr;
+        if (!l4Slice.peek(8, extHdr))
+            break;
+        if (nextHdr == IPPROTO_ROUTING && extHdr[3] != 0)
+            break;
+        immutable size_t hdrLen = (cast(size_t) extHdr[1] + 1) * 8;
+        if (!l4Slice.skip(hdrLen))
+            break;
+        nextHdr = extHdr[0];
+    }
+    l4 = l4Slice.data();
+
+    if (nextHdr == IPPROTO_TCP)
     {
         TcpHeader th;
         if (!parseTcpHeader(l4Slice, th) || !th.isValid())
@@ -613,7 +637,7 @@ private FlowSteerResult classifyIpv6FlowFrame(ref PacketSlice ps, size_t frameLe
         return res;
     }
 
-    if (ip6.nextHeader == IPPROTO_UDP)
+    if (nextHdr == IPPROTO_UDP)
     {
         UdpHeader uh;
         if (!parseUdpHeader(l4Slice, uh) || !uh.isValid())
@@ -641,7 +665,7 @@ private FlowSteerResult classifyIpv6FlowFrame(ref PacketSlice ps, size_t frameLe
         return res;
     }
 
-    if (ip6.nextHeader == IPPROTO_ICMPV6)
+    if (nextHdr == IPPROTO_ICMPV6)
     {
         if (l4.length >= ICMPV6_HLEN + IPV6_HLEN + 4
                 && (l4[0] == ICMPV6_DEST_UNREACH || l4[0] == ICMPV6_PACKET_TOO_BIG

@@ -71,6 +71,7 @@ struct Ipv6PmtuCache
 
     private size_t findOrAllocSlot(const ref ubyte[16] dstIp) const
     {
+        size_t emptyIdx = entries.length;
         size_t oldestIdx = 0;
         ulong oldestTs = ulong.max;
         foreach (i, ref e; entries)
@@ -78,14 +79,18 @@ struct Ipv6PmtuCache
             if (e.active && e.dstIp == dstIp)
                 return i;
             if (!e.active)
-                return i;
+            {
+                if (emptyIdx == entries.length)
+                    emptyIdx = i;
+                continue;
+            }
             if (e.updatedMs < oldestTs)
             {
                 oldestTs = e.updatedMs;
                 oldestIdx = i;
             }
         }
-        return oldestIdx;
+        return emptyIdx < entries.length ? emptyIdx : oldestIdx;
     }
 }
 

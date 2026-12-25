@@ -4,7 +4,7 @@ module netkraft.net.ipv4.dispatch;
 import netkraft.net.ipv4.arp : ArpCache, ArpPacketResult, ETH_BROADCAST_MAC,
     buildArpRequest, processArpPacket;
 import netkraft.net.ipv4.icmp : ICMP_CODE_PORT_UNREACH, ICMP_CODE_PROTO_UNREACH,
-    IcmpAction, IcmpProcessResult, buildIcmpError, processIcmpPacket;
+    IcmpAction, IcmpProcessResult, buildIcmpError, isIcmpErrorType, processIcmpPacket;
 import netkraft.net.ipv4.pmtu : DEFAULT_ETHER_MTU, PmtuCache;
 import netkraft.net.ipv4.route : RoutingTable, ipToU32, isBroadcastIp, isMulticastIp, isZeroIp;
 import netkraft.net.wire.checksum : internetChecksum, verifyChecksum;
@@ -76,6 +76,21 @@ struct Ipv4Stack
     RoutingTable routes;
     PmtuCache pmtu;
     ushort nextIpId = 1;
+    private ulong icmpErrWindowMs;
+    private uint icmpErrCount;
+
+    private bool allowIcmpError(ulong nowMs) pure
+    {
+        if (nowMs >= icmpErrWindowMs + 1000UL || nowMs < icmpErrWindowMs)
+        {
+            icmpErrWindowMs = nowMs;
+            icmpErrCount = 0;
+        }
+        if (icmpErrCount >= 100)
+            return false;
+        icmpErrCount++;
+        return true;
+    }
 
     /// Initializes the IPv4 stack and installs connected and default routes.
     bool init(const ref Ipv4Config cfg) pure
@@ -217,8 +232,16 @@ struct Ipv4Stack
         txLen = 0;
         if (!isLocalUnicast(origHdr.dstAddr))
             return false;
+        if (isZeroIp(origHdr.srcAddr) || isBroadcastIp(origHdr.srcAddr)
+                || isMulticastIp(origHdr.srcAddr))
+            return false;
+        if (origHdr.protocol == IPPROTO_ICMP && origIpPacket.length > origHdr.headerLength()
+                && isIcmpErrorType(origIpPacket[origHdr.headerLength()]))
+            return false;
+        if (!allowIcmpError(nowMs))
+            return false;
 
-        ubyte[64] icmpBuf;
+        ubyte[76] icmpBuf;
         size_t icmpLen;
         if (!buildIcmpError(ICMP_DEST_UNREACH, ICMP_CODE_PORT_UNREACH, 0,
                 origIpPacket, icmpBuf[], icmpLen))
@@ -284,12 +307,29 @@ struct Ipv4Stack
         if (!isForThisHost(ipHdr.dstAddr))
             return res;
 
-        // Learn the sender's MAC only when it is on-link or already tracked.
-        // An off-link source would otherwise evict on-link entries, such
-        // as the gateway, from the fixed-size ARP cache on routed VPCs.
-        // [Ticket 17801cc675]
-        if (!isZeroIp(ipHdr.srcAddr) && (isOnLink(ipHdr.srcAddr) || arp.hasEntry(ipHdr.srcAddr)))
-            arp.update(ipHdr.srcAddr, rxEth.srcMac, nowMs);
+        // Learn the sender's MAC passively only for local unicast packets with a
+        // valid unicast source MAC. Insert when on-link and absent, or refresh
+        // timestamp when the MAC matches. Never overwrite an existing entry's MAC
+        // passively from an unauthenticated IPv4 packet. [Ticket 17801cc675]
+        static immutable ubyte[6] zeroMac = [0, 0, 0, 0, 0, 0];
+        if (isLocalUnicast(ipHdr.dstAddr)
+                && !isZeroIp(ipHdr.srcAddr)
+                && !isBroadcastIp(ipHdr.srcAddr)
+                && !isMulticastIp(ipHdr.srcAddr)
+                && rxEth.srcMac != zeroMac
+                && (rxEth.srcMac[0] & 0x01) == 0)
+        {
+            ubyte[6] cachedMac;
+            if (arp.lookup(ipHdr.srcAddr, nowMs, cachedMac))
+            {
+                if (cachedMac == rxEth.srcMac)
+                    arp.update(ipHdr.srcAddr, rxEth.srcMac, nowMs);
+            }
+            else if (isOnLink(ipHdr.srcAddr))
+            {
+                arp.update(ipHdr.srcAddr, rxEth.srcMac, nowMs);
+            }
+        }
 
         const(ubyte)[] l4Payload = ipPacket[ihlBytes .. totalLen];
         res.ipHdr = ipHdr;
@@ -312,9 +352,13 @@ struct Ipv4Stack
         }
 
         // Send ICMP Protocol Unreachable for unknown protocols on unicast destination.
-        if (isLocalUnicast(ipHdr.dstAddr))
+        if (isLocalUnicast(ipHdr.dstAddr)
+                && !isZeroIp(ipHdr.srcAddr)
+                && !isBroadcastIp(ipHdr.srcAddr)
+                && !isMulticastIp(ipHdr.srcAddr)
+                && allowIcmpError(nowMs))
         {
-            ubyte[64] icmpErr;
+            ubyte[76] icmpErr;
             size_t icmpErrLen;
             if (buildIcmpError(ICMP_DEST_UNREACH, ICMP_CODE_PROTO_UNREACH, 0,
                     ipPacket[0 .. totalLen], icmpErr[], icmpErrLen))
@@ -337,36 +381,62 @@ struct Ipv4Stack
         Ipv4DispatchResult res;
         res.ipHdr = ipHdr;
 
-        ubyte[1500] icmpReplyBuf;
-        if (l4Payload.length > icmpReplyBuf.length)
+        ubyte[] replyBuf = txFrameBuf.length > ETH_HLEN + IPV4_HLEN_MIN
+            ? txFrameBuf[ETH_HLEN + IPV4_HLEN_MIN .. $] : null;
+        if (replyBuf.length < l4Payload.length)
             return res;
 
-        auto icmpRes = processIcmpPacket(l4Payload, icmpReplyBuf[]);
+        auto icmpRes = processIcmpPacket(l4Payload, replyBuf);
         res.icmpResult = icmpRes;
 
         if (icmpRes.action == IcmpAction.sendReply)
         {
+            if (!isLocalUnicast(ipHdr.dstAddr)
+                    || isZeroIp(ipHdr.srcAddr)
+                    || isBroadcastIp(ipHdr.srcAddr)
+                    || isMulticastIp(ipHdr.srcAddr))
+                return res;
             size_t txLen;
-            if (buildIpv4Frame(rxEth.srcMac, ipHdr.srcAddr, IPPROTO_ICMP,
-                    icmpReplyBuf[0 .. icmpRes.txLen], false, txFrameBuf, txLen))
+            immutable size_t frameLen = ETH_HLEN + IPV4_HLEN_MIN + icmpRes.txLen;
+            if (txFrameBuf.length < frameLen)
+                return res;
+            EthHeader eth;
+            eth.dstMac = rxEth.srcMac;
+            eth.srcMac = config.localMac;
+            eth.etherType(ETH_P_IP);
+            Ipv4Header ipOut;
+            ipOut.setVersionIhl(4, 5);
+            ipOut.totalLength(cast(ushort)(IPV4_HLEN_MIN + icmpRes.txLen));
+            ipOut.identification(nextIpId++);
+            if (nextIpId == 0)
+                nextIpId = 1;
+            ipOut.setFlagsFragOffset(IPV4_FLAG_DF, 0);
+            ipOut.ttl = config.defaultTtl;
+            ipOut.protocol = IPPROTO_ICMP;
+            ipOut.srcAddr = config.localIp;
+            ipOut.dstAddr = ipHdr.srcAddr;
+            auto m = MutPacketSlice(txFrameBuf[0 .. ETH_HLEN + IPV4_HLEN_MIN]);
+            if (writeEthHeader(m, eth) && writeIpv4Header(m, ipOut))
             {
+                writeU16BE(txFrameBuf[ETH_HLEN + 10 .. ETH_HLEN + 12],
+                        internetChecksum(txFrameBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
+                txLen = frameLen;
                 res.event = Ipv4RxEvent.icmpReplyTx;
                 res.txLen = txLen;
             }
         }
         else if (icmpRes.action == IcmpAction.pmtuUpdate)
         {
-            // processIcmpPacket already routed by ICMP type: only a
-            // Destination Unreachable / Fragmentation Needed message
-            // reaches this branch. The earlier isIcmpErrorType(ipHdr
-            // .protocol) guard was dead: ipHdr.protocol is always
-            // IPPROTO_ICMP here, so the check never gated. [Ticket
-            // 17801cc675]
-            if (!isZeroIp(icmpRes.origDstIp))
+            // Verify the quoted inner header originated from this host before
+            // lowering PMTU to prevent off-path PMTU reduction DoS.
+            if (icmpRes.origSrcIp == config.localIp
+                    && !isZeroIp(icmpRes.origDstIp)
+                    && !isBroadcastIp(icmpRes.origDstIp)
+                    && !isMulticastIp(icmpRes.origDstIp))
             {
                 pmtu.updateFromFragNeeded(icmpRes.origDstIp, icmpRes.nextHopMtu, nowMs);
+                res.event = Ipv4RxEvent.pmtuUpdated;
             }
-            res.event = Ipv4RxEvent.pmtuUpdated;
         }
         else if (icmpRes.action == IcmpAction.errorReceived)
         {
