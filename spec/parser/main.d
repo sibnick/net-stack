@@ -11,6 +11,7 @@ import std.string : split;
 
 import spec.parser.ast;
 import spec.parser.errors;
+import spec.parser.ipv6;
 import spec.parser.ir;
 import spec.parser.lexer;
 import spec.parser.parser;
@@ -75,6 +76,7 @@ else
 {
     string outPath = "spec/ast/protocol_ir.json";
     bool verifyOnly = false;
+    bool ipv6Mode = false;
 
     for (size_t i = 1; i < args.length; i++)
     {
@@ -82,19 +84,58 @@ else
         {
             verifyOnly = true;
         }
+        else if (args[i] == "--ipv6")
+        {
+            ipv6Mode = true;
+        }
         else if (args[i] == "--out" && i + 1 < args.length)
         {
             outPath = args[++i];
         }
         else
         {
-            stderr.writefln("Usage: %s [--out <path>] [--verify]", args[0]);
+            stderr.writefln("Usage: %s [--ipv6] [--out <path>] [--verify]", args[0]);
             return 2;
         }
     }
 
     try
     {
+        if (ipv6Mode)
+        {
+            import std.path : buildPath, dirName;
+
+            if (outPath == "spec/ast/protocol_ir.json")
+                outPath = "spec/ast/ipv6_ir.json";
+            string dataPath = buildPath(dirName(outPath), "ipv6_synth_data.d");
+            auto res = runIpv6Pipeline();
+            if (verifyOnly)
+            {
+                if (!exists(outPath) || readText(outPath) != res.canonicalJson)
+                {
+                    stderr.writefln("Verification failed: %s is missing or out of date", outPath);
+                    return 1;
+                }
+                if (!exists(dataPath) || readText(dataPath) != res.synthData)
+                {
+                    stderr.writefln("Verification failed: %s is missing or out of date", dataPath);
+                    return 1;
+                }
+                writeln("Verified ", res.modules.length, " IPv6 Lem modules -> ",
+                        res.ndpRuleCount, " ndp_step, ", res.dadRuleCount, " dad_step, ",
+                        res.extHdrRuleCount, " exthdr_step, ", res.optActionRuleCount,
+                        " opt_action_step rules (byte-identical).");
+                return 0;
+            }
+            write(outPath, res.canonicalJson);
+            write(dataPath, res.synthData);
+            writeln("Wrote ", outPath, " and ", dataPath, " (", res.modules.length,
+                    " IPv6 modules, ", res.ndpRuleCount, " ndp_step, ",
+                    res.dadRuleCount, " dad_step, ", res.extHdrRuleCount,
+                    " exthdr_step, ", res.optActionRuleCount, " opt_action_step rules).");
+            return 0;
+        }
+
         auto res = runFullPipeline();
         string synthPath = synthesisPathFor(outPath);
         string dataPath = synthDataPathFor(outPath);

@@ -32,10 +32,14 @@ import netkraft.net.classify : ClassifyVerdict, PolicyState, QUIC_DCID_LEN, QUIC
 import netkraft.net.flow_table : FlowTuple;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.ipv4.route : isBroadcastIp, isMulticastIp, isZeroIp;
-import netkraft.net.wire.checksum : partialChecksumSeed, transportChecksum, udpChecksum;
+import netkraft.net.ipv6.dispatch : Ipv6DispatchResult, Ipv6RxEvent, Ipv6Stack;
+import netkraft.net.ipv6.route : isMulticastIp6, isZeroIp6;
+import netkraft.net.wire.checksum : ipv6PartialChecksumSeed, ipv6TransportChecksum,
+    partialChecksumSeed, transportChecksum, udpChecksum, udpv6Checksum;
 import netkraft.net.wire.endian : writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, IPPROTO_UDP, IPV4_HLEN_MIN,
     UDP_HLEN, Ipv4Header, UdpHeader, parseUdpHeader, writeUdpHeader;
+import netkraft.net.wire.ipv6 : IPV6_HLEN;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
@@ -76,7 +80,7 @@ struct UdpRxResult
     size_t txLen; // length of that frame in txFrameBuf
 }
 
-/// One queued receive: source address, source port, and payload copy.
+/// One queued receive: source address (IPv4 or IPv6), source port, and payload copy.
 struct UdpPacket
 {
 align(1):
@@ -85,6 +89,8 @@ align(1):
     ushort srcPort;
     size_t length;
     ubyte[UDP_MAX_DATAGRAM] data;
+    bool isIpv6;
+    ubyte[16] srcIp6;
 }
 
 /// One bound socket slot: local port plus its receive ring.
@@ -459,6 +465,117 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         return res;
     }
 
+    /// Sends one UDP datagram over IPv6 from a bound slot (`Ticket 697ed8dc39`).
+    bool sendV6(ref Ipv6Stack stack, int socketIndex, const ref ubyte[16] dstIp,
+            ushort dstPort, const(ubyte)[] payload, ulong nowMs,
+            ubyte[] txFrameBuf, out size_t txLen, out bool ndpPending)
+    {
+        txLen = 0;
+        ndpPending = false;
+        immutable ushort srcPort = localPortAt(socketIndex);
+        if (srcPort == 0 || payload.length > UDP_MAX_DATAGRAM - 20)
+            return false;
+
+        ubyte[16] srcIp;
+        if (!stack.addrs.selectSource(dstIp, srcIp))
+            return false;
+
+        immutable size_t udpLen = UDP_HLEN + payload.length;
+        ubyte[UDP_HLEN + UDP_MAX_DATAGRAM] udpBuf;
+        UdpHeader hdr;
+        hdr.srcPort = srcPort;
+        hdr.dstPort = dstPort;
+        hdr.length = cast(ushort) udpLen;
+        hdr.checksum = 0;
+
+        auto m = MutPacketSlice(udpBuf[0 .. udpLen]);
+        if (!writeUdpHeader(m, hdr))
+            return false;
+        if (payload.length > 0 && !m.writeBytes(payload))
+            return false;
+
+        ushort csum = stack.config.txChecksumOffload
+            ? ipv6PartialChecksumSeed(srcIp, dstIp, IPPROTO_UDP, cast(uint) udpLen)
+            : udpv6Checksum(srcIp, dstIp, udpBuf[0 .. udpLen]);
+        writeU16BE(udpBuf[6 .. 8], csum);
+
+        return stack.sendPacket(dstIp, IPPROTO_UDP, udpBuf[0 .. udpLen], nowMs,
+            txFrameBuf, txLen, ndpPending);
+    }
+
+    /// Delivers an IPv6 UDP datagram from `Ipv6Stack.receiveFrame` (`Ticket 697ed8dc39`).
+    /// Enforces RFC 8200 §8.1 mandatory non-zero UDP checksum.
+    UdpRxResult receiveV6(ref Ipv6Stack stack, const ref Ipv6DispatchResult disp,
+            const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf)
+    {
+        UdpRxResult res;
+        res.socketIndex = -1;
+        if (disp.event != Ipv6RxEvent.deliverUdp)
+            return res;
+
+        auto slice = PacketSlice(disp.payload);
+        UdpHeader udp;
+        if (!parseUdpHeader(slice, udp) || !udp.isValid())
+        {
+            res.action = UdpRxAction.badLength;
+            return res;
+        }
+        immutable ushort udpLen = udp.length();
+        if (udpLen > disp.payload.length)
+        {
+            res.action = UdpRxAction.badLength;
+            return res;
+        }
+        // RFC 8200 §8.1: zero UDP checksum over IPv6 MUST be discarded.
+        if (udp.checksum() == 0)
+        {
+            res.action = UdpRxAction.badChecksum;
+            return res;
+        }
+        if (!disp.hwCsumValid
+                && ipv6TransportChecksum(disp.ipHdr.srcAddr, disp.ipHdr.dstAddr,
+                    IPPROTO_UDP, disp.payload[0 .. udpLen]) != 0)
+        {
+            res.action = UdpRxAction.badChecksum;
+            return res;
+        }
+
+        immutable int idx = boundIndexFor(udp.dstPort());
+        if (idx >= 0)
+        {
+            const(ubyte)[] appData = disp.payload[UDP_HLEN .. udpLen];
+            if (appData.length > UDP_MAX_DATAGRAM)
+            {
+                res.action = UdpRxAction.badLength;
+                return res;
+            }
+            if (!pushV6(idx, disp.ipHdr.srcAddr, udp.srcPort(), appData))
+            {
+                res.action = UdpRxAction.queueFull;
+                res.socketIndex = idx;
+                return res;
+            }
+            res.action = UdpRxAction.delivered;
+            res.socketIndex = idx;
+            return res;
+        }
+
+        res.action = UdpRxAction.noPort;
+        if (!isZeroIp6(disp.ipHdr.srcAddr) && !isMulticastIp6(disp.ipHdr.dstAddr)
+                && rxFrame.length >= ETH_HLEN + IPV6_HLEN)
+        {
+            ubyte[6] peerMac = rxFrame[6 .. 12];
+            size_t errLen = stack.buildPortUnreachable(peerMac, disp.ipHdr,
+                rxFrame[ETH_HLEN .. $], txFrameBuf);
+            if (errLen > 0)
+            {
+                res.icmpTx = true;
+                res.txLen = errLen;
+            }
+        }
+        return res;
+    }
+
     private static void resetSlot(ref UdpSocket s) pure @nogc nothrow
     {
         s.bound = false;
@@ -473,7 +590,23 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         if (s.rxCount >= UDP_RX_QUEUE_LEN)
             return false;
         size_t tail = (s.rxHead + s.rxCount) % UDP_RX_QUEUE_LEN;
+        s.rxQueue[tail].isIpv6 = false;
         s.rxQueue[tail].srcIp = srcIp;
+        s.rxQueue[tail].srcPort = srcPort;
+        s.rxQueue[tail].length = payload.length;
+        s.rxQueue[tail].data[0 .. payload.length] = payload[];
+        s.rxCount += 1;
+        return true;
+    }
+
+    private bool pushV6(int idx, const ref ubyte[16] srcIp6, ushort srcPort, const(ubyte)[] payload)
+    {
+        UdpSocket* s = &sockets[idx];
+        if (s.rxCount >= UDP_RX_QUEUE_LEN)
+            return false;
+        size_t tail = (s.rxHead + s.rxCount) % UDP_RX_QUEUE_LEN;
+        s.rxQueue[tail].isIpv6 = true;
+        s.rxQueue[tail].srcIp6 = srcIp6;
         s.rxQueue[tail].srcPort = srcPort;
         s.rxQueue[tail].length = payload.length;
         s.rxQueue[tail].data[0 .. payload.length] = payload[];
@@ -568,6 +701,60 @@ private size_t makeUdpFrame(const ref ubyte[6] dstMac, const ref ubyte[6] srcMac
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+@("UDPv6 sendV6/receiveV6 round-trip, zero-checksum drop, and ICMPv6 Port Unreachable")
+unittest
+{
+    import netkraft.net.ipv6.dispatch : Ipv6Config;
+
+    Ipv6Config ca;
+    ca.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    ca.localMac = [0x02, 0, 0, 0, 0, 0x0A];
+    Ipv6Config cb;
+    cb.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    cb.localMac = [0x02, 0, 0, 0, 0, 0x0B];
+
+    Ipv6Stack sa, sb;
+    assert(sa.init(ca) && sb.init(cb));
+    sa.ndp.insertStatic(cb.localIp, cb.localMac, 0);
+    sb.ndp.insertStatic(ca.localIp, ca.localMac, 0);
+
+    UdpEndpoint ua, ub;
+    int sA = ua.bind(4000);
+    int sB = ub.bind(5000);
+    assert(sA >= 0 && sB >= 0);
+
+    ubyte[1518] frame;
+    ubyte[1518] reply;
+    size_t txLen;
+    bool pending;
+    immutable ubyte[5] msg = ['h', 'e', 'l', 'l', 'o'];
+
+    assert(ua.sendV6(sa, sA, cb.localIp, 5000, msg[], 100, frame[], txLen, pending));
+    assert(!pending && txLen > 0);
+
+    auto disp = sb.receiveFrame(frame[0 .. txLen], 110, reply[]);
+    auto rx = ub.receiveV6(sb, disp, frame[0 .. txLen], 110, reply[]);
+    assert(rx.action == UdpRxAction.delivered && rx.socketIndex == sB);
+
+    UdpPacket pkt;
+    assert(ub.pop(sB, pkt));
+    assert(pkt.isIpv6 && pkt.srcIp6 == ca.localIp && pkt.srcPort == 4000);
+    assert(pkt.data[0 .. pkt.length] == msg[]);
+
+    // Zero UDPv6 checksum must be rejected (RFC 8200 §8.1)
+    frame[ETH_HLEN + IPV6_HLEN + 6] = 0;
+    frame[ETH_HLEN + IPV6_HLEN + 7] = 0;
+    auto disp0 = sb.receiveFrame(frame[0 .. txLen], 120, reply[]);
+    auto rx0 = ub.receiveV6(sb, disp0, frame[0 .. txLen], 120, reply[]);
+    assert(rx0.action == UdpRxAction.badChecksum);
+
+    // Closed port emits ICMPv6 Port Unreachable
+    assert(ua.sendV6(sa, sA, cb.localIp, 9999, msg[], 130, frame[], txLen, pending));
+    auto dispClosed = sb.receiveFrame(frame[0 .. txLen], 140, reply[]);
+    auto rxClosed = ub.receiveV6(sb, dispClosed, frame[0 .. txLen], 140, reply[]);
+    assert(rxClosed.action == UdpRxAction.noPort && rxClosed.icmpTx && rxClosed.txLen > 0);
+}
 
 @("bind table: explicit bind, duplicate fails, close frees a slot, full table fails")
 unittest

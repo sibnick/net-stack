@@ -1,0 +1,216 @@
+(* NetKraft IPv6 NDP and DAD Labelled Transition Systems (Lem)
+ *
+ * Normative references:
+ *   - RFC 4861 Section 7.2.5 (Receipt of Neighbor Advertisements)
+ *   - RFC 4861 Section 7.3.2 (Neighbor Unreachability Detection states)
+ *   - RFC 4861 Section 7.3.3 (Node Behavior)
+ *   - RFC 4862 Section 5.4 (Duplicate Address Detection)
+ *)
+
+open import Pervasives_extra
+open IPv6_baseTypes
+
+(* ------------------------------------------------------------------ *)
+(* RFC 4861 Neighbor Cache state machine: ndp_step                    *)
+(*   ndp_step cur_state event next_state action                       *)
+(* ------------------------------------------------------------------ *)
+
+indreln
+[ ndp_step: ndp_state -> ndp_event -> ndp_state -> ndp_action -> bool ]
+
+(* NDP_NONE: entry does not exist yet *)
+ndp_none_tx:
+  true ==> ndp_step NDP_NONE EV_TX_PACKET NDP_INCOMPLETE ACT_SEND_MCAST_NS and
+
+ndp_none_sllao_new:
+  true ==> ndp_step NDP_NONE EV_RX_SLLAO_NEW NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_none_sllao_diff:
+  true ==> ndp_step NDP_NONE EV_RX_SLLAO_DIFF_LL NDP_STALE ACT_UPDATE_LL_STALE and
+
+(* NDP_INCOMPLETE: waiting for first Neighbor Advertisement *)
+ndp_inc_tx:
+  true ==> ndp_step NDP_INCOMPLETE EV_TX_PACKET NDP_INCOMPLETE ACT_NONE and
+
+ndp_inc_na_sol_same:
+  true ==> ndp_step NDP_INCOMPLETE EV_RX_NA_SOLICITED_SAME_LL NDP_REACHABLE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_inc_na_sol_diff_ov:
+  true ==> ndp_step NDP_INCOMPLETE EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE NDP_REACHABLE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_inc_na_sol_diff_noov:
+  true ==> ndp_step NDP_INCOMPLETE EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE NDP_REACHABLE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_inc_na_sol_noll:
+  true ==> ndp_step NDP_INCOMPLETE EV_RX_NA_SOLICITED_NO_LL NDP_INCOMPLETE ACT_NONE and
+
+ndp_inc_na_unsol_diff_ov:
+  true ==> ndp_step NDP_INCOMPLETE EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE NDP_STALE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_inc_na_unsol_same:
+  true ==> ndp_step NDP_INCOMPLETE EV_RX_NA_UNSOLICITED_SAME_LL NDP_STALE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_inc_sllao_diff:
+  true ==> ndp_step NDP_INCOMPLETE EV_RX_SLLAO_DIFF_LL NDP_STALE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_inc_retrans_more:
+  true ==> ndp_step NDP_INCOMPLETE EV_TIMER_RETRANS_MORE NDP_INCOMPLETE ACT_SEND_MCAST_NS and
+
+ndp_inc_retrans_done:
+  true ==> ndp_step NDP_INCOMPLETE EV_TIMER_RETRANS_EXHAUSTED NDP_NONE ACT_DROP_ENTRY and
+
+(* NDP_REACHABLE: forward reachability recently confirmed *)
+ndp_reach_tx:
+  true ==> ndp_step NDP_REACHABLE EV_TX_PACKET NDP_REACHABLE ACT_SEND_PACKET and
+
+ndp_reach_na_sol_same:
+  true ==> ndp_step NDP_REACHABLE EV_RX_NA_SOLICITED_SAME_LL NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_reach_na_sol_diff_ov:
+  true ==> ndp_step NDP_REACHABLE EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE NDP_REACHABLE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_reach_na_sol_diff_noov:
+  true ==> ndp_step NDP_REACHABLE EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE NDP_STALE ACT_NONE and
+
+ndp_reach_na_sol_noll:
+  true ==> ndp_step NDP_REACHABLE EV_RX_NA_SOLICITED_NO_LL NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_reach_na_unsol_diff_ov:
+  true ==> ndp_step NDP_REACHABLE EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_reach_na_unsol_same:
+  true ==> ndp_step NDP_REACHABLE EV_RX_NA_UNSOLICITED_SAME_LL NDP_REACHABLE ACT_NONE and
+
+ndp_reach_sllao_diff:
+  true ==> ndp_step NDP_REACHABLE EV_RX_SLLAO_DIFF_LL NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_reach_upper_confirm:
+  true ==> ndp_step NDP_REACHABLE EV_UPPER_LAYER_CONFIRM NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_reach_timer_expire:
+  true ==> ndp_step NDP_REACHABLE EV_TIMER_REACHABLE NDP_STALE ACT_NONE and
+
+(* NDP_STALE: cached LL exists, reachability not recently confirmed *)
+ndp_stale_tx:
+  true ==> ndp_step NDP_STALE EV_TX_PACKET NDP_DELAY ACT_ARM_DELAY and
+
+ndp_stale_na_sol_same:
+  true ==> ndp_step NDP_STALE EV_RX_NA_SOLICITED_SAME_LL NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_stale_na_sol_diff_ov:
+  true ==> ndp_step NDP_STALE EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE NDP_REACHABLE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_stale_na_sol_diff_noov:
+  true ==> ndp_step NDP_STALE EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE NDP_STALE ACT_NONE and
+
+ndp_stale_na_sol_noll:
+  true ==> ndp_step NDP_STALE EV_RX_NA_SOLICITED_NO_LL NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_stale_na_unsol_diff_ov:
+  true ==> ndp_step NDP_STALE EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_stale_na_unsol_same:
+  true ==> ndp_step NDP_STALE EV_RX_NA_UNSOLICITED_SAME_LL NDP_STALE ACT_NONE and
+
+ndp_stale_sllao_diff:
+  true ==> ndp_step NDP_STALE EV_RX_SLLAO_DIFF_LL NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_stale_upper_confirm:
+  true ==> ndp_step NDP_STALE EV_UPPER_LAYER_CONFIRM NDP_REACHABLE ACT_ARM_REACHABLE and
+
+(* NDP_DELAY: waiting for upper-layer confirmation before probing *)
+ndp_delay_tx:
+  true ==> ndp_step NDP_DELAY EV_TX_PACKET NDP_DELAY ACT_SEND_PACKET and
+
+ndp_delay_na_sol_same:
+  true ==> ndp_step NDP_DELAY EV_RX_NA_SOLICITED_SAME_LL NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_delay_na_sol_diff_ov:
+  true ==> ndp_step NDP_DELAY EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE NDP_REACHABLE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_delay_na_sol_diff_noov:
+  true ==> ndp_step NDP_DELAY EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE NDP_DELAY ACT_NONE and
+
+ndp_delay_na_sol_noll:
+  true ==> ndp_step NDP_DELAY EV_RX_NA_SOLICITED_NO_LL NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_delay_na_unsol_diff_ov:
+  true ==> ndp_step NDP_DELAY EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_delay_na_unsol_same:
+  true ==> ndp_step NDP_DELAY EV_RX_NA_UNSOLICITED_SAME_LL NDP_DELAY ACT_NONE and
+
+ndp_delay_sllao_diff:
+  true ==> ndp_step NDP_DELAY EV_RX_SLLAO_DIFF_LL NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_delay_upper_confirm:
+  true ==> ndp_step NDP_DELAY EV_UPPER_LAYER_CONFIRM NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_delay_timer_expire:
+  true ==> ndp_step NDP_DELAY EV_TIMER_DELAY NDP_PROBE ACT_SEND_UCAST_NS and
+
+(* NDP_PROBE: actively sending unicast Neighbor Solicitations *)
+ndp_probe_tx:
+  true ==> ndp_step NDP_PROBE EV_TX_PACKET NDP_PROBE ACT_SEND_PACKET and
+
+ndp_probe_na_sol_same:
+  true ==> ndp_step NDP_PROBE EV_RX_NA_SOLICITED_SAME_LL NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_probe_na_sol_diff_ov:
+  true ==> ndp_step NDP_PROBE EV_RX_NA_SOLICITED_DIFF_LL_OVERRIDE NDP_REACHABLE ACT_UPDATE_LL_AND_FLUSH and
+
+ndp_probe_na_sol_diff_noov:
+  true ==> ndp_step NDP_PROBE EV_RX_NA_SOLICITED_DIFF_LL_NO_OVERRIDE NDP_PROBE ACT_NONE and
+
+ndp_probe_na_sol_noll:
+  true ==> ndp_step NDP_PROBE EV_RX_NA_SOLICITED_NO_LL NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_probe_na_unsol_diff_ov:
+  true ==> ndp_step NDP_PROBE EV_RX_NA_UNSOLICITED_DIFF_LL_OVERRIDE NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_probe_na_unsol_same:
+  true ==> ndp_step NDP_PROBE EV_RX_NA_UNSOLICITED_SAME_LL NDP_PROBE ACT_NONE and
+
+ndp_probe_sllao_diff:
+  true ==> ndp_step NDP_PROBE EV_RX_SLLAO_DIFF_LL NDP_STALE ACT_UPDATE_LL_STALE and
+
+ndp_probe_upper_confirm:
+  true ==> ndp_step NDP_PROBE EV_UPPER_LAYER_CONFIRM NDP_REACHABLE ACT_ARM_REACHABLE and
+
+ndp_probe_retrans_more:
+  true ==> ndp_step NDP_PROBE EV_TIMER_RETRANS_MORE NDP_PROBE ACT_SEND_UCAST_NS and
+
+ndp_probe_retrans_done:
+  true ==> ndp_step NDP_PROBE EV_TIMER_RETRANS_EXHAUSTED NDP_NONE ACT_DROP_ENTRY
+
+(* ------------------------------------------------------------------ *)
+(* RFC 4862 Duplicate Address Detection (DAD) state machine: dad_step *)
+(*   dad_step cur_state event next_state action                       *)
+(* ------------------------------------------------------------------ *)
+
+indreln
+[ dad_step: dad_state -> dad_event -> dad_state -> dad_action -> bool ]
+
+dad_unused_assign:
+  true ==> dad_step DAD_UNUSED DAD_EV_ASSIGN DAD_TENTATIVE DAD_ACT_SEND_DAD_NS and
+
+dad_tent_retrans_more:
+  true ==> dad_step DAD_TENTATIVE DAD_EV_RETRANS_MORE DAD_TENTATIVE DAD_ACT_SEND_DAD_NS and
+
+dad_tent_retrans_done:
+  true ==> dad_step DAD_TENTATIVE DAD_EV_RETRANS_DONE DAD_PREFERRED DAD_ACT_MARK_PREFERRED and
+
+dad_tent_ns_collision:
+  true ==> dad_step DAD_TENTATIVE DAD_EV_RX_NS_COLLISION DAD_DUPLICATE DAD_ACT_MARK_DUPLICATE and
+
+dad_tent_na_collision:
+  true ==> dad_step DAD_TENTATIVE DAD_EV_RX_NA_COLLISION DAD_DUPLICATE DAD_ACT_MARK_DUPLICATE and
+
+dad_pref_expire:
+  true ==> dad_step DAD_PREFERRED DAD_EV_PREFERRED_EXPIRE DAD_DEPRECATED DAD_ACT_MARK_DEPRECATED and
+
+dad_pref_valid_expire:
+  true ==> dad_step DAD_PREFERRED DAD_EV_VALID_EXPIRE DAD_UNUSED DAD_ACT_REMOVE_ADDR and
+
+dad_depr_valid_expire:
+  true ==> dad_step DAD_DEPRECATED DAD_EV_VALID_EXPIRE DAD_UNUSED DAD_ACT_REMOVE_ADDR

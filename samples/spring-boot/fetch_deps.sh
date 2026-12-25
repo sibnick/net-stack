@@ -102,4 +102,5 @@ fi
 git -C "$LIBS_DIR/elfloader" checkout -q -- .
 git -C "$LIBS_DIR/elfloader" clean -qfd
 git -C "$LIBS_DIR/elfloader" apply "$NK_PATCH"
+cp "$SAMPLE_DIR/runtime.d" "$LIBS_DIR/elfloader/runtime.d"
 echo "netkraft-spring: deps ready under $LIBS_DIR (app-elfloader patched for NetKraft)"

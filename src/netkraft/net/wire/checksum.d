@@ -196,6 +196,56 @@ ushort udpChecksum(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp, const(uby
     return csum == 0 ? 0xFFFF : csum;
 }
 
+/// Computes the 32-bit partial sum for an IPv6 pseudo-header (RFC 8200 §8.1).
+/// Covers 16-byte source, 16-byte destination, 32-bit upper-layer length, and Next Header.
+uint ipv6PseudoHeaderSum(const ref ubyte[16] srcIp, const ref ubyte[16] dstIp,
+        ubyte nextHeader, uint length)
+{
+    uint sum = checksumAdd(0, srcIp[]);
+    sum = checksumAdd(sum, dstIp[]);
+    sum += (length >> 16) & 0xFFFFU;
+    sum += length & 0xFFFFU;
+    sum += cast(uint) nextHeader;
+    return foldCarries(sum);
+}
+
+/// Returns the TX partial-checksum seed for an IPv6 transport frame (folded
+/// pseudo-header sum including the upper-layer length term).
+ushort ipv6PartialChecksumSeed(const ref ubyte[16] srcIp, const ref ubyte[16] dstIp,
+        ubyte nextHeader, uint l4Length)
+{
+    return cast(ushort) ipv6PseudoHeaderSum(srcIp, dstIp, nextHeader, l4Length);
+}
+
+/// Computes an IPv6 upper-layer checksum over the IPv6 pseudo-header and payload.
+ushort ipv6TransportChecksum(const ref ubyte[16] srcIp, const ref ubyte[16] dstIp,
+        ubyte nextHeader, const(ubyte)[] segment)
+{
+    uint sum = ipv6PseudoHeaderSum(srcIp, dstIp, nextHeader, toExact!uint(segment.length));
+    sum = checksumAdd(sum, segment);
+    return checksumFold(sum);
+}
+
+/// Computes an ICMPv6 checksum over the IPv6 pseudo-header (Next Header 58) and message.
+ushort icmpv6Checksum(const ref ubyte[16] srcIp, const ref ubyte[16] dstIp, const(ubyte)[] msg)
+{
+    return ipv6TransportChecksum(srcIp, dstIp, 58, msg);
+}
+
+/// Computes a TCP checksum over an IPv6 pseudo-header (Next Header 6) and TCP segment.
+ushort tcpv6Checksum(const ref ubyte[16] srcIp, const ref ubyte[16] dstIp, const(ubyte)[] segment)
+{
+    return ipv6TransportChecksum(srcIp, dstIp, 6, segment);
+}
+
+/// Computes a UDP checksum over an IPv6 pseudo-header (Next Header 17) and UDP datagram.
+/// Maps a zero result to 0xFFFF as required by RFC 8200 §8.1.
+ushort udpv6Checksum(const ref ubyte[16] srcIp, const ref ubyte[16] dstIp, const(ubyte)[] segment)
+{
+    ushort csum = ipv6TransportChecksum(srcIp, dstIp, 17, segment);
+    return csum == 0 ? 0xFFFF : csum;
+}
+
 unittest
 {
     // RFC 1071 Section 3 test vector: sum = 0xddf2, complement = 0x220d.
@@ -289,4 +339,53 @@ unittest
     // [Ticket f68a61f8b4]
     ushort seed = partialChecksumSeed(srcIp, dstIp, 6, cast(ushort) tcpSeg.length);
     assert(checksumFold(checksumAdd(seed, tcpSeg[])) == tcpChecksum(srcIp, dstIp, tcpSeg[]));
+}
+
+
+@("IPv6 pseudo-header, ICMPv6, TCPv6, UDPv6, and partial seed checksums")
+unittest
+{
+    static immutable ubyte[16] src6 = [
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+    ];
+    static immutable ubyte[16] dst6 = [
+        0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02
+    ];
+
+    // ICMPv6 Echo Request round-trip verification.
+    ubyte[12] icmp6 = [
+        128, 0, // Echo Request, code 0
+        0, 0, // checksum placeholder
+        0x12, 0x34, // id
+        0x00, 0x01, // seq
+        0xDE, 0xAD, 0xBE, 0xEF
+    ];
+    ushort icsum = icmpv6Checksum(src6, dst6, icmp6[]);
+    assert(icsum != 0);
+    icmp6[2] = cast(ubyte)(icsum >> 8);
+    icmp6[3] = cast(ubyte)(icsum & 0xFF);
+    assert(icmpv6Checksum(src6, dst6, icmp6[]) == 0);
+
+    // UDPv6 round-trip verification (must be non-zero).
+    ubyte[10] udp6 = [
+        0x04, 0x00, 0x00, 0x35, 0x00, 0x0A, 0x00, 0x00, 0xAA, 0xBB
+    ];
+    ushort ucsum = udpv6Checksum(src6, dst6, udp6[]);
+    assert(ucsum != 0);
+    udp6[6] = cast(ubyte)(ucsum >> 8);
+    udp6[7] = cast(ubyte)(ucsum & 0xFF);
+    assert(ipv6TransportChecksum(src6, dst6, 17, udp6[]) == 0);
+
+    // TCPv6 partial checksum seed matches full software TCPv6 checksum.
+    ubyte[20] tcp6 = [
+        0x30, 0x39, 0x00, 0x50,
+        0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00,
+        0x50, 0x02, 0x40, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    ];
+    ushort seed = ipv6PartialChecksumSeed(src6, dst6, 6, cast(uint) tcp6.length);
+    assert(checksumFold(checksumAdd(seed, tcp6[])) == tcpv6Checksum(src6, dst6, tcp6[]));
 }

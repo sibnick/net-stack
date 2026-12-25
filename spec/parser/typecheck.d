@@ -21,7 +21,8 @@ private immutable string[] EXTERNAL_MODULES = [
     "List", "Maybe", "Set", "Fmap", "Map", "String", "Word",
     "TCP1_lemSupport", "TCP1_utils", "TCP1_signals", "TCP1_evalSupport",
     "TCP1_errors", "TCP1_baseTypes", "TCP1_netTypes", "TCP1_preHostTypes",
-    "TCP1_params", "TCP1_timers", "TCP1_hostTypes", "TCP1_ruleids", "TCP1_hostLTS"
+    "TCP1_params", "TCP1_timers", "TCP1_hostTypes", "TCP1_ruleids", "TCP1_hostLTS",
+    "IPv6_baseTypes", "NDP_hostLTS", "IPv6_extHdr"
 ];
 
 /// Validates type declarations, constructors, record fields, rule IDs, and expressions.

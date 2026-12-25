@@ -6,7 +6,9 @@ module netkraft.net.wire;
 public import netkraft.net.wire.endian;
 public import netkraft.net.wire.checksum;
 public import netkraft.net.wire.slice;
+public import netkraft.net.wire.addr;
 public import netkraft.net.wire.headers;
+public import netkraft.net.wire.ipv6;
 
 unittest
 {

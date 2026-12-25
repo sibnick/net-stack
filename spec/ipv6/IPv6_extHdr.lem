@@ -1,0 +1,103 @@
+(* NetKraft IPv6 Extension Header & Option Processing Specification (Lem)
+ *
+ * Normative references:
+ *   - RFC 8200 Section 4 (IPv6 Extension Headers)
+ *   - RFC 8200 Section 4.1 (Extension Header Order: Hop-by-Hop only first)
+ *   - RFC 8200 Section 4.2 (Unknown Option Action Bits 00/01/10/11)
+ *   - RFC 5095 (Deprecation of Type 0 Routing Headers in IPv6)
+ *)
+
+open import Pervasives_extra
+open IPv6_baseTypes
+
+(* exthdr_step kind is_first_header verdict *)
+indreln
+[ exthdr_step: exthdr_kind -> bool -> exthdr_verdict -> bool ]
+
+eh_hbh_first:
+  true ==> exthdr_step EH_HOP_BY_HOP true EH_ADVANCE and
+
+eh_hbh_later:
+  true ==> exthdr_step EH_HOP_BY_HOP false EH_DROP_PARAM_PROB_1 and
+
+eh_routing0_first:
+  true ==> exthdr_step EH_ROUTING_0 true EH_DROP_PARAM_PROB_0 and
+
+eh_routing0_later:
+  true ==> exthdr_step EH_ROUTING_0 false EH_DROP_PARAM_PROB_0 and
+
+eh_routing_other_first:
+  true ==> exthdr_step EH_ROUTING_OTHER true EH_DROP_PARAM_PROB_0 and
+
+eh_routing_other_later:
+  true ==> exthdr_step EH_ROUTING_OTHER false EH_DROP_PARAM_PROB_0 and
+
+eh_fragment_first:
+  true ==> exthdr_step EH_FRAGMENT true EH_DROP_SILENT and
+
+eh_fragment_later:
+  true ==> exthdr_step EH_FRAGMENT false EH_DROP_SILENT and
+
+eh_dest_opts_first:
+  true ==> exthdr_step EH_DEST_OPTS true EH_ADVANCE and
+
+eh_dest_opts_later:
+  true ==> exthdr_step EH_DEST_OPTS false EH_ADVANCE and
+
+eh_no_next_first:
+  true ==> exthdr_step EH_NO_NEXT true EH_DROP_SILENT and
+
+eh_no_next_later:
+  true ==> exthdr_step EH_NO_NEXT false EH_DROP_SILENT and
+
+eh_upper_tcp_first:
+  true ==> exthdr_step EH_UPPER_TCP true EH_DELIVER_TCP and
+
+eh_upper_tcp_later:
+  true ==> exthdr_step EH_UPPER_TCP false EH_DELIVER_TCP and
+
+eh_upper_udp_first:
+  true ==> exthdr_step EH_UPPER_UDP true EH_DELIVER_UDP and
+
+eh_upper_udp_later:
+  true ==> exthdr_step EH_UPPER_UDP false EH_DELIVER_UDP and
+
+eh_upper_icmpv6_first:
+  true ==> exthdr_step EH_UPPER_ICMPV6 true EH_DELIVER_ICMPV6 and
+
+eh_upper_icmpv6_later:
+  true ==> exthdr_step EH_UPPER_ICMPV6 false EH_DELIVER_ICMPV6 and
+
+eh_unknown_first:
+  true ==> exthdr_step EH_UNKNOWN true EH_DROP_PARAM_PROB_1 and
+
+eh_unknown_later:
+  true ==> exthdr_step EH_UNKNOWN false EH_DROP_PARAM_PROB_1
+
+(* opt_action_step opt_action dst_is_multicast verdict *)
+indreln
+[ opt_action_step: exthdr_opt_action -> bool -> exthdr_verdict -> bool ]
+
+opt_skip_ucast:
+  true ==> opt_action_step OPT_SKIP false EH_ADVANCE and
+
+opt_skip_mcast:
+  true ==> opt_action_step OPT_SKIP true EH_ADVANCE and
+
+opt_discard_ucast:
+  true ==> opt_action_step OPT_DISCARD false EH_DROP_SILENT and
+
+opt_discard_mcast:
+  true ==> opt_action_step OPT_DISCARD true EH_DROP_SILENT and
+
+opt_discard_icmp_ucast:
+  true ==> opt_action_step OPT_DISCARD_ICMP false EH_DROP_PARAM_PROB_2 and
+
+opt_discard_icmp_mcast:
+  true ==> opt_action_step OPT_DISCARD_ICMP true EH_DROP_PARAM_PROB_2 and
+
+opt_discard_icmp_ucast_only_u:
+  true ==> opt_action_step OPT_DISCARD_ICMP_UNICAST false EH_DROP_PARAM_PROB_2 and
+
+opt_discard_icmp_ucast_only_m:
+  true ==> opt_action_step OPT_DISCARD_ICMP_UNICAST true EH_DROP_SILENT

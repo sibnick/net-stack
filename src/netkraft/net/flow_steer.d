@@ -7,11 +7,14 @@ module netkraft.net.flow_steer;
 
 import netkraft.net.flow_table : FlowTuple, mixFlowHash;
 import netkraft.net.wire.endian : readU16BE, writeU16BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, EthHeader,
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, EthHeader,
     ICMP_DEST_UNREACH, ICMP_HLEN, ICMP_TIME_EXCEEDED, IPPROTO_ICMP,
     IPPROTO_TCP, IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_HLEN_MIN,
     TcpHeader, UDP_HLEN, UdpHeader, parseEthHeader, parseIpv4Header,
     parseTcpHeader, parseUdpHeader;
+import netkraft.net.wire.ipv6 : ICMPV6_DEST_UNREACH, ICMPV6_HLEN,
+    ICMPV6_PACKET_TOO_BIG, ICMPV6_PARAM_PROBLEM, ICMPV6_TIME_EXCEEDED,
+    IPPROTO_ICMPV6, IPV6_HLEN, Ipv6Header, parseIpv6Header;
 import netkraft.net.wire.slice : PacketSlice;
 
 @safe @nogc nothrow pure:
@@ -138,6 +141,26 @@ struct FlowSteerResult
 /// Orders endpoints lexicographically so both flow directions match.
 FlowTuple canonicalSymmetricTuple(const FlowTuple t)
 {
+    if (t.isIpv6)
+    {
+        int cmp = 0;
+        foreach (i; 0 .. 16)
+        {
+            if (t.localIp6[i] < t.peerIp6[i])
+            {
+                cmp = -1;
+                break;
+            }
+            if (t.localIp6[i] > t.peerIp6[i])
+            {
+                cmp = 1;
+                break;
+            }
+        }
+        if (cmp < 0 || (cmp == 0 && t.localPort <= t.peerPort))
+            return t;
+        return FlowTuple.fromV6Bytes(t.peerIp6, t.peerPort, t.localIp6, t.localPort, t.proto);
+    }
     if (t.localIp < t.peerIp || (t.localIp == t.peerIp && t.localPort <= t.peerPort))
         return t;
     return FlowTuple(t.peerIp, t.localIp, t.peerPort, t.localPort, t.proto);
@@ -205,6 +228,20 @@ uint toeplitzHashIpv4L4(const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
     return toeplitzHash(input[], key);
 }
 
+/// Computes a 32-bit Toeplitz RSS hash over big-endian IPv6 addresses and ports
+/// (36-byte NDIS/DPDK/ENA RSS input: 16B src + 16B dst + 2B sport + 2B dport).
+uint toeplitzHashIpv6L4(const ref ubyte[16] srcIp, const ref ubyte[16] dstIp,
+        ushort srcPort, ushort dstPort,
+        const ref ubyte[RSS_KEY_LEN] key = SYMMETRIC_RSS_KEY)
+{
+    ubyte[36] input;
+    input[0 .. 16] = srcIp[];
+    input[16 .. 32] = dstIp[];
+    writeU16BE(input[32 .. 34], srcPort);
+    writeU16BE(input[34 .. 36], dstPort);
+    return toeplitzHash(input[], key);
+}
+
 /// Maps a 64-bit flow hash to a shard index using RETA when configured.
 ushort shardForHashWithConfig(ulong hash, ushort shardCount,
         const ref FlowSteerConfig cfg)
@@ -252,6 +289,8 @@ FlowSteerResult classifyFlowFrameWithConfig(const(ubyte)[] frame, ushort shardCo
         res.kind = FlowSteerKind.arp;
         return res;
     }
+    if (et == ETH_P_IPV6)
+        return classifyIpv6FlowFrame(ps, frame.length, shardCount, cfg);
     if (et != ETH_P_IP)
     {
         res.kind = FlowSteerKind.control;
@@ -527,6 +566,140 @@ private size_t buildTestUdpFrame(const ref ubyte[4] srcIp, ushort sport,
     if (!writeUdpHeader(us, uh))
         return 0;
     return total;
+}
+
+/// Classifies an IPv6 Ethernet payload for per-queue shard steering (`Ticket 697ed8dc39`).
+private FlowSteerResult classifyIpv6FlowFrame(ref PacketSlice ps, size_t frameLen,
+        ushort shardCount, const ref FlowSteerConfig cfg)
+{
+    FlowSteerResult res;
+    Ipv6Header ip6;
+    if (!parseIpv6Header(ps, ip6) || !ip6.isValid())
+        return res;
+
+    immutable size_t payLen = ip6.payloadLength();
+    if (frameLen < ETH_HLEN + IPV6_HLEN + payLen)
+        return res;
+
+    immutable size_t l4Avail = ps.remaining() < payLen ? ps.remaining() : payLen;
+    const(ubyte)[] l4 = ps.data()[0 .. l4Avail];
+    PacketSlice l4Slice = PacketSlice(l4);
+
+    if (ip6.nextHeader == IPPROTO_TCP)
+    {
+        TcpHeader th;
+        if (!parseTcpHeader(l4Slice, th) || !th.isValid())
+            return res;
+        FlowTuple tup = FlowTuple.fromV6Bytes(ip6.dstAddr, th.dstPort(),
+                ip6.srcAddr, th.srcPort(), IPPROTO_TCP);
+        res.kind = FlowSteerKind.flowTcp;
+        res.tuple = canonicalSymmetricTuple(tup);
+        if (cfg.mode == FlowSteerMode.toeplitzRss)
+        {
+            res.hash = toeplitzHashIpv6L4(ip6.srcAddr, ip6.dstAddr,
+                    th.srcPort(), th.dstPort(), cfg.rssKey);
+            res.shard = shardForHashWithConfig(res.hash, shardCount, cfg);
+        }
+        else if (cfg.mode == FlowSteerMode.hardwareRss)
+        {
+            res.hash = 0;
+            res.shard = 0;
+        }
+        else
+        {
+            res.hash = symmetricFlowHash(tup, cfg.seed);
+            res.shard = shardForHash(res.hash, shardCount);
+        }
+        return res;
+    }
+
+    if (ip6.nextHeader == IPPROTO_UDP)
+    {
+        UdpHeader uh;
+        if (!parseUdpHeader(l4Slice, uh) || !uh.isValid())
+            return res;
+        FlowTuple tup = FlowTuple.fromV6Bytes(ip6.dstAddr, uh.dstPort(),
+                ip6.srcAddr, uh.srcPort(), IPPROTO_UDP);
+        res.kind = FlowSteerKind.flowUdp;
+        res.tuple = canonicalSymmetricTuple(tup);
+        if (cfg.mode == FlowSteerMode.toeplitzRss)
+        {
+            res.hash = toeplitzHashIpv6L4(ip6.srcAddr, ip6.dstAddr,
+                    uh.srcPort(), uh.dstPort(), cfg.rssKey);
+            res.shard = shardForHashWithConfig(res.hash, shardCount, cfg);
+        }
+        else if (cfg.mode == FlowSteerMode.hardwareRss)
+        {
+            res.hash = 0;
+            res.shard = 0;
+        }
+        else
+        {
+            res.hash = symmetricFlowHash(tup, cfg.seed);
+            res.shard = shardForHash(res.hash, shardCount);
+        }
+        return res;
+    }
+
+    if (ip6.nextHeader == IPPROTO_ICMPV6)
+    {
+        if (l4.length >= ICMPV6_HLEN + IPV6_HLEN + 4
+                && (l4[0] == ICMPV6_DEST_UNREACH || l4[0] == ICMPV6_PACKET_TOO_BIG
+                    || l4[0] == ICMPV6_TIME_EXCEEDED || l4[0] == ICMPV6_PARAM_PROBLEM))
+        {
+            PacketSlice inner = PacketSlice(l4[ICMPV6_HLEN .. $]);
+            Ipv6Header innerIp;
+            if (parseIpv6Header(inner, innerIp) && innerIp.isValid()
+                    && (innerIp.nextHeader == IPPROTO_TCP || innerIp.nextHeader == IPPROTO_UDP)
+                    && inner.remaining() >= 4)
+            {
+                ushort innerSrcPort;
+                ushort innerDstPort;
+                if (readU16BE(inner.data()[0 .. 2], innerSrcPort)
+                        && readU16BE(inner.data()[2 .. 4], innerDstPort))
+                {
+                    FlowTuple tup = FlowTuple.fromV6Bytes(innerIp.srcAddr, innerSrcPort,
+                            innerIp.dstAddr, innerDstPort, innerIp.nextHeader);
+                    res.kind = FlowSteerKind.icmpErrorFlow;
+                    res.tuple = canonicalSymmetricTuple(tup);
+                    if (cfg.mode == FlowSteerMode.toeplitzRss)
+                    {
+                        res.hash = toeplitzHashIpv6L4(innerIp.dstAddr, innerIp.srcAddr,
+                                innerDstPort, innerSrcPort, cfg.rssKey);
+                        res.shard = shardForHashWithConfig(res.hash, shardCount, cfg);
+                    }
+                    else if (cfg.mode == FlowSteerMode.hardwareRss)
+                    {
+                        res.hash = 0;
+                        res.shard = 0;
+                    }
+                    else
+                    {
+                        res.hash = symmetricFlowHash(tup, cfg.seed);
+                        res.shard = shardForHash(res.hash, shardCount);
+                    }
+                    return res;
+                }
+            }
+        }
+        res.kind = FlowSteerKind.control;
+        return res;
+    }
+
+    res.kind = FlowSteerKind.control;
+    return res;
+}
+
+@("IPv6 flow steering is symmetric in software and Toeplitz RSS modes")
+unittest
+{
+    ubyte[16] a6 = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    ubyte[16] b6 = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    auto tFwd = FlowTuple.fromV6Bytes(a6, 80, b6, 54321, IPPROTO_TCP);
+    auto tRev = FlowTuple.fromV6Bytes(b6, 54321, a6, 80, IPPROTO_TCP);
+    assert(symmetricFlowHash(tFwd) == symmetricFlowHash(tRev));
+    assert(toeplitzHashIpv6L4(a6, b6, 80, 54321) == toeplitzHashIpv6L4(b6, a6, 54321, 80));
 }
 
 @("symmetric five-tuple hash is deterministic and direction-invariant")

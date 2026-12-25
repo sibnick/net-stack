@@ -76,9 +76,11 @@ LEM_TEST_BIN   := $(BUILD_DIR)/lem_parser_test
 # the source change. The test-spec gate still checks byte-identity with
 # `lem_parser --verify`.
 LEM_SRCS    := $(wildcard spec/upstream/*.lem)
+IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
+IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
 
 all: $(LIB_TARGET)
 
@@ -90,7 +92,7 @@ $(BENCH_BIN): tests/netkraft/checkedint_bench.d $(SRCS)
 
 # Modules string-import the generated spec/ast tables through -Jspec/ast,
 # so every object depends on the regenerated artifacts (ticket 0aa4518f9f).
-$(BUILD_DIR)/obj/%.o: src/%.d $(AST_SPECS)
+$(BUILD_DIR)/obj/%.o: src/%.d $(AST_SPECS) $(IPV6_AST_SPECS)
 	@mkdir -p $(dir $@)
 	$(LDC2) $(DFLAGS) -c $< -of=$@
 
@@ -106,11 +108,15 @@ $(LIB_TARGET): $(OBJS)
 # & groups them as one rule. Make -j runs it once and sees all three
 # outputs from the single invocation (ticket 0aa4518f9f).
 .PHONY: spec-ast
-spec-ast: $(AST_SPECS)
+spec-ast: $(AST_SPECS) $(IPV6_AST_SPECS)
 
 $(AST_SPECS) &: $(LEM_PARSER_BIN) $(LEM_SRCS) $(PARSER_SRCS)
 	@mkdir -p $(BUILD_DIR)
 	$(LEM_PARSER_BIN) --out spec/ast/protocol_ir.json
+
+$(IPV6_AST_SPECS) &: $(LEM_PARSER_BIN) $(IPV6_LEM_SRCS) $(PARSER_SRCS)
+	@mkdir -p $(BUILD_DIR)
+	$(LEM_PARSER_BIN) --ipv6 --out spec/ast/ipv6_ir.json
 
 $(LEM_PARSER_BIN): $(PARSER_SRCS)
 	@mkdir -p $(BUILD_DIR)
@@ -118,11 +124,12 @@ $(LEM_PARSER_BIN): $(PARSER_SRCS)
 
 lem-parser: $(LEM_PARSER_BIN)
 
-test-lem: $(LEM_PARSER_BIN)
+test-lem: $(LEM_PARSER_BIN) $(IPV6_AST_SPECS)
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) -g -unittest -main -w -I. $(PARSER_SRCS) -of=$(LEM_TEST_BIN)
 	$(LEM_TEST_BIN)
 	$(LEM_PARSER_BIN) --verify
+	$(LEM_PARSER_BIN) --ipv6 --verify
 
 test-hygiene:
 	python3 -B tools/check_module_hygiene.py
@@ -167,6 +174,12 @@ test-rfc-vectors:
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/posix_shims.d tests/netkraft/smoke.d -of=$(RFC_BIN)
 	$(RFC_BIN)
+
+# Deterministic IPv6 and dual-stack conformance suite (ticket 3813e00733).
+test-ipv6:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/ipv6_conformance.d -of=$(BUILD_DIR)/netkraft_ipv6
+	$(BUILD_DIR)/netkraft_ipv6
 
 # Multi-queue flow steering and per-queue socket shard suite (ticket 14d9afcff4).
 test-sharding:
@@ -240,7 +253,9 @@ conformance:
 	else echo "FAIL ddos-flood"; fail=1; fi; \
 	if $(MAKE) test-flat-equiv; then echo "PASS flat-equiv"; \
 	else echo "FAIL flat-equiv"; fail=1; fi; \
-	if [ $$fail -eq 0 ]; then echo "CONFORMANCE PASS (11 groups)"; \
+	if $(MAKE) test-ipv6; then echo "PASS ipv6"; \
+	else echo "FAIL ipv6"; fail=1; fi; \
+	if [ $$fail -eq 0 ]; then echo "CONFORMANCE PASS (12 groups)"; \
 	else echo "CONFORMANCE FAIL"; fi; \
 	exit $$fail
 
