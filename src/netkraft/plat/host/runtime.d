@@ -10,6 +10,7 @@
 module netkraft.plat.host.runtime;
 
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.plat.host.device;
@@ -38,6 +39,8 @@ struct HostRuntime
 {
 @safe @nogc nothrow:
     Ipv4Stack stack;
+    Ipv6Stack stack6;
+    bool hasIpv6;
     UdpEndpoint udp;
     TcpEndpoint tcp;
     SocketTable tbl;
@@ -50,9 +53,26 @@ struct HostRuntime
     bool init(ref Ipv4Config cfg, NetDevice d)
     {
         dev = d;
+        hasIpv6 = false;
         if (!stack.init(cfg))
             return false;
         return tbl.link(&stack, &udp, &tcp);
+    }
+
+    /// Wires both IPv4 and IPv6 stacks onto dev for dual-stack host operation (`Ticket 953a1254cf`).
+    bool initDual(ref Ipv4Config cfg4, ref Ipv6Config cfg6, NetDevice d, ulong nowMs = 0)
+    {
+        dev = d;
+        if (!stack.init(cfg4))
+            return false;
+        if (!stack6.init(cfg6, nowMs))
+            return false;
+        if (!tbl.link(&stack, &udp, &tcp))
+            return false;
+        if (!tbl.linkV6(&stack6))
+            return false;
+        hasIpv6 = true;
+        return true;
     }
 
     /// Runs one pump round at nowMs: every readable frame is ingested

@@ -50,6 +50,8 @@ import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig, FlowS
     MAX_FLOW_SHARDS, pickSteeredEphemeralPortWithConfig, shardForDirectionalFlow, shardForTuple;
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, SlotFreeList, nextPow2AtLeast;
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
+import netkraft.net.ipv6.dispatch : Ipv6DispatchResult, Ipv6RxEvent, Ipv6Stack;
+import netkraft.net.wire.addr : IpAddr;
 import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint, TcpEndpointT;
 import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn,
     FlatSegmentOut, FlatSocketState, FlatTransitionResult, ModelSegment,
@@ -220,6 +222,9 @@ private struct UdpSlot
     bool hasPeer;
     bool wakeDipRx; // recv drained the queue since the last wake pass
     void* osSockHandle;
+    bool isIpv6;
+    bool v6Only;
+    ubyte[16] localIp6;
 }
 
 /// Timer snapshot of one TCP descriptor, for tests and glue. A
@@ -452,6 +457,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         uint finPumpProbes; // zero-window pumps sent since a deferred close
         CcState cc; // pacing schedule (ticket e8a828d3b3)
         void* osSockHandle;
+        bool isIpv6;
+        bool v6Only;
+        ubyte[16] localIp6;
+        ubyte[16] peerIp6;
+        bool peerIsIpv6;
     }
 
     /// Sink adapter that appends delivered reassembly bytes to a slot RX
@@ -474,6 +484,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private enum size_t TIMER_WORDS = (cast(size_t) MAX_TCP_SOCKETS + 63) / 64;
 
     private Ipv4Stack* stack_;
+    private Ipv6Stack* stack6_;
     private UdpEndpointT!L* udp_;
     private TcpEndpointT!L* tcp_;
     private UdpSlot[MAX_UDP_SOCKETS] uslots;
@@ -784,6 +795,196 @@ struct SocketTableT(SocketLimits L = TestLimits)
             portRefMap.setSeed(DEFAULT_FLOW_STEER_SEED);
         }
         return true;
+    }
+
+    /// Attaches an optional IPv6 stack for dual-stack operation (`Ticket 953a1254cf`).
+    bool linkV6(Ipv6Stack* stack6)
+    {
+        if (stack6 is null)
+            return false;
+        stack6_ = stack6;
+        return true;
+    }
+
+    /// Returns true when an IPv6 stack is attached.
+    bool hasIpv6() const pure
+    {
+        return stack6_ !is null;
+    }
+
+    /// Allocates an AF_INET6 dual-stack socket (RFC 3493 default: IPV6_V6ONLY = false).
+    /// Returns the new descriptor, or -1 when the table is full.
+    int socketV6(SocketType type)
+    {
+        int fd = socket(type);
+        if (fd < 0)
+            return -1;
+        int idx;
+        if (resolveUdp(fd, idx))
+        {
+            uslots[idx].isIpv6 = true;
+            uslots[idx].v6Only = false;
+            uslots[idx].localIp6 = (ubyte[16]).init;
+        }
+        else if (resolveTcp(fd, idx))
+        {
+            tslots[idx].isIpv6 = true;
+            tslots[idx].v6Only = false;
+            tslots[idx].localIp6 = (ubyte[16]).init;
+            tslots[idx].peerIp6 = (ubyte[16]).init;
+            tslots[idx].peerIsIpv6 = false;
+        }
+        return fd;
+    }
+
+    /// Sets RFC 3493 IPV6_V6ONLY on an AF_INET6 socket.
+    SocketError setIpv6V6Only(int fd, bool v6Only)
+    {
+        int idx;
+        if (resolveUdp(fd, idx))
+        {
+            if (!uslots[idx].isIpv6)
+                return SocketError.invalid;
+            uslots[idx].v6Only = v6Only;
+            return SocketError.ok;
+        }
+        if (resolveTcp(fd, idx))
+        {
+            if (!tslots[idx].isIpv6)
+                return SocketError.invalid;
+            tslots[idx].v6Only = v6Only;
+            return SocketError.ok;
+        }
+        return SocketError.invalid;
+    }
+
+    /// Reads RFC 3493 IPV6_V6ONLY on an AF_INET6 socket.
+    SocketError getIpv6V6Only(int fd, out bool v6Only) const
+    {
+        v6Only = false;
+        int idx;
+        if (resolveUdp(fd, idx))
+        {
+            if (!uslots[idx].isIpv6)
+                return SocketError.invalid;
+            v6Only = uslots[idx].v6Only;
+            return SocketError.ok;
+        }
+        if (resolveTcp(fd, idx))
+        {
+            if (!tslots[idx].isIpv6)
+                return SocketError.invalid;
+            v6Only = tslots[idx].v6Only;
+            return SocketError.ok;
+        }
+        return SocketError.invalid;
+    }
+
+    /// Binds an AF_INET6 socket to a 16-byte IPv6 address (or :: / ::ffff:a.b.c.d) and port.
+    SocketError bindV6(int fd, const ref ubyte[16] localIp6, ushort port)
+    {
+        immutable IpAddr addr = IpAddr.v6(localIp6);
+        ubyte[4] v4Bind;
+        if (addr.isIpv4Mapped())
+        {
+            bool v6Only;
+            if (getIpv6V6Only(fd, v6Only) == SocketError.ok && v6Only)
+                return SocketError.invalid;
+            addr.extractIpv4Mapped(v4Bind);
+        }
+        auto err = bind(fd, v4Bind, port);
+        if (err != SocketError.ok)
+            return err;
+        int idx;
+        if (resolveUdp(fd, idx))
+        {
+            uslots[idx].isIpv6 = true;
+            uslots[idx].localIp6 = localIp6;
+        }
+        else if (resolveTcp(fd, idx))
+        {
+            tslots[idx].isIpv6 = true;
+            tslots[idx].localIp6 = localIp6;
+        }
+        return SocketError.ok;
+    }
+
+    /// Sends one UDP datagram from an AF_INET6 socket to a 16-byte IPv6 destination
+    /// (or IPv4-mapped ::ffff:a.b.c.d when IPV6_V6ONLY is false).
+    SocketError sendToV6(int fd, const ref ubyte[16] dstIp6, ushort dstPort,
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        int idx;
+        if (!resolveUdp(fd, idx))
+            return SocketError.invalid;
+
+        immutable IpAddr dst = IpAddr.v6(dstIp6);
+        if (dst.isIpv4Mapped())
+        {
+            if (uslots[idx].v6Only)
+                return SocketError.invalid;
+            ubyte[4] v4Dst;
+            dst.extractIpv4Mapped(v4Dst);
+            size_t written;
+            return sendTo(fd, v4Dst, dstPort, data, nowMs, txFrameBuf, written, txLen);
+        }
+
+        if (stack6_ is null)
+            return SocketError.invalid;
+        if (uslots[idx].endpointSlot < 0)
+        {
+            int ep = udp_.bind(0);
+            if (ep < 0)
+                return SocketError.full;
+            uslots[idx].endpointSlot = ep;
+            uslots[idx].localPort = udp_.localPortAt(ep);
+        }
+        bool ndpPending;
+        if (!udp_.sendV6(*stack6_, uslots[idx].endpointSlot, dstIp6, dstPort,
+                data, nowMs, txFrameBuf, txLen, ndpPending))
+            return ndpPending ? SocketError.wouldBlock : SocketError.invalid;
+        return SocketError.ok;
+    }
+
+    /// Receives one UDP datagram on an AF_INET6 socket, returning IPv6 or IPv4-mapped source.
+    SocketError recvFromV6(int fd, ubyte[] buf, out size_t nread,
+            out ubyte[16] srcIp6, out ushort srcPort)
+    {
+        nread = 0;
+        srcPort = 0;
+        int idx;
+        if (!resolveUdp(fd, idx))
+            return SocketError.invalid;
+        if (uslots[idx].endpointSlot < 0)
+            return SocketError.wouldBlock;
+        UdpPacket pkt;
+        if (!udp_.pop(uslots[idx].endpointSlot, pkt))
+            return SocketError.wouldBlock;
+        if (!pkt.isIpv6 && uslots[idx].v6Only)
+            return SocketError.wouldBlock;
+        size_t copyLen = pkt.length < buf.length ? pkt.length : buf.length;
+        buf[0 .. copyLen] = pkt.data[0 .. copyLen];
+        nread = copyLen;
+        srcPort = pkt.srcPort;
+        srcIp6 = pkt.isIpv6 ? pkt.srcIp6 : IpAddr.v4(pkt.srcIp).toIpv4Mapped().asV6();
+        return SocketError.ok;
+    }
+
+    /// Accepts a pending connection on an AF_INET6 listener, returning native IPv6
+    /// or IPv4-mapped `::ffff:a.b.c.d` peer address when dual-stack (`IPV6_V6ONLY == false`).
+    SocketError acceptV6(int fd, out int childFd, out ubyte[16] peerIp6, out ushort peerPort)
+    {
+        ubyte[4] peer4;
+        auto err = accept(fd, childFd, peer4, peerPort);
+        if (err != SocketError.ok)
+            return err;
+        int cidx;
+        if (resolveTcp(childFd, cidx) && tslots[cidx].peerIsIpv6)
+            peerIp6 = tslots[cidx].peerIp6;
+        else
+            peerIp6 = IpAddr.v4(peer4).toIpv4Mapped().asV6();
+        return SocketError.ok;
     }
 
     /// Reports and consumes the offload marks of the last frame this
@@ -1895,6 +2096,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
         txSeedPending = false;
         txGsoPending = false;
         txGsoSize = 0;
+        if (stack6_ !is null && rxFrame.length >= ETH_HLEN
+                && rxFrame[12] == 0x86 && rxFrame[13] == 0xDD)
+        {
+            Ipv6DispatchResult d6 = stack6_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
+            if (d6.event == Ipv6RxEvent.deliverUdp)
+            {
+                auto r6 = udp_.receiveV6(*stack6_, d6, rxFrame, nowMs, txFrameBuf);
+                if (r6.socketIndex >= 0)
+                    markEvent(FD_UDP_BASE + r6.socketIndex);
+                return r6.icmpTx ? r6.txLen : 0;
+            }
+            return d6.txLen;
+        }
         Ipv4DispatchResult dres = stack_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
         if (dres.event == Ipv4RxEvent.deliverUdp)
         {
@@ -5515,4 +5729,71 @@ version (Unikraft)
     {
         return bridgeGetSockOptError(fd);
     }
+}
+
+
+@("dual-stack SocketTable: AF_INET6 IPV6_V6ONLY, UDPv6 sendtoV6/recvfromV6, and IPv4-mapped")
+@trusted unittest
+{
+    import netkraft.net.ipv4.dispatch : Ipv4Config;
+    import netkraft.net.ipv6.dispatch : Ipv6Config;
+
+    Ipv4Config c4a, c4b;
+    c4a.localIp = [10, 88, 0, 1];
+    c4a.netmask = [255, 255, 255, 0];
+    c4a.localMac = [0x02, 0, 0, 0, 0, 0x01];
+    c4b.localIp = [10, 88, 0, 2];
+    c4b.netmask = [255, 255, 255, 0];
+    c4b.localMac = [0x02, 0, 0, 0, 0, 0x02];
+
+    Ipv6Config c6a, c6b;
+    c6a.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    c6a.localMac = c4a.localMac;
+    c6b.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    c6b.localMac = c4b.localMac;
+
+    Ipv4Stack s4a, s4b;
+    Ipv6Stack s6a, s6b;
+    assert(s4a.init(c4a) && s4b.init(c4b));
+    assert(s6a.init(c6a) && s6b.init(c6b));
+    s6a.ndp.insertStatic(c6b.localIp, c6b.localMac, 0);
+    s6b.ndp.insertStatic(c6a.localIp, c6a.localMac, 0);
+
+    UdpEndpoint ua, ub;
+    TcpEndpoint ta, tb;
+    SocketTable tblA, tblB;
+    assert(tblA.link(&s4a, &ua, &ta) && tblA.linkV6(&s6a));
+    assert(tblB.link(&s4b, &ub, &tb) && tblB.linkV6(&s6b));
+
+    int fdA = tblA.socketV6(SocketType.dgram);
+    int fdB = tblB.socketV6(SocketType.dgram);
+    assert(fdA >= 0 && fdB >= 0);
+
+    bool v6Only;
+    assert(tblA.getIpv6V6Only(fdA, v6Only) == SocketError.ok && !v6Only);
+    assert(tblA.setIpv6V6Only(fdA, true) == SocketError.ok);
+    assert(tblA.getIpv6V6Only(fdA, v6Only) == SocketError.ok && v6Only);
+
+    // IPV6_V6ONLY = true rejects IPv4-mapped destination
+    immutable ubyte[16] mappedB = IpAddr.v4(c4b.localIp).toIpv4Mapped().asV6();
+    ubyte[1518] frame;
+    size_t txLen;
+    immutable ubyte[4] ping = ['p', 'i', 'n', 'g'];
+    assert(tblA.sendToV6(fdA, mappedB, 7000, ping[], 100, frame[], txLen) == SocketError.invalid);
+
+    // Restore dual-stack and exchange native IPv6 UDP datagram
+    assert(tblA.setIpv6V6Only(fdA, false) == SocketError.ok);
+    ubyte[16] any6;
+    assert(tblB.bindV6(fdB, any6, 7000) == SocketError.ok);
+    assert(tblA.sendToV6(fdA, c6b.localIp, 7000, ping[], 100, frame[], txLen) == SocketError.ok);
+    assert(txLen > 0);
+
+    ubyte[1518] reply;
+    assert(tblB.ingest(frame[0 .. txLen], 110, reply[]) == 0);
+    ubyte[64] rxBuf;
+    size_t nread;
+    ubyte[16] src6;
+    ushort srcPort;
+    assert(tblB.recvFromV6(fdB, rxBuf[], nread, src6, srcPort) == SocketError.ok);
+    assert(nread == 4 && rxBuf[0 .. 4] == ping[] && src6 == c6a.localIp);
 }

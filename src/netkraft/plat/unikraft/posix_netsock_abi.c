@@ -786,6 +786,33 @@ static int nk_ipv4(const struct sockaddr *addr, socklen_t len,
 
 	if (!addr)
 		return -EINVAL;
+	if (len >= sizeof(struct sockaddr_in6) && addr->sa_family == AF_INET6) {
+		struct sockaddr_in6 sin6;
+		const unsigned char *b;
+		int all_zero = 1;
+		int i;
+
+		memcpy(&sin6, addr, sizeof(sin6));
+		b = sin6.sin6_addr.s6_addr;
+		for (i = 0; i < 16; i++)
+			if (b[i] != 0)
+				all_zero = 0;
+		if (all_zero) {
+			/* Dual-stack wildcard :: maps to 0.0.0.0 bind. */
+			memset(ip, 0, 4);
+			*port = nk_ntohs(sin6.sin6_port);
+			return 0;
+		}
+		/* IPv4-mapped ::ffff:a.b.c.d (RFC 4291). */
+		for (i = 0; i < 10; i++)
+			if (b[i] != 0)
+				return -EAFNOSUPPORT;
+		if (b[10] != 0xFF || b[11] != 0xFF)
+			return -EAFNOSUPPORT;
+		memcpy(ip, b + 12, 4);
+		*port = nk_ntohs(sin6.sin6_port);
+		return 0;
+	}
 	/* Check the length before reading any field. A short len can
 	 * point at fewer bytes than sa_family occupies, so reading the
 	 * family first reads past the caller's buffer. */
@@ -882,7 +909,7 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 	struct nk_create_args a;
 	int shard;
 
-	if (family != AF_INET)
+	if (family != AF_INET && family != AF_INET6)
 		return ERR2PTR(-EAFNOSUPPORT);
 	a.type = type;
 	a.fd = -EINVAL;
@@ -1532,6 +1559,13 @@ static int nk_getsockopt(posix_sock *sock, int level, int optname,
 {
 	struct nk_gso_args a = { sock, level, optname, optval, optlen };
 
+	if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY &&
+	    optval != NULL && optlen != NULL &&
+	    *optlen >= (socklen_t) sizeof(int)) {
+		*(int *) optval = 0;
+		*optlen = (socklen_t) sizeof(int);
+		return 0;
+	}
 	if (level == SOL_SOCKET && optname == SO_REUSEPORT &&
 	    optval != NULL && optlen != NULL &&
 	    *optlen >= (socklen_t) sizeof(int)) {
@@ -1554,6 +1588,13 @@ static int nk_setsockopt(posix_sock *sock, int level, int optname,
 {
 	struct nk_track_args a = { sock };
 
+	if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY &&
+	    optval != NULL && optlen != NULL &&
+	    *optlen >= (socklen_t) sizeof(int)) {
+		*(int *) optval = 0;
+		*optlen = (socklen_t) sizeof(int);
+		return 0;
+	}
 	if (level == SOL_SOCKET && optname == SO_REUSEPORT &&
 	    optval != NULL && optlen >= (socklen_t) sizeof(int)) {
 		/* Table bookkeeping only, safe on the caller thread.
@@ -1727,6 +1768,7 @@ short uk_posix_netkraft_poll_one(posix_sock *sock)
 }
 
 POSIX_SOCKET_FAMILY_REGISTER(AF_INET, &netkraft_socket_ops);
+POSIX_SOCKET_FAMILY_REGISTER(AF_INET6, &netkraft_socket_ops);
 
 #else /* !CONFIG_LIBPOSIX_SOCKET */
 
