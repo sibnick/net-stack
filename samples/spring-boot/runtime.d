@@ -16,7 +16,7 @@ import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.net.ipv4.arp : buildArpRequest;
 import netkraft.plat.unikraft.alloc : UkAllocator;
 import netkraft.plat.unikraft.clock : PlatformClock;
-import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevOps;
+import netkraft.plat.unikraft.netdev : bindUnikraftNetdev, NetdevShim, UkNetdevInfo, UkNetdevOps;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:
@@ -57,7 +57,21 @@ extern (C) int netkraft_spring_init() @trusted
         return -1;
     clock = PlatformClock.createDefault();
     device.setDriver(ops, UkAllocator.createDefault(), clock);
-    if (!device.init() || !device.start())
+    ushort nq = 1;
+    if (ops.infoGetFn !is null)
+    {
+        UkNetdevInfo info;
+        if (ops.infoGetFn(ops.devHandle, &info) >= 0)
+        {
+            ushort maxQ = info.maxRxQueues < info.maxTxQueues
+                ? info.maxRxQueues : info.maxTxQueues;
+            if (maxQ > 4)
+                maxQ = 4;
+            if (maxQ >= 1)
+                nq = maxQ;
+        }
+    }
+    if (!device.init(64, 64, nq, nq) || !device.start())
         return -2;
 
     Ipv4Config cfg;
