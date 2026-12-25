@@ -112,9 +112,11 @@ struct DualStack
         return res;
     }
 
-    /// Ticks IPv6 DAD/NDP timers when enabled.
+    /// Ticks IPv4 cache expiry and IPv6 DAD/NDP timers when enabled.
     size_t tickTimers(ulong nowMs, ubyte[] txFrameBuf)
     {
+        v4.arp.expire(nowMs);
+        v4.pmtu.expire(nowMs);
         if (!v6Enabled)
             return 0;
         return v6.tickTimers(nowMs, txFrameBuf);

@@ -958,7 +958,7 @@ struct NetdevShim
                                 keep = false;
                                 classifierStats.rxClassifiedDrop++;
                                 if (policy.loadLevel >= 2)
-                                    emitStatelessDropReply(*policy, view[0 .. headLen],
+                                    emitStatelessDropReply(*policy, view[0 .. headLen], view.length,
                                             ts / 1_000_000UL, classifierStats,
                                             &txImmediateShim, &stageBatchedShim, &this);
                             }
@@ -1274,7 +1274,7 @@ extern (C) void netkraft_netdev_tx_end() @trusted @nogc nothrow
 }
 
 private void emitStatelessDropReply(ref PolicyState policy, const(ubyte)[] headView,
-        ulong nowMs, ref NetdevClassifierStats stats, bool function(void*,
+        size_t totalWireLen, ulong nowMs, ref NetdevClassifierStats stats, bool function(void*,
             const(ubyte)[]) @trusted @nogc nothrow txImmFn, bool function(void*,
             const(ubyte)[]) @trusted @nogc nothrow stageFn, void* ctx) @trusted @nogc nothrow
 {
@@ -1290,7 +1290,7 @@ private void emitStatelessDropReply(ref PolicyState policy, const(ubyte)[] headV
     if (synLen == 0 && policy.quicEnabled)
     {
         immutable size_t retryLen = buildStatelessQuicRetryFrame(policy,
-                headView, nowMs, replyBuf[]);
+                headView, nowMs, replyBuf[], totalWireLen);
         if (retryLen > 0)
         {
             if (retryLen <= TX_IMMEDIATE_MAX_BYTES)
@@ -1739,7 +1739,8 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
                             keep = false;
                             classifierStats.rxClassifiedDrop++;
                             if (policy.loadLevel >= 2)
-                                emitStatelessDropReply(*policy, view[0 .. headLen], ts / 1_000_000UL, classifierStats,
+                                emitStatelessDropReply(*policy, view[0 .. headLen], view.length,
+                                        ts / 1_000_000UL, classifierStats,
                                         &txImmediateQueue, &stageBatchedQueue, &this);
                         }
                         else

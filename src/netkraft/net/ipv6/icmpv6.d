@@ -40,6 +40,7 @@ struct Icmpv6ProcessResult
     ubyte errorType;
     ubyte errorCode;
     uint nextHopMtu;
+    ubyte[16] origSrcIp;
     ubyte[16] origDstIp;
     ubyte origProtocol;
     ushort origSrcPort;
@@ -159,6 +160,7 @@ Icmpv6ProcessResult processIcmpv6Packet(const ref Ipv6Header ipHdr,
         }
         res.errorType = hdr.type;
         res.errorCode = hdr.code;
+        res.origSrcIp = innerIp.srcAddr;
         res.origDstIp = innerIp.dstAddr;
         res.origProtocol = innerIp.nextHeader;
         if ((innerIp.nextHeader == IPPROTO_TCP || innerIp.nextHeader == IPPROTO_UDP)
@@ -170,6 +172,12 @@ Icmpv6ProcessResult processIcmpv6Packet(const ref Ipv6Header ipHdr,
         }
         if (hdr.type == ICMPV6_PACKET_TOO_BIG)
         {
+            // RFC 4443 §3.2: Packet Too Big code must be 0.
+            if (hdr.code != 0)
+            {
+                res.action = Icmpv6Action.invalid;
+                return res;
+            }
             res.nextHopMtu = hdr.restU32();
             res.action = Icmpv6Action.pmtuUpdate;
         }

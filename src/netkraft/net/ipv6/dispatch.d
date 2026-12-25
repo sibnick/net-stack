@@ -12,10 +12,11 @@ import netkraft.net.wire.addr : IpAddr;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, parseEthHeader,
     writeEthHeader;
 import netkraft.net.wire.ipv6 : ExtHdrVerdict, ICMPV6_DEST_UNREACH,
-    ICMPV6_PARAM_PROBLEM, IPPROTO_ICMPV6, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Header,
-    NDP_OPT_SRC_LLADDR, NDP_OPT_TGT_LLADDR, NdpNeighborMsg, NdpOptionView,
-    parseIpv6Header, parseNdpNeighborMsg, parseNextNdpOption, walkIpv6ExtHeaders,
-    writeIpv6Header;
+    ICMPV6_PARAM_PROBLEM, ICMPV6_REDIRECT, IPPROTO_DSTOPTS, IPPROTO_HOPOPTS,
+    IPPROTO_ICMPV6, IPPROTO_ROUTING, IPV6_HLEN, IPV6_MAX_EXT_HEADERS,
+    IPV6_MIN_MTU, Ipv6Header, NDP_OPT_SRC_LLADDR, NDP_OPT_TGT_LLADDR,
+    NdpNeighborMsg, NdpOptionView, parseIpv6Header, parseNdpNeighborMsg,
+    parseNextNdpOption, walkIpv6ExtHeaders, writeIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow:
@@ -70,6 +71,23 @@ struct Ipv6Stack
     NdpCache ndp;
     Ipv6RoutingTable routes;
     Ipv6PmtuCache pmtu;
+    private bool pendingInitialDad;
+    private ubyte[16] initialDadTarget;
+    private ulong icmpErrWindowMs;
+    private uint icmpErrCount;
+
+    private bool allowIcmpv6Error(ulong nowMs) pure
+    {
+        if (nowMs >= icmpErrWindowMs + 1000UL || nowMs < icmpErrWindowMs)
+        {
+            icmpErrWindowMs = nowMs;
+            icmpErrCount = 0;
+        }
+        if (icmpErrCount >= 100)
+            return false;
+        icmpErrCount++;
+        return true;
+    }
 
     /// Initializes the IPv6 stack, assigns link-local and configured addresses,
     /// and installs connected and default routes.
@@ -83,15 +101,28 @@ struct Ipv6Stack
         if (config.prefixLen == 0)
             config.prefixLen = 64;
         pmtu.defaultMtu = config.mtu;
+        pendingInitialDad = false;
 
-        bool needDadNs;
+        bool needDadNs = false;
         if (!addrs.assignLinkLocal(cfg.localMac, nowMs, cfg.skipDad, needDadNs))
             return false;
+        if (needDadNs)
+        {
+            import netkraft.net.wire.addr : linkLocalFromMac;
+            pendingInitialDad = true;
+            initialDadTarget = linkLocalFromMac(cfg.localMac).asV6();
+        }
 
         if (!isZeroIp6(cfg.localIp))
         {
-            if (!addrs.assign(cfg.localIp, config.prefixLen, nowMs, cfg.skipDad, needDadNs))
+            bool needGuaDad = false;
+            if (!addrs.assign(cfg.localIp, config.prefixLen, nowMs, cfg.skipDad, needGuaDad))
                 return false;
+            if (needGuaDad && !pendingInitialDad)
+            {
+                pendingInitialDad = true;
+                initialDadTarget = cfg.localIp;
+            }
             static immutable ubyte[16] zeroIp;
             if (!routes.addRoute(cfg.localIp, config.prefixLen, zeroIp, 10, config.mtu))
                 return false;
@@ -121,6 +152,8 @@ struct Ipv6Stack
         auto ipSlice = PacketSlice(ipBytes);
         Ipv6Header ipHdr;
         if (!parseIpv6Header(ipSlice, ipHdr) || !ipHdr.isValid())
+            return res;
+        if (isMulticastIp6(ipHdr.srcAddr))
             return res;
 
         immutable size_t payLen = ipHdr.payloadLength();
@@ -156,6 +189,8 @@ struct Ipv6Stack
                 || walk.verdict == ExtHdrVerdict.dropParamProb1
                 || walk.verdict == ExtHdrVerdict.dropParamProb2)
         {
+            if (!allowIcmpv6Error(nowMs))
+                return res;
             size_t txLen = buildErrorFrame(
                 ethHdr.srcMac, ICMPV6_PARAM_PROBLEM, walk.paramProblemCode,
                 walk.paramProblemOffset, ipHdr, ipBytes[0 .. IPV6_HLEN + payLen], txFrameBuf
@@ -197,7 +232,7 @@ struct Ipv6Stack
             auto route = routes.lookup(dstIp);
             if (!route.found)
                 return false;
-            effMtu = pmtu.getMtu(dstIp, route.mtu, nowMs);
+            effMtu = pmtu.getMtu(dstIp, route.mtu < config.mtu ? route.mtu : config.mtu, nowMs);
 
             bool needMcastNs;
             if (!ndp.resolveForTx(route.nextHop, nowMs, dstMac, needMcastNs))
@@ -255,6 +290,17 @@ struct Ipv6Stack
     /// Advances due DAD and NDP timers, emitting at most one NS probe frame into `txFrameBuf`.
     size_t tickTimers(ulong nowMs, ubyte[] txFrameBuf)
     {
+        if (pendingInitialDad)
+        {
+            pendingInitialDad = false;
+            if (addrs.isTentative(initialDadTarget))
+            {
+                ubyte[16] zeroSrc;
+                ubyte[6] zeroMac;
+                return buildNdpNsFrame(config.localMac, zeroSrc, initialDadTarget,
+                    true, false, zeroMac, txFrameBuf);
+            }
+        }
         ubyte[16] dadTarget;
         if (addrs.tickDad(nowMs, dadTarget))
         {
@@ -323,8 +369,13 @@ struct Ipv6Stack
             return res;
 
         case Icmpv6Action.pmtuUpdate:
-            pmtu.updateFromPacketTooBig(icmpRes.origDstIp, icmpRes.nextHopMtu, nowMs);
-            res.event = Ipv6RxEvent.pmtuUpdated;
+            if (addrs.isLocalUnicast(icmpRes.origSrcIp)
+                    && !isZeroIp6(icmpRes.origDstIp)
+                    && !isMulticastIp6(icmpRes.origDstIp))
+            {
+                pmtu.updateFromPacketTooBig(icmpRes.origDstIp, icmpRes.nextHopMtu, nowMs);
+                res.event = Ipv6RxEvent.pmtuUpdated;
+            }
             return res;
 
         case Icmpv6Action.errorReceived:
@@ -380,9 +431,14 @@ struct Ipv6Stack
             return res;
         }
 
-        // Record sender SLLAO into Neighbor Cache when src is not unspecified.
-        if (hasSllao && !isZeroIp6(ipHdr.srcAddr))
-            ndp.onSourceLlAddr(ipHdr.srcAddr, sllaoMac, nowMs);
+        // RFC 4861 §7.1.1: NS from unspecified :: must not include SLLAO.
+        immutable bool srcZero = isZeroIp6(ipHdr.srcAddr);
+        if (srcZero && hasSllao)
+            return res;
+
+        static immutable ubyte[6] zeroMac = [0, 0, 0, 0, 0, 0];
+        if (hasSllao && (sllaoMac == zeroMac || (sllaoMac[0] & 0x01) != 0))
+            return res;
 
         if (!addrs.isLocalUnicast(ns.targetAddr))
         {
@@ -390,8 +446,11 @@ struct Ipv6Stack
             return res;
         }
 
+        // Record sender SLLAO only for NS targeting a local unicast address.
+        if (hasSllao && !srcZero)
+            ndp.onSourceLlAddr(ipHdr.srcAddr, sllaoMac, nowMs);
+
         // Reply with Neighbor Advertisement (RFC 4861 §7.2.4).
-        immutable bool srcZero = isZeroIp6(ipHdr.srcAddr);
         immutable ubyte[16] naDstIp = srcZero ? IPV6_ALL_NODES_MCAST : ipHdr.srcAddr;
         immutable ubyte[6] naDstMac = srcZero
             ? IpAddr.v6(IPV6_ALL_NODES_MCAST).multicastEthernetMac()
@@ -437,6 +496,10 @@ struct Ipv6Stack
             }
         }
 
+        static immutable ubyte[6] zeroMac = [0, 0, 0, 0, 0, 0];
+        if (hasTllao && (tllaoMac == zeroMac || (tllaoMac[0] & 0x01) != 0))
+            return res;
+
         if (addrs.isTentative(na.targetAddr))
         {
             addrs.onDadCollision(na.targetAddr, true);
@@ -456,11 +519,31 @@ struct Ipv6Stack
     {
         if (txFrameBuf.length <= ETH_HLEN + IPV6_HLEN)
             return 0;
-        // RFC 4443 §2.4(e.1): never send ICMPv6 error in response to an ICMPv6 error.
-        if (origHdr.nextHeader == IPPROTO_ICMPV6
-                && origIpPacket.length > IPV6_HLEN
-                && isIcmpv6ErrorType(origIpPacket[IPV6_HLEN]))
+        // Never send ICMPv6 errors to unspecified or multicast source addresses.
+        if (isZeroIp6(origHdr.srcAddr) || isMulticastIp6(origHdr.srcAddr))
             return 0;
+        // RFC 4443 §2.4(e.1)-(e.2): suppress errors on ICMPv6 errors and Redirect,
+        // including when preceded by extension headers.
+        ubyte chkHdr = origHdr.nextHeader;
+        size_t chkOff = IPV6_HLEN;
+        foreach (_step; 0 .. IPV6_MAX_EXT_HEADERS)
+        {
+            if (chkHdr != IPPROTO_HOPOPTS && chkHdr != IPPROTO_DSTOPTS && chkHdr != IPPROTO_ROUTING)
+                break;
+            if (chkOff + 2 > origIpPacket.length)
+                break;
+            immutable size_t extLen = (cast(size_t) origIpPacket[chkOff + 1] + 1) * 8;
+            if (chkOff + extLen > origIpPacket.length)
+                break;
+            chkHdr = origIpPacket[chkOff];
+            chkOff += extLen;
+        }
+        if (chkHdr == IPPROTO_ICMPV6 && origIpPacket.length > chkOff)
+        {
+            immutable ubyte origIcmpType = origIpPacket[chkOff];
+            if (isIcmpv6ErrorType(origIcmpType) || origIcmpType == ICMPV6_REDIRECT)
+                return 0;
+        }
 
         ubyte[16] srcIp;
         if (!addrs.selectSource(origHdr.srcAddr, srcIp))

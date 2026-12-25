@@ -445,6 +445,27 @@ ExtHdrWalkResult walkIpv6ExtHeaders(const ref Ipv6Header ipHdr, const(ubyte)[] p
 
         if (verdict == ExtHdrVerdict.dropParamProb0)
         {
+            // RFC 5095 §3 / RFC 8200 §4.4: ignore Routing Headers with Segments Left == 0.
+            if ((kind == ExtHdrKind.routing0 || kind == ExtHdrKind.routingOther)
+                    && rem.length >= 8 && rem[3] == 0)
+            {
+                if (step == IPV6_MAX_EXT_HEADERS)
+                {
+                    res.verdict = ExtHdrVerdict.dropSilent;
+                    return res;
+                }
+                immutable size_t rhLen = (cast(size_t) rem[1] + 1) * 8;
+                if (rhLen > rem.length)
+                {
+                    res.verdict = ExtHdrVerdict.dropSilent;
+                    return res;
+                }
+                nextHdr = rem[0];
+                nextHdrFieldOffset = curOffset;
+                curOffset += rhLen;
+                rem = rem[rhLen .. $];
+                continue;
+            }
             res.verdict = verdict;
             res.paramProblemCode = ICMPV6_PP_ERRONEOUS_HDR;
             // Point to Routing Type byte (offset +2) when present.
@@ -559,13 +580,17 @@ unittest
     assert(w2.paramProblemCode == ICMPV6_PP_UNKNOWN_NEXT_HDR);
     assert(w2.paramProblemOffset == IPV6_HLEN);
 
-    // Routing Header Type 0 -> Parameter Problem code 0 (RFC 5095)
+    // Routing Header Type 0 with Segments Left > 0 -> Parameter Problem code 0 (RFC 5095)
     ipOut.nextHeader = IPPROTO_ROUTING;
-    ubyte[8] rh0 = [IPPROTO_TCP, 0, 0, 0, 0, 0, 0, 0];
+    ubyte[8] rh0 = [IPPROTO_TCP, 0, 0, 1, 0, 0, 0, 0];
     auto w3 = walkIpv6ExtHeaders(ipOut, rh0[]);
     assert(w3.verdict == ExtHdrVerdict.dropParamProb0);
     assert(w3.paramProblemCode == ICMPV6_PP_ERRONEOUS_HDR);
     assert(w3.paramProblemOffset == IPV6_HLEN + 2);
+
+    // Routing Header Type 0 with Segments Left == 0 -> ignore and advance
+    rh0[3] = 0;
+    assert(walkIpv6ExtHeaders(ipOut, rh0[]).verdict == ExtHdrVerdict.deliverTcp);
 
     // Unknown option action bits 11 (0xC0): unicast -> ParamProb2, multicast -> dropSilent
     ipOut.nextHeader = IPPROTO_DSTOPTS;

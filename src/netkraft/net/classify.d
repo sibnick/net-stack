@@ -5,7 +5,8 @@
 module netkraft.net.classify;
 
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, nextPow2AtLeast;
-import netkraft.net.wire.checksum : internetChecksum, transportChecksum;
+import netkraft.net.ipv4.route : isBroadcastIp, isMulticastIp, isZeroIp;
+import netkraft.net.wire.checksum : internetChecksum, transportChecksum, verifyChecksum;
 import netkraft.net.wire.endian : readU16BE, readU32BE, writeU16BE, writeU32BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, EthHeader, ICMP_DEST_UNREACH, ICMP_TIME_EXCEEDED,
     IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, IPV4_HLEN_MIN, Ipv4Header, TCP_ACK,
@@ -15,8 +16,10 @@ import netkraft.net.wire.headers : ETH_HLEN, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, Et
 import netkraft.net.wire.ipv6 : ICMPV6_DEST_UNREACH, ICMPV6_NEIGHBOR_ADVERT,
     ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_PACKET_TOO_BIG, ICMPV6_REDIRECT,
     ICMPV6_ROUTER_ADVERT, ICMPV6_ROUTER_SOLICIT, ICMPV6_TIME_EXCEEDED,
-    IPPROTO_ICMPV6, IPV6_HLEN, Ipv6Header, parseIpv6Header;
+    IPPROTO_DSTOPTS, IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_ICMPV6,
+    IPPROTO_ROUTING, IPV6_HLEN, IPV6_MAX_EXT_HEADERS, Ipv6Header, parseIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
+import netkraft.util.checked : addSat, mulSat;
 
 @safe @nogc nothrow:
 
@@ -88,18 +91,22 @@ private ulong readLe64(const(ubyte)[] bytes) pure @nogc nothrow
     return v;
 }
 
-/// Reads a big-endian 64-bit integer from an 8-byte slice.
+/// Reads a big-endian 64-bit integer from an 8-byte slice (returns 0 if shorter than 8 bytes).
 ulong readU64BE(const(ubyte)[] bytes) pure @nogc nothrow
 {
+    if (bytes.length < 8)
+        return 0;
     ulong v = 0;
     foreach (i; 0 .. 8)
         v = (v << 8) | bytes[i];
     return v;
 }
 
-/// Writes a big-endian 64-bit integer into an 8-byte slice.
+/// Writes a big-endian 64-bit integer into an 8-byte slice (no-op if shorter than 8 bytes).
 void writeU64BE(ubyte[] bytes, ulong v) pure @nogc nothrow
 {
+    if (bytes.length < 8)
+        return;
     foreach (i; 0 .. 8)
         bytes[i] = cast(ubyte)((v >> (56 - i * 8)) & 0xFF);
 }
@@ -231,12 +238,12 @@ struct TokenBucket
         if (nowMs > lastRefillMs && refillPerSec > 0)
         {
             immutable ulong elapsedMs = nowMs - lastRefillMs;
-            immutable ulong added = (elapsedMs * refillPerSec) / 1000UL;
+            immutable ulong added = mulSat(elapsedMs, refillPerSec) / 1000UL;
             if (added > 0)
             {
-                ulong next = tokens + added;
+                ulong next = addSat(tokens, added);
                 tokens = next > capacity ? capacity : next;
-                lastRefillMs += (added * 1000UL) / refillPerSec;
+                lastRefillMs = addSat(lastRefillMs, mulSat(added, 1000UL) / refillPerSec);
             }
         }
         if (tokens < cost)
@@ -412,19 +419,31 @@ struct PolicyStateT(size_t MaxFlows = DEFAULT_POLICY_FLOWS)
         return false;
     }
 
-    /// Returns the first active, non-expired key for outbound stateless tags.
+    /// Returns the preferred active key for outbound stateless tags.
+    /// Prefers a non-expiring key (expiresMs == 0), else the latest-expiring active key.
     bool firstActiveKey(ulong nowMs, out ushort keyId, out ubyte[16] key) const pure
     {
+        bool found = false;
+        ulong bestExpiry = 0;
         foreach (ref k; keys)
         {
-            if (k.active && (k.expiresMs == 0 || nowMs < k.expiresMs))
+            if (!k.active || (k.expiresMs != 0 && nowMs >= k.expiresMs))
+                continue;
+            if (k.expiresMs == 0)
             {
                 keyId = k.keyId;
                 key = k.key;
                 return true;
             }
+            if (!found || k.expiresMs > bestExpiry)
+            {
+                keyId = k.keyId;
+                key = k.key;
+                bestExpiry = k.expiresMs;
+                found = true;
+            }
         }
-        return false;
+        return found;
     }
 
     /// Configures token-bucket rate limiting for one verdict tier.
@@ -623,8 +642,15 @@ size_t buildStatelessSynCookieFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows p
         return 0;
     if (ip.fragOffset() != 0 || ip.moreFragments())
         return 0;
+    if (isZeroIp(ip.srcAddr) || isBroadcastIp(ip.srcAddr) || isMulticastIp(ip.srcAddr))
+        return 0;
+    if (isZeroIp(ip.dstAddr) || isBroadcastIp(ip.dstAddr) || isMulticastIp(ip.dstAddr))
+        return 0;
 
     immutable size_t ihlBytes = ip.headerLength();
+    if (ETH_HLEN + ihlBytes > synFrame.length
+            || !verifyChecksum(synFrame[ETH_HLEN .. ETH_HLEN + ihlBytes]))
+        return 0;
     if (ihlBytes > IPV4_HLEN_MIN)
     {
         const(ubyte)[] skipOpts;
@@ -764,6 +790,25 @@ bool verifyQuicDcidTag(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
 ulong computeQuicRetryTokenMac(const FlowTuple tuple, const(ubyte)[] dcid,
         ushort keyId, uint tsSec, const ref ubyte[16] key) pure @safe @nogc nothrow
 {
+    immutable size_t dlen = dcid.length > 20 ? 20 : dcid.length;
+    if (tuple.isIpv6)
+    {
+        ubyte[67] input6;
+        input6[0] = cast(ubyte) 'N';
+        input6[1] = cast(ubyte) 'K';
+        input6[2] = cast(ubyte) 'Q';
+        input6[3] = cast(ubyte) '6';
+        input6[4 .. 20] = tuple.peerIp6[];
+        input6[20 .. 36] = tuple.localIp6[];
+        writeU16BE(input6[36 .. 38], tuple.peerPort);
+        writeU16BE(input6[38 .. 40], tuple.localPort);
+        writeU16BE(input6[40 .. 42], keyId);
+        writeU32BE(input6[42 .. 46], tsSec);
+        input6[46] = cast(ubyte) dlen;
+        foreach (i; 0 .. dlen)
+            input6[47 + i] = dcid[i];
+        return sipHash24(input6[0 .. 47 + dlen], key);
+    }
     ubyte[44] input;
     input[0] = cast(ubyte) 'N';
     input[1] = cast(ubyte) 'K';
@@ -775,7 +820,6 @@ ulong computeQuicRetryTokenMac(const FlowTuple tuple, const(ubyte)[] dcid,
     writeU16BE(input[14 .. 16], tuple.localPort);
     writeU16BE(input[16 .. 18], keyId);
     writeU32BE(input[18 .. 22], tsSec);
-    immutable size_t dlen = dcid.length > 20 ? 20 : dcid.length;
     input[22] = cast(ubyte) dlen;
     foreach (i; 0 .. dlen)
         input[23 + i] = dcid[i];
@@ -881,9 +925,12 @@ bool parseQuicInitialPrefix(const(ubyte)[] payload, out uint quicVersion,
 }
 
 /// Builds a stateless QUIC Retry Ethernet frame for a tokenless QUIC Initial.
+/// Enforces the RFC 9000 §8.1 / §14.1 1200-byte minimum Initial datagram size.
+/// Note: uses a SipHash-2-4 Retry Integrity Tag verified by spec/security/
+/// rather than RFC 9001 §5.8 AES-128-GCM.
 /// Fits within 96 bytes for client SCIDs up to 11 bytes so txImmediate applies.
 size_t buildStatelessQuicRetryFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy,
-        const(ubyte)[] initFrame, ulong nowMs, ubyte[] outBuf) @safe @nogc nothrow
+        const(ubyte)[] initFrame, ulong nowMs, ubyte[] outBuf, size_t totalWireLen = 0) @safe @nogc nothrow
 {
     if (initFrame.length < ETH_HLEN + IPV4_HLEN_MIN + UDP_HLEN + 7)
         return 0;
@@ -897,8 +944,15 @@ size_t buildStatelessQuicRetryFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows p
         return 0;
     if (ip.fragOffset() != 0 || ip.moreFragments())
         return 0;
+    if (isZeroIp(ip.srcAddr) || isBroadcastIp(ip.srcAddr) || isMulticastIp(ip.srcAddr))
+        return 0;
+    if (isZeroIp(ip.dstAddr) || isBroadcastIp(ip.dstAddr) || isMulticastIp(ip.dstAddr))
+        return 0;
 
     immutable size_t ihlBytes = ip.headerLength();
+    if (ETH_HLEN + ihlBytes > initFrame.length
+            || !verifyChecksum(initFrame[ETH_HLEN .. ETH_HLEN + ihlBytes]))
+        return 0;
     if (ihlBytes > IPV4_HLEN_MIN)
     {
         const(ubyte)[] skipOpts;
@@ -917,9 +971,14 @@ size_t buildStatelessQuicRetryFrame(size_t MaxFlows)(ref PolicyStateT!MaxFlows p
     // payload. [Ticket 56ec4bfb84]
     immutable size_t initIpTotal = ip.totalLength();
     immutable ushort initUdpLen = uh.length();
+    immutable size_t wireLen = totalWireLen > 0 ? totalWireLen : initFrame.length;
     if (initIpTotal < ihlBytes || initUdpLen > initIpTotal - ihlBytes)
         return 0;
+    if (initUdpLen < UDP_HLEN + 1200)
+        return 0;
     immutable size_t initUdpEnd = ETH_HLEN + ihlBytes + initUdpLen;
+    if (wireLen < initUdpEnd)
+        return 0;
     immutable size_t initViewEnd = initUdpEnd < initFrame.length ? initUdpEnd : initFrame.length;
     const(ubyte)[] udpPayload = initFrame[ETH_HLEN + ihlBytes + UDP_HLEN .. initViewEnd];
     uint ver;
@@ -1278,6 +1337,8 @@ private size_t buildTestUdpFrame(const ref ubyte[4] srcIp, ushort sport,
     auto is_ = MutPacketSlice(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
     if (!writeIpv4Header(is_, ih))
         return 0;
+    writeU16BE(outBuf[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
 
     UdpHeader uh;
     uh.srcPort(sport);
@@ -1320,6 +1381,8 @@ private size_t buildTestTcpFrame(const ref ubyte[4] srcIp, ushort sport,
     auto is_ = MutPacketSlice(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
     if (!writeIpv4Header(is_, ih))
         return 0;
+    writeU16BE(outBuf[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(outBuf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
 
     TcpHeader th;
     th.srcPort(sport);
@@ -1344,7 +1407,35 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
     if (totalLen < ETH_HLEN + IPV6_HLEN + payLen)
         return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
 
-    if (ip6.nextHeader == IPPROTO_ICMPV6)
+    ubyte nextHdr = ip6.nextHeader;
+    size_t l4Offset = ETH_HLEN + IPV6_HLEN;
+    size_t payRem = payLen;
+
+    // Walk Hop-by-Hop and Destination Options extension headers (bounded) so
+    // prepending an extension header cannot bypass DDoS classification.
+    foreach (_step; 0 .. IPV6_MAX_EXT_HEADERS)
+    {
+        if (nextHdr != IPPROTO_HOPOPTS && nextHdr != IPPROTO_DSTOPTS
+                && nextHdr != IPPROTO_ROUTING && nextHdr != IPPROTO_FRAGMENT)
+            break;
+        if (nextHdr == IPPROTO_FRAGMENT)
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        if (payRem < 8 || ps.remaining() < 8)
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        const(ubyte)[] extHdr;
+        if (!ps.peek(8, extHdr))
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        if (nextHdr == IPPROTO_ROUTING && extHdr[3] != 0)
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        immutable size_t hdrLen = (cast(size_t) extHdr[1] + 1) * 8;
+        if (hdrLen > payRem || !ps.skip(hdrLen))
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        nextHdr = extHdr[0];
+        l4Offset += hdrLen;
+        payRem -= hdrLen;
+    }
+
+    if (nextHdr == IPPROTO_ICMPV6)
     {
         ubyte icmpType;
         if (ps.peekU8(icmpType) && (icmpType == ICMPV6_NEIGHBOR_SOLICIT
@@ -1359,7 +1450,7 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
         return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
     }
 
-    if (ip6.nextHeader == IPPROTO_TCP)
+    if (nextHdr == IPPROTO_TCP)
     {
         TcpHeader th;
         if (!parseTcpHeader(ps, th) || !th.isValid())
@@ -1392,7 +1483,7 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
         return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
     }
 
-    if (ip6.nextHeader == IPPROTO_UDP)
+    if (nextHdr == IPPROTO_UDP)
     {
         UdpHeader uh;
         if (!parseUdpHeader(ps, uh) || !uh.isValid())
@@ -1402,7 +1493,7 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
             return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
 
         immutable ushort udpLen = uh.length();
-        if (udpLen > payLen)
+        if (udpLen > payRem)
             return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
 
         FlowTuple tuple = FlowTuple.fromV6Bytes(ip6.dstAddr, uh.dstPort(),
@@ -1414,12 +1505,13 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
             return finalizeVerdict(policy, fTier, nowMs);
         }
 
-        immutable size_t udpStart = ETH_HLEN + IPV6_HLEN + UDP_HLEN;
-        immutable size_t udpEnd = ETH_HLEN + IPV6_HLEN + udpLen;
+        immutable size_t udpStart = l4Offset + UDP_HLEN;
+        immutable size_t udpEnd = l4Offset + udpLen;
         immutable size_t viewEnd = udpEnd < headView.length ? udpEnd : headView.length;
-        if (policy.udpTokenEnabled && viewEnd >= udpStart + UDP_TOKEN_LEN)
+        const(ubyte)[] udpView = viewEnd >= udpStart ? headView[udpStart .. viewEnd] : null;
+        if (policy.udpTokenEnabled && udpView.length >= UDP_TOKEN_LEN)
         {
-            const(ubyte)[] tok = headView[udpStart .. udpStart + UDP_TOKEN_LEN];
+            const(ubyte)[] tok = udpView[0 .. UDP_TOKEN_LEN];
             if (tok[0] == UDP_TOKEN_VERSION)
             {
                 immutable ubyte tierRaw = tok[1];
@@ -1436,8 +1528,13 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
                 immutable uint nowSec = cast(uint)(nowMs / 1000UL);
                 immutable bool tsOk = (tsSec <= nowSec && (nowSec - tsSec) <= policy.replayWindowSec)
                     || (tsSec > nowSec && (tsSec - nowSec) <= policy.maxFutureSkewSec);
+                if (!tsOk)
+                {
+                    policy.stats.tokenReplay += 1;
+                    return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+                }
                 ubyte[16] key;
-                if (tsOk && policy.findActiveKey(keyId, nowMs, key))
+                if (policy.findActiveKey(keyId, nowMs, key))
                 {
                     immutable ulong macExp = computeUdpTokenMac(tuple, tok[0], tierRaw, keyId, tsSec, key);
                     if (ctEq64(macGot, macExp))
@@ -1450,7 +1547,59 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
                 return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
             }
         }
-        return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
+
+        if (policy.quicEnabled && (policy.quicPort == 0 || uh.dstPort() == policy.quicPort))
+        {
+            const(ubyte)[] qRem = udpView;
+            if (qRem.length == 0)
+                return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+            immutable ubyte b0 = qRem[0];
+            if ((b0 & 0xC0) == 0x40)
+            {
+                if (qRem.length >= 1 + QUIC_DCID_LEN)
+                {
+                    ClassifyVerdict qTier;
+                    if (verifyQuicDcidTag(policy, qRem[1 .. 1 + QUIC_DCID_LEN], nowMs, qTier))
+                    {
+                        policy.stats.quicDcidValid += 1;
+                        return finalizeVerdict(policy, qTier, nowMs);
+                    }
+                }
+                policy.stats.quicDcidInvalid += 1;
+                return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+            }
+            if ((b0 & 0xC0) == 0xC0)
+            {
+                if ((b0 & 0x30) == 0x00)
+                {
+                    uint qVer;
+                    const(ubyte)[] origDcid;
+                    const(ubyte)[] clientScid;
+                    const(ubyte)[] rTok;
+                    if (!parseQuicInitialPrefix(qRem, qVer, origDcid, clientScid, rTok))
+                        return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+                    if (policy.loadLevel >= 2)
+                    {
+                        if (rTok.length == QUIC_RETRY_TOKEN_LEN
+                                && verifyQuicRetryToken(policy, tuple, origDcid, rTok, nowMs))
+                        {
+                            policy.stats.quicRetryValid += 1;
+                            return finalizeVerdict(policy, ClassifyVerdict.high, nowMs);
+                        }
+                        if (rTok.length > 0)
+                            policy.stats.quicRetryInvalid += 1;
+                        return finalizeVerdict(policy, ClassifyVerdict.low, nowMs);
+                    }
+                }
+                return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
+            }
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        }
+
+        if (policy.requireUdpToken)
+            return finalizeVerdict(policy, ClassifyVerdict.drop, nowMs);
+        return finalizeVerdict(policy, policy.udpTokenEnabled
+                ? ClassifyVerdict.low : ClassifyVerdict.normal, nowMs);
     }
 
     return finalizeVerdict(policy, ClassifyVerdict.normal, nowMs);
@@ -1734,7 +1883,7 @@ unittest
     immutable ubyte[4] wifiIp = [192, 0, 2, 11];
     immutable ubyte[4] cellIp = [198, 51, 100, 77];
 
-    ubyte[128] qBuf;
+    ubyte[1280] qBuf;
     // Wi-Fi IP classifies high, and roaming to 5G IP + new sport stays high.
     size_t l1 = buildTestUdpFrame(wifiIp, 51000, dstIp, 443, shortPayload[], qBuf[]);
     assert(classifyPacket(p, qBuf[0 .. l1], l1, 10_000) == ClassifyVerdict.high);
@@ -1753,7 +1902,7 @@ unittest
     static immutable ubyte[8] clientScidSeed = [
         0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
     ];
-    ubyte[40] init1;
+    ubyte[1200] init1;
     size_t idx = 0;
     init1[idx++] = 0xC3; // Long Header Initial
     writeU32BE(init1[idx .. idx + 4], 1); // QUIC v1
@@ -1766,7 +1915,7 @@ unittest
     idx += 8;
     init1[idx++] = 0; // token len = 0
 
-    size_t lInit1 = buildTestUdpFrame(wifiIp, 51111, dstIp, 443, init1[0 .. idx], qBuf[]);
+    size_t lInit1 = buildTestUdpFrame(wifiIp, 51111, dstIp, 443, init1[], qBuf[]);
     assert(classifyPacket(p, qBuf[0 .. lInit1], lInit1, 20_000) == ClassifyVerdict.drop);
 
     ubyte[128] retryBuf;

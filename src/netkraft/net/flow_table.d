@@ -134,6 +134,7 @@ struct FlowHashMap(Val, size_t TableCapacity)
 
     private Bucket[TableCapacity] buckets;
     private size_t count_;
+    /// Default deterministic seed for pure/CTFE tests. Call setSeed() at boot with CSPRNG entropy.
     private ulong seed_ = 0x9E37_79B9_7F4A_7C15UL;
 
     /// Returns total bucket count.
@@ -275,6 +276,7 @@ struct SlotFreeList(size_t Capacity)
 {
 @safe @nogc nothrow pure:
     private int[Capacity] freeStack;
+    private bool[Capacity] inUse;
     private size_t freeTop;
     private size_t highWater;
 
@@ -282,17 +284,28 @@ struct SlotFreeList(size_t Capacity)
     int alloc()
     {
         if (freeTop > 0)
-            return freeStack[--freeTop];
+        {
+            immutable int idx = freeStack[--freeTop];
+            inUse[idx] = true;
+            return idx;
+        }
         if (highWater < Capacity)
-            return cast(int) highWater++;
+        {
+            immutable int idx = cast(int) highWater++;
+            inUse[idx] = true;
+            return idx;
+        }
         return -1;
     }
 
-    /// Returns a slot index to the free stack.
+    /// Returns a slot index to the free stack (ignores double-release).
     void release(int idx)
     {
         if (idx < 0 || idx >= cast(int) Capacity)
             return;
+        if (!inUse[idx])
+            return;
+        inUse[idx] = false;
         if (freeTop < Capacity)
             freeStack[freeTop++] = idx;
     }

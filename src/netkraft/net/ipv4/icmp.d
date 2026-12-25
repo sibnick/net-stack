@@ -37,6 +37,7 @@ struct IcmpProcessResult
     ubyte errorType;
     ubyte errorCode;
     ushort nextHopMtu;
+    ubyte[4] origSrcIp;
     ubyte[4] origDstIp;
     ubyte origProtocol;
     ushort origSrcPort;
@@ -182,6 +183,7 @@ private void parseQuotedIpv4(const(ubyte)[] quoted, ref IcmpProcessResult res)
     if (!parseIpv4Header(qSlice, qHdr) || !qHdr.isValid())
         return;
 
+    res.origSrcIp = qHdr.srcAddr;
     res.origDstIp = qHdr.dstAddr;
     res.origProtocol = qHdr.protocol;
 

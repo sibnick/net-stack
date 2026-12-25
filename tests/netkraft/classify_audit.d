@@ -40,6 +40,10 @@ private void writeUdpPacketHeader(ubyte[] buf, const ref ubyte[4] srcIp,
     ih.dstAddr = dstIp;
     auto is_ = MutPacketSlice(buf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
     assert(writeIpv4Header(is_, ih));
+    import netkraft.net.wire.checksum : internetChecksum;
+    import netkraft.net.wire.endian : writeU16BE;
+    writeU16BE(buf[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(buf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
 
     UdpHeader uh;
     uh.srcPort(sport);
@@ -94,6 +98,10 @@ private size_t buildAckFrame(ubyte[] buf, const ref ubyte[4] srcIp, ushort sport
     ih.dstAddr = dstIp;
     auto is_ = MutPacketSlice(buf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]);
     assert(writeIpv4Header(is_, ih));
+    import netkraft.net.wire.checksum : internetChecksum;
+    import netkraft.net.wire.endian : writeU16BE;
+    writeU16BE(buf[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(buf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
 
     TcpHeader th;
     th.srcPort(sport);
@@ -198,7 +206,7 @@ unittest
 
     static immutable ubyte[4] srcIp = [10, 0, 2, 2];
     static immutable ubyte[4] dstIp = [10, 0, 2, 15];
-    ubyte[256] frame;
+    ubyte[1300] frame;
     ubyte[128] retryBuf;
 
     // SCID body only in padding: the clamped parse fails, no Retry.
@@ -208,13 +216,16 @@ unittest
     assert(buildStatelessQuicRetryFrame(p, frame[0 .. wireLen], 5_000, retryBuf[]) == 0);
     assert(p.stats.quicRetrySent == 0);
 
-    // Positive control: an honest Initial with scidLen 0 whose declared
-    // UDP length includes the token-length varint still produces a Retry.
+    // Positive control: an honest 1200-byte Initial with scidLen 0 whose declared
+    // UDP length includes the token-length varint produces a Retry.
     writeQuicInitialFrame(frame[], srcIp, 40000, dstIp, 443, 0, null);
     frame[L4_OFF + 7] = 0; // token-length varint 0, inside the payload
-    immutable size_t honestLen = L4_OFF + 8;
+    immutable size_t honestPayload = 1200;
+    frame[L4_OFF + 8 .. L4_OFF + honestPayload] = 0;
+    immutable size_t honestLen = L4_OFF + honestPayload;
     writeUdpPacketHeader(frame[], srcIp, 40000, dstIp, 443,
-            cast(ushort)(IPV4_HLEN_MIN + UDP_HLEN + 8), cast(ushort)(UDP_HLEN + 8));
+            cast(ushort)(IPV4_HLEN_MIN + UDP_HLEN + honestPayload),
+            cast(ushort)(UDP_HLEN + honestPayload));
     assert(buildStatelessQuicRetryFrame(p, frame[0 .. honestLen], 5_000, retryBuf[]) > 0);
     assert(p.stats.quicRetrySent == 1);
 }

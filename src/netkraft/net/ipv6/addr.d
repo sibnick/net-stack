@@ -187,8 +187,12 @@ struct Ipv6AddrTable
             return true;
         if (dstAddr == IPV6_ALL_NODES_MCAST)
             return true;
-        // Check solicited-node multicast ff02::1:ffXX:XXXX
-        if (dstAddr[0] == 0xFF && dstAddr[1] == 0x02 && dstAddr[11] == 0x01 && dstAddr[12] == 0xFF)
+        // Check solicited-node multicast ff02::1:ff00:0000/104 (RFC 4291 §2.7.1)
+        if (dstAddr[0] == 0xFF && dstAddr[1] == 0x02
+                && dstAddr[2] == 0 && dstAddr[3] == 0 && dstAddr[4] == 0
+                && dstAddr[5] == 0 && dstAddr[6] == 0 && dstAddr[7] == 0
+                && dstAddr[8] == 0 && dstAddr[9] == 0 && dstAddr[10] == 0
+                && dstAddr[11] == 0x01 && dstAddr[12] == 0xFF)
         {
             foreach (ref s; slots)
             {
