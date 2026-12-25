@@ -1,27 +1,3 @@
 $(eval $(call addlib,appnginxnk))
 
 APPNGINXNK_SRCS-y += $(APPNGINXNK_BASE)/main.c
-APPNGINXNK_SRCS-y += $(LIBNETKRAFT_BASE)/tests/unikraft/posix_selftest.c
-APPNGINXNK_OBJS-y += $(APPNGINXNK_BUILD)/runtime.o
-
-# Serve profile by default [Ticket c2bcedcfb0]: nginx opens up to 1024
-# connections and its own files through one socket table, so the app
-# needs the 2048-descriptor ServeLimits profile. The RuntimeLimits
-# table (64 descriptors) exhausts under connection churn and stalls
-# the accept path. Set NETKRAFT_SERVE=0 to build RuntimeLimits.
-NK_DFLAGS := -d-version=NETKRAFT_SERVE_LIMITS
-ifeq ($(NETKRAFT_SERVE),0)
-NK_DFLAGS :=
-endif
-ifeq ($(CHECKED_INT),off)
-NK_DFLAGS += -d-version=CheckedIntOff
-endif
-
-# The stack pump is D code. Compile it with the same flags the library
-# build uses (see the repo-root Makefile.uk).
-# The libnetkraft prerequisites must stay parse-guarded: core parses the
-# app before external libraries, so $(LIBNETKRAFT_BASE) is empty when this
-# file is read (same idiom as samples/ena-sharded/Makefile.uk).
-$(APPNGINXNK_BUILD)/runtime.o: $(APPNGINXNK_BASE)/runtime.d $(if $(LIBNETKRAFT_BASE),$(shell find $(LIBNETKRAFT_BASE)/src -name '*.d') $(LIBNETKRAFT_BASE)/spec/ast/synth_data.d)
-	@mkdir -p $(@D)
-	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft $(NK_DFLAGS) -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@

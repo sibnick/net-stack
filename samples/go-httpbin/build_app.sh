@@ -12,7 +12,7 @@
 set -eu
 
 SAMPLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-SRC_DIR="$SAMPLE_DIR/workdir/libs/go-httpbin"
+SRC_DIR="${NETKRAFT_DEPS_DIR:-$SAMPLE_DIR/../.deps}/go-httpbin"
 OUT_DIR="$SAMPLE_DIR/workdir/bin"
 OUT="$OUT_DIR/go-httpbin"
 

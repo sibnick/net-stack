@@ -7,7 +7,10 @@ LDC2 ?= ldc2
 ifeq ($(CONFIG_LIBNETKRAFT),y)
 # The host platform (ticket 890759119f) targets Linux descriptors and
 # never links into the guest: keep plat/host out of the guest objects.
-LIBNETKRAFT_DSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d' | grep -v '/plat/host/' | sort)
+# runtime.d is compiled only when CONFIG_LIBNETKRAFT_AUTO_RUNTIME=y so
+# custom bare-metal apps pay zero code size or data overhead.
+LIBNETKRAFT_DSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d' | grep -v '/plat/host/' | grep -v '/plat/unikraft/runtime\.d$$' | sort)
+LIBNETKRAFT_DSRCS-$(CONFIG_LIBNETKRAFT_AUTO_RUNTIME) += $(LIBNETKRAFT_BASE)/src/netkraft/plat/unikraft/runtime.d
 LIBNETKRAFT_DOBJS-y := $(patsubst $(LIBNETKRAFT_BASE)/src/%.d,$(LIBNETKRAFT_BUILD)/d/%.o,$(LIBNETKRAFT_DSRCS-y))
 
 # Ticket 8544104a75: release profile -O3. LTO stays off: Unikraft links
@@ -20,6 +23,41 @@ LIBNETKRAFT_DFLAGS-y += -betterC -enable-asserts=true -checkaction=halt -O3 -w -
 ifeq ($(CHECKED_INT),off)
 LIBNETKRAFT_DFLAGS-y += -d-version=CheckedIntOff
 endif
+
+# Compile-time specialization flags for the built-in auto-runtime
+# [Ticket 03edfa3058].
+ifeq ($(CONFIG_LIBNETKRAFT_AUTO_RUNTIME),y)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_AUTO_RUNTIME
+endif
+ifeq ($(CONFIG_LIBNETKRAFT_MODE_FFM_MQ),y)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_MODE_FFM_MQ
+endif
+ifeq ($(CONFIG_LIBNETKRAFT_SERVE_LIMITS),y)
+ifneq ($(NETKRAFT_SERVE),0)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_SERVE_LIMITS
+endif
+endif
+ifeq ($(CONFIG_LIBNETKRAFT_IPV6),y)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_IPV6
+endif
+ifeq ($(CONFIG_LIBNETKRAFT_ARP_GCP_STATIC),y)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_ARP_GCP_STATIC
+endif
+ifeq ($(CONFIG_LIBNETKRAFT_DEFER_TX_FLUSH),y)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_DEFER_TX_FLUSH
+endif
+ifeq ($(CONFIG_LIBNETKRAFT_DRIVER_RING_SIZE),y)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_DRIVER_RING_SIZE
+endif
+ifeq ($(CONFIG_LIBNETKRAFT_SELFTEST),y)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_SELFTEST
+endif
+ifeq ($(CONFIG_LIBNETKRAFT_DIAG),y)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_DIAG
+else ifeq ($(NETKRAFT_DIAG),1)
+LIBNETKRAFT_DFLAGS-y += -d-version=NETKRAFT_DIAG
+endif
+
 LIBNETKRAFT_DFLAGS-y += -I$(LIBNETKRAFT_BASE)/src
 LIBNETKRAFT_DFLAGS-y += -J$(LIBNETKRAFT_BASE)/spec/ast
 
@@ -30,8 +68,12 @@ $(LIBNETKRAFT_BUILD)/d/%.o: $(LIBNETKRAFT_BASE)/src/%.d $(LIBNETKRAFT_BASE)/spec
 	@mkdir -p $(@D)
 	$(LDC2) $(LIBNETKRAFT_DFLAGS-y) -c $< -of=$@
 
-LIBNETKRAFT_CSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.c' | grep -v '/ffm_abi\.c$$' | sort)
+LIBNETKRAFT_CSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.c' | grep -v -E '/(ffm_abi|runtime_init)\.c$$' | sort)
 LIBNETKRAFT_CSRCS-$(CONFIG_LIBNETKRAFT_FFM) += $(LIBNETKRAFT_BASE)/src/netkraft/plat/unikraft/ffm_abi.c
+LIBNETKRAFT_CSRCS-$(CONFIG_LIBNETKRAFT_AUTO_RUNTIME) += $(LIBNETKRAFT_BASE)/src/netkraft/plat/unikraft/runtime_init.c
+ifeq ($(CONFIG_LIBNETKRAFT_AUTO_RUNTIME),y)
+LIBNETKRAFT_CSRCS-$(CONFIG_LIBNETKRAFT_SELFTEST) += $(LIBNETKRAFT_BASE)/tests/unikraft/posix_selftest.c
+endif
 LIBNETKRAFT_SRCS-y += $(LIBNETKRAFT_CSRCS-y)
 CINCLUDES-$(CONFIG_LIBNETKRAFT) += -I$(LIBNETKRAFT_BASE)/src
 CINCLUDES-$(CONFIG_LIBNETKRAFT) += -I$(LIBUKNETDEV_BASE)/include
