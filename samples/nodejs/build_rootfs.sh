@@ -17,8 +17,7 @@ CTR_CLI="${CTR_CLI:-$(command -v podman || command -v docker)}"
 
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS/usr/bin" "$ROOTFS/usr/lib" "$ROOTFS/lib" \
-	"$ROOTFS/app" "$ROOTFS/tmp" "$ROOTFS/etc" "$ROOTFS/root" \
-	"$ROOTFS/proc/self"
+	"$ROOTFS/app" "$ROOTFS/proc/self"
 
 "$CTR_CLI" run --rm "$NODE_IMAGE" \
 	tar -chf - -C / \
@@ -35,30 +34,6 @@ chmod 0755 "$ROOTFS/usr/bin/node" "$ROOTFS/lib/ld-musl-x86_64.so.1"
 install -m 0644 "$APP_JS" "$ROOTFS/app/server.js"
 ln -s /usr/bin/node "$ROOTFS/proc/self/exe"
 
-cat > "$ROOTFS/etc/hostname" <<-'EOF'
-	netkraft
-	EOF
-cat > "$ROOTFS/etc/hosts" <<-'EOF'
-	127.0.0.1	localhost
-	::1		localhost
-	10.0.2.15	netkraft
-	fec0::15	netkraft
-	10.0.2.2	host.guest
-	fec0::2		host.guest
-	EOF
-cat > "$ROOTFS/etc/resolv.conf" <<-'EOF'
-	nameserver 10.0.2.3
-	EOF
-cat > "$ROOTFS/etc/nsswitch.conf" <<-'EOF'
-	passwd:		files
-	group:		files
-	hosts:		files dns
-	EOF
-cat > "$ROOTFS/etc/passwd" <<-'EOF'
-	root:x:0:0:root:/root:/bin/sh
-	EOF
-cat > "$ROOTFS/etc/group" <<-'EOF'
-	root:x:0:0:
-	EOF
+"$SAMPLE_DIR/../common/rootfs_etc.sh" "$ROOTFS"
 
 du -sh "$ROOTFS"

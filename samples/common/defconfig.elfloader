@@ -1,6 +1,7 @@
-# Python Tornado on NetKraft: PIE CPython 3.12 (musl) ELF guest on the
-# Unikraft Linux binary-compatibility layer, using NetKraft's built-in
-# auto-runtime (dual-stack AF_INET/AF_INET6, ServeLimits, inline epoll).
+# Shared base defconfig fragment for NetKraft app-elfloader samples [Ticket 218822cd13].
+#
+# Merged with each sample's defconfig.app by samples/common/elfloader.mk.
+# Any symbol set again in defconfig.app overrides the default below.
 
 # --- Target: QEMU x86-64, single vCPU -------------------------------
 CONFIG_ARCH_X86_64=y
@@ -9,7 +10,6 @@ CONFIG_PLAT_KVM=y
 # --- Guest ELF app: app-elfloader -----------------------------------
 CONFIG_APPELFLOADER_VFSEXEC=y
 CONFIG_APPELFLOADER_CUSTOMAPPNAME=n
-CONFIG_APPELFLOADER_VFSEXEC_PATH="/usr/bin/python3"
 CONFIG_APPELFLOADER_VFSEXEC_EXECBIT=y
 CONFIG_APPELFLOADER_STACK_NBPAGES=256
 CONFIG_APPELFLOADER_BRK=y
@@ -53,8 +53,6 @@ CONFIG_LIBPOSIX_ENVIRON_ENVP0="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/us
 CONFIG_LIBPOSIX_ENVIRON_ENVP1="HOME=/root"
 CONFIG_LIBPOSIX_ENVIRON_ENVP2="PWD=/"
 CONFIG_LIBPOSIX_ENVIRON_ENVP3="TMPDIR=/tmp"
-CONFIG_LIBPOSIX_ENVIRON_ENVP4="PYTHONUNBUFFERED=1"
-CONFIG_LIBPOSIX_ENVIRON_ENVP5="PYTHONDONTWRITEBYTECODE=1"
 
 CONFIG_LIBPOSIX_FDTAB_MAXFDS=4096
 
@@ -88,21 +86,18 @@ CONFIG_LIBDEVFS_AUTOMOUNT=y
 CONFIG_LIBDEVFS_DEV_NULL=y
 CONFIG_LIBDEVFS_DEV_ZERO=y
 
-# --- VFS: external cpio initrd unpacked into ramfs ------------------
+# --- VFS: ramfs + cpio initrd ---------------------------------------
 CONFIG_LIBVFSCORE=y
 CONFIG_LIBPOSIX_VFS=y
 CONFIG_LIBUKCPIO=y
 CONFIG_LIBRAMFS=y
 CONFIG_LIBVFSCORE_AUTOMOUNT=y
 CONFIG_LIBVFSCORE_AUTOMOUNT_CI=y
-CONFIG_LIBVFSCORE_AUTOMOUNT_CI_INITRD=y
 
 # --- Networking: NetKraft built-in auto-runtime (no lwip) -----------
 CONFIG_LIBNETKRAFT=y
 CONFIG_LIBNETKRAFT_AUTO_RUNTIME=y
 CONFIG_LIBNETKRAFT_MODE_INLINE_EPOLL=y
-CONFIG_LIBNETKRAFT_SERVE_LIMITS=y
-CONFIG_LIBNETKRAFT_IPV6=y
 CONFIG_LIBNETKRAFT_DEFER_TX_FLUSH=y
 CONFIG_LIBPOSIX_SOCKET=y
 CONFIG_LIBPOSIX_POLL=y

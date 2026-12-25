@@ -1,0 +1,5 @@
+# Go Gin sample overrides (merged onto samples/common/defconfig.elfloader).
+CONFIG_APPELFLOADER_VFSEXEC_PATH="/usr/bin/go-gin"
+CONFIG_LIBPOSIX_ENVIRON_ENVP4="GIN_MODE=release"
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI_EINITRD=y
+CONFIG_LIBNETKRAFT_SERVE_LIMITS=y

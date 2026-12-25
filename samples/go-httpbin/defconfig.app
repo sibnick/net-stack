@@ -1,0 +1,6 @@
+# Go httpbin sample overrides (merged onto samples/common/defconfig.elfloader).
+CONFIG_APPELFLOADER_VFSEXEC_PATH="/usr/bin/go-httpbin"
+CONFIG_APPELFLOADER_VDSO=n
+CONFIG_LIBSYSCALL_SHIM_LEGACY_VERBOSE=y
+CONFIG_LIBVFSCORE_AUTOMOUNT_CI_EINITRD=y
+CONFIG_LIBPOSIX_POLL_YIELD=y
