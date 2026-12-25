@@ -47,6 +47,8 @@ void netkraft_uk_netdev_info_get(void *dev, uint16_t *max_rx_queues,
                                  uint16_t *ioalign, uint32_t *features) {
   struct uk_netdev_info info = {0};
 
+  if (uk_netdev_state_get(dev) == UK_NETDEV_UNPROBED)
+    (void)uk_netdev_probe(dev);
   uk_netdev_info_get(dev, &info);
   *max_rx_queues = info.max_rx_queues;
   *max_tx_queues = info.max_tx_queues;

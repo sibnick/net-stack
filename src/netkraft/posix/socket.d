@@ -51,6 +51,7 @@ import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig, FlowS
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, SlotFreeList, nextPow2AtLeast;
 import netkraft.net.ipv4.dispatch : Ipv4DispatchResult, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.ipv6.dispatch : Ipv6DispatchResult, Ipv6RxEvent, Ipv6Stack;
+import netkraft.net.ipv6.route : isZeroIp6;
 import netkraft.net.wire.addr : IpAddr;
 import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint, TcpEndpointT;
 import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn,
@@ -66,7 +67,8 @@ import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_KEEP_I
     TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
-import netkraft.net.wire.checksum : partialChecksumSeed, tcpChecksum, transportChecksum;
+import netkraft.net.wire.checksum : ipv6TransportChecksum, partialChecksumSeed, tcpChecksum,
+    tcpv6Checksum, transportChecksum;
 import netkraft.net.wire.endian : readU32BE, writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header,
     TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader,
@@ -111,6 +113,7 @@ enum uint POSIX_RX_RING_BYTES = TestLimits.rxRingBytes;
 
 /// Segment payload cap (Ethernet MTU minus IPv4 and TCP base headers).
 enum uint POSIX_TCP_MSS = 1460;
+enum uint POSIX_TCP6_MSS = 1440;
 
 /// Segments carried in one GSO frame on a TSO4-negotiated device.
 /// Two full segments plus header stay inside the 4096-byte pooled
@@ -1176,7 +1179,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         s.didBind = true;
         s.state = TcpState.LISTEN;
-        tcpListenMap.insert(listenKey(s.localIp, s.localPort), idx);
+        if (s.isIpv6)
+            tcpListenMap.insert(listenKey6(s.localIp6, s.localPort), idx);
+        if (!s.isIpv6 || !s.v6Only)
+            tcpListenMap.insert(listenKey(s.localIp, s.localPort), idx);
         size_t want = backlog > 0 ? cast(size_t) backlog : LISTEN_BACKLOG_MAX;
         if (want > LISTEN_BACKLOG_MAX)
             want = LISTEN_BACKLOG_MAX;
@@ -1846,6 +1852,47 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return false;
     }
 
+    /// Local IPv6 (or IPv4-mapped) endpoint of a descriptor.
+    bool localOfV6(int fd, out ubyte[16] localIp6, out ushort localPort) const
+    {
+        int a, b;
+        if (resolveUdp(fd, a))
+        {
+            localIp6 = uslots[a].isIpv6 ? uslots[a].localIp6
+                : IpAddr.v4(uslots[a].localIp).toIpv4Mapped().asV6();
+            localPort = uslots[a].localPort;
+            return true;
+        }
+        if (resolveTcp(fd, b))
+        {
+            localIp6 = tslots[b].isIpv6 ? tslots[b].localIp6
+                : IpAddr.v4(tslots[b].localIp).toIpv4Mapped().asV6();
+            localPort = tslots[b].localPort;
+            return true;
+        }
+        return false;
+    }
+
+    /// Peer IPv6 (or IPv4-mapped) endpoint of a connected descriptor.
+    bool peerOfV6(int fd, out ubyte[16] peerIp6, out ushort peerPort) const
+    {
+        int a, b;
+        if (resolveUdp(fd, a))
+        {
+            peerIp6 = IpAddr.v4(uslots[a].peerIp).toIpv4Mapped().asV6();
+            peerPort = uslots[a].peerPort;
+            return uslots[a].hasPeer;
+        }
+        if (resolveTcp(fd, b))
+        {
+            peerIp6 = tslots[b].peerIsIpv6 ? tslots[b].peerIp6
+                : IpAddr.v4(tslots[b].peerIp).toIpv4Mapped().asV6();
+            peerPort = tslots[b].peerPort;
+            return tslots[b].hasPeer;
+        }
+        return false;
+    }
+
     /// True when the peer FIN arrived and all its bytes were reported.
     bool atEof(int fd) const
     {
@@ -2036,6 +2083,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         immutable ulong nextTwExpireMs = twHead < 0 ? ulong.max : timeWaits[twHead].expireMs;
         if (nowMs >= nextTwExpireMs)
             sweepTimeWait(nowMs);
+        if (stack6_ !is null)
+        {
+            size_t v6Len = stack6_.tickTimers(nowMs, txFrameBuf);
+            if (v6Len > 0)
+            {
+                txLen = v6Len;
+                return 1;
+            }
+        }
         if (nowMs < nextTimerDeadlineMs)
             return 0;
         if (activeTimerCount == 0)
@@ -2107,6 +2163,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     markEvent(FD_UDP_BASE + r6.socketIndex);
                 return r6.icmpTx ? r6.txLen : 0;
             }
+            if (d6.event == Ipv6RxEvent.deliverTcp)
+                return handleTcpV6(d6, nowMs, txFrameBuf);
             return d6.txLen;
         }
         Ipv4DispatchResult dres = stack_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
@@ -2282,10 +2340,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return FlowTuple.fromBytes(localIp, localPort, peerIp, peerPort, IPPROTO_TCP);
     }
 
+    private static FlowTuple connKey6(const ref ubyte[16] localIp6, ushort localPort,
+            const ref ubyte[16] peerIp6, ushort peerPort) pure @nogc nothrow
+    {
+        return FlowTuple.fromV6Bytes(localIp6, localPort, peerIp6, peerPort, IPPROTO_TCP);
+    }
+
     private static FlowTuple listenKey(const ref ubyte[4] localIp, ushort localPort) pure @nogc nothrow
     {
         static immutable ubyte[4] zeroIp = [0, 0, 0, 0];
         return FlowTuple.fromBytes(localIp, localPort, zeroIp, 0, IPPROTO_TCP);
+    }
+
+    private static FlowTuple listenKey6(const ref ubyte[16] localIp6, ushort localPort) pure @nogc nothrow
+    {
+        static immutable ubyte[16] zeroIp6;
+        return FlowTuple.fromV6Bytes(localIp6, localPort, zeroIp6, 0, IPPROTO_TCP);
     }
 
     private static FlowTuple portKey(ushort port) pure @nogc nothrow
@@ -2378,9 +2448,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return;
         markEvent(FD_TCP_BASE + tidx); // the fd stops resolving
         if (s.hasPeer)
-            tcpConnMap.remove(connKey(s.localIp, s.localPort, s.peerIp, s.peerPort));
+        {
+            if (s.peerIsIpv6)
+                tcpConnMap.remove(connKey6(s.localIp6, s.localPort, s.peerIp6, s.peerPort));
+            else
+                tcpConnMap.remove(connKey(s.localIp, s.localPort, s.peerIp, s.peerPort));
+        }
         if (s.state == TcpState.LISTEN)
-            tcpListenMap.remove(listenKey(s.localIp, s.localPort));
+        {
+            if (s.isIpv6)
+                tcpListenMap.remove(listenKey6(s.localIp6, s.localPort));
+            if (!s.isIpv6 || !s.v6Only)
+                tcpListenMap.remove(listenKey(s.localIp, s.localPort));
+        }
         if (s.localPort != 0)
             remPortRef(s.localPort);
         clearTimerBit(tidx);
@@ -2551,13 +2631,30 @@ struct SocketTableT(SocketLimits L = TestLimits)
             bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
             out size_t frameLen, ushort gsoSize = 0)
     {
-        ubyte[4] srcIp = s.localIp;
-        if (isWildcardIp(srcIp))
-            srcIp = stack_.config.localIp;
         immutable ushort wnd = advertisedWindow(s);
-        SegSend res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
-                seq, ack, flags, wnd, withOpts, data, gsoSize, nowMs,
-                txFrameBuf, frameLen, &tslots[slotIndexOf(s)]); // the cache lives in the table slot
+        SegSend res;
+        if (s.peerIsIpv6)
+        {
+            if (stack6_ is null)
+            {
+                frameLen = 0;
+                return SegSend.failed;
+            }
+            ubyte[16] srcIp6 = s.localIp6;
+            if (isZeroIp6(srcIp6))
+                srcIp6 = stack6_.config.localIp;
+            res = buildTcpSegmentV6(srcIp6, s.peerIp6, s.localPort, s.peerPort,
+                    seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen);
+        }
+        else
+        {
+            ubyte[4] srcIp = s.localIp;
+            if (isWildcardIp(srcIp))
+                srcIp = stack_.config.localIp;
+            res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
+                    seq, ack, flags, wnd, withOpts, data, gsoSize, nowMs,
+                    txFrameBuf, frameLen, &tslots[slotIndexOf(s)]); // the cache lives in the table slot
+        }
         // Ticket c2c1669fc1: commit-after-accept. With a shard sink
         // installed the table owns frame delivery: hand the built
         // frame to the sink before any state discharges. A busy sink
@@ -2723,6 +2820,54 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return SegSend.sent;
     }
 
+    /// Build one TCP-over-IPv6 segment, write the RFC 8200 pseudo-header
+    /// checksum, and hand it to Ipv6Stack.sendPacket.
+    private SegSend buildTcpSegmentV6(const ref ubyte[16] srcIp6, const ref ubyte[16] dstIp6,
+            ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
+            bool withOpts, const(ubyte)[] data, ulong nowMs,
+            ubyte[] txFrameBuf, out size_t frameLen)
+    {
+        frameLen = 0;
+        if (stack6_ is null || data.length > POSIX_TCP6_MSS)
+            return SegSend.failed;
+        immutable size_t hlen = TCP_HLEN_MIN + (withOpts ? 4 : 0);
+        ubyte[TCP_HLEN_MIN + 4 + POSIX_TCP6_MSS] seg;
+
+        TcpHeader th;
+        th.srcPort(sp);
+        th.dstPort(dp);
+        th.seqNum(seq);
+        th.ackNum(ack);
+        th.setDataOffset(cast(ubyte)(hlen / 4));
+        th.flags = flags;
+        th.window(wnd);
+        th.checksum(0);
+        th.urgentPtr(0);
+        auto hs = MutPacketSlice(seg[0 .. TCP_HLEN_MIN]);
+        if (!writeTcpHeader(hs, th))
+            return SegSend.failed;
+
+        size_t len = TCP_HLEN_MIN;
+        if (withOpts)
+        {
+            seg[len + 0] = 2; // MSS option
+            seg[len + 1] = 4;
+            seg[len + 2] = cast(ubyte)(POSIX_TCP6_MSS >> 8);
+            seg[len + 3] = cast(ubyte)(POSIX_TCP6_MSS & 0xFF);
+            len += 4;
+        }
+        seg[len .. len + data.length] = data[];
+        len += data.length;
+
+        writeU16BE(seg[16 .. 18], tcpv6Checksum(srcIp6, dstIp6, seg[0 .. len]));
+
+        bool ndpPending;
+        if (!stack6_.sendPacket(dstIp6, IPPROTO_TCP, seg[0 .. len], nowMs,
+                txFrameBuf, frameLen, ndpPending, false))
+            return ndpPending ? SegSend.arpPending : SegSend.failed;
+        return SegSend.sent;
+    }
+
     /// Move at most one un-sent run onto the wire, capped by the peer
     /// window and the MSS. With TSO4 negotiated a trivial release goes
     /// out as one GSO frame of up to POSIX_TCP_GSO_MAX_SEGS segments.
@@ -2747,7 +2892,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         immutable uint inflight = s.sndNxt.raw - s.sndUna.raw - (s.synAcked ? 0 : 1);
         immutable uint room = s.sndWnd >= inflight ? s.sndWnd - inflight : 0;
         immutable size_t unsent = s.txCount - s.txSent;
-        size_t n = unsent < POSIX_TCP_MSS ? unsent : POSIX_TCP_MSS;
+        immutable size_t effMss = s.peerIsIpv6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
+        size_t n = unsent < effMss ? unsent : effMss;
         if (n > room)
             n = room;
         if (n == 0)
@@ -2806,7 +2952,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // progress. Without a sink the pump stages the frame itself,
         // mark included, and keeps the merge.
         size_t gsoSize = 0;
-        if (trivial && stack_.config.txSegmentOffload && (emitSink is null || emitSinkGso))
+        if (trivial && !s.peerIsIpv6 && stack_.config.txSegmentOffload && (emitSink is null || emitSinkGso))
         {
             // Ticket 322fc89639: the merged frame must fit the caller's
             // staging buffer. Cap the merge at the buffer minus the
@@ -3062,7 +3208,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         if (s.txSent > 0 && s.txRing.length > 0)
         {
-            immutable size_t n = s.txSent < POSIX_TCP_MSS ? s.txSent : POSIX_TCP_MSS;
+            immutable size_t effMss = s.peerIsIpv6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
+            immutable size_t n = s.txSent < effMss ? s.txSent : effMss;
             ubyte[POSIX_TCP_MSS] chunk;
             ringPeek(s.txRing, s.txHead & (s.txRing.length - 1), n, chunk[0 .. n]);
             sendSlotSegment(s, TCP_PSH | TCP_ACK, s.sndUna.raw, s.rcvNxt.raw,
@@ -3444,10 +3591,35 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private int tcpMatchListener(const ref ubyte[4] localIp, ushort localPort) const
     {
         int idx;
-        if (tcpListenMap.lookup(listenKey(localIp, localPort), idx))
+        if (tcpListenMap.lookup(listenKey(localIp, localPort), idx)
+                && !(tslots[idx].isIpv6 && tslots[idx].v6Only))
             return idx;
         static immutable ubyte[4] anyIp = [0, 0, 0, 0];
-        if (tcpListenMap.lookup(listenKey(anyIp, localPort), idx))
+        if (tcpListenMap.lookup(listenKey(anyIp, localPort), idx)
+                && !(tslots[idx].isIpv6 && tslots[idx].v6Only))
+            return idx;
+        return -1;
+    }
+
+    private int tcpMatchSlotV6(const ref ubyte[16] peerIp6, ushort peerPort,
+            const ref ubyte[16] localIp6, ushort localPort) const
+    {
+        int idx;
+        if (tcpConnMap.lookup(connKey6(localIp6, localPort, peerIp6, peerPort), idx))
+            return idx;
+        static immutable ubyte[16] anyIp6;
+        if (tcpConnMap.lookup(connKey6(anyIp6, localPort, peerIp6, peerPort), idx))
+            return idx;
+        return -1;
+    }
+
+    private int tcpMatchListenerV6(const ref ubyte[16] localIp6, ushort localPort) const
+    {
+        int idx;
+        if (tcpListenMap.lookup(listenKey6(localIp6, localPort), idx))
+            return idx;
+        static immutable ubyte[16] anyIp6;
+        if (tcpListenMap.lookup(listenKey6(anyIp6, localPort), idx))
             return idx;
         return -1;
     }
@@ -3499,7 +3671,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private void enterTimeWait(int tidx, ulong nowMs)
     {
         TcpSlot* s = &tslots[tidx];
-        if (s.hasPeer)
+        if (s.hasPeer && !s.peerIsIpv6)
         {
             sweepTimeWait(nowMs);
             ubyte[4] lip = (stack_ !is null && isWildcardIp(s.localIp)) ? stack_.config.localIp
@@ -3687,7 +3859,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
     /// Opens a passive child descriptor from a verified `deliver_in_1` output state.
     private size_t spawnPassiveChild(int listenIdx,
-            ref const(FlatSocketState) childFs, ulong nowMs, ubyte[] txFrameBuf)
+            ref const(FlatSocketState) childFs, ulong nowMs, ubyte[] txFrameBuf,
+            bool isV6 = false, ubyte[16] localIp6 = (ubyte[16]).init,
+            ubyte[16] peerIp6 = (ubyte[16]).init)
     {
         TcpSlot* s = &tslots[listenIdx];
         if (s.blCount >= s.backlogLimit)
@@ -3710,6 +3884,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
         writeU16BE(c.peerIp[2 .. 4], cast(ushort)(childFs.peerIp & 0xFFFFu));
         c.peerPort = childFs.peerPort;
         c.hasPeer = true;
+        if (isV6)
+        {
+            c.isIpv6 = true;
+            c.peerIsIpv6 = true;
+            c.localIp6 = localIp6;
+            c.peerIp6 = peerIp6;
+        }
+        else if (s.isIpv6)
+        {
+            c.isIpv6 = true;
+            c.localIp6 = s.localIp6;
+        }
         c.iss = nextIss();
         c.sndUna = SeqLocal(c.iss);
         c.sndNxt = SeqLocal(c.iss + 1);
@@ -3728,7 +3914,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
             c.tsRecentOpenedAt = childFs.tsRecentAgeStart;
         }
         addPortRef(c.localPort);
-        tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
+        if (isV6)
+            tcpConnMap.insert(connKey6(c.localIp6, c.localPort, c.peerIp6, c.peerPort), childIdx);
+        else
+            tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
         ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) childIdx);
         if (rb !is null)
             rb.reset(c.rcvNxt);
@@ -3814,7 +4003,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// and RFC 5961 RST evaluation. Writes at most one reply frame.
     private size_t tcpSlotEvent(int idx, bool isListener, const ref Ipv4Header ipHdr,
             const ref TcpHeader th, const ref RcvOptions ro, const(ubyte)[] data,
-            ulong nowMs, ubyte[] txFrameBuf)
+            ulong nowMs, ubyte[] txFrameBuf, bool isV6 = false,
+            ubyte[16] v6Local = (ubyte[16]).init, ubyte[16] v6Peer = (ubyte[16]).init)
     {
         TcpSlot* s = &tslots[idx];
         if (s.listenerChildCloseRst)
@@ -3932,9 +4122,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (!th.isSyn())
             {
                 size_t flen;
-                ubyte[4] srcIp = ipHdr.dstAddr;
-                buildTcpSegment(srcIp, ipHdr.srcAddr, th.dstPort(),
-                        th.srcPort(), 0, 0, TCP_RST, 0, false, null, 0, nowMs, txFrameBuf, flen);
+                if (isV6)
+                    buildTcpSegmentV6(v6Local, v6Peer, th.dstPort(),
+                            th.srcPort(), 0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
+                else
+                {
+                    ubyte[4] srcIp = ipHdr.dstAddr;
+                    buildTcpSegment(srcIp, ipHdr.srcAddr, th.dstPort(),
+                            th.srcPort(), 0, 0, TCP_RST, 0, false, null, 0, nowMs, txFrameBuf, flen);
+                }
                 return flen;
             }
             FlatSocketState fsL = makeFlatSlotState(*s, nowMs);
@@ -3945,13 +4141,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
             fsL.nextIss = issCounter + 1000;
             fsL.rcvBuf = RX_RING_BYTES > 65_535u ? 65_535u : RX_RING_BYTES;
             fsL.cb.t_advmss.present = true;
-            fsL.cb.t_advmss.value = POSIX_TCP_MSS;
+            fsL.cb.t_advmss.value = isV6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
             FlatSocketState childFs;
             FlatSegmentOut fsegOut;
             immutable FlatTransitionResult fres = modelDeliverIn1(fsL, fseg, childFs, fsegOut);
             if (!fres.matched || !fres.spawnedChild)
                 return 0;
-            return spawnPassiveChild(idx, childFs, nowMs, txFrameBuf);
+            return spawnPassiveChild(idx, childFs, nowMs, txFrameBuf, isV6, v6Local, v6Peer);
         }
 
         // Active slot: dispatch deliver_in_2 (SYN_SENT) or deliver_in_3 (connected).
@@ -4469,6 +4665,60 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 nowMs, txFrameBuf, flen);
         return flen;
     }
+
+    private size_t handleTcpV6(const ref Ipv6DispatchResult d6, ulong nowMs, ubyte[] txFrameBuf)
+    {
+        if (stack6_ is null)
+            return 0;
+        const(ubyte)[] segBytes = d6.payload;
+        if (segBytes.length < TCP_HLEN_MIN)
+            return 0;
+        if (!d6.hwCsumValid && ipv6TransportChecksum(d6.ipHdr.srcAddr,
+                d6.ipHdr.dstAddr, IPPROTO_TCP, segBytes) != 0)
+            return 0;
+        PacketSlice ps = PacketSlice(segBytes);
+        TcpHeader th;
+        if (!parseTcpHeader(ps, th) || !th.isValid())
+            return 0;
+        immutable size_t hlen = th.headerLength();
+        if (hlen > segBytes.length)
+            return 0;
+        const(ubyte)[] data = segBytes[hlen .. $];
+
+        if (!stack6_.addrs.isLocalUnicast(d6.ipHdr.dstAddr))
+            return 0;
+        if (th.isSyn() && th.isFin())
+            return 0;
+
+        RcvOptions ro;
+        if (hlen > TCP_HLEN_MIN)
+            parseOptions(segBytes[TCP_HLEN_MIN .. hlen], ro);
+
+        Ipv4Header fakeIp4;
+        fakeIp4.srcAddr = d6.ipHdr.srcAddr[12 .. 16];
+        if (fakeIp4.srcAddr == stack_.config.localIp || isWildcardIp(fakeIp4.srcAddr))
+            fakeIp4.srcAddr = [192, 0, 2, 1];
+        fakeIp4.dstAddr = stack_.config.localIp;
+
+        int midx = tcpMatchSlotV6(d6.ipHdr.srcAddr, th.srcPort(),
+                d6.ipHdr.dstAddr, th.dstPort());
+        if (midx >= 0)
+            return tcpSlotEvent(midx, false, fakeIp4, th, ro, data, nowMs,
+                    txFrameBuf, true, d6.ipHdr.dstAddr, d6.ipHdr.srcAddr);
+
+        int lidx = tcpMatchListenerV6(d6.ipHdr.dstAddr, th.dstPort());
+        if (lidx >= 0)
+            return tcpSlotEvent(lidx, true, fakeIp4, th, ro, data, nowMs,
+                    txFrameBuf, true, d6.ipHdr.dstAddr, d6.ipHdr.srcAddr);
+
+        if (th.isRst())
+            return 0;
+        size_t flen;
+        buildTcpSegmentV6(d6.ipHdr.dstAddr, d6.ipHdr.srcAddr, th.dstPort(), th.srcPort(),
+                th.isAck() ? th.ackNum() : 0, 0, TCP_RST, 0, false, null,
+                nowMs, txFrameBuf, flen);
+        return flen;
+    }
 }
 
 /// Default SocketTable profile for tests and stack-allocated callers.
@@ -4500,6 +4750,13 @@ struct PosixGlueOps
     void* function(void* ctx, int fd) @trusted osSockHandleOfFn;
     TxOffloadMark function(void* ctx) @trusted takeTxOffloadFn;
     void function(void* ctx, TxOffloadMark mark) @trusted restoreTxOffloadFn;
+    int function(void* ctx, SocketType kind) @trusted socketV6Fn;
+    SocketError function(void* ctx, int fd, const ref ubyte[16] ip6, ushort port) @trusted bindV6Fn;
+    SocketError function(void* ctx, int fd, out int newFd, out ubyte[16] peerIp6, out ushort peerPort) @trusted acceptV6Fn;
+    bool function(void* ctx, int fd, out ubyte[16] localIp6, out ushort localPort) @trusted localOfV6Fn;
+    bool function(void* ctx, int fd, out ubyte[16] peerIp6, out ushort peerPort) @trusted peerOfV6Fn;
+    SocketError function(void* ctx, int fd, bool v6Only) @trusted setV6OnlyFn;
+    SocketError function(void* ctx, int fd, out bool v6Only) @trusted getV6OnlyFn;
 }
 
 /// Returns the PosixGlueOps table for SocketTableT!L.
@@ -4548,6 +4805,21 @@ immutable(PosixGlueOps)* posixGlueOpsFor(SocketLimits L)() @trusted @nogc nothro
         return (cast(Tbl*) ctx).takeTxOffload();
     }, function void(void* ctx, TxOffloadMark mark) @trusted {
         (cast(Tbl*) ctx).restoreTxOffload(mark);
+    }, function int(void* ctx, SocketType kind) @trusted {
+        return (cast(Tbl*) ctx).socketV6(kind);
+    }, function SocketError(void* ctx, int fd, const ref ubyte[16] ip6, ushort port) @trusted {
+        return (cast(Tbl*) ctx).bindV6(fd, ip6, port);
+    }, function SocketError(void* ctx, int fd, out int newFd, out ubyte[16] peerIp6,
+            out ushort peerPort) @trusted {
+        return (cast(Tbl*) ctx).acceptV6(fd, newFd, peerIp6, peerPort);
+    }, function bool(void* ctx, int fd, out ubyte[16] localIp6, out ushort localPort) @trusted {
+        return (cast(Tbl*) ctx).localOfV6(fd, localIp6, localPort);
+    }, function bool(void* ctx, int fd, out ubyte[16] peerIp6, out ushort peerPort) @trusted {
+        return (cast(Tbl*) ctx).peerOfV6(fd, peerIp6, peerPort);
+    }, function SocketError(void* ctx, int fd, bool v6Only) @trusted {
+        return (cast(Tbl*) ctx).setIpv6V6Only(fd, v6Only);
+    }, function SocketError(void* ctx, int fd, out bool v6Only) @trusted {
+        return (cast(Tbl*) ctx).getIpv6V6Only(fd, v6Only);
     },);
     return &ops;
 }
@@ -5312,6 +5584,133 @@ int bridgeCreateOnShard(int shardId, int type) @trusted @nogc nothrow
     return fd < 0 ? -E_NOBUFS : fd;
 }
 
+/// Creates an AF_INET6 dual-stack socket descriptor on shardId through the registered bridge.
+int bridgeCreate6OnShard(int shardId, int type) @trusted @nogc nothrow
+{
+    if (registeredShardCount == 0 || shardId < 0 || shardId >= POSIX_MAX_SHARDS)
+        return -E_AFNOSUPPORT;
+    PosixShardBinding* b = &shardBindings[shardId];
+    if (!b.active || b.ctx is null || b.ops is null)
+        return -E_AFNOSUPPORT;
+    SocketType kind;
+    if (!socketTypeOf(type, kind))
+        return -E_NOTSUP;
+    int fd = b.ops.socketV6Fn(b.ctx, kind);
+    return fd < 0 ? -E_NOBUFS : fd;
+}
+
+/// Creates an AF_INET6 dual-stack socket descriptor for the calling thread.
+int bridgeCreate6(int type) @trusted @nogc nothrow
+{
+    if (registeredShardCount == 0)
+        return -E_AFNOSUPPORT;
+    SocketType kind;
+    if (!socketTypeOf(type, kind))
+        return -E_NOTSUP;
+    immutable int bound = currentThreadPosixShard();
+    if (bound >= 0)
+        return bridgeCreate6OnShard(bound, type);
+    if (registeredShardCount == 1)
+    {
+        foreach (i; 0 .. POSIX_MAX_SHARDS)
+        {
+            if (shardBindings[i].active)
+                return bridgeCreate6OnShard(cast(int) i, type);
+        }
+        return -E_AFNOSUPPORT;
+    }
+    return bridgeCreate6OnShard(pickAutoShard(), type);
+}
+
+private ubyte[16] fromPtr16(const(ubyte)* p) @trusted @nogc nothrow
+{
+    ubyte[16] a;
+    foreach (i; 0 .. 16)
+        a[i] = p[i];
+    return a;
+}
+
+private void toPtr16(ubyte* dst, const ref ubyte[16] src) @trusted @nogc nothrow
+{
+    foreach (i; 0 .. 16)
+        dst[i] = src[i];
+}
+
+int bridgeBind6(int fd, const(ubyte)* ip6, int port) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null || ip6 is null)
+        return -E_BADF;
+    ubyte[16] a = fromPtr16(ip6);
+    return errOf(b.ops.bindV6Fn(b.ctx, fd, a, cast(ushort) port));
+}
+
+int bridgeAccept6(int fd, ubyte* peerIp6, int* peerPort) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    int child;
+    ubyte[16] pip6;
+    ushort pport;
+    immutable SocketError e = b.ops.acceptV6Fn(b.ctx, fd, child, pip6, pport);
+    if (e != SocketError.ok)
+        return errOf(e);
+    if (peerIp6 !is null)
+        toPtr16(peerIp6, pip6);
+    if (peerPort !is null)
+        *peerPort = pport;
+    return child;
+}
+
+int bridgeGetSockName6(int fd, ubyte* ip6, int* port) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    ubyte[16] lip6;
+    ushort lport;
+    if (!b.ops.localOfV6Fn(b.ctx, fd, lip6, lport))
+        return -E_NOTCONN;
+    toPtr16(ip6, lip6);
+    *port = lport;
+    return 0;
+}
+
+int bridgeGetPeerName6(int fd, ubyte* ip6, int* port) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    ubyte[16] pip6;
+    ushort pport;
+    if (!b.ops.peerOfV6Fn(b.ctx, fd, pip6, pport))
+        return -E_NOTCONN;
+    toPtr16(ip6, pip6);
+    *port = pport;
+    return 0;
+}
+
+int bridgeSetV6Only(int fd, int v6only) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    return errOf(b.ops.setV6OnlyFn(b.ctx, fd, v6only != 0));
+}
+
+int bridgeGetV6Only(int fd) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    bool v6only;
+    immutable SocketError e = b.ops.getV6OnlyFn(b.ctx, fd, v6only);
+    if (e != SocketError.ok)
+        return errOf(e);
+    return v6only ? 1 : 0;
+}
+
 /// Bridge entry for SO_REUSEPORT policy on a shard-served descriptor
 /// (ticket b121c32b13). The option state lives in the posix driver
 /// shim: on Unikraft setsockopt(2) on the driver descriptor records
@@ -5728,6 +6127,46 @@ version (Unikraft)
     extern (C) int netkraft_posix_getsockopt_error(int fd) @trusted
     {
         return bridgeGetSockOptError(fd);
+    }
+
+    extern (C) int netkraft_posix_create6(int type) @trusted
+    {
+        return bridgeCreate6(type);
+    }
+
+    extern (C) int netkraft_posix_create6_on_shard(int shardId, int type) @trusted
+    {
+        return bridgeCreate6OnShard(shardId, type);
+    }
+
+    extern (C) int netkraft_posix_bind6(int fd, const(ubyte)* ip6, int port) @trusted
+    {
+        return bridgeBind6(fd, ip6, port);
+    }
+
+    extern (C) int netkraft_posix_accept6(int fd, ubyte* peerIp6, int* peerPort) @trusted
+    {
+        return bridgeAccept6(fd, peerIp6, peerPort);
+    }
+
+    extern (C) int netkraft_posix_getsockname6(int fd, ubyte* ip6, int* port) @trusted
+    {
+        return bridgeGetSockName6(fd, ip6, port);
+    }
+
+    extern (C) int netkraft_posix_getpeername6(int fd, ubyte* ip6, int* port) @trusted
+    {
+        return bridgeGetPeerName6(fd, ip6, port);
+    }
+
+    extern (C) int netkraft_posix_set_v6only(int fd, int v6only) @trusted
+    {
+        return bridgeSetV6Only(fd, v6only);
+    }
+
+    extern (C) int netkraft_posix_get_v6only(int fd) @trusted
+    {
+        return bridgeGetV6Only(fd);
     }
 }
 

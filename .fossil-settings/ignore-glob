@@ -19,3 +19,4 @@ samples/spring-boot/app/target/
 compile_commands.json
 samples/nginx-ec2/workdir/
 samples/go-gin/workdir/
+samples/nodejs/workdir/

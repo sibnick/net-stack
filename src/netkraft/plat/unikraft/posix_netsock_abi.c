@@ -69,6 +69,14 @@ static inline uint16_t nk_swap16(uint16_t v)
 /* D bridge entry points. */
 extern int netkraft_posix_create(int type);
 extern int netkraft_posix_create_on_shard(int shard_id, int type);
+extern int netkraft_posix_create6(int type);
+extern int netkraft_posix_create6_on_shard(int shard_id, int type);
+extern int netkraft_posix_bind6(int fd, const unsigned char *ip6, int port);
+extern int netkraft_posix_accept6(int fd, unsigned char *peer_ip6, int *peer_port);
+extern int netkraft_posix_getsockname6(int fd, unsigned char *ip6, int *port);
+extern int netkraft_posix_getpeername6(int fd, unsigned char *ip6, int *port);
+extern int netkraft_posix_set_v6only(int fd, int v6only);
+extern int netkraft_posix_get_v6only(int fd);
 extern int netkraft_posix_autobind_shard(void);
 
 /* SO_REUSEPORT support [Ticket b121c32b13].
@@ -525,27 +533,35 @@ extern unsigned int uk_posix_epoll_events(int fd);
 #define SOCK_NONBLOCK 0x800
 #endif
 
-/* Pack the descriptor number and the datagram flag into one
+/* Pack the descriptor number, AF_INET6 flag, and datagram flag into one
  * non-NULL pointer. The caller has already checked fd >= 0. */
-static void *nk_driver_data(int fd, int type)
+static void *nk_driver_data_ex(int fd, int type, int is_v6)
 {
-	uintptr_t v = ((uintptr_t) (fd + 1) << 1);
+	uintptr_t v = ((uintptr_t) (fd + 1) << 2);
 
 	if ((type & ~SOCK_FLAGS) == SOCK_DGRAM)
 		v |= 1;
+	if (is_v6)
+		v |= 2;
 	return (void *) v;
 }
 
 /* Decode the driver data back to the netkraft descriptor number. */
 static int nk_fd(posix_sock *sock)
 {
-	return (int) ((uintptr_t) posix_sock_get_data(sock) >> 1) - 1;
+	return (int) ((uintptr_t) posix_sock_get_data(sock) >> 2) - 1;
 }
 
 /* Nonzero when the socket was created as SOCK_DGRAM. */
 static int nk_dgram(posix_sock *sock)
 {
 	return ((uintptr_t) posix_sock_get_data(sock) & 1) != 0;
+}
+
+/* Nonzero when the socket was created as AF_INET6. */
+static int nk_is_v6(posix_sock *sock)
+{
+	return ((uintptr_t) posix_sock_get_data(sock) & 2) != 0;
 }
 
 
@@ -844,6 +860,24 @@ static void nk_fill(struct sockaddr *addr, socklen_t *len,
 	*len = sizeof(sin);
 }
 
+static void nk_fill6(struct sockaddr *addr, socklen_t *len,
+                     const unsigned char *ip6, int port)
+{
+	struct sockaddr_in6 sin6;
+
+	if (!addr || !len)
+		return;
+	memset(&sin6, 0, sizeof(sin6));
+	sin6.sin6_family = AF_INET6;
+	sin6.sin6_port = nk_htons((uint16_t) port);
+	memcpy(sin6.sin6_addr.s6_addr, ip6, 16);
+	if (*len < sizeof(sin6))
+		memcpy(addr, &sin6, *len);
+	else
+		memcpy(addr, &sin6, sizeof(sin6));
+	*len = sizeof(sin6);
+}
+
 /* Shard of a tracked socket; untracked sockets live on shard 0. */
 static int nk_shard(posix_sock *sock)
 {
@@ -876,6 +910,7 @@ static long op_track_publish(void *p)
 
 struct nk_create_args {
 	int type;
+	int is_v6;
 	int shard; /* caller-bound shard, -1 = unbound */
 	int fd;
 };
@@ -890,7 +925,9 @@ static long op_create(void *p)
 	struct nk_create_args *a = p;
 
 	if (a->shard >= 0) {
-		a->fd = netkraft_posix_create_on_shard(a->shard, a->type);
+		a->fd = a->is_v6
+			? netkraft_posix_create6_on_shard(a->shard, a->type)
+			: netkraft_posix_create_on_shard(a->shard, a->type);
 		/* The request named its shard: the returned descriptor
 		 * must resolve to that shard's range. A miss is a
 		 * routing defect, not a guest error. [Ticket
@@ -898,7 +935,9 @@ static long op_create(void *p)
 		if (a->fd >= 0 && netkraft_posix_fd_shard(a->fd) != a->shard)
 			a->fd = -EINVAL;
 	} else {
-		a->fd = netkraft_posix_create(a->type);
+		a->fd = a->is_v6
+			? netkraft_posix_create6(a->type)
+			: netkraft_posix_create(a->type);
 	}
 	return 0;
 }
@@ -912,6 +951,7 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 	if (family != AF_INET && family != AF_INET6)
 		return ERR2PTR(-EAFNOSUPPORT);
 	a.type = type;
+	a.is_v6 = (family == AF_INET6);
 	a.fd = -EINVAL;
 	/* Read the caller thread's D-side binding here, before the
 	 * request can move to another thread. A bound caller routes to
@@ -928,12 +968,14 @@ static void *nk_create(struct posix_socket_driver *d __unused, int family,
 	if (a.fd < 0)
 		return ERR2PTR(a.fd);
 	nk_set_nonblock(a.fd, (type & SOCK_NONBLOCK) != 0);
-	return nk_driver_data(a.fd, type);
+	return nk_driver_data_ex(a.fd, type, a.is_v6);
 }
 
 struct nk_bind_args {
 	posix_sock *sock;
 	unsigned char ip[4];
+	unsigned char ip6[16];
+	int is_v6;
 	int port;
 };
 
@@ -941,7 +983,9 @@ static long op_bind(void *p)
 {
 	struct nk_bind_args *a = p;
 	uk_pollevent ev = nk_track_locked(a->sock);
-	long rc = netkraft_posix_bind(nk_fd(a->sock), a->ip, a->port);
+	long rc = a->is_v6
+		? netkraft_posix_bind6(nk_fd(a->sock), a->ip6, a->port)
+		: netkraft_posix_bind(nk_fd(a->sock), a->ip, a->port);
 
 	nk_publish_unlocked(a->sock, ev);
 	return rc;
@@ -954,9 +998,20 @@ static int nk_bind(posix_sock *sock, const struct sockaddr *addr,
 	int rc;
 
 	a.sock = sock;
-	rc = nk_ipv4(addr, len, a.ip, &a.port);
-	if (rc)
-		return rc;
+	a.is_v6 = 0;
+	if (addr && len >= sizeof(struct sockaddr_in6) &&
+	    addr->sa_family == AF_INET6) {
+		struct sockaddr_in6 sin6;
+
+		memcpy(&sin6, addr, sizeof(sin6));
+		memcpy(a.ip6, sin6.sin6_addr.s6_addr, 16);
+		a.port = nk_ntohs(sin6.sin6_port);
+		a.is_v6 = 1;
+	} else {
+		rc = nk_ipv4(addr, len, a.ip, &a.port);
+		if (rc)
+			return rc;
+	}
 	rc = (int) nk_shard_run(nk_shard(sock), op_bind, &a);
 	if (rc == 0) { /* record the port for a reuse listener */
 		nk_meta_lock_acquire();
@@ -1007,6 +1062,8 @@ static int nk_listen(posix_sock *sock, int backlog)
 struct nk_accept_args {
 	posix_sock *sock;
 	unsigned char ip[4];
+	unsigned char ip6[16];
+	int is_v6;
 	int port;
 	int child;
 };
@@ -1018,7 +1075,11 @@ static long op_accept(void *p)
 
 	a->port = 0;
 	memset(a->ip, 0, sizeof(a->ip));
-	a->child = netkraft_posix_accept(nk_fd(a->sock), a->ip, &a->port);
+	memset(a->ip6, 0, sizeof(a->ip6));
+	if (a->is_v6)
+		a->child = netkraft_posix_accept6(nk_fd(a->sock), a->ip6, &a->port);
+	else
+		a->child = netkraft_posix_accept(nk_fd(a->sock), a->ip, &a->port);
 	nk_publish_unlocked(a->sock, ev);
 	return 0;
 }
@@ -1028,15 +1089,20 @@ static void *nk_accept4(posix_sock *sock, struct sockaddr *restrict addr,
 {
 	struct nk_accept_args a;
 	int is_dgram = nk_dgram(sock);
+	int is_v6 = nk_is_v6(sock);
 
 	a.sock = sock;
+	a.is_v6 = is_v6;
 	nk_shard_run_io(nk_shard(sock), nk_fd(sock), op_accept, &a);
 	if (a.child < 0)
 		return ERR2PTR(a.child);
 	nk_set_nonblock(a.child, !nk_blocking(nk_fd(sock)) ||
 	                          (flags & SOCK_NONBLOCK) != 0);
-	nk_fill(addr, addr_len, a.ip, a.port);
-	return nk_driver_data(a.child, is_dgram ? SOCK_DGRAM : SOCK_STREAM);
+	if (is_v6)
+		nk_fill6(addr, addr_len, a.ip6, a.port);
+	else
+		nk_fill(addr, addr_len, a.ip, a.port);
+	return nk_driver_data_ex(a.child, is_dgram ? SOCK_DGRAM : SOCK_STREAM, is_v6);
 }
 
 struct nk_connect_args {
@@ -1439,6 +1505,16 @@ static long op_getpeername(void *p)
 static int nk_getpeername(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
+	if (nk_is_v6(sock)) {
+		unsigned char ip6[16] = { 0 };
+		int port = 0;
+		int rc = netkraft_posix_getpeername6(nk_fd(sock), ip6, &port);
+
+		if (rc)
+			return rc;
+		nk_fill6(addr, addr_len, ip6, port);
+		return 0;
+	}
 	struct nk_name_args a;
 	int rc;
 
@@ -1465,6 +1541,16 @@ static long op_getsockname(void *p)
 static int nk_getsockname(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
+	if (nk_is_v6(sock)) {
+		unsigned char ip6[16] = { 0 };
+		int port = 0;
+		int rc = netkraft_posix_getsockname6(nk_fd(sock), ip6, &port);
+
+		if (rc)
+			return rc;
+		nk_fill6(addr, addr_len, ip6, port);
+		return 0;
+	}
 	struct nk_name_args a;
 	int rc;
 
@@ -1562,7 +1648,11 @@ static int nk_getsockopt(posix_sock *sock, int level, int optname,
 	if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY &&
 	    optval != NULL && optlen != NULL &&
 	    *optlen >= (socklen_t) sizeof(int)) {
-		*(int *) optval = 0;
+		int v = netkraft_posix_get_v6only(nk_fd(sock));
+
+		if (v < 0)
+			return v;
+		*(int *) optval = v;
 		*optlen = (socklen_t) sizeof(int);
 		return 0;
 	}
@@ -1589,11 +1679,10 @@ static int nk_setsockopt(posix_sock *sock, int level, int optname,
 	struct nk_track_args a = { sock };
 
 	if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY &&
-	    optval != NULL && optlen != NULL &&
-	    *optlen >= (socklen_t) sizeof(int)) {
-		*(int *) optval = 0;
-		*optlen = (socklen_t) sizeof(int);
-		return 0;
+	    optval != NULL && optlen >= (socklen_t) sizeof(int)) {
+		int on = *(const int *) optval;
+
+		return netkraft_posix_set_v6only(nk_fd(sock), on);
 	}
 	if (level == SOL_SOCKET && optname == SO_REUSEPORT &&
 	    optval != NULL && optlen >= (socklen_t) sizeof(int)) {
