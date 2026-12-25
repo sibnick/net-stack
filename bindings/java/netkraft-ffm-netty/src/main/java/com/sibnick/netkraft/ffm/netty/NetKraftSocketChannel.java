@@ -213,7 +213,7 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
             throw new IOException("Channel output is shut down");
         }
         writePending = false;
-        int flushNow = (handler != null && handler.inPollBatch()) ? 0 : 1;
+        int flushNow = (handler != null && handler.inPollBatch() && NetKraftFfm.hasFlushTxShard()) ? 0 : 1;
         int writeSpinCount = Math.max(1, config.getWriteSpinCount());
         for (int spin = 0; spin < writeSpinCount; spin++) {
             Object msg = in.current();
@@ -300,7 +300,13 @@ public final class NetKraftSocketChannel extends AbstractChannel implements Sock
     @Override public ChannelFuture shutdownOutput() { return shutdownOutput(newPromise()); }
     @Override public ChannelFuture shutdownOutput(ChannelPromise promise) {
         outputShutdown = true;
-        // ABI v3 has no SHUT_WR entry point; doWrite() rejects further writes.
+        if (fd >= 0 && NetKraftFfm.hasShutdownWr()) {
+            int rc = NetKraftFfm.shutdownWr(fd);
+            if (rc < 0 && rc != -32) { // ignore -EPIPE if already closed
+                promise.setFailure(new IOException("NetKraftFfm.shutdownWr failed: " + rc));
+                return promise;
+            }
+        }
         if (inputShutdown) {
             return close(promise);
         }

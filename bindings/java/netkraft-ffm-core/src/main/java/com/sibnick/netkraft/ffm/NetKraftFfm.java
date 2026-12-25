@@ -21,13 +21,16 @@ public final class NetKraftFfm {
     public static final int VERSION_1 = 1;
     public static final int VERSION_2 = 2;
     public static final int VERSION_3 = 3;
+    public static final int VERSION_4 = 4;
     public static final int HEADER_BYTES = 16;
     public static final int V1_FN_COUNT = 16;
     public static final int V2_FN_COUNT = 20;
     public static final int V3_FN_COUNT = 22;
+    public static final int V4_FN_COUNT = 24;
     public static final int V1_STRUCT_SIZE = HEADER_BYTES + V1_FN_COUNT * 8;
     public static final int V2_STRUCT_SIZE = HEADER_BYTES + V2_FN_COUNT * 8;
     public static final int V3_STRUCT_SIZE = HEADER_BYTES + V3_FN_COUNT * 8;
+    public static final int V4_STRUCT_SIZE = HEADER_BYTES + V4_FN_COUNT * 8;
 
     public static final int EAGAIN = -11;
     public static final int READY_READABLE = 1;
@@ -58,6 +61,8 @@ public final class NetKraftFfm {
     private static final MethodHandle POLL_EVENTS_SHARD;
     private static final MethodHandle WAIT_SHARD;
     private static final MethodHandle WAKEUP_SHARD;
+    private static final MethodHandle FLUSH_TX_SHARD;
+    private static final MethodHandle SHUTDOWN_WR;
 
     private NetKraftFfm() {}
 
@@ -94,6 +99,7 @@ public final class NetKraftFfm {
         MethodHandle flushTx = null, pollEvents = null, idleYield = null;
         MethodHandle shardListenFd = null, pollEventsShard = null;
         MethodHandle waitShard = null, wakeupShard = null;
+        MethodHandle flushTxShard = null, shutdownWr = null;
 
         try {
             String env = System.getenv("NETKRAFT_FFM_TABLE");
@@ -120,6 +126,8 @@ public final class NetKraftFfm {
                 fnCount = V2_FN_COUNT;
             } else if (magic == MAGIC && version == VERSION_3 && size == V3_STRUCT_SIZE) {
                 fnCount = V3_FN_COUNT;
+            } else if (magic == MAGIC && version == VERSION_4 && size == V4_STRUCT_SIZE) {
+                fnCount = V4_FN_COUNT;
             } else {
                 throw new IllegalStateException("Invalid NetKraft FFM table header: magic=0x"
                         + Long.toHexString(magic) + " version=" + version + " size=" + size);
@@ -182,6 +190,12 @@ public final class NetKraftFfm {
                 wakeupShard = bindNormal(linker, fns[21],
                         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             }
+            if (version >= VERSION_4) {
+                flushTxShard = bindNormal(linker, fns[22],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                shutdownWr = bindNormal(linker, fns[23],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            }
             abiVer = version;
         } catch (Throwable t) {
             cause = t;
@@ -210,6 +224,8 @@ public final class NetKraftFfm {
         POLL_EVENTS_SHARD = pollEventsShard;
         WAIT_SHARD = waitShard;
         WAKEUP_SHARD = wakeupShard;
+        FLUSH_TX_SHARD = flushTxShard;
+        SHUTDOWN_WR = shutdownWr;
     }
 
     public static boolean isAvailable() { return UNAVAILABILITY_CAUSE == null; }
@@ -292,6 +308,22 @@ public final class NetKraftFfm {
     public static int wakeupShard(int shard) {
         if (WAKEUP_SHARD == null) return -1;
         try { return (int) WAKEUP_SHARD.invokeExact(shard); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static boolean hasFlushTxShard() { return FLUSH_TX_SHARD != null; }
+
+    public static int flushTxShard(int shard) {
+        if (FLUSH_TX_SHARD == null) return flushTx();
+        try { return (int) FLUSH_TX_SHARD.invokeExact(shard); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static boolean hasShutdownWr() { return SHUTDOWN_WR != null; }
+
+    public static int shutdownWr(int fd) {
+        if (SHUTDOWN_WR == null) return -38; // -ENOSYS
+        try { return (int) SHUTDOWN_WR.invokeExact(fd); }
         catch (Throwable t) { throw propagate(t); }
     }
 
