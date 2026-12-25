@@ -167,6 +167,8 @@ struct FfmShardOpsT(SocketLimits L)
     /// Reads up to len bytes from fd into buf. Returns bytes read or -errno.
     static long recv(ref SocketShardT!L shard, int fd, ubyte* buf, size_t len) @trusted
     {
+        if (len > cast(size_t) long.max)
+            return -22;
         if (buf is null && len > 0)
             return -22;
         size_t n = 0;
@@ -181,6 +183,8 @@ struct FfmShardOpsT(SocketLimits L)
     static long send(Q)(ref SocketShardT!L shard, ref Q queue, int fd,
             const(ubyte)* data, size_t len, ulong nowMs, int flushNow) @trusted
     {
+        if (len > cast(size_t) long.max)
+            return -22;
         if (data is null && len > 0)
             return -22;
         if (shard.txHoldLen > 0)
