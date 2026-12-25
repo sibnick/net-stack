@@ -29,6 +29,7 @@ UK_MAKE           = $(MAKE) -C $(UK_ROOT) A=$(CUR_DIR) O=$(UK_BUILD) \
 
 all: initrd
 	@test -f "$(UK_ROOT)/Makefile" || { echo "Set UK_ROOT to a Unikraft checkout" >&2; exit 1; }
+	@mkdir -p "$(UK_BUILD)"
 	+$(UK_MAKE) UK_DEFCONFIG=$(UK_DEFCONFIG) defconfig
 	+$(UK_MAKE) CHECKED_INT=$${CHECKED_INT:-off} UK_CFLAGS="$(UK_CFLAGS)"
 
