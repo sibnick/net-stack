@@ -3846,3 +3846,339 @@ unittest
     assert(e.tbl.recvFrom(newFd, rxBuf[], rxLen, srcIp, srcPort) == SocketError.ok);
     assert(rxLen == 2 && rxBuf[0 .. 2] == "ok");
 }
+
+@("TCP: sendPendingRst stops after POSIX_RST_RETRY_MAX on unresolved ARP")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+
+    // 1. Data-after-close pending RST to an off-link peer with incomplete gateway ARP.
+    static immutable ubyte[4] remoteIp = [198, 51, 100, 1];
+    int srv0 = e.tbl.socket(SocketType.stream);
+    assert(srv0 >= 0);
+    assert(e.tbl.bind(srv0, e.localIp, 8081) == SocketError.ok);
+    assert(e.tbl.listen(srv0, 2) == SocketError.ok);
+    size_t syn0 = makeTcpFrame(e.localMac, e.localMac, remoteIp, e.localIp,
+            45050, 8081, 1000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. syn0], 1000, txBuf[]) > 0);
+    uint s0Seq, s0Ack;
+    ubyte s0Flags;
+    tcpOf(txBuf[], s0Seq, s0Ack, s0Flags);
+    int cli;
+    ubyte[4] dummyIp;
+    ushort dummyPort;
+    assert(e.tbl.accept(srv0, cli, dummyIp, dummyPort) == SocketError.ok);
+    size_t ack0 = makeTcpFrame(e.localMac, e.localMac, remoteIp, e.localIp,
+            45050, 8081, 1001, s0Seq + 1, TCP_ACK, 16384, null, frame[]);
+    e.tbl.ingest(frame[0 .. ack0], 1010, txBuf[]);
+    assert(e.tbl.close(cli, 1020, txBuf[], txLen) == SocketError.ok);
+    size_t finAck0 = makeTcpFrame(e.localMac, e.localMac, remoteIp, e.localIp,
+            45050, 8081, 1001, s0Seq + 2, TCP_ACK, 16384, null, frame[]);
+    e.tbl.ingest(frame[0 .. finAck0], 1030, txBuf[]);
+    e.stack.arp.markIncomplete(e.peerIp, 1040);
+    size_t dataLen = makeTcpFrame(e.localMac, e.localMac, remoteIp, e.localIp,
+            45050, 8081, 1001, s0Seq + 2, TCP_PSH | TCP_ACK, 16384,
+            cast(const(ubyte)[]) "x", frame[]);
+    e.tbl.ingest(frame[0 .. dataLen], 1050, txBuf[]);
+    assert(e.tbl.activeRingsCount() == 1);
+    ulong now = 1050 + POSIX_TX_RETRY_MS;
+    foreach (_; 0 .. POSIX_RST_RETRY_MAX)
+    {
+        assert(e.tbl.tickTimers(now, txBuf[], txLen) == 1);
+        now += POSIX_TX_RETRY_MS;
+    }
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.close(srv0, now, txBuf[], txLen) == SocketError.ok);
+    e.stack.arp.update(e.peerIp, e.localMac, now);
+
+    // 2. Listener-close pending child RST.
+    e.stack.arp.update(e.localIp, e.localMac, now);
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 2) == SocketError.ok);
+    size_t synLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45100, 80, 2000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. synLen], now, txBuf[]) > 0);
+    assert(e.tbl.activeRingsCount() == 1);
+    e.stack.arp.markIncomplete(e.peerIp, now);
+    assert(e.tbl.close(srv, now, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.activeRingsCount() == 1);
+    now += POSIX_TX_RETRY_MS;
+    foreach (_; 0 .. POSIX_RST_RETRY_MAX)
+    {
+        assert(e.tbl.tickTimers(now, txBuf[], txLen) == 1);
+        now += POSIX_TX_RETRY_MS;
+    }
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+
+    // 3. RTO-exhaustion pending RST (rstTimeoutClose) on open socket.
+    e.stack.arp.update(e.localIp, e.localMac, now);
+    int cli2 = e.tbl.socket(SocketType.stream);
+    assert(cli2 >= 0);
+    uint iss2;
+    handshakePeer(e, cli2, now, 16384, iss2);
+    ubyte[16] payload;
+    payload[] = 'a';
+    size_t wrote;
+    assert(e.tbl.send(cli2, payload[], now + 20, txBuf[], wrote, txLen) == SocketError.ok);
+    ulong t = now + 20;
+    foreach (_; 0 .. 12)
+    {
+        t += 64_000;
+        reseed(e, t);
+        assert(e.tbl.tickTimers(t, txBuf[], txLen) == 1);
+    }
+    e.stack.arp.markIncomplete(e.localIp, t);
+    t += 64_000;
+    assert(e.tbl.tickTimers(t, txBuf[], txLen) == 1);
+    t += POSIX_TX_RETRY_MS;
+    foreach (_; 0 .. POSIX_RST_RETRY_MAX)
+    {
+        assert(e.tbl.tickTimers(t, txBuf[], txLen) == 1);
+        t += POSIX_TX_RETRY_MS;
+    }
+    TcpState st;
+    assert(e.tbl.stateOf(cli2, st) && st == TcpState.CLOSED);
+    assert(e.tbl.softError(cli2) == SocketError.timeout);
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.close(cli2, t, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.activeRingsCount() == 0);
+}
+
+@("TCP: unclosed RST and connectTimeout detach from tcpConnMap")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    ubyte[32] rxBuf;
+    size_t txLen;
+    size_t rxLen;
+    ubyte[4] srcIp;
+    ushort srcPort;
+
+    // 1. Passive connection gets RST while still open, then 4-tuple is reused.
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 4) == SocketError.ok);
+    size_t syn1 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45200, 80, 1000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. syn1], 1000, txBuf[]) > 0);
+    uint s1Seq, s1Ack;
+    ubyte s1Flags;
+    tcpOf(txBuf[], s1Seq, s1Ack, s1Flags);
+    int oldFd;
+    assert(e.tbl.accept(srv, oldFd, srcIp, srcPort) == SocketError.ok);
+    size_t ack1 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45200, 80, 1001, s1Seq + 1, TCP_ACK, 16384, null, frame[]);
+    e.tbl.ingest(frame[0 .. ack1], 1010, txBuf[]);
+    size_t rst1 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45200, 80, 1001, s1Seq + 1, TCP_RST | TCP_ACK, 16384, null, frame[]);
+    e.tbl.ingest(frame[0 .. rst1], 1020, txBuf[]);
+    assert(e.tbl.isOpen(oldFd));
+    assert(e.tbl.activeTimersCount() == 0);
+
+    size_t syn2 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45200, 80, 5000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. syn2], 1030, txBuf[]) > 0);
+    uint s2Seq, s2Ack;
+    ubyte s2Flags;
+    tcpOf(txBuf[], s2Seq, s2Ack, s2Flags);
+    assert(s2Flags == (TCP_SYN | TCP_ACK));
+    int newFd;
+    assert(e.tbl.accept(srv, newFd, srcIp, srcPort) == SocketError.ok);
+    size_t ack2 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45200, 80, 5001, s2Seq + 1, TCP_ACK, 16384, null, frame[]);
+    e.tbl.ingest(frame[0 .. ack2], 1040, txBuf[]);
+    assert(e.tbl.close(oldFd, 1050, txBuf[], txLen) == SocketError.ok);
+    size_t d2 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45200, 80, 5001, s2Seq + 1, TCP_PSH | TCP_ACK, 16384,
+            cast(const(ubyte)[]) "hi", frame[]);
+    e.tbl.ingest(frame[0 .. d2], 1060, txBuf[]);
+    assert(e.tbl.recvFrom(newFd, rxBuf[], rxLen, srcIp, srcPort) == SocketError.ok);
+    assert(rxLen == 2 && rxBuf[0 .. 2] == "hi");
+
+    // 2. connectTimeout detaches the timed-out slot and clears its timers.
+    static ShimEnv e2;
+    assert(e2.setup());
+    int act = e2.tbl.socket(SocketType.stream);
+    assert(e2.tbl.connect(act, e2.peerIp, 9090, 2000, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(e2.tbl.connectTimeout(10_000, 5_000) == 1);
+    assert(e2.tbl.softError(act) == SocketError.timeout);
+    assert(e2.tbl.activeTimersCount() == 0);
+    assert(e2.tbl.close(act, 10_010, txBuf[], txLen) == SocketError.ok);
+}
+
+@("TCP: close after shutdownWrite with unread RX data sends RST+ACK and frees slot")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    assert(e.tbl.shutdownWrite(cli, 1020, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 1030, txBuf[]);
+    size_t dlen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 2, TCP_PSH | TCP_ACK, 16384,
+            cast(const(ubyte)[]) "unread", frame[]);
+    e.tbl.ingest(frame[0 .. dlen], 1040, txBuf[]);
+    assert(e.tbl.close(cli, 1050, txBuf[], txLen) == SocketError.ok);
+    assert(txLen > 0);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+}
+
+@("TCP: data arriving after close on finPending slot emits RST and frees slot")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    size_t wrote;
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 0, iss); // zero peer window defers send
+    ushort port = e.tbl.localPortOf(cli);
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "hello", 1020, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 5);
+    assert(e.tbl.close(cli, 1030, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.activeRingsCount() == 1);
+    size_t dlen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 1, TCP_PSH | TCP_ACK, 0,
+            cast(const(ubyte)[]) "late", frame[]);
+    assert(e.tbl.ingest(frame[0 .. dlen], 1040, txBuf[]) > 0);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert(flags == TCP_RST);
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+}
+
+@("TCP: non-finPending send with unresolved ARP times out after probe cap")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    size_t txLen;
+    size_t wrote;
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    e.stack.arp.markIncomplete(e.localIp, 1020);
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "payload", 1030, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 7);
+    ulong ms = 1030 + POSIX_TX_RETRY_MS;
+    foreach (_; 0 .. POSIX_FIN_PUMP_PROBES_MAX)
+    {
+        assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1);
+        ms += POSIX_TX_RETRY_MS;
+    }
+    assert(e.tbl.tickTimers(ms, txBuf[], txLen) == 1);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.close(cli, ms, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.activeRingsCount() == 0);
+}
+
+@("TCP: shutdownRead discards later inbound data while keeping EOF and send")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    ubyte[32] rxBuf;
+    size_t txLen;
+    size_t rxLen;
+    size_t wrote;
+    ubyte[4] srcIp;
+    ushort srcPort;
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    assert(e.tbl.shutdownRead(cli) == SocketError.ok);
+    size_t dlen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 1, TCP_PSH | TCP_ACK, 16384,
+            cast(const(ubyte)[]) "late", frame[]);
+    e.tbl.ingest(frame[0 .. dlen], 1020, txBuf[]);
+    assert(e.tbl.recvFrom(cli, rxBuf[], rxLen, srcIp, srcPort) == SocketError.ok);
+    assert(rxLen == 0);
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "ok", 1030, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == 2 && txLen > 0);
+    assert(e.tbl.close(cli, 1040, txBuf[], txLen) == SocketError.ok);
+}
+
+@("TCP: dead half-open SYN_RECEIVED children are purged from listener backlog")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    ubyte[4] srcIp;
+    ushort srcPort;
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 4) == SocketError.ok);
+
+    // Churn 24 half-open SYNs (> TestLimits.maxTcpSockets = 16) in batches of 4.
+    ulong now = 1000;
+    foreach (batch; 0 .. 6)
+    {
+        foreach (k; 0 .. 4)
+        {
+            ushort sport = cast(ushort)(46000 + batch * 10 + k);
+            size_t synLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+                    sport, 80, 3000 + cast(uint)(batch * 10 + k), 0, TCP_SYN, 16384, null, frame[]);
+            assert(e.tbl.ingest(frame[0 .. synLen], now, txBuf[]) > 0);
+        }
+        assert(e.tbl.activeRingsCount() == 4);
+        // Expire all 4 SYN_RECEIVED children via RexmtSyn backoff.
+        foreach (_; 0 .. 4)
+        {
+            now += 64_000;
+            reseed(e, now);
+            while (e.tbl.tickTimers(now, txBuf[], txLen) > 0) {}
+        }
+        int dummy;
+        if (batch % 2 == 0)
+        {
+            assert(e.tbl.accept(srv, dummy, srcIp, srcPort) == SocketError.wouldBlock);
+            assert(e.tbl.activeRingsCount() == 0);
+            assert(e.tbl.activeTimersCount() == 0);
+        }
+        // On odd batches, let spawnPassiveChild purge the full backlog directly.
+    }
+    int dummy;
+    assert(e.tbl.accept(srv, dummy, srcIp, srcPort) == SocketError.wouldBlock);
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+}

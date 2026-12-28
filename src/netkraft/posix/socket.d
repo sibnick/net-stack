@@ -141,6 +141,10 @@ enum ulong POSIX_FIN_PUMP_MS = 100;
 /// unanswered probes. [Ticket cf59875abd]
 enum uint POSIX_FIN_PUMP_PROBES_MAX = 300;
 
+/// Retry limit for a pending RST when ARP or routing fails.
+/// A busy sink does not count against this limit.
+enum uint POSIX_RST_RETRY_MAX = 10;
+
 /// Retry interval for a flush that deferred with no other clock:
 /// unresolved ARP, a failed segment, or a pacing hold. The persist
 /// timer carries it, so the retry re-enters the flush path.
@@ -388,12 +392,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
         /// ring carries the FIN instead of a plain segment. [Ticket 2b0ac86a6b]
         bool finPending;
         bool closeWaitSend; // application send requested in CLOSE_WAIT
+        bool rxShutdown; // SHUT_RD ran: discard later inbound payload
         // A data-after-close reset refused by the sink stays here until
         // commit-after-accept succeeds. The incoming segment owns these
         // fields so the retry has the same RST construction as the first try.
         bool rstPending;
         bool rstTimeoutClose; // an RTO close waits for RST acceptance
         bool listenerChildCloseRst; // listener close owns this pending RST
+        uint rstRetries; // failed or ARP-pending RST retries
         ubyte rstFlags;
         uint rstSeq;
         uint rstAck;
@@ -460,6 +466,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ulong persistIntvlMs; // current persist probe interval
         ubyte keepProbes; // keep-alive probes sent since the last peer answer
         uint finPumpProbes; // zero-window pumps sent since a deferred close
+        uint txRetryProbes; // failed non-finPending TX retries since last send
         CcState cc; // pacing schedule (ticket e8a828d3b3)
         void* osSockHandle;
         bool isIpv6;
@@ -467,6 +474,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte[16] localIp6;
         ubyte[16] peerIp6;
         bool peerIsIpv6;
+    }
+
+    /// Sink adapter that drops delivered reassembly bytes after SHUT_RD.
+    private struct DiscardSink
+    {
+    @safe @nogc nothrow:
+        void put(const(ubyte)[] b) @safe @nogc nothrow
+        {
+        }
     }
 
     /// Sink adapter that appends delivered reassembly bytes to a slot RX
@@ -1289,6 +1305,31 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return SocketError.wouldBlock;
     }
 
+    /// Remove dead unestablished children from a listener backlog while
+    /// keeping live SYN_RECEIVED and established children in FIFO order.
+    private void purgeDeadBacklog(TcpSlot* s)
+    {
+        if (s.blCount == 0)
+            return;
+        size_t kept = 0;
+        foreach (k; 0 .. s.blCount)
+        {
+            immutable int child = s.backlog[(s.blHead + k) & LISTEN_BACKLOG_MASK];
+            TcpSlot* c = &tslots[child];
+            if (!c.used)
+                continue;
+            if (!c.synAcked && c.state == TcpState.CLOSED)
+            {
+                releaseSlot(child);
+                continue;
+            }
+            s.backlog[kept] = child;
+            kept += 1;
+        }
+        s.blHead = 0;
+        s.blCount = kept;
+    }
+
     /// accept(2): hand out the first completed connection. The child
     /// descriptor already exists (BSD allocates it when the SYN,ACK
     /// goes out). wouldBlock when the backlog is empty.
@@ -1301,22 +1342,30 @@ struct SocketTableT(SocketLimits L = TestLimits)
         TcpSlot* s = &tslots[idx];
         if (s.state != TcpState.LISTEN)
             return SocketError.invalid;
-        if (s.blCount == 0)
+        while (s.blCount > 0)
         {
-            s.wakeDipRx = true; // drained: replay the next rise [Ticket 04c31c870b]
-            return SocketError.wouldBlock;
+            immutable int child = s.backlog[s.blHead];
+            s.blHead = (s.blHead + 1) & LISTEN_BACKLOG_MASK;
+            s.blCount -= 1;
+            TcpSlot* c = &tslots[child];
+            if (!c.used)
+                continue;
+            if (!c.synAcked && c.state == TcpState.CLOSED)
+            {
+                releaseSlot(child);
+                continue;
+            }
+            if (s.blCount == 0)
+                s.wakeDipRx = true; // drained: replay the next rise [Ticket 04c31c870b]
+            markEvent(FD_TCP_BASE + idx); // backlog depth moved
+            newFd = fdBase_ + FD_TCP_BASE + child;
+            peerIp = c.peerIp;
+            peerPort = c.peerPort;
+            return SocketError.ok;
         }
-        immutable int child = s.backlog[s.blHead];
-        s.blHead = (s.blHead + 1) & LISTEN_BACKLOG_MASK;
-        s.blCount -= 1;
-        if (s.blCount == 0)
-            s.wakeDipRx = true; // drained: replay the next rise [Ticket 04c31c870b]
-        markEvent(FD_TCP_BASE + idx); // backlog depth moved
-        TcpSlot* c = &tslots[child];
-        newFd = fdBase_ + FD_TCP_BASE + child;
-        peerIp = c.peerIp;
-        peerPort = c.peerPort;
-        return SocketError.ok;
+        s.wakeDipRx = true; // drained: replay the next rise [Ticket 04c31c870b]
+        markEvent(FD_TCP_BASE + idx);
+        return SocketError.wouldBlock;
     }
 
     /// send(2) on a connected socket. UDP writes one datagram to the
@@ -1408,6 +1457,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         written = n;
         if (s.txCount == s.txRing.length)
             s.wakeDipTx = true; // copy filled the ring to its bound
+        s.txRetryProbes = 0;
         size_t flen;
         bool busy;
         flushSegment(tidx, nowMs, txFrameBuf, flen, busy);
@@ -1467,7 +1517,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ringPeek(s.rxRing, s.rxHead, m, buf[0 .. m]);
             s.rxHead = (s.rxHead + m) & (s.rxRing.length - 1);
             s.rxCount = subExact(s.rxCount, m);
-            if (m > 0 && (s.state == TcpState.ESTABLISHED
+            if (m > 0 && !s.rxShutdown && (s.state == TcpState.ESTABLISHED
                     || s.state == TcpState.FIN_WAIT_1
                     || s.state == TcpState.FIN_WAIT_2))
             {
@@ -1544,6 +1594,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 {
                     c.rstPending = true;
                     c.rstTimeoutClose = false;
+                    c.rstRetries = 0;
                     c.rstFlags = cast(ubyte)(TCP_RST | TCP_ACK);
                     c.rstSeq = c.sndNxt.raw;
                     c.rstAck = c.rcvNxt.raw;
@@ -1641,6 +1692,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2
                     || s.state == TcpState.LAST_ACK || s.state == TcpState.CLOSING)
             {
+                if (s.rxCount > 0)
+                {
+                    sendSlotSegment(*s, TCP_RST | TCP_ACK, s.sndNxt.raw,
+                            s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+                    txLen = flen;
+                    releaseSlot(tidx);
+                    return SocketError.ok;
+                }
                 s.appClosed = true;
                 s.osSockHandle = null;
                 return SocketError.ok;
@@ -1879,6 +1938,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         TcpSlot* s = &tslots[tidx];
         if (!s.hasPeer)
             return SocketError.invalid;
+        s.rxShutdown = true;
         s.eofSeen = true;
         markEvent(FD_TCP_BASE + tidx);
         return SocketError.ok;
@@ -2129,16 +2189,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 s.state = TcpState.CLOSED;
                 s.softError = SocketError.timeout;
+                detachWireConn(cast(int) i);
+                clearSlotTimers(cast(int) i);
                 markEvent(FD_TCP_BASE + cast(int) i);
-                s.tt_rexmt.clear();
-                s.tt_persist.clear();
-                s.tt_keep.clear();
-                s.tt_delack.clear();
-                s.tt_fin_wait_2.clear();
-                s.tt_conn_est.clear();
-                s.pendingAck = false;
-                s.delackSegs = 0;
-                clearTimerBit(cast(int) i);
                 expired += 1;
             }
         return expired;
@@ -3196,6 +3249,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
         s.txSent += sendLen;
+        s.txRetryProbes = 0;
         if (carryFin)
         {
             // The FIN is on the wire: the slot now runs the normal
@@ -3264,6 +3318,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (res == SegSend.sent)
         {
             s.rstPending = false;
+            s.rstRetries = 0;
             if (s.rstTimeoutClose)
             {
                 s.rstTimeoutClose = false;
@@ -3274,12 +3329,30 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return res;
         }
         // The pending reset owns retry timing. Cancel RTO so an expired
-        // RTO cannot bypass the busy-retry deadline.
+        // RTO cannot bypass the retry deadline.
         s.tt_rexmt.clear();
         if (res == SegSend.sinkBusy)
+        {
             armTxBusyRetry(*s, nowMs);
+        }
         else
+        {
+            s.rstRetries += 1;
+            if (s.rstRetries > POSIX_RST_RETRY_MAX)
+            {
+                s.rstPending = false;
+                s.rstRetries = 0;
+                if (s.rstTimeoutClose)
+                {
+                    s.rstTimeoutClose = false;
+                    dropTimedOut(idx);
+                }
+                else
+                    releaseSlot(idx);
+                return res;
+            }
             armTxRetry(*s, nowMs);
+        }
         syncTimerBit(idx);
         return res;
     }
@@ -3308,9 +3381,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.keepProbes = 0;
         s.persistIntvlMs = 0;
         s.finPumpProbes = 0; // ticket cf59875abd: reset with the slot
+        s.txRetryProbes = 0;
         s.finPending = false; // ticket 2b0ac86a6b: the pump dies with the slot
         s.rstPending = false;
         s.rstTimeoutClose = false;
+        s.rstRetries = 0;
         s.listenerChildCloseRst = false;
         s.state = TcpState.CLOSED;
         s.softError = SocketError.timeout;
@@ -3432,6 +3507,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     // closes. Keep it pending until the sink accepts it.
                     s.rstPending = true;
                     s.rstTimeoutClose = true;
+                    s.rstRetries = 0;
                     s.listenerChildCloseRst = false;
                     s.rstFlags = outcome.seg.flags;
                     s.rstSeq = outcome.seg.seq;
@@ -3520,8 +3596,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 else if (!flushed && s.txCount > s.txSent && !s.tt_rexmt.armed)
                 {
                     // Ticket b2f72f1c7e: the retry deferred again, for
-                    // example the ARP entry is still pending. Keep the
-                    // short clock so the bytes never sit un-timed.
+                    // example the ARP entry is still pending. Stop after
+                    // POSIX_FIN_PUMP_PROBES_MAX so dead peers cannot spin.
+                    s.txRetryProbes += 1;
+                    if (s.txRetryProbes > POSIX_FIN_PUMP_PROBES_MAX)
+                    {
+                        dropTimedOut(idx);
+                        return 1;
+                    }
                     armTxRetry(*s, nowMs);
                 }
                 else
@@ -4017,7 +4099,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         TcpSlot* s = &tslots[listenIdx];
         if (s.blCount >= s.backlogLimit)
-            return 0;
+        {
+            purgeDeadBacklog(s);
+            if (s.blCount >= s.backlogLimit)
+                return 0;
+        }
         immutable int childIdx = findFreeTcpIdx();
         if (childIdx < 0)
             return 0;
@@ -4092,7 +4178,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         TcpSlot* s = &tslots[listenIdx];
         if (s.blCount >= s.backlogLimit)
-            return 0;
+        {
+            purgeDeadBacklog(s);
+            if (s.blCount >= s.backlogLimit)
+                return 0;
+        }
         immutable int childIdx = findFreeTcpIdx();
         if (childIdx < 0)
             return 0;
@@ -4163,7 +4253,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return 0; // a listener-close RST owns this slot until acceptance
         markEvent(FD_TCP_BASE + idx); // any accepted segment may move ready state
         if (s.appClosed && data.length > 0 && !th.isRst() && !th.isSyn()
-                && (s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.CLOSING
+                && (s.state == TcpState.ESTABLISHED || s.state == TcpState.CLOSE_WAIT
+                    || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.CLOSING
                     || s.state == TcpState.LAST_ACK
                     || s.state == TcpState.FIN_WAIT_2 || s.state == TcpState.TIME_WAIT)
                 && SeqForeign(th.seqNum()).add(cast(uint) data.length).gt(s.rcvNxt))
@@ -4175,6 +4266,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             immutable bool inputAck = th.isAck();
             s.rstPending = true;
             s.rstTimeoutClose = false;
+            s.rstRetries = 0;
             s.listenerChildCloseRst = false;
             s.rstFlags = inputAck ? cast(ubyte) TCP_RST : cast(ubyte)(TCP_RST | TCP_ACK);
             s.rstSeq = inputAck ? th.ackNum() : 0;
@@ -4205,23 +4297,21 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 }
                 s.softError = s.state == TcpState.SYN_SENT
                     ? SocketError.connRefused : SocketError.connReset;
+                detachWireConn(idx);
                 s.state = TcpState.CLOSED;
                 s.rxHead = 0;
                 s.rxCount = 0;
                 s.txHead = 0;
                 s.txCount = 0;
                 s.txSent = 0;
-                s.tt_rexmt.clear();
-                s.tt_persist.clear();
-                s.tt_keep.clear();
-                s.tt_delack.clear();
-                s.tt_fin_wait_2.clear();
-                s.tt_conn_est.clear();
-                s.pendingAck = false;
-                s.delackSegs = 0;
                 s.keepProbes = 0;
                 s.persistIntvlMs = 0;
-                clearTimerBit(idx);
+                s.finPumpProbes = 0;
+                s.txRetryProbes = 0;
+                s.rstPending = false;
+                s.rstTimeoutClose = false;
+                s.rstRetries = 0;
+                clearSlotTimers(idx);
                 return 0;
             }
             if (act == FlatRstAction.challengeAck && fres.hasSegmentOut)
@@ -4285,6 +4375,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 }
                 return flen;
             }
+            if (s.blCount >= s.backlogLimit)
+                purgeDeadBacklog(s);
             FlatSocketState fsL = makeFlatSlotState(*s, nowMs);
             fsL.st = TcpState.LISTEN;
             fsL.hasFid = true;
@@ -4402,7 +4494,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     // branch of ReassemblyBuf.insert with an empty queue.
                     if (data.length > 0)
                     {
-                        ringPush(s.rxRing, s.rxHead, s.rxCount, data);
+                        if (!s.rxShutdown)
+                            ringPush(s.rxRing, s.rxHead, s.rxCount, data);
                         s.rcvNxt = s.rcvNxt.add(cast(uint) data.length);
                         rbFast.rcvNxt = s.rcvNxt;
                     }
@@ -4611,11 +4704,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
             if (rb !is null)
             {
-                immutable size_t free = s.rxRing.length > s.rxCount ? s.rxRing.length - s.rxCount
-                    : 0;
-                RxRingSink sink;
-                sink.slot = &tslots[idx];
-                rb.insert(SeqForeign(th.seqNum()), data, cast(uint) free, &sink.put);
+                if (s.rxShutdown)
+                {
+                    DiscardSink sink;
+                    rb.insert(SeqForeign(th.seqNum()), data, cast(uint) s.rxRing.length, &sink.put);
+                }
+                else
+                {
+                    immutable size_t free = s.rxRing.length > s.rxCount
+                        ? s.rxRing.length - s.rxCount : 0;
+                    RxRingSink sink;
+                    sink.slot = &tslots[idx];
+                    rb.insert(SeqForeign(th.seqNum()), data, cast(uint) free, &sink.put);
+                }
                 s.rcvNxt = rb.rcvNxt;
             }
         }
