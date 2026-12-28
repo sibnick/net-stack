@@ -51,6 +51,20 @@ extern int netkraft_ffm_shutdown_wr(int fd);
 #define NK_PUMP_ERR_US 1000
 #define NK_PUMP_FFM_PARK_US 50000
 #define NK_PUMP_STACK_BYTES (4 * 1024 * 1024)
+#else /* !CONFIG_LIBNETKRAFT_MODE_FFM_MQ */
+#include <stdbool.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+#include <uk/sched.h>
+
+extern int netkraft_posix_inline_poll_seen(void);
+extern int netkraft_posix_set_poll_hook(int shard,
+		void (*fn)(int, void *), void *ctx);
+extern void netkraft_runtime_set_defer_tx_flush(int enable);
+
+#define NK_FALLBACK_IDLE_SPINS 32
+#define NK_FALLBACK_IDLE_NS 100000ULL
+#define NK_FALLBACK_ERR_NS 1000000ULL
 #endif /* CONFIG_LIBNETKRAFT_MODE_FFM_MQ */
 
 extern int netkraft_runtime_init(void);
@@ -202,6 +216,27 @@ static void *nk_pump_main(void *arg __attribute__((unused)))
 	}
 	return NULL;
 }
+#else /* !CONFIG_LIBNETKRAFT_MODE_FFM_MQ */
+static void nk_inline_fallback_pump(void)
+{
+	int idle_spins = 0;
+
+	while (1) {
+		int rv = netkraft_runtime_poll();
+		if (rv < 0) {
+			idle_spins = 0;
+			uk_sched_thread_sleep(NK_FALLBACK_ERR_NS);
+		} else if (rv > 0) {
+			idle_spins = 0;
+			uk_sched_yield();
+		} else if (idle_spins < NK_FALLBACK_IDLE_SPINS) {
+			idle_spins++;
+			uk_sched_yield();
+		} else {
+			uk_sched_thread_sleep(NK_FALLBACK_IDLE_NS);
+		}
+	}
+}
 #endif /* CONFIG_LIBNETKRAFT_MODE_FFM_MQ */
 
 static void __attribute__((constructor)) netkraft_auto_runtime_ctor(void)
@@ -265,6 +300,31 @@ static void __attribute__((constructor)) netkraft_auto_runtime_ctor(void)
 	}
 	uk_pr_info("netkraft-runtime: multi-shard FFM v4 ready\n");
 #else
-	uk_pr_info("netkraft-runtime: stack up, drain runs inline from epoll_wait\n");
+	if (!netkraft_posix_inline_poll_seen()) {
+		int epfd = epoll_create1(0);
+		if (epfd >= 0) {
+			struct epoll_event ev;
+			(void) epoll_wait(epfd, &ev, 1, 1);
+			close(epfd);
+		}
+	}
+	if (netkraft_posix_inline_poll_seen()) {
+		uk_pr_info("netkraft-runtime: stack up, drain runs inline from epoll_wait\n");
+	} else {
+		struct uk_thread *pump;
+
+		(void) netkraft_posix_set_poll_hook(0, NULL, NULL);
+		netkraft_runtime_set_defer_tx_flush(0);
+		pump = uk_sched_thread_create_fn0(uk_sched_current(),
+						   nk_inline_fallback_pump,
+						   0, 0, false, false,
+						   "nk-pump", NULL, NULL);
+		if (!pump) {
+			uk_pr_err("netkraft-runtime: fallback pump thread start failed\n");
+			exit(1);
+		}
+		uk_sched_yield();
+		uk_pr_info("netkraft-runtime: core lacks inline epoll hook, started fallback pump thread\n");
+	}
 #endif
 }

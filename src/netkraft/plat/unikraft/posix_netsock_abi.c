@@ -812,6 +812,13 @@ static nk_poll_hook_fn nk_poll_hook[NK_MAX_SHARDS];
 static void *nk_poll_hook_ctx[NK_MAX_SHARDS];
 static volatile int nk_draining[NK_MAX_SHARDS];
 static __thread int nk_inline_draining;
+static volatile int nk_inline_poll_seen;
+
+/* Report whether the Unikraft core called the inline epoll hook. */
+int netkraft_posix_inline_poll_seen(void)
+{
+	return __atomic_load_n(&nk_inline_poll_seen, __ATOMIC_ACQUIRE);
+}
 
 /* Register the inline drain round for a shard, or clear it with fn
  * NULL. Call at bring-up, before any wait. */
@@ -832,6 +839,8 @@ void netkraft_posix_epoll_inline_poll(void)
 	nk_poll_hook_fn hook;
 	int shard;
 
+	if (__builtin_expect(!nk_inline_poll_seen, 0))
+		__atomic_store_n(&nk_inline_poll_seen, 1, __ATOMIC_RELEASE);
 	if (nk_inline_draining)
 		return; /* nested epoll_wait: the outer drain owns this thread */
 	shard = netkraft_posix_thread_shard();

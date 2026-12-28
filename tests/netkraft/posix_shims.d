@@ -3646,3 +3646,203 @@ unittest
     assert(e.tbl.tickTimers(501, txBuf[], txLen) == 0 && txLen == 0);
     e.tbl.setEmitSink(null);
 }
+
+@("TCP: shutdownWrite FIN_WAIT_1 peer FIN+ACK then close releases slot and rings")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    ubyte[16] rxBuf;
+    size_t txLen;
+    size_t rxLen;
+    ubyte[4] srcIp;
+    ushort srcPort;
+
+    foreach (i; 0 .. 32)
+    {
+        ulong t0 = 1000 + cast(ulong) i * 100;
+        int cli = e.tbl.socket(SocketType.stream);
+        assert(cli >= 0);
+        uint iss;
+        handshakePeer(e, cli, t0, 16384, iss);
+        ushort port = e.tbl.localPortOf(cli);
+        assert(e.tbl.shutdownWrite(cli, t0 + 20, txBuf[], txLen) == SocketError.ok);
+        assert(txLen > 0);
+        size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+                8099, port, 40001, iss + 2, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+        assert(flen > 0);
+        assert(e.tbl.ingest(frame[0 .. flen], t0 + 30, txBuf[]) > 0);
+        assert(e.tbl.isOpen(cli));
+        assert(e.tbl.timeWaitCount() >= 1);
+        if (i == 0)
+            assert(e.tbl.timeWaitCount() == 1);
+        assert(e.tbl.recvFrom(cli, rxBuf[], rxLen, srcIp, srcPort) == SocketError.ok);
+        assert(rxLen == 0);
+        assert(e.tbl.close(cli, t0 + 40, txBuf[], txLen) == SocketError.ok);
+        assert(!e.tbl.isOpen(cli));
+        assert(e.tbl.activeRingsCount() == 0);
+        assert(e.tbl.activeTimersCount() == 0);
+    }
+}
+
+@("TCP: shutdownWrite FIN_WAIT_2 peer FIN then close releases slot and rings")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    assert(e.tbl.shutdownWrite(cli, 1020, txBuf[], txLen) == SocketError.ok);
+    ingestAckTo(e, port, 40001, iss + 2, 16384, 1030, txBuf[]);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.FIN_WAIT_2);
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 2, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1040, txBuf[]) > 0);
+    assert(e.tbl.isOpen(cli));
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.TIME_WAIT);
+    assert(e.tbl.timeWaitCount() == 1);
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.close(cli, 1050, txBuf[], txLen) == SocketError.ok);
+    assert(!e.tbl.isOpen(cli));
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+}
+
+@("TCP: simultaneous close via shutdownWrite then close releases slot and rings")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    assert(e.tbl.shutdownWrite(cli, 1020, txBuf[], txLen) == SocketError.ok);
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 1, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1030, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSING);
+    ingestAckTo(e, port, 40002, iss + 2, 16384, 1040, txBuf[]);
+    assert(e.tbl.isOpen(cli));
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.TIME_WAIT);
+    assert(e.tbl.timeWaitCount() == 1);
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.close(cli, 1050, txBuf[], txLen) == SocketError.ok);
+    assert(!e.tbl.isOpen(cli));
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+}
+
+@("TCP: passive CLOSE_WAIT shutdownWrite LAST_ACK keeps fd open until close")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+    size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 1, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+    assert(flen > 0);
+    assert(e.tbl.ingest(frame[0 .. flen], 1020, txBuf[]) > 0);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSE_WAIT);
+    assert(e.tbl.shutdownWrite(cli, 1030, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.LAST_ACK);
+    ingestAckTo(e, port, 40002, iss + 2, 16384, 1040, txBuf[]);
+    assert(e.tbl.isOpen(cli));
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
+    assert(e.tbl.activeTimersCount() == 0);
+    assert(e.tbl.close(cli, 1050, txBuf[], txLen) == SocketError.ok);
+    assert(!e.tbl.isOpen(cli));
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+}
+
+@("TCP: closing old unclosed TIME_WAIT fd does not detach reused 4-tuple")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    ubyte[32] rxBuf;
+    size_t txLen;
+    size_t rxLen;
+    ubyte[4] srcIp;
+    ushort srcPort;
+
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(srv >= 0);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 4) == SocketError.ok);
+
+    // Establish first passive connection from peerIp:45000 -> localIp:80.
+    size_t syn1 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45000, 80, 1000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. syn1], 1000, txBuf[]) > 0);
+    uint s1Seq, s1Ack;
+    ubyte s1Flags;
+    tcpOf(txBuf[], s1Seq, s1Ack, s1Flags);
+    assert(s1Flags == (TCP_SYN | TCP_ACK));
+    int oldFd;
+    ubyte[4] pip;
+    ushort pport;
+    assert(e.tbl.accept(srv, oldFd, pip, pport) == SocketError.ok);
+    size_t ack1 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45000, 80, 1001, s1Seq + 1, TCP_ACK, 16384, null, frame[]);
+    e.tbl.ingest(frame[0 .. ack1], 1010, txBuf[]);
+
+    // Half-close and receive peer FIN+ACK so oldFd enters TIME_WAIT while still open.
+    assert(e.tbl.shutdownWrite(oldFd, 1020, txBuf[], txLen) == SocketError.ok);
+    size_t fin1 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45000, 80, 1001, s1Seq + 2, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. fin1], 1030, txBuf[]) > 0);
+    assert(e.tbl.isOpen(oldFd));
+    assert(e.tbl.timeWaitCount() == 1);
+
+    // RFC 1122 SYN reuse on the exact same 4-tuple while oldFd is still open.
+    size_t syn2 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45000, 80, 50000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. syn2], 1040, txBuf[]) > 0);
+    uint s2Seq, s2Ack;
+    ubyte s2Flags;
+    tcpOf(txBuf[], s2Seq, s2Ack, s2Flags);
+    assert(s2Flags == (TCP_SYN | TCP_ACK));
+    int newFd;
+    assert(e.tbl.accept(srv, newFd, pip, pport) == SocketError.ok);
+    size_t ack2 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45000, 80, 50001, s2Seq + 1, TCP_ACK, 16384, null, frame[]);
+    e.tbl.ingest(frame[0 .. ack2], 1050, txBuf[]);
+
+    // Close oldFd and verify newFd still receives data on the reused 4-tuple.
+    assert(e.tbl.close(oldFd, 1060, txBuf[], txLen) == SocketError.ok);
+    assert(!e.tbl.isOpen(oldFd));
+    size_t data2 = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            45000, 80, 50001, s2Seq + 1, TCP_PSH | TCP_ACK, 16384,
+            cast(const(ubyte)[]) "ok", frame[]);
+    e.tbl.ingest(frame[0 .. data2], 1070, txBuf[]);
+    assert(e.tbl.recvFrom(newFd, rxBuf[], rxLen, srcIp, srcPort) == SocketError.ok);
+    assert(rxLen == 2 && rxBuf[0 .. 2] == "ok");
+}

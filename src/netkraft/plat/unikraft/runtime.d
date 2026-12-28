@@ -565,6 +565,7 @@ else
     private __gshared int[table.NDESCRIPTORS] activePos;
     private __gshared int activeCount;
     private __gshared ulong lastRearmMs;
+    private __gshared bool deferTxFlush = false;
 
     version (NETKRAFT_DIAG)
     {
@@ -704,9 +705,18 @@ else
             return -6;
 
         version (NETKRAFT_DEFER_TX_FLUSH)
-            device.setDeferTxFlush(true);
+            deferTxFlush = true;
+        else
+            deferTxFlush = false;
+        device.setDeferTxFlush(deferTxFlush);
 
         return 0;
+    }
+
+    extern (C) void netkraft_runtime_set_defer_tx_flush(int enable) @trusted
+    {
+        deferTxFlush = (enable != 0);
+        device.setDeferTxFlush(deferTxFlush);
     }
 
     private void activeAdd(int fd) @trusted
@@ -750,6 +760,7 @@ else
             diagLastRound = diagEntryMs;
         }
 
+        int work = 0;
         netkraft_posix_lock();
         if (device.txPending() > 0)
         {
@@ -759,6 +770,8 @@ else
                     diagTxPendMax = device.txPending();
             }
             immutable size_t n = device.flushAllTx();
+            if (n > 0)
+                work = 1;
             version (NETKRAFT_DIAG)
             {
                 if (n > 0) diagFlush++;
@@ -780,6 +793,7 @@ else
         ulong nowMs = clock.monotonicMs();
         while (device.recvPacketChecked(rxBuffer[], len, tsNs, hwCsumValid))
         {
+            work = 1;
             version (NETKRAFT_DIAG)
                 diagRx++;
             immutable ulong pktMs = tsNs / 1_000_000;
@@ -796,6 +810,7 @@ else
 
         while (table.tickTimers(nowMs, txBuffer[], len) > 0)
         {
+            work = 1;
             version (NETKRAFT_DIAG)
                 diagTicks++;
             if (!stageOut(len))
@@ -814,6 +829,8 @@ else
                     diagTxPendMax = device.txPending();
             }
             immutable size_t n = device.flushAllTx();
+            if (n > 0)
+                work = 1;
             version (NETKRAFT_DIAG)
             {
                 if (n > 0) diagFlush++;
@@ -822,7 +839,10 @@ else
         }
 
         if (hasPosixTxHold(0))
+        {
             flushPosixTxHold(0);
+            work = 1;
+        }
 
         InlineWakeItem[64] localWakes;
         size_t localN = 0;
@@ -919,10 +939,12 @@ else
 
         for (size_t i = 0; i < localN; i++)
             netkraft_posix_wake_commit(localWakes[i].handle, localWakes[i].evset, localWakes[i].evclr);
+        if (localN > 0)
+            work = 1;
 
         version (NETKRAFT_DIAG)
             diagWindow(nowMs);
-        return 0;
+        return work;
     }
 
     extern (C) void nk_inline_poll(int shard, void* ctx)
@@ -961,7 +983,7 @@ else
     {
         if (!device.stageTxBatched(data[0 .. len], table.takeTxChecksumSeed()))
             return 0;
-        version (NETKRAFT_DEFER_TX_FLUSH)
+        if (deferTxFlush)
         {
             if (device.txPending() >= 16)
                 device.flushAllTx();

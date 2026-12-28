@@ -1467,14 +1467,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ringPeek(s.rxRing, s.rxHead, m, buf[0 .. m]);
             s.rxHead = (s.rxHead + m) & (s.rxRing.length - 1);
             s.rxCount = subExact(s.rxCount, m);
-            if (m > 0)
+            if (m > 0 && (s.state == TcpState.ESTABLISHED
+                    || s.state == TcpState.FIN_WAIT_1
+                    || s.state == TcpState.FIN_WAIT_2))
             {
                 s.rxWindowDirty = true;
                 noteDeadline(0);
                 syncTimerBit(tidx);
-                if (s.rxCount == 0)
-                    s.wakeDipRx = true; // drained: replay the next rise [Ticket 1289ad1f34]
             }
+            if (m > 0 && s.rxCount == 0)
+                s.wakeDipRx = true; // drained: replay the next rise [Ticket 1289ad1f34]
             n = m;
             return SocketError.ok;
         }
@@ -2539,6 +2541,43 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.rxCount = 0;
     }
 
+    /// Remove tidx from tcpConnMap only when the entry still points to tidx.
+    /// A detached TIME_WAIT or CLOSED slot must not remove a newer connection
+    /// that reused the same 4-tuple.
+    private void detachWireConn(int tidx)
+    {
+        if (tidx < 0 || tidx >= MAX_TCP_SOCKETS)
+            return;
+        TcpSlot* s = &tslots[tidx];
+        if (!s.hasPeer)
+            return;
+        FlowTuple key = s.peerIsIpv6
+            ? connKey6(s.localIp6, s.localPort, s.peerIp6, s.peerPort)
+            : connKey(s.localIp, s.localPort, s.peerIp, s.peerPort);
+        int cur;
+        if (tcpConnMap.lookup(key, cur) && cur == tidx)
+            tcpConnMap.remove(key);
+    }
+
+    /// Clear all protocol timers and deferred TX/ACK flags for one slot.
+    private void clearSlotTimers(int tidx)
+    {
+        if (tidx < 0 || tidx >= MAX_TCP_SOCKETS)
+            return;
+        TcpSlot* s = &tslots[tidx];
+        s.tt_rexmt.clear();
+        s.tt_persist.clear();
+        s.tt_keep.clear();
+        s.tt_delack.clear();
+        s.tt_fin_wait_2.clear();
+        s.tt_conn_est.clear();
+        s.pendingAck = false;
+        s.delackSegs = 0;
+        s.finPending = false;
+        s.rxWindowDirty = false;
+        syncTimerBit(tidx);
+    }
+
     private void releaseSlot(int tidx)
     {
         if (tidx < 0 || tidx >= MAX_TCP_SOCKETS)
@@ -2547,13 +2586,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (!s.used)
             return;
         markEvent(FD_TCP_BASE + tidx); // the fd stops resolving
-        if (s.hasPeer)
-        {
-            if (s.peerIsIpv6)
-                tcpConnMap.remove(connKey6(s.localIp6, s.localPort, s.peerIp6, s.peerPort));
-            else
-                tcpConnMap.remove(connKey(s.localIp, s.localPort, s.peerIp, s.peerPort));
-        }
+        detachWireConn(tidx);
         if (s.state == TcpState.LISTEN)
         {
             if (s.isIpv6)
@@ -3263,6 +3296,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             releaseSlot(idx);
             return;
         }
+        detachWireConn(idx);
         s.tt_rexmt.clear();
         s.tt_persist.clear();
         s.tt_keep.clear();
@@ -3625,7 +3659,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             if (s.state == TcpState.FIN_WAIT_2)
             {
-                releaseSlot(idx);
+                if (s.appClosed)
+                {
+                    releaseSlot(idx);
+                }
+                else
+                {
+                    detachWireConn(idx);
+                    s.state = TcpState.CLOSED;
+                    s.eofSeen = true;
+                    clearSlotTimers(idx);
+                    markEvent(FD_TCP_BASE + idx);
+                }
                 return 1;
             }
             s.tt_fin_wait_2.clear();
@@ -3807,7 +3852,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
         }
         if (s.appClosed)
+        {
             releaseSlot(tidx);
+            return;
+        }
+        detachWireConn(tidx);
+        s.state = TcpState.TIME_WAIT;
+        clearSlotTimers(tidx);
+        markEvent(FD_TCP_BASE + tidx);
     }
 
     /// Clear every TIME_WAIT entry whose 2MSL timer reached expireMs.
@@ -4530,7 +4582,17 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 ackFlush = true;
             if (fres.closeSocket)
             {
-                releaseSlot(idx);
+                if (s.appClosed)
+                {
+                    releaseSlot(idx);
+                }
+                else
+                {
+                    detachWireConn(idx);
+                    s.state = TcpState.CLOSED;
+                    clearSlotTimers(idx);
+                    markEvent(FD_TCP_BASE + idx);
+                }
                 return 0;
             }
             if (fres.nextState == TcpState.TIME_WAIT && s.state == TcpState.CLOSING)
@@ -4571,7 +4633,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             s.eofSeen = true;
         }
 
-        s.state = fres.nextState == TcpState.TIME_WAIT ? TcpState.FIN_WAIT_2 : fres.nextState;
+        s.state = fres.nextState;
         if (fres.nextState == TcpState.FIN_WAIT_2)
             armFinWait2(*s, idx, nowMs);
 

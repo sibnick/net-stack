@@ -54,7 +54,19 @@ extern int netkraft_posix_set_poll_hook(int shard,
 		void (*fn)(int, void *), void *ctx);
 
 static int st_eventfd = -1;
+static int st_probe_calls;
 static int st_hook_calls;
+
+static void st_probe_hook(int shard, void *ctx)
+{
+	(void) shard;
+	(void) ctx;
+	st_probe_calls++;
+	if (st_probe_calls == 1 && st_eventfd >= 0) {
+		uint64_t one = 1;
+		(void) write(st_eventfd, &one, sizeof(one));
+	}
+}
 
 static void st_inline_hook(int shard, void *ctx)
 {
@@ -167,7 +179,7 @@ int netkraft_posix_selftest(void)
 
 #if defined(CONFIG_LIBPOSIX_EVENTFD) && defined(CONFIG_LIBPOSIX_FDTAB)
 	/* 7b. An infinite epoll wait must keep slicing until the hook
-	 * produces an event. The old patch returned zero after one slice. */
+	 * produces an event. Skip when the core lacks the inline hook. */
 	evfd = uk_sys_eventfd(0, 0);
 	if (evfd < 0)
 		ST_FAIL(19, "eventfd rc %d errno %d", evfd, errno);
@@ -181,17 +193,29 @@ int netkraft_posix_selftest(void)
 	if (rc != 0)
 		ST_FAIL(21, "epoll_ctl eventfd rc %d errno %d", rc, errno);
 	st_eventfd = evfd;
-	st_hook_calls = 0;
-	rc = netkraft_posix_set_poll_hook(0, st_inline_hook, 0);
+	st_probe_calls = 0;
+	rc = netkraft_posix_set_poll_hook(0, st_probe_hook, 0);
 	if (rc != 0)
 		ST_FAIL(22, "set poll hook rc %d", rc);
-	rc = epoll_wait(epfd2, &ev2, 1, -1);
+	(void) epoll_wait(epfd2, &ev2, 1, 1);
 	(void) netkraft_posix_set_poll_hook(0, 0, 0);
-	if (rc < 1 || (ev2.events & EPOLLIN) == 0)
-		ST_FAIL(23, "infinite epoll_wait rc %d events 0x%x calls %d",
-		        rc, (unsigned) ev2.events, st_hook_calls);
-	if (st_hook_calls < 3)
-		ST_FAIL(24, "infinite epoll_wait calls %d", st_hook_calls);
+	if (st_probe_calls == 0) {
+		printf("SELFTEST step 7b: skipped (core lacks inline epoll hook)\n");
+	} else {
+		uint64_t one;
+		(void) read(evfd, &one, sizeof(one));
+		st_hook_calls = 0;
+		rc = netkraft_posix_set_poll_hook(0, st_inline_hook, 0);
+		if (rc != 0)
+			ST_FAIL(22, "set poll hook rc %d", rc);
+		rc = epoll_wait(epfd2, &ev2, 1, -1);
+		(void) netkraft_posix_set_poll_hook(0, 0, 0);
+		if (rc < 1 || (ev2.events & EPOLLIN) == 0)
+			ST_FAIL(23, "infinite epoll_wait rc %d events 0x%x calls %d",
+			        rc, (unsigned) ev2.events, st_hook_calls);
+		if (st_hook_calls < 3)
+			ST_FAIL(24, "infinite epoll_wait calls %d", st_hook_calls);
+	}
 	close(epfd2);
 	close(evfd);
 #endif
