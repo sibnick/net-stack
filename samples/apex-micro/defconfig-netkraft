@@ -1,0 +1,36 @@
+# apex-micro over NetKraft [Ticket b726e4f015].
+#
+# Same shape on the pinned sibnick/unikraft fork (inline epoll hook
+# present) and on upstream staging (runtime_init.c detects the missing
+# hook and starts the nk-pump fallback thread automatically).
+
+CONFIG_ARCH_X86_64=y
+CONFIG_PLAT_KVM=y
+
+CONFIG_APPAPEXMICRO=y
+
+CONFIG_LIBNETKRAFT=y
+CONFIG_LIBNETKRAFT_AUTO_RUNTIME=y
+CONFIG_LIBNETKRAFT_MODE_INLINE_EPOLL=y
+CONFIG_LIBNETKRAFT_SERVE_LIMITS=y
+
+# The boot selftest needs the core epoll hook to pass fully. Turn it
+# off: it would only add boot noise on staging and no signal here.
+CONFIG_LIBNETKRAFT_SELFTEST=n
+
+CONFIG_LIBPOSIX_SOCKET=y
+CONFIG_LIBPOSIX_SOCKET_POLLED=y
+CONFIG_LIBPOSIX_POLL=y
+
+# ServeLimits raises the socket table to 2048 descriptors and the
+# listen backlog to 1024. Size the fd table so wrk -c512 fits.
+CONFIG_LIBPOSIX_FDTAB_MAXFDS=4096
+
+CONFIG_LIBVIRTIO_NET=y
+CONFIG_LIBVIRTIO_PCI=y
+
+CONFIG_LIBUKBOOT_MAINTHREAD=y
+
+# The model dispatch chain needs more than the 64 KB default stack
+# [Ticket 531cc82d4b].
+CONFIG_STACK_SIZE_PAGE_ORDER=6

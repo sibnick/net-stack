@@ -1,0 +1,297 @@
+"""Workload execution (smoke, bench, stress) and wrk output parsing."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .config import SampleSpec
+
+
+REQ_SEC_RE = re.compile(r"Requests/sec:\s*([0-9]+(?:\.[0-9]+)?)")
+LAT_P50_RE = re.compile(r"^\s*50%\s+([0-9.]+)(us|ms|s)\s*$", re.MULTILINE)
+LAT_P99_RE = re.compile(r"^\s*99%\s+([0-9.]+)(us|ms|s)\s*$", re.MULTILINE)
+NON2XX_RE = re.compile(r"Non-2xx or 3xx responses:\s*(\d+)", re.IGNORECASE)
+SOCK_ERR_RE = re.compile(
+    r"Socket errors:\s*connect\s*(\d+),\s*read\s*(\d+),\s*write\s*(\d+),\s*timeout\s*(\d+)"
+)
+
+
+@dataclass
+class WorkloadOutcome:
+    smoke_ok: bool = False
+    req_s: float = 0.0
+    p50_ms: float = 0.0
+    p99_ms: float = 0.0
+    non2xx: int = 0
+    socket_errors: int = 0
+    error: str = ""
+    raw_log: str = ""
+    # Per-path bench rows: {"path", "req_s", "p50_ms", "p99_ms",
+    # "non2xx", "socket_errors"}. The top-level metrics mirror the
+    # first row so single-path runs report unchanged.
+    bench: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _to_ms(value: float, unit: str) -> float:
+    if unit == "us":
+        return round(value / 1000.0, 3)
+    if unit == "s":
+        return round(value * 1000.0, 3)
+    return round(value, 3)
+
+
+def parse_wrk_output(text: str) -> dict[str, Any]:
+    req_m = REQ_SEC_RE.search(text)
+    p50_m = LAT_P50_RE.search(text)
+    p99_m = LAT_P99_RE.search(text)
+    non2xx_m = NON2XX_RE.search(text)
+    sock_m = SOCK_ERR_RE.search(text)
+
+    sock_errs = sum(int(sock_m.group(i)) for i in range(1, 5)) if sock_m else 0
+    return {
+        "req_s": float(req_m.group(1)) if req_m else 0.0,
+        "p50_ms": _to_ms(float(p50_m.group(1)), p50_m.group(2)) if p50_m else 0.0,
+        "p99_ms": _to_ms(float(p99_m.group(1)), p99_m.group(2)) if p99_m else 0.0,
+        "non2xx": int(non2xx_m.group(1)) if non2xx_m else 0,
+        "socket_errors": sock_errs,
+    }
+
+
+def wait_for_http_ready(
+    host: str,
+    port: int,
+    sample: SampleSpec,
+    timeout_s: float = 45.0,
+) -> tuple[bool, str]:
+    url = f"http://{host}:{port}{sample.health_path}"
+    deadline = time.monotonic() + timeout_s
+    last_err = "timeout"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2.0) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                if resp.status == sample.health_expect_status:
+                    if not sample.health_expect_regex or re.search(
+                        sample.health_expect_regex, body
+                    ):
+                        return True, f"HTTP {resp.status} ok"
+                    last_err = f"body mismatch: {body[:120]!r}"
+                else:
+                    last_err = f"status {resp.status} != {sample.health_expect_status}"
+        except Exception as exc:
+            last_err = str(exc)
+        time.sleep(0.5)
+    return False, last_err
+
+
+def parse_bench_entry(entry: str) -> dict[str, str]:
+    """Split a bench path entry into method and path.
+
+    "/user/42" routes a GET; "POST /user" routes a POST. Only these
+    two shapes are accepted.
+    """
+    parts = entry.split(None, 1)
+    if len(parts) == 2 and parts[0].isupper() and parts[1].startswith("/"):
+        return {"method": parts[0], "path": parts[1]}
+    if entry.startswith("/"):
+        return {"method": "GET", "path": entry}
+    raise ValueError(
+        f"bench path entry must be '/path' or 'METHOD /path', got {entry!r}"
+    )
+
+
+def run_host_workload(
+    host: str,
+    port: int,
+    sample: SampleSpec,
+    suites: tuple[str, ...],
+    wrk_bin: str = "wrk",
+    bench_conns: int = 64,
+    bench_dur_s: int = 15,
+    bench_threads: int = 4,
+    ready_timeout_s: float = 45.0,
+    bench_paths: list[str] | None = None,
+    wrk_log_dir: Path | None = None,
+) -> WorkloadOutcome:
+    """Run smoke/bench/stress suites directly from the local host against host:port."""
+    logs: list[str] = []
+    outcome = WorkloadOutcome()
+
+    ok, msg = wait_for_http_ready(host, port, sample, timeout_s=ready_timeout_s)
+    logs.append(f"[READY] ok={ok} msg={msg}")
+    if not ok:
+        outcome.error = f"boot/health timeout: {msg}"
+        outcome.raw_log = "\n".join(logs) + "\n"
+        return outcome
+
+    outcome.smoke_ok = True
+    url = f"http://{host}:{port}{sample.health_path}"
+
+    if "smoke" in suites:
+        for i in range(5):
+            try:
+                with urllib.request.urlopen(url, timeout=5.0) as resp:
+                    _ = resp.read()
+                    if resp.status != sample.health_expect_status:
+                        outcome.smoke_ok = False
+                        outcome.non2xx += 1
+                        logs.append(f"[SMOKE {i}] bad status {resp.status}")
+            except Exception as exc:
+                outcome.smoke_ok = False
+                outcome.socket_errors += 1
+                logs.append(f"[SMOKE {i}] error: {exc}")
+        logs.append(f"[SMOKE] ok={outcome.smoke_ok}")
+
+    if "bench" in suites or "stress" in suites:
+        dur = bench_dur_s * 2 if "stress" in suites else bench_dur_s
+        conns = max(bench_conns, 128) if "stress" in suites else bench_conns
+        entries = [parse_bench_entry(e) for e in (bench_paths or [sample.health_path])]
+        for idx, entry in enumerate(entries):
+            cmd = [
+                wrk_bin,
+                f"-t{bench_threads}",
+                f"-c{conns}",
+                f"-d{dur}s",
+                "--latency",
+                f"http://{host}:{port}{entry['path']}",
+            ]
+            if entry["method"] != "GET":
+                if wrk_log_dir is None:
+                    raise ValueError("wrk_log_dir required for non-GET bench paths")
+                lua = wrk_log_dir / f"bench-{idx}.lua"
+                lua.write_text(f"wrk.method = '{entry['method']}'\n", encoding="utf-8")
+                cmd += ["-s", str(lua)]
+            logs.append(f"[WRK {idx}] {' '.join(cmd)}")
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            logs.append(proc.stdout)
+            if wrk_log_dir is not None:
+                (wrk_log_dir / f"wrk-{idx}.log").write_text(
+                    proc.stdout, encoding="utf-8"
+                )
+            parsed = parse_wrk_output(proc.stdout)
+            label = (
+                entry["path"]
+                if entry["method"] == "GET"
+                else f"{entry['method']} {entry['path']}"
+            )
+            outcome.bench.append({"path": label, **parsed})
+            # Error counters span every path: a clean first path must
+            # not mask a broken route on another path.
+            outcome.non2xx += parsed["non2xx"]
+            outcome.socket_errors += parsed["socket_errors"]
+            # The first path is the primary row: the top-level latency
+            # and throughput keep their single-URL meaning.
+            if idx == 0:
+                outcome.req_s = parsed["req_s"]
+                outcome.p50_ms = parsed["p50_ms"]
+                outcome.p99_ms = parsed["p99_ms"]
+                if proc.returncode != 0:
+                    outcome.error = f"wrk exited with code {proc.returncode}"
+
+    outcome.raw_log = "\n".join(logs) + "\n"
+    return outcome
+
+
+def render_cloud_client_script(
+    target_ip: str,
+    target_port: int,
+    sample: SampleSpec,
+    suites: tuple[str, ...],
+    bench_conns: int = 64,
+    bench_dur_s: int = 15,
+    bench_threads: int = 4,
+    serve_http: bool = True,
+) -> str:
+    """Render an Ubuntu cloud-init startup script for ephemeral EC2/GCP client VMs."""
+    do_bench = "1" if ("bench" in suites or "stress" in suites) else "0"
+    dur = bench_dur_s * 2 if "stress" in suites else bench_dur_s
+    conns = max(bench_conns, 128) if "stress" in suites else bench_conns
+    http_line = (
+        "nohup python3 -m http.server 80 >/root/httpd.log 2>&1 &" if serve_http else ""
+    )
+
+    return f"""#!/bin/bash
+set -u
+exec > >(tee -a /root/diag.txt) 2>&1
+echo "=== NKTEST_CLIENT_START $(date -Is) ==="
+cd /root
+{http_line}
+export DEBIAN_FRONTEND=noninteractive
+if [ "{do_bench}" = "1" ] && ! command -v wrk >/dev/null 2>&1; then
+  apt-get update -qq >/tmp/apt.log 2>&1
+  apt-get install -y -qq wrk curl >>/tmp/apt.log 2>&1 || true
+fi
+
+URL="http://{target_ip}:{target_port}{sample.health_path}"
+READY=0
+for i in $(seq 1 60); do
+  CODE=$(curl -s -o /root/health.body --max-time 2 -w "%{{http_code}}" "$URL" || echo 000)
+  if [ "$CODE" = "{sample.health_expect_status}" ]; then
+    READY=1
+    echo "TARGET_READY try=$i"
+    break
+  fi
+  sleep 2
+done
+
+if [ "$READY" != "1" ]; then
+  echo '{{"smoke_ok": false, "error": "target_health_timeout"}}' > /root/result.json
+  echo "NKTEST_RESULT_JSON:$(cat /root/result.json)"
+  echo "ALL_DONE"
+  exit 0
+fi
+
+SMOKE_ERR=0
+for i in 1 2 3 4 5; do
+  CODE=$(curl -s -o /dev/null --max-time 5 -w "%{{http_code}}" "$URL" || echo 000)
+  if [ "$CODE" != "{sample.health_expect_status}" ]; then
+    SMOKE_ERR=$((SMOKE_ERR + 1))
+  fi
+done
+
+if [ "{do_bench}" = "1" ] && command -v wrk >/dev/null 2>&1; then
+  wrk -t2 -c16 -d5s "$URL" >/dev/null 2>&1 || true
+  wrk -t{bench_threads} -c{conns} -d{dur}s --latency "$URL" > /root/wrk.txt 2>&1 || true
+  cat /root/wrk.txt
+else
+  : > /root/wrk.txt
+fi
+
+SMOKE_ERR="$SMOKE_ERR" python3 - <<'PY' > /root/result.json
+import json, os, re
+txt = open("/root/wrk.txt").read()
+def to_ms(v, u):
+    return round(v / 1000.0, 3) if u == "us" else (round(v * 1000.0, 3) if u == "s" else round(v, 3))
+req_m = re.search(r"Requests/sec:\\s*([0-9.]+)", txt)
+p50_m = re.search(r"^\\s*50%\\s+([0-9.]+)(us|ms|s)\\s*$", txt, re.M)
+p99_m = re.search(r"^\\s*99%\\s+([0-9.]+)(us|ms|s)\\s*$", txt, re.M)
+n2_m = re.search(r"Non-2xx or 3xx responses:\\s*(\\d+)", txt, re.I)
+se_m = re.search(r"Socket errors:\\s*connect\\s*(\\d+),\\s*read\\s*(\\d+),\\s*write\\s*(\\d+),\\s*timeout\\s*(\\d+)", txt)
+out = {{
+    "smoke_ok": int(os.environ.get("SMOKE_ERR", "1")) == 0,
+    "req_s": float(req_m.group(1)) if req_m else 0.0,
+    "p50_ms": to_ms(float(p50_m.group(1)), p50_m.group(2)) if p50_m else 0.0,
+    "p99_ms": to_ms(float(p99_m.group(1)), p99_m.group(2)) if p99_m else 0.0,
+    "non2xx": int(n2_m.group(1)) if n2_m else 0,
+    "socket_errors": sum(int(se_m.group(i)) for i in range(1, 5)) if se_m else 0,
+    "error": "",
+}}
+print(json.dumps(out))
+PY
+echo "NKTEST_RESULT_JSON:$(cat /root/result.json)"
+echo "ALL_DONE"
+"""

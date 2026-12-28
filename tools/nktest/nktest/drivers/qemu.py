@@ -1,0 +1,515 @@
+"""QEMU/KVM driver supporting local execution and remote SSH hosts (e.g. msi)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from ..builder import BuildArtifact
+from ..config import EnvConfig, HostConfig, SampleSpec
+from ..planner import MatrixCell
+from ..workloads import (
+    WorkloadOutcome,
+    parse_bench_entry,
+    parse_wrk_output,
+    run_host_workload,
+)
+from . import Driver, RunOptions
+
+
+# Runs on the remote host inside the generated runner. Parses every
+# wrk log of a per-path bench pass into result.json: "bench" lists one
+# row per path, and the legacy top-level metrics mirror the first row.
+# Kept as a plain string so brace-heavy Python needs no f-string
+# escaping.
+_REMOTE_BENCH_PY = r"""
+import json, os, re, subprocess
+
+def parse(txt):
+    def to_ms(v, u):
+        return round(v / 1000.0, 3) if u == "us" else (round(v * 1000.0, 3) if u == "s" else round(v, 3))
+    req_m = re.search(r"Requests/sec:\s*([0-9.]+)", txt)
+    p50_m = re.search(r"^\s*50%\s+([0-9.]+)(us|ms|s)\s*$", txt, re.M)
+    p99_m = re.search(r"^\s*99%\s+([0-9.]+)(us|ms|s)\s*$", txt, re.M)
+    n2_m = re.search(r"Non-2xx or 3xx responses:\s*(\d+)", txt, re.I)
+    se_m = re.search(r"Socket errors:\s*connect\s*(\d+),\s*read\s*(\d+),\s*write\s*(\d+),\s*timeout\s*(\d+)", txt)
+    return {
+        "req_s": float(req_m.group(1)) if req_m else 0.0,
+        "p50_ms": to_ms(float(p50_m.group(1)), p50_m.group(2)) if p50_m else 0.0,
+        "p99_ms": to_ms(float(p99_m.group(1)), p99_m.group(2)) if p99_m else 0.0,
+        "non2xx": int(n2_m.group(1)) if n2_m else 0,
+        "socket_errors": sum(int(se_m.group(i)) for i in range(1, 5)) if se_m else 0,
+    }
+
+run_dir = os.environ["RUN_DIR"]
+entries = json.loads(os.environ["BENCH_JSON"])
+bench = []
+for idx, e in enumerate(entries):
+    args = [os.environ["WRK_BIN"],
+            "-t" + os.environ["THREADS"],
+            "-c" + os.environ["CONNS"],
+            "-d" + os.environ["DUR"] + "s",
+            "--latency", os.environ["TARGET"] + e["path"]]
+    if e["method"] != "GET":
+        lua = os.path.join(run_dir, "bench-%d.lua" % idx)
+        with open(lua, "w") as fh:
+            fh.write("wrk.method = '%s'\n" % e["method"])
+        args += ["-s", lua]
+    log = os.path.join(run_dir, "wrk-%d.log" % idx)
+    with open(log, "w") as fh:
+        try:
+            subprocess.run(args, stdout=fh, stderr=subprocess.STDOUT)
+        except OSError as exc:
+            fh.write("wrk run failed: %s\n" % exc)
+    with open(log) as fh:
+        row = parse(fh.read())
+    row["path"] = e["path"] if e["method"] == "GET" else e["method"] + " " + e["path"]
+    bench.append(row)
+
+first = bench[0] if bench else parse("")
+out = {k: first[k] for k in ("req_s", "p50_ms", "p99_ms")}
+# Error counters span every bench path: one clean path must not hide
+# another path's broken route.
+out["non2xx"] = sum(r["non2xx"] for r in bench)
+out["socket_errors"] = sum(r["socket_errors"] for r in bench)
+out["smoke_ok"] = int(os.environ.get("SMOKE_ERR", "1")) == 0
+out["bench"] = bench
+out["error"] = ""
+src = os.path.join(run_dir, "wrk-0.log")
+if os.path.exists(src):
+    with open(os.environ["WRK_LOG"], "w") as dst, open(src) as fh:
+        dst.write(fh.read())
+print(json.dumps(out))
+"""
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _build_qemu_cmd(
+    kernel_path: str,
+    initrd_path: str | None,
+    sample: SampleSpec,
+    cell: MatrixCell,
+    accel: str,
+    netdev_arg: str,
+    mac: str,
+) -> list[str]:
+    cmd = ["qemu-system-x86_64"]
+    if accel == "kvm":
+        cmd.extend(["-machine", "pc,accel=kvm", "-cpu", "host"])
+    else:
+        cmd.extend(["-cpu", "qemu64,+pdpe1gb,+rdrand,+rdseed"])
+    cmd.extend(
+        ["-smp", str(cell.vcpus), "-m", str(sample.mem_mb), "-kernel", kernel_path]
+    )
+    if initrd_path:
+        cmd.extend(["-initrd", initrd_path])
+    if sample.app_args:
+        cmd.extend(["-append", sample.app_args])
+    cmd.extend(["-netdev", netdev_arg])
+
+    dev = f"virtio-net-pci,netdev=net0,mac={mac}"
+    if cell.queues > 1:
+        vectors = 2 * cell.queues + 2
+        dev += f",mq=on,vectors={vectors}"
+    cmd.extend(["-device", dev, "-nographic", "-no-reboot"])
+    return cmd
+
+
+class QemuDriver(Driver):
+    """Runs locally built unikernels on local QEMU or a remote SSH host like msi."""
+
+    def execute_cell(
+        self,
+        cell: MatrixCell,
+        sample: SampleSpec,
+        artifact: BuildArtifact,
+        env_cfg: EnvConfig,
+        cell_dir: Path,
+        opts: RunOptions,
+    ) -> tuple[WorkloadOutcome, str]:
+        if cell.host_alias:
+            host_cfg = env_cfg.hosts.get(cell.host_alias) or HostConfig(
+                name=cell.host_alias, ssh_target=cell.host_alias
+            )
+            return self._run_remote(cell, sample, artifact, host_cfg, cell_dir, opts)
+        return self._run_local(cell, sample, artifact, env_cfg, cell_dir, opts)
+
+    def _run_local(
+        self,
+        cell: MatrixCell,
+        sample: SampleSpec,
+        artifact: BuildArtifact,
+        env_cfg: EnvConfig,
+        cell_dir: Path,
+        opts: RunOptions,
+    ) -> tuple[WorkloadOutcome, str]:
+        accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
+        passt_proc: subprocess.Popen[str] | None = None
+        # Keep the socket path short: bind(2) truncates sun_path at ~108
+        # chars and a cell_dir socket path easily exceeds that, so passt
+        # fails to bind. /tmp keeps it well below the limit.
+        passt_sock = (
+            Path(tempfile.gettempdir())
+            / f"nktest-passt-{os.getpid()}-{uuid.uuid4().hex[:8]}.sock"
+        )
+        qemu_proc: subprocess.Popen[str] | None = None
+        serial_path = cell_dir / "serial.log"
+
+        try:
+            if cell.queues > 1:
+                netdev_arg = (
+                    f"tap,id=net0,ifname={env_cfg.local_tap_if},"
+                    f"script=no,downscript=no,queues={cell.queues}"
+                )
+                target_host = env_cfg.local_tap_guest_ip
+                target_port = sample.guest_port
+                mac = env_cfg.local_tap_mac
+            elif sample.net_mode == "passt":
+                host_port = _find_free_port()
+                if passt_sock.exists():
+                    passt_sock.unlink()
+                passt_log = cell_dir / "passt.log"
+                with open(passt_log, "wb") as passt_fh:
+                    passt_proc = subprocess.Popen(
+                        [
+                            "passt",
+                            "-1",
+                            "-f",
+                            "-q",
+                            "-s",
+                            str(passt_sock),
+                            "-m",
+                            "1500",
+                            "-a",
+                            "10.0.2.15",
+                            "-n",
+                            "24",
+                            "-g",
+                            "10.0.2.2",
+                            "-a",
+                            "fd00::15",
+                            "-g",
+                            "fd00::2",
+                            "-t",
+                            f"127.0.0.1/{host_port}:{sample.guest_port}",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=passt_fh,
+                        text=True,
+                    )
+                for _ in range(50):
+                    if passt_sock.exists():
+                        break
+                    time.sleep(0.05)
+                if not passt_sock.exists():
+                    detail = ""
+                    if passt_log.is_file():
+                        detail = passt_log.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).strip()[-300:]
+                    raise RuntimeError(
+                        f"passt failed to create socket {passt_sock}: {detail}"
+                    )
+                netdev_arg = (
+                    f"stream,id=net0,server=off,addr.type=unix,addr.path={passt_sock}"
+                )
+                target_host = "127.0.0.1"
+                target_port = host_port
+                mac = "52:54:00:12:34:56"
+            else:
+                host_port = _find_free_port()
+                netdev_arg = f"user,id=net0,hostfwd=tcp:127.0.0.1:{host_port}-:{sample.guest_port}"
+                target_host = "127.0.0.1"
+                target_port = host_port
+                mac = "52:54:00:12:34:56"
+
+            cmd = _build_qemu_cmd(
+                str(artifact.kernel_path),
+                str(artifact.initrd_path) if artifact.initrd_path else None,
+                sample,
+                cell,
+                accel,
+                netdev_arg,
+                mac,
+            )
+            with open(serial_path, "w", encoding="utf-8") as ser_fh:
+                qemu_proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=ser_fh,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                outcome = run_host_workload(
+                    host=target_host,
+                    port=target_port,
+                    sample=sample,
+                    suites=cell.suites,
+                    wrk_bin=env_cfg.local_wrk_bin,
+                    bench_conns=opts.bench_conns,
+                    bench_dur_s=opts.bench_dur_s,
+                    bench_threads=opts.bench_threads,
+                    bench_paths=opts.bench_paths,
+                    wrk_log_dir=cell_dir,
+                )
+        finally:
+            if qemu_proc is not None and qemu_proc.poll() is None:
+                qemu_proc.terminate()
+                try:
+                    qemu_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    qemu_proc.kill()
+            if passt_proc is not None and passt_proc.poll() is None:
+                passt_proc.terminate()
+                try:
+                    passt_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    passt_proc.kill()
+            if passt_sock.exists():
+                passt_sock.unlink()
+
+        serial_text = (
+            serial_path.read_text(encoding="utf-8", errors="replace")
+            if serial_path.is_file()
+            else ""
+        )
+        return outcome, serial_text
+
+    def _run_remote(
+        self,
+        cell: MatrixCell,
+        sample: SampleSpec,
+        artifact: BuildArtifact,
+        host_cfg: HostConfig,
+        cell_dir: Path,
+        opts: RunOptions,
+    ) -> tuple[WorkloadOutcome, str]:
+        """Sync locally built kernel/initrd to remote host (e.g. msi) and run QEMU there."""
+        ssh_base = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            *host_cfg.extra_ssh_args,
+            host_cfg.ssh_target,
+        ]
+        remote_bin_dir = f"{host_cfg.remote_dir}/bins/{artifact.build_hash}"
+        remote_run_dir = f"{host_cfg.remote_dir}/runs/{opts.run_id}/{cell.cell_id}"
+
+        subprocess.run(
+            [
+                *ssh_base,
+                f"mkdir -p {shlex.quote(remote_bin_dir)} {shlex.quote(remote_run_dir)}",
+            ],
+            check=True,
+        )
+
+        sync_files = [str(artifact.kernel_path)]
+        remote_kernel = f"{remote_bin_dir}/{artifact.kernel_path.name}"
+        remote_initrd = ""
+        if artifact.initrd_path is not None:
+            sync_files.append(str(artifact.initrd_path))
+            remote_initrd = f"{remote_bin_dir}/{artifact.initrd_path.name}"
+
+        rsync_cmd = [
+            "rsync",
+            "-az",
+            *sync_files,
+            f"{host_cfg.ssh_target}:{remote_bin_dir}/",
+        ]
+        subprocess.run(rsync_cmd, check=True)
+
+        do_bench = "1" if ("bench" in cell.suites or "stress" in cell.suites) else "0"
+        dur = opts.bench_dur_s * 2 if "stress" in cell.suites else opts.bench_dur_s
+        conns = (
+            max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
+        )
+        vectors = 2 * cell.queues + 2
+        bench_entries = [
+            parse_bench_entry(e) for e in (opts.bench_paths or [sample.health_path])
+        ]
+        bench_json = json.dumps(bench_entries)
+
+        remote_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+RUN_DIR={shlex.quote(remote_run_dir)}
+KERNEL={shlex.quote(remote_kernel)}
+INITRD={shlex.quote(remote_initrd)}
+SERIAL="$RUN_DIR/serial.log"
+WRK_LOG="$RUN_DIR/wrk.log"
+PASST_SOCK="$RUN_DIR/passt.sock"
+QEMU_PID=""
+PASST_PID=""
+cleanup() {{
+  [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
+  [ -n "$PASST_PID" ] && kill "$PASST_PID" 2>/dev/null || true
+  rm -f "$PASST_SOCK"
+}}
+trap cleanup EXIT INT TERM
+
+if [ "{cell.queues}" -gt 1 ]; then
+  NETDEV="tap,id=net0,ifname={host_cfg.tap_if},script=no,downscript=no,queues={cell.queues}"
+  DEV="virtio-net-pci,netdev=net0,mac={host_cfg.tap_mac},mq=on,vectors={vectors}"
+  TARGET_HOST={shlex.quote(host_cfg.tap_guest_ip)}
+  TARGET_PORT={sample.guest_port}
+else
+  HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+  if [ "{sample.net_mode}" = "passt" ] && command -v passt >/dev/null 2>&1; then
+    passt -1 -f -q -s "$PASST_SOCK" -m 1500 -a 10.0.2.15 -n 24 -g 10.0.2.2 -a fd00::15 -g fd00::2 -t "127.0.0.1/${{HOST_PORT}}:{sample.guest_port}" >/dev/null 2>&1 &
+    PASST_PID=$!
+    for _ in $(seq 1 50); do [ -S "$PASST_SOCK" ] && break; sleep 0.05; done
+    NETDEV="stream,id=net0,server=off,addr.type=unix,addr.path=$PASST_SOCK"
+  else
+    NETDEV="user,id=net0,hostfwd=tcp:127.0.0.1:${{HOST_PORT}}-:{sample.guest_port}"
+  fi
+  DEV="virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"
+  TARGET_HOST="127.0.0.1"
+  TARGET_PORT="$HOST_PORT"
+fi
+
+MACHINE_FLAGS="-cpu qemu64,+pdpe1gb,+rdrand,+rdseed"
+if [ "{host_cfg.accel}" = "kvm" ] && [ -w /dev/kvm ]; then
+  MACHINE_FLAGS="-machine pc,accel=kvm -cpu host"
+fi
+
+INITRD_ARGS=()
+[ -n "$INITRD" ] && INITRD_ARGS=(-initrd "$INITRD")
+APPEND_ARGS=()
+[ -n {shlex.quote(sample.app_args)} ] && APPEND_ARGS=(-append {shlex.quote(sample.app_args)})
+
+# shellcheck disable=SC2086
+qemu-system-x86_64 $MACHINE_FLAGS -smp {cell.vcpus} -m {sample.mem_mb} \
+  -kernel "$KERNEL" "${{INITRD_ARGS[@]}}" "${{APPEND_ARGS[@]}}" \
+  -netdev "$NETDEV" -device "$DEV" -nographic -no-reboot >"$SERIAL" 2>&1 &
+QEMU_PID=$!
+
+URL="http://${{TARGET_HOST}}:${{TARGET_PORT}}{sample.health_path}"
+READY=0
+for i in $(seq 1 90); do
+  CODE=$(curl -s -o /dev/null --max-time 2 -w "%{{http_code}}" "$URL" || echo 000)
+  if [ "$CODE" = "{sample.health_expect_status}" ]; then READY=1; break; fi
+  sleep 0.5
+done
+
+if [ "$READY" != "1" ]; then
+  echo '{{"smoke_ok": false, "error": "boot/health timeout"}}' > "$RUN_DIR/result.json"
+  exit 0
+fi
+
+SMOKE_ERR=0
+for i in 1 2 3 4 5; do
+  CODE=$(curl -s -o /dev/null --max-time 5 -w "%{{http_code}}" "$URL" || echo 000)
+  [ "$CODE" = "{sample.health_expect_status}" ] || SMOKE_ERR=$((SMOKE_ERR + 1))
+done
+
+: > "$WRK_LOG"
+BENCH_JSON={shlex.quote(bench_json)}
+if [ "{do_bench}" != "1" ]; then BENCH_JSON='[]'; fi
+BENCH_JSON="$BENCH_JSON" WRK_BIN={shlex.quote(host_cfg.wrk_bin)} THREADS={opts.bench_threads} CONNS={conns} DUR={dur} TARGET="http://${{TARGET_HOST}}:${{TARGET_PORT}}" WRK_LOG="$WRK_LOG" RUN_DIR="$RUN_DIR" SMOKE_ERR="${{SMOKE_ERR:-1}}" python3 - <<'PY' > "$RUN_DIR/result.json"
+{_REMOTE_BENCH_PY}
+PY
+"""
+        runner_local = cell_dir / "remote_runner.sh"
+        runner_local.write_text(remote_script, encoding="utf-8")
+        subprocess.run(
+            [
+                "rsync",
+                "-az",
+                str(runner_local),
+                f"{host_cfg.ssh_target}:{remote_run_dir}/run.sh",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [*ssh_base, f"bash {shlex.quote(remote_run_dir + '/run.sh')}"],
+            check=True,
+            timeout=opts.timeout_s,
+        )
+        subprocess.run(
+            [
+                "rsync",
+                "-az",
+                f"{host_cfg.ssh_target}:{remote_run_dir}/serial.log",
+                f"{host_cfg.ssh_target}:{remote_run_dir}/wrk.log",
+                f"{host_cfg.ssh_target}:{remote_run_dir}/result.json",
+                f"{cell_dir}/",
+            ],
+            check=False,
+        )
+
+        serial_path = cell_dir / "serial.log"
+        wrk_path = cell_dir / "wrk.log"
+        res_path = cell_dir / "result.json"
+        serial_text = (
+            serial_path.read_text(encoding="utf-8", errors="replace")
+            if serial_path.is_file()
+            else ""
+        )
+        wrk_text = (
+            wrk_path.read_text(encoding="utf-8", errors="replace")
+            if wrk_path.is_file()
+            else ""
+        )
+
+        if res_path.is_file():
+            data = json.loads(res_path.read_text(encoding="utf-8"))
+            outcome = WorkloadOutcome(
+                smoke_ok=bool(data.get("smoke_ok", False)),
+                req_s=float(data.get("req_s", 0.0)),
+                p50_ms=float(data.get("p50_ms", 0.0)),
+                p99_ms=float(data.get("p99_ms", 0.0)),
+                non2xx=int(data.get("non2xx", 0)),
+                socket_errors=int(data.get("socket_errors", 0)),
+                error=str(data.get("error", "")),
+                raw_log=wrk_text,
+                bench=list(data.get("bench", [])),
+            )
+        else:
+            parsed = parse_wrk_output(wrk_text)
+            outcome = WorkloadOutcome(
+                smoke_ok=False,
+                req_s=parsed["req_s"],
+                p50_ms=parsed["p50_ms"],
+                p99_ms=parsed["p99_ms"],
+                non2xx=parsed["non2xx"],
+                socket_errors=parsed["socket_errors"],
+                error="missing result.json from remote host",
+                raw_log=wrk_text,
+            )
+        return outcome, serial_text
+
+    def gc(
+        self, env_cfg: EnvConfig, max_age_minutes: int = 60, dry_run: bool = False
+    ) -> list[str]:
+        actions: list[str] = []
+        for host_name, hcfg in env_cfg.hosts.items():
+            cmd = f"find {shlex.quote(hcfg.remote_dir)}/runs -mindepth 1 -maxdepth 1 -mmin +{max_age_minutes} -exec rm -rf {{}} +"
+            if dry_run:
+                actions.append(f"[dry-run] qemu:{host_name}: {cmd}")
+            else:
+                subprocess.run(
+                    [
+                        "ssh",
+                        "-o",
+                        "BatchMode=yes",
+                        *hcfg.extra_ssh_args,
+                        hcfg.ssh_target,
+                        cmd,
+                    ],
+                    check=False,
+                )
+                actions.append(
+                    f"qemu:{host_name}: pruned runs older than {max_age_minutes}m"
+                )
+        return actions

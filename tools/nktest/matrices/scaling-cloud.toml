@@ -1,0 +1,9 @@
+# Cloud scaling sweep on AWS EC2 ENA and Google Cloud GCE gVNIC.
+samples = ["nginx"]
+envs = ["ec2", "gcp"]
+vcpus = [2, 4]
+queues = [1, 2, 4]
+suites = ["smoke", "bench"]
+conns = 128
+duration = 15
+threads = 4

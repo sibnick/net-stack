@@ -1,0 +1,33 @@
+diff --git a/uknetdev.c b/uknetdev.c
+index 8868443..b33fab2 100644
+--- a/uknetdev.c
++++ b/uknetdev.c
+@@ -55,6 +55,17 @@
+ 
+ #include <uk/essentials.h>
+ 
++/* Deferred virtio TX doorbell [Ticket b726e4f015]. The net-stack fork
++ * core's virtio-net driver enqueues without notifying; the TX owner
++ * must call virtio_netdev_tx_flush() after its last accepted submit
++ * [net-stack 9708d7c1cd]. Without the flush the lwIP frames, DHCP
++ * DISCOVER included, stay in the TX ring and never reach the host. The
++ * symbol is weak: on a core that still notifies inside tx_one
++ * (upstream staging) it links as NULL and the call is skipped.
++ */
++void virtio_netdev_tx_flush(struct uk_netdev *ndev)
++	__attribute__((weak));
++
+ /*
+  * NOTE: We do not support ETH_PAD_SIZE with uknetdev.
+  *       According to https://lwn.net/Articles/89597/, the gain of doing padding
+@@ -194,6 +205,10 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
+ 				  __func__, nf->name[0], nf->name[1], nf->num,
+ 				  p->tot_len));
+ 
++	/* Ring the doorbell for the frame just enqueued. */
++	if (virtio_netdev_tx_flush != NULL)
++		virtio_netdev_tx_flush(dev);
++
+ 	return ERR_OK;
+ }
+ 

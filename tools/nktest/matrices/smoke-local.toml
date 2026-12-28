@@ -1,0 +1,6 @@
+# Quick local QEMU smoke test for core samples.
+samples = ["nginx", "go-gin"]
+envs = ["qemu"]
+vcpus = [1]
+queues = [1]
+suites = ["smoke"]

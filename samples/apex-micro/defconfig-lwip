@@ -1,0 +1,34 @@
+# apex-micro over stock lib-lwip [Ticket b726e4f015].
+#
+# lib-lwip registers AF_INET through lib/posix-socket, so the app sees
+# the same socket and epoll API as on NetKraft. Only the connection
+# table is raised for serve parity; everything else stays at the
+# library defaults.
+
+CONFIG_ARCH_X86_64=y
+CONFIG_PLAT_KVM=y
+
+CONFIG_APPAPEXMICRO=y
+
+CONFIG_LIBLWIP=y
+CONFIG_LWIP_THREADS=y
+CONFIG_LWIP_SOCKET=y
+
+# passt runs a built-in DHCP server for the guest. lwIP must take the
+# address or the netif stays without an IPv4 config.
+CONFIG_LWIP_DHCP=y
+
+CONFIG_LIBPOSIX_SOCKET=y
+CONFIG_LIBPOSIX_SOCKET_POLLED=y
+CONFIG_LIBPOSIX_POLL=y
+
+# Serve parity: match the NetKraft serve profile width (2048
+# connections) and size the fd table so wrk -c512 fits.
+CONFIG_LWIP_NUM_TCPCON=2048
+CONFIG_LWIP_NUM_TCPLISTENERS=8
+CONFIG_LIBPOSIX_FDTAB_MAXFDS=4096
+
+CONFIG_LIBVIRTIO_NET=y
+CONFIG_LIBVIRTIO_PCI=y
+
+CONFIG_LIBUKBOOT_MAINTHREAD=y
