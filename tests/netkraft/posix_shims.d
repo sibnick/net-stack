@@ -2058,14 +2058,14 @@ unittest
     // An idle LISTEN socket holds zero RX or TX ring slots.
     assert(e.tbl.activeRingsCount() == 0);
 
+    static ubyte[1514][8] replyBufs;
     void feedAny(const(ubyte)[] frame, ulong nowMs, int depth)
     {
-        if (frame.length == 0 || depth == 0)
+        if (frame.length == 0 || depth <= 0 || depth >= cast(int) replyBufs.length)
             return;
-        ubyte[1514] reply;
-        size_t rn = e.tbl.ingest(frame, nowMs, reply[]);
+        size_t rn = e.tbl.ingest(frame, nowMs, replyBufs[depth][]);
         if (rn > 0)
-            feedAny(reply[0 .. rn], nowMs + 1, depth - 1);
+            feedAny(replyBufs[depth][0 .. rn], nowMs + 1, depth - 1);
     }
 
     int[16] clients;

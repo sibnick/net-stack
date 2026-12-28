@@ -22,3 +22,6 @@ samples/go-gin/workdir/
 samples/nodejs/workdir/
 samples/.deps/
 samples/*/workdir/
+bindings/java/build/
+bindings/java/*/build/
+bindings/java/.gradle/

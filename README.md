@@ -12,7 +12,7 @@ The project targets simple architecture, verifiable protocol correctness, and **
 * **Implementation Language:** D compiled with `-betterC`. Protocol modules enforce `@nogc`, `nothrow`, and `@safe`. Overflow-checked integer arithmetic (`netkraft.util.checked`) is active by default.
 * **Formal Core:** Compile-time function evaluation (CTFE) synthesizes TCP transition rules from the Cambridge Netsem HOL4/Lem specification and IPv6/NDP/extension-header tables from `spec/ipv6/`. Symbolic DDoS security proofs live in `spec/security/`.
 * **Memory and Concurrency:** Run-to-completion execution, zero-copy packet slicing, tiered RX rings, and lock-free per-queue `SocketShardT` SMP sharding with no garbage collector or Druntime.
-* **Integration Paths:** Built-in auto-starting runtime (`CONFIG_LIBNETKRAFT_AUTO_RUNTIME`) for POSIX and ELF-loader guests, a versioned direct FFM C ABI (`netkraft.ffm`) with Java 25 bindings, and bare-metal D/C poll loops.
+* **Integration Paths:** Built-in auto-starting runtime (`CONFIG_LIBNETKRAFT_AUTO_RUNTIME`) for POSIX and ELF-loader guests, a versioned direct FFM v4 C ABI (`netkraft.ffm`) with Java 25 bindings, and bare-metal D/C poll loops.
 
 ---
 
@@ -96,8 +96,8 @@ NetKraft negotiates offloads with the NIC driver once at bring-up and falls back
 ### Built-In Auto-Runtime and Direct FFM ABI
 Applications on Unikraft can use `CONFIG_LIBNETKRAFT_AUTO_RUNTIME=y` (`src/netkraft/plat/unikraft/runtime.d`). A C constructor starts the stack before `main()`, so guest applications need no custom `runtime.d`:
 * **`CONFIG_LIBNETKRAFT_MODE_INLINE_EPOLL`:** Single-shard inline epoll drain with zero pump thread. This gives the lowest latency for single-worker event loops such as nginx, Go, Node.js, and Python.
-* **`CONFIG_LIBNETKRAFT_MODE_FFM_MQ`:** Auto-negotiates 1 to 4 hardware queues into lock-free `SocketShardT` instances, publishes the versioned FFM v3 ABI table via `NETKRAFT_FFM_TABLE`, and runs a POSIX fallback pump thread that parks once FFM activates.
-* **Java 25 FFM Bindings (`bindings/java/`):** Calls `struct netkraft_ffm_abi` directly via `Linker.Option.critical(true)` and bypasses POSIX sockets and epoll. Modules include `netkraft-ffm-core`, `netkraft-ffm-netty` (Netty 4.2), and `netkraft-ffm-vertx` (Vert.x 5).
+* **`CONFIG_LIBNETKRAFT_MODE_FFM_MQ`:** Auto-negotiates 1 to 4 hardware queues into lock-free `SocketShardT` instances, publishes the versioned FFM v4 ABI table via `NETKRAFT_FFM_TABLE`, and runs a POSIX fallback pump thread that parks once FFM activates.
+* **Java 25 FFM Bindings (`bindings/java/`, `v0.1.0`):** Calls `struct netkraft_ffm_abi` directly via `Linker.Option.critical(true)` and bypasses POSIX sockets and epoll. Maven coordinates use `com.sibnick.netkraft:netkraft-ffm-*` for `core`, `netty` (Netty 4.2), and `vertx` (Vert.x 5).
 
 ### Protocol and F-Stack Parity Scope
 NetKraft targets FreeBSD/F-Stack feature completeness and execution speed inside a micro-unikernel envelope:

@@ -13,8 +13,9 @@ import java.lang.invoke.MethodHandle;
  * {@code netkraft_ffm_publish_env()} and binds critical downcall handles to
  * NetKraft socket operations without POSIX syscalls or epoll.
  *
- * <p>Supports both ABI v1 (144 bytes, 16 function slots, single shard) and
- * ABI v2 (176 bytes, 20 function slots, shard-aware).
+ * <p>Supports ABI v1 (144 bytes, 16 function slots, single shard) through
+ * ABI v4 (208 bytes, 24 function slots, shard-aware with {@code waitShard},
+ * {@code wakeupShard}, {@code flushTxShard}, and {@code shutdownWr}).
  */
 public final class NetKraftFfm {
     public static final long MAGIC = 0x4E4B46464D303031L;

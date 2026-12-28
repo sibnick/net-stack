@@ -7,9 +7,12 @@ directly via `Linker.Option.critical(true)` and bypass POSIX sockets and epoll.
 ## Coordinates
 
 - Group ID: `com.sibnick.netkraft`
+- Version: `0.1.0`
 - Modules:
   - `com.sibnick.netkraft:netkraft-ffm-core` — Zero-dependency `NetKraftFfm`
-    binding for ABI v1 (144 bytes, 1 shard) and ABI v2 (176 bytes, N shards).
+    binding for ABI v1 (144 bytes, 16 function slots, single shard) through
+    ABI v4 (208 bytes, 24 function slots, shard-aware with `waitShard`,
+    `wakeupShard`, `flushTxShard`, and `shutdownWr`).
   - `com.sibnick.netkraft:netkraft-ffm-netty` — Netty 4.2 `IoHandler` transport
     (`NetKraftIoHandler`, `NetKraftEventLoopGroup`, `NetKraftServerChannel`,
     `NetKraftSocketChannel`).
@@ -39,7 +42,7 @@ Enable `CONFIG_LIBNETKRAFT_FFM=y` in your Unikraft guest config and call
 
 ```bash
 java --enable-native-access=ALL-UNNAMED \
-  -cp /app/netkraft-ffm-all-0.1.0-SNAPSHOT.jar:/app/server.jar \
+  -cp /app/netkraft-ffm-all-0.1.0.jar:/app/server.jar \
   com.sibnick.netkraft.ffm.vertx.NetKraftVertxLauncher \
   benchmark.vertx.BenchmarkApplication -instances 1
 ```
