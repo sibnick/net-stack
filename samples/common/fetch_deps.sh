@@ -18,7 +18,7 @@ PATCHES_DIR="$COMMON_DIR/patches"
 UK_DIR=${UK_ROOT:-"$REPO_ROOT/.unikraft/unikraft"}
 
 # Pinned commits for Unikraft core and upstream libraries.
-UK_REV=fa8e6829e87e4f64f077155c88b79110a238bc7e       # sibnick/unikraft trunk
+UK_REV=c9c2343244ef10e5cc59d574388cf98f45af3969       # sibnick/unikraft trunk
 ELFLOADER_REV=0cd7a2b2c4d5ece85647c0c9903b50426e849420  # unikraft/app-elfloader staging
 LIBELF_REV=c03d4ceb22a2b9e9799238f9c277a14284d313ad     # unikraft/lib-libelf staging
 MUSL_REV=5fed64ecd7f8abb29df444c73df6d797d4efa18f       # unikraft/lib-musl staging
