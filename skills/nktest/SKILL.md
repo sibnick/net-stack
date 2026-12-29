@@ -76,6 +76,8 @@ tools/nktest/nktest.py run \
 | Run a single local QEMU smoke check | `tools/nktest/nktest.py run --sample nginx --env qemu --vcpus 1 --queues 1 --suite smoke` |
 | Run on `msi` host with multi-queue tap | `tools/nktest/nktest.py run --sample nginx --env qemu:msi --vcpus 4 --queues 4 --suite smoke,bench` |
 | Run a host-compiled app natively on `msi` | `tools/nktest/nktest.py run --sample apex-micro --variants linux-gcc --env linux:msi --suite smoke,bench` |
+| Run a Linux QEMU guest (same topology as unikernels) | `tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-linuxqemu-msi.toml` |
+| Run NetKraft as a native userspace stack over TAP | `tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-nk-host-msi.toml` |
 | Archive report in Fossil `uv` | Add `--uv` to `nktest.py run` |
 | Clean up leaked cloud resources | `tools/nktest/nktest.py gc --max-age 60` (add `--dry-run` to preview) |
 

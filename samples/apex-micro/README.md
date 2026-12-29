@@ -84,6 +84,13 @@ source with gcc and runs it directly on msi, benched over loopback:
 tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-linux-msi.toml --run-id apex-micro-linux-c64
 ```
 
+Two more arms close the comparison. `apex-micro-linuxqemu-msi.toml`
+boots Linux as a QEMU guest (msi's own kernel + this sample's
+`initramfs-linux.cpio`) under the unikernel cells' exact topology.
+`apex-micro-nk-host-msi.toml` runs the NetKraft host-platform binary
+(`samples/apex-host`) natively on msi over the `nktap0` TAP device:
+NetKraft as a userspace stack, no unikernel, no QEMU.
+
 Results land in `build/nktest/<run-id>/summary.{json,md}`.
 
 ## Notes
