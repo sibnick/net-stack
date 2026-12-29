@@ -267,6 +267,82 @@ class NktestCoreTests(unittest.TestCase):
         self.assertEqual([r["path"] for r in out["bench"]], ["/u", "POST /x"])
         self.assertEqual(out["bench"][1]["req_s"], 54321.0)
         self.assertEqual(out["bench"][0]["p50_ms"], 1.2)
+        self.assertTrue(
+            out["bench"][0]["health_after"]
+        )  # no HEALTH_URL -> probe skipped
+        self.assertEqual(out["bench"][0]["server_busy_pct"], -1.0)  # no SERVER_PID
+
+    def _run_remote_bench(self, env: dict[str, str], td: str) -> dict:
+        import contextlib
+        import io
+        import os
+
+        from nktest.workloads import remote_bench_script
+
+        base = {
+            "RUN_DIR": td,
+            "WRK_LOG": str(Path(td) / "wrk.log"),
+            "THREADS": "4",
+            "CONNS": "64",
+            "DUR": "1",
+            "SMOKE_ERR": "0",
+        }
+        base.update(env)
+        old = os.environ.copy()
+        os.environ.clear()
+        os.environ.update(base)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exec(remote_bench_script(), {})
+            return json.loads(buf.getvalue())
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def test_remote_bench_dead_target_detected(self) -> None:
+        # wrk "completes" but the target is gone: every probe fails at
+        # 0 req/s. Must fail the cell, not record 0 as a number.
+        with tempfile.TemporaryDirectory() as td:
+            out = self._run_remote_bench(
+                {
+                    "BENCH_JSON": '[{"method": "GET", "path": "/"}]',
+                    "WRK_BIN": "/bin/false",
+                    "TARGET": "http://h:1",
+                    "HEALTH_URL": "http://127.0.0.1:1/health",
+                    "HEALTH_EXPECT": "200",
+                },
+                td,
+            )
+        self.assertFalse(out["smoke_ok"])
+        self.assertIn("target dead during bench", out["error"])
+        self.assertEqual(out["probe_fail"], 1)
+
+    def test_remote_bench_low_busy_anomaly_detected(self) -> None:
+        import os
+
+        # Fake wrk reports throughput, target stays up, but the sampled
+        # server never leaves idle: expected-vs-real resources mismatch.
+        with tempfile.TemporaryDirectory() as td:
+            fake_wrk = Path(td) / "fake-wrk"
+            fake_wrk.write_text(
+                "#!/bin/sh\nsleep 0.3\necho 'Requests/sec: 1234.50'\n", encoding="utf-8"
+            )
+            fake_wrk.chmod(0o755)
+            out = self._run_remote_bench(
+                {
+                    "BENCH_JSON": '[{"method": "GET", "path": "/"}]',
+                    "WRK_BIN": str(fake_wrk),
+                    "TARGET": "http://h:1",
+                    "SERVER_PID": str(os.getpid()),
+                    "EXPECT_BUSY_MIN": "50",
+                },
+                td,
+            )
+        self.assertFalse(out["smoke_ok"])
+        self.assertIn("load anomaly", out["error"])
+        self.assertLess(out["server_busy_pct"], 50.0)
+        self.assertGreaterEqual(out["server_busy_pct"], 0.0)
 
     def test_expand_matrix_resume_skips_passed(self) -> None:
         cfg = load_env_config(NKTEST_ROOT / "env.example.toml")

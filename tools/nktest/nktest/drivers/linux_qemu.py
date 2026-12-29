@@ -190,6 +190,10 @@ export CONNS={conns}
 export DUR={dur}
 export TARGET="http://$TARGET_HOST:$TARGET_PORT"
 export SMOKE_ERR="$SMOKE_ERR"
+export SERVER_PID="$QEMU_PID"
+export HEALTH_URL="$URL"
+export HEALTH_EXPECT="{sample.health_expect_status}"
+export EXPECT_BUSY_MIN={opts.min_server_busy_pct}
 export BENCH_JSON={shlex.quote(bench_json if do_bench == "1" else "[]")}
 python3 - <<'PY' > "$RUN_DIR/result.json"
 {remote_bench_script()}

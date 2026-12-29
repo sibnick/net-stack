@@ -302,15 +302,20 @@ def remote_bench_script() -> str:
 
     Reads environment variables: RUN_DIR, BENCH_JSON (list of
     {"method","path"}), WRK_BIN, WRK_LOG, THREADS, CONNS, DUR, TARGET,
-    SMOKE_ERR. Writes one wrk-<i>.log per path and prints one JSON
-    object: per-path rows under "bench", plus legacy top-level metrics
-    mirroring the first path with error counters summed over all paths.
+    SMOKE_ERR, plus monitors: SERVER_PID (server or VM pid; CPU busy%
+    is sampled from /proc during each path), HEALTH_URL and
+    HEALTH_EXPECT (liveness probe after each path). Writes one
+    wrk-<i>.log per path and prints one JSON object: per-path rows
+    under "bench" (each with health_after and server_busy_pct), plus
+    legacy top-level metrics mirroring the first path with error
+    counters summed over all paths. A cell where every probe fails at
+    0 req/s is reported as a dead target, not a number.
 
     Kept as a plain string so brace-heavy Python needs no f-string
     escaping.
     """
     return r"""
-import json, os, re, subprocess
+import json, os, re, subprocess, time
 
 def parse(txt):
     def to_ms(v, u):
@@ -331,6 +336,42 @@ def parse(txt):
 run_dir = os.environ["RUN_DIR"]
 entries = json.loads(os.environ["BENCH_JSON"])
 bench = []
+probe_fail = 0
+# CPU busy% of the sampled server pid (/proc/<pid>/stat) per bench
+# path. A dead server under load reads ~0; a real single-threaded
+# server at saturation reads ~100. Missing sample -> -1.
+cpu_busy_pct = []
+srv_pid = int(os.environ.get("SERVER_PID", "0"))
+clk = os.sysconf("SC_CLK_TCK")
+
+
+def server_busy():
+    if srv_pid <= 0:
+        return -1.0
+    try:
+        with open("/proc/%d/stat" % srv_pid) as fh:
+            fields = fh.read().rsplit(") ", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / clk  # seconds
+    except OSError:
+        return -1.0
+
+
+def probe():
+    # Reachability probe after each bench path: catches a server that
+    # died or hung while loaded, which wrk counters alone hide (its
+    # socket errors just grow). Uses urllib (no curl dependency).
+    url = os.environ.get("HEALTH_URL", "")
+    expect = os.environ.get("HEALTH_EXPECT", "200")
+    if not url:
+        return True
+    try:
+        import urllib.request
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            return str(resp.status) == expect
+    except Exception:
+        return False
+
+
 for idx, e in enumerate(entries):
     args = [os.environ["WRK_BIN"],
             "-t" + os.environ["THREADS"],
@@ -343,14 +384,26 @@ for idx, e in enumerate(entries):
             fh.write("wrk.method = '%s'\n" % e["method"])
         args += ["-s", lua]
     log = os.path.join(run_dir, "wrk-%d.log" % idx)
+    t_cpu0 = server_busy()
+    t0 = time.monotonic()
     with open(log, "w") as fh:
         try:
             subprocess.run(args, stdout=fh, stderr=subprocess.STDOUT)
         except OSError as exc:
             fh.write("wrk run failed: %s\n" % exc)
+    busy = server_busy()
+    if busy < 0:
+        cpu_busy_pct.append(-1.0)
+    else:
+        cpu_busy_pct.append(round(100.0 * (busy - t_cpu0) / max(time.monotonic() - t0, 0.01), 1))
+    ok = probe()
+    if not ok:
+        probe_fail += 1
     with open(log) as fh:
         row = parse(fh.read())
     row["path"] = e["path"] if e["method"] == "GET" else e["method"] + " " + e["path"]
+    row["health_after"] = ok
+    row["server_busy_pct"] = cpu_busy_pct[-1]
     bench.append(row)
 
 first = bench[0] if bench else parse("")
@@ -361,7 +414,31 @@ out["non2xx"] = sum(r["non2xx"] for r in bench)
 out["socket_errors"] = sum(r["socket_errors"] for r in bench)
 out["smoke_ok"] = int(os.environ.get("SMOKE_ERR", "1")) == 0
 out["bench"] = bench
-out["error"] = ""
+out["probe_fail"] = probe_fail
+# Classify a collapsed cell: wrk returned but the target answers no
+# more, with no throughput. That is a dead target (bind failure,
+# crash under load, stale process holding the device), not a slow
+# stack, and the run must not be recorded as a number.
+err = ""
+if bench and probe_fail == len(bench) and out["req_s"] < 1.0:
+    err = "target dead during bench: health probe failed after every path with 0 req/s"
+    out["smoke_ok"] = False
+elif probe_fail:
+    err = "health probe failed after %d bench path(s)" % probe_fail
+# Expected vs real resources: a bench under these parameters must
+# drive the server hard. If it never crossed the expected busy floor
+# on any sampled path, the load never reached the server (wrong
+# target, half-dead cell, misconfigured bench) and the number is
+# suspect. Paths without a sample (-1) are ignored.
+expect_min = float(os.environ.get("EXPECT_BUSY_MIN", "50"))
+sampled = [b for b in cpu_busy_pct if b >= 0]
+out["server_busy_pct"] = max(sampled) if sampled else -1.0
+if not err and sampled and out["req_s"] >= 1.0 and max(sampled) < expect_min:
+    err = ("load anomaly: server peaked at %.1f%% of one core, expected "
+           ">= %.0f%%; the bench did not load the server as the "
+           "topology implies" % (max(sampled), expect_min))
+    out["smoke_ok"] = False
+out["error"] = err
 src = os.path.join(run_dir, "wrk-0.log")
 if os.path.exists(src):
     with open(os.environ["WRK_LOG"], "w") as dst, open(src) as fh:

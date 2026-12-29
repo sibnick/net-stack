@@ -130,6 +130,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     variants: list[str] = []
     bench_paths: list[str] = []
     preflight = args.preflight_smoke
+    min_busy_pct = 50.0
 
     if args.matrix:
         m = load_matrix_file(Path(args.matrix))
@@ -140,12 +141,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         suites = list(m.get("suites", suites))
         runtime_mode = m.get("runtime_mode", runtime_mode)
         allow_q_gt_v = bool(m.get("allow_queues_gt_vcpus", allow_q_gt_v))
-        bench_conns = int(m.get("conns", bench_conns))
-        bench_dur = int(m.get("duration", bench_dur))
-        bench_threads = int(m.get("threads", bench_threads))
+        # CLI flags win over matrix values; None means "not given".
+        bench_conns = args.conns if args.conns is not None else int(m.get("conns", 64))
+        bench_dur = (
+            args.duration if args.duration is not None else int(m.get("duration", 15))
+        )
+        bench_threads = (
+            args.threads if args.threads is not None else int(m.get("threads", 4))
+        )
         variants = [str(v) for v in m.get("variants", variants)]
         bench_paths = [str(p) for p in m.get("bench_paths", bench_paths)]
         preflight = bool(m.get("preflight_smoke", preflight))
+        min_busy_pct = float(m.get("min_server_busy_pct", 50.0))
 
     if args.sample:
         samples = _csv_str(args.sample)
@@ -234,9 +241,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     opts = RunOptions(
         run_id=run_id,
-        bench_conns=bench_conns,
-        bench_dur_s=bench_dur,
-        bench_threads=bench_threads,
+        bench_conns=bench_conns or 64,
+        bench_dur_s=bench_dur or 15,
+        bench_threads=bench_threads or 4,
+        min_server_busy_pct=min_busy_pct,
         timeout_s=args.timeout,
         bench_paths=bench_paths,
     )
@@ -504,11 +512,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--runtime-mode", choices=["inline", "ffm_mq"], default="inline")
     p_run.add_argument("--allow-queues-gt-vcpus", action="store_true")
-    p_run.add_argument("--conns", type=int, default=64, help="wrk connection count.")
     p_run.add_argument(
-        "--duration", type=int, default=15, help="wrk duration in seconds."
+        "--conns",
+        type=int,
+        default=None,
+        help="wrk connection count (overrides the matrix).",
     )
-    p_run.add_argument("--threads", type=int, default=4, help="wrk thread count.")
+    p_run.add_argument(
+        "--duration",
+        type=int,
+        default=None,
+        help="wrk duration in seconds (overrides the matrix).",
+    )
+    p_run.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="wrk thread count (overrides the matrix).",
+    )
     p_run.add_argument(
         "--timeout",
         type=int,

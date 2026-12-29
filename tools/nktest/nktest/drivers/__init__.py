@@ -23,6 +23,11 @@ class RunOptions:
     # "METHOD /path". Empty means one wrk run against the sample
     # health path, matching the original behavior.
     bench_paths: list[str] = field(default_factory=list)
+    # Expected minimum server CPU busy percent (of one core) during a
+    # bench path, from the matrix key min_server_busy_pct. A saturated
+    # bench cell must exceed it; below it the cell ran unloaded or the
+    # bench never touched the server, so the number is not valid.
+    min_server_busy_pct: float = 50.0
 
 
 class Driver(ABC):

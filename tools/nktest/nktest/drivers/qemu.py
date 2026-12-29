@@ -355,7 +355,7 @@ done
 : > "$WRK_LOG"
 BENCH_JSON={shlex.quote(bench_json)}
 if [ "{do_bench}" != "1" ]; then BENCH_JSON='[]'; fi
-BENCH_JSON="$BENCH_JSON" WRK_BIN={shlex.quote(host_cfg.wrk_bin)} THREADS={opts.bench_threads} CONNS={conns} DUR={dur} TARGET="http://${{TARGET_HOST}}:${{TARGET_PORT}}" WRK_LOG="$WRK_LOG" RUN_DIR="$RUN_DIR" SMOKE_ERR="${{SMOKE_ERR:-1}}" python3 - <<'PY' > "$RUN_DIR/result.json"
+BENCH_JSON="$BENCH_JSON" WRK_BIN={shlex.quote(host_cfg.wrk_bin)} THREADS={opts.bench_threads} CONNS={conns} DUR={dur} TARGET="http://${{TARGET_HOST}}:${{TARGET_PORT}}" WRK_LOG="$WRK_LOG" RUN_DIR="$RUN_DIR" SMOKE_ERR="${{SMOKE_ERR:-1}}" SERVER_PID="$QEMU_PID" HEALTH_URL="$URL" HEALTH_EXPECT="{sample.health_expect_status}" EXPECT_BUSY_MIN={opts.min_server_busy_pct} python3 - <<'PY' > "$RUN_DIR/result.json"
 {_REMOTE_BENCH_PY}
 PY
 """

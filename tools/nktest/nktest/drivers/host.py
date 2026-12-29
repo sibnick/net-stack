@@ -248,6 +248,12 @@ cleanup() {{
 }}
 trap cleanup EXIT INT TERM
 
+# A server left over from an interrupted run holds the TAP device and
+# the port; a fresh one then dies on open/bind and the cell only shows
+# a health timeout. Clear any stale instance attached to this tap.
+pkill -f -- "--tap {shlex.quote(tap_if)}" 2>/dev/null || true
+sleep 0.5
+
 "$BIN" --tap {shlex.quote(tap_if)} --ip {shlex.quote(tap_ip)} >"$SERIAL" 2>&1 &
 HOST_PID=$!
 
@@ -256,11 +262,22 @@ READY=0
 for i in $(seq 1 30); do
   CODE=$(curl -s -o /dev/null --max-time 2 -w "%{{http_code}}" "$URL" || echo 000)
   if [ "$CODE" = "{sample.health_expect_status}" ]; then READY=1; break; fi
+  kill -0 "$HOST_PID" 2>/dev/null || break
   sleep 0.5
 done
 
 if [ "$READY" != "1" ]; then
-  echo '{{"smoke_ok": false, "error": "netkraft_host health timeout"}}' > "$RUN_DIR/result.json"
+  # Carry the launch failure reason (open/bind errors) into the result.
+  SERIAL="$SERIAL" python3 - <<'PY' > "$RUN_DIR/result.json"
+import json, os
+tail = ""
+try:
+    tail = open(os.environ["SERIAL"]).read()[-400:]
+except OSError:
+    pass
+print(json.dumps({{"smoke_ok": False,
+    "error": "netkraft_host health timeout; serial tail: " + tail}}))
+PY
   exit 0
 fi
 
@@ -279,6 +296,10 @@ export CONNS={conns}
 export DUR={dur}
 export TARGET="http://{shlex.quote(tap_ip)}:{sample.guest_port}"
 export SMOKE_ERR="$SMOKE_ERR"
+export SERVER_PID="$HOST_PID"
+export HEALTH_URL="http://{shlex.quote(tap_ip)}:{sample.guest_port}{sample.health_path}"
+export HEALTH_EXPECT="{sample.health_expect_status}"
+export EXPECT_BUSY_MIN={opts.min_server_busy_pct}
 export BENCH_JSON={shlex.quote(bench_json if do_bench == "1" else "[]")}
 python3 - <<'PY' > "$RUN_DIR/result.json"
 {remote_bench_script()}
