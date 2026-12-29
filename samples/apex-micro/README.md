@@ -29,10 +29,12 @@ the Unikraft core, never the app code.
 
 ## Build variants
 
-`variants.toml` drives the 2x2 stack x core matrix used by `nktest`:
+`variants.toml` drives the stack x core matrix used by `nktest`, plus a
+native baseline:
 
 | Variant           | Core                        | Stack    |
 | :---------------- | :-------------------------- | :------- |
+| `linux-gcc`       | none (native Linux)         | kernel TCP |
 | `fork-netkraft`   | sibnick/unikraft `c9c234324`| NetKraft |
 | `staging-netkraft`| upstream staging `e5997419a`| NetKraft |
 | `fork-lwip`       | sibnick/unikraft `c9c234324`| lib-lwip |
@@ -41,6 +43,7 @@ the Unikraft core, never the app code.
 Manual builds use the sample `Makefile`:
 
 ```sh
+make host            # native Linux binary (workdir/host/micro_httpd)
 make deps            # fetch pinned lib-lwip into samples/.deps
 make                 # NetKraft on the pinned fork
 make STACK=lwip      # lib-lwip on the pinned fork
@@ -72,6 +75,13 @@ preflight smoke before syncing it to the remote host:
 tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --run-id apex-micro-c64
 tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --conns 256 --run-id apex-micro-c256
 tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --conns 512 --run-id apex-micro-c512
+```
+
+The native Linux baseline uses its own matrix. It builds the same
+source with gcc and runs it directly on msi, benched over loopback:
+
+```sh
+tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-linux-msi.toml --run-id apex-micro-linux-c64
 ```
 
 Results land in `build/nktest/<run-id>/summary.{json,md}`.

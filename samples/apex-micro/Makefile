@@ -21,3 +21,13 @@ UK_BUILD     ?= $(CURDIR)/workdir/build-netkraft
 endif
 
 include ../common/unikraft.mk
+
+# Native Linux baseline build for the stack matrix [Ticket b726e4f015].
+# Same source, kernel TCP stack, no unikraft.
+HOST_BUILD ?= $(CURDIR)/workdir/host
+HOST_CC    ?= gcc
+
+.PHONY: host
+host:
+	@mkdir -p "$(HOST_BUILD)"
+	$(HOST_CC) -O2 -std=gnu17 -Wall -o "$(HOST_BUILD)/micro_httpd" "$(CURDIR)/micro_httpd.c"

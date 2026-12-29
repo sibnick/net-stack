@@ -181,6 +181,9 @@ def load_variants(sample_dir: Path) -> dict[str, dict[str, Any]]:
         variants[name] = {
             "defconfig": str(tbl.get("defconfig", "defconfig")),
             "make_args": [str(arg) for arg in make_args],
+            # "unikernel" (default) or "host": a host build compiles the
+            # app with the C compiler through `make host`, no Unikraft.
+            "build": str(tbl.get("build", "unikernel")),
         }
     return variants
 

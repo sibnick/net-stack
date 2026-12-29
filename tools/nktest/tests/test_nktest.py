@@ -78,7 +78,13 @@ class NktestCoreTests(unittest.TestCase):
         self.assertEqual(sample.guest_port, 3000)
         self.assertEqual(
             sorted(sample.variants),
-            ["fork-lwip", "fork-netkraft", "staging-lwip", "staging-netkraft"],
+            [
+                "fork-lwip",
+                "fork-netkraft",
+                "linux-gcc",
+                "staging-lwip",
+                "staging-netkraft",
+            ],
         )
         self.assertEqual(sample.variants["fork-lwip"]["defconfig"], "defconfig-lwip")
         self.assertEqual(sample.variants["fork-lwip"]["make_args"], ["STACK=lwip"])
@@ -160,6 +166,34 @@ class NktestCoreTests(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError):
             variant_spec(sample, cell)
+
+    def test_linux_variant_is_host_build_and_matrix_exists(self) -> None:
+        from nktest.builder import _build_variant_host_binary
+        from nktest.config import load_matrix_file
+
+        sample = load_sample("apex-micro", REPO_ROOT)
+        self.assertEqual(sample.variants["linux-gcc"]["build"], "host")
+        self.assertEqual(sample.variants["fork-lwip"]["build"], "unikernel")
+
+        cell = MatrixCell(
+            sample="apex-micro",
+            env_spec="linux:msi",
+            vcpus=1,
+            queues=1,
+            suites=("smoke",),
+            variant="linux-gcc",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            artifact = _build_variant_host_binary(sample, cell, Path(td) / "build.log")
+            self.assertTrue(artifact.kernel_path.is_file())
+            self.assertIn("micro_httpd", artifact.kernel_path.name)
+
+        m = load_matrix_file(
+            REPO_ROOT / "tools" / "nktest" / "matrices" / "apex-micro-linux-msi.toml"
+        )
+        self.assertEqual(m["envs"], ["linux:msi"])
+        self.assertEqual(m["variants"], ["linux-gcc"])
+        self.assertEqual(m["bench_paths"], ["/", "/user/42", "POST /user"])
 
     def test_parse_bench_entry(self) -> None:
         from nktest.workloads import parse_bench_entry

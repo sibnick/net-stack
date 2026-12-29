@@ -19,75 +19,14 @@ from ..workloads import (
     WorkloadOutcome,
     parse_bench_entry,
     parse_wrk_output,
+    remote_bench_script,
     run_host_workload,
 )
 from . import Driver, RunOptions
 
-
-# Runs on the remote host inside the generated runner. Parses every
-# wrk log of a per-path bench pass into result.json: "bench" lists one
-# row per path, and the legacy top-level metrics mirror the first row.
-# Kept as a plain string so brace-heavy Python needs no f-string
-# escaping.
-_REMOTE_BENCH_PY = r"""
-import json, os, re, subprocess
-
-def parse(txt):
-    def to_ms(v, u):
-        return round(v / 1000.0, 3) if u == "us" else (round(v * 1000.0, 3) if u == "s" else round(v, 3))
-    req_m = re.search(r"Requests/sec:\s*([0-9.]+)", txt)
-    p50_m = re.search(r"^\s*50%\s+([0-9.]+)(us|ms|s)\s*$", txt, re.M)
-    p99_m = re.search(r"^\s*99%\s+([0-9.]+)(us|ms|s)\s*$", txt, re.M)
-    n2_m = re.search(r"Non-2xx or 3xx responses:\s*(\d+)", txt, re.I)
-    se_m = re.search(r"Socket errors:\s*connect\s*(\d+),\s*read\s*(\d+),\s*write\s*(\d+),\s*timeout\s*(\d+)", txt)
-    return {
-        "req_s": float(req_m.group(1)) if req_m else 0.0,
-        "p50_ms": to_ms(float(p50_m.group(1)), p50_m.group(2)) if p50_m else 0.0,
-        "p99_ms": to_ms(float(p99_m.group(1)), p99_m.group(2)) if p99_m else 0.0,
-        "non2xx": int(n2_m.group(1)) if n2_m else 0,
-        "socket_errors": sum(int(se_m.group(i)) for i in range(1, 5)) if se_m else 0,
-    }
-
-run_dir = os.environ["RUN_DIR"]
-entries = json.loads(os.environ["BENCH_JSON"])
-bench = []
-for idx, e in enumerate(entries):
-    args = [os.environ["WRK_BIN"],
-            "-t" + os.environ["THREADS"],
-            "-c" + os.environ["CONNS"],
-            "-d" + os.environ["DUR"] + "s",
-            "--latency", os.environ["TARGET"] + e["path"]]
-    if e["method"] != "GET":
-        lua = os.path.join(run_dir, "bench-%d.lua" % idx)
-        with open(lua, "w") as fh:
-            fh.write("wrk.method = '%s'\n" % e["method"])
-        args += ["-s", lua]
-    log = os.path.join(run_dir, "wrk-%d.log" % idx)
-    with open(log, "w") as fh:
-        try:
-            subprocess.run(args, stdout=fh, stderr=subprocess.STDOUT)
-        except OSError as exc:
-            fh.write("wrk run failed: %s\n" % exc)
-    with open(log) as fh:
-        row = parse(fh.read())
-    row["path"] = e["path"] if e["method"] == "GET" else e["method"] + " " + e["path"]
-    bench.append(row)
-
-first = bench[0] if bench else parse("")
-out = {k: first[k] for k in ("req_s", "p50_ms", "p99_ms")}
-# Error counters span every bench path: one clean path must not hide
-# another path's broken route.
-out["non2xx"] = sum(r["non2xx"] for r in bench)
-out["socket_errors"] = sum(r["socket_errors"] for r in bench)
-out["smoke_ok"] = int(os.environ.get("SMOKE_ERR", "1")) == 0
-out["bench"] = bench
-out["error"] = ""
-src = os.path.join(run_dir, "wrk-0.log")
-if os.path.exists(src):
-    with open(os.environ["WRK_LOG"], "w") as dst, open(src) as fh:
-        dst.write(fh.read())
-print(json.dumps(out))
-"""
+# The per-path bench script lives in workloads.py so the Linux
+# driver shares it. The alias keeps in-module references valid.
+_REMOTE_BENCH_PY = remote_bench_script()
 
 
 def _find_free_port() -> int:

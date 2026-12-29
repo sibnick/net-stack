@@ -73,7 +73,7 @@ def resolve_instance_type(
 
 def estimate_cell_cost_usd(cell: MatrixCell, env_cfg: EnvConfig) -> float:
     """Conservative cost estimate for one cell (~10 min cloud runtime)."""
-    if cell.driver_name in {"qemu", "host"}:
+    if cell.driver_name in {"qemu", "host", "linux"}:
         return 0.0
     hours = 12.0 / 60.0
     target_rate = HOURLY_USD.get(cell.instance_type, 0.25)
@@ -117,7 +117,7 @@ def expand_matrix(
         for variant in variant_list:
             for env_spec in envs:
                 driver_name = env_spec.split(":", 1)[0]
-                if driver_name not in {"host", "qemu", "ec2", "gcp"}:
+                if driver_name not in {"host", "qemu", "ec2", "gcp", "linux"}:
                     raise ValueError(f"Unsupported environment: {env_spec}")
                 for vcpus in vcpus_list:
                     if vcpus < 1:

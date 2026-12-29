@@ -75,6 +75,7 @@ tools/nktest/nktest.py run \
 | Run without Unikraft (TAP on `msi` host) | `tools/nktest/nktest.py run --sample host --env host:msi --suite smoke,bench` |
 | Run a single local QEMU smoke check | `tools/nktest/nktest.py run --sample nginx --env qemu --vcpus 1 --queues 1 --suite smoke` |
 | Run on `msi` host with multi-queue tap | `tools/nktest/nktest.py run --sample nginx --env qemu:msi --vcpus 4 --queues 4 --suite smoke,bench` |
+| Run a host-compiled app natively on `msi` | `tools/nktest/nktest.py run --sample apex-micro --variants linux-gcc --env linux:msi --suite smoke,bench` |
 | Archive report in Fossil `uv` | Add `--uv` to `nktest.py run` |
 | Clean up leaked cloud resources | `tools/nktest/nktest.py gc --max-age 60` (add `--dry-run` to preview) |
 
@@ -87,7 +88,10 @@ build variants (one defconfig plus make variables each, for example a
 different Unikraft core or stack library). Matrix files list them with
 `variants = [...]`; the CLI takes `--variants a,b`. Each variant is a
 separate cell: the variant name joins the cell id and the build hash,
-so variant builds never collide in the cache.
+so variant builds never collide in the cache. A variant with
+`build = "host"` compiles the app natively through the sample Makefile
+`host` target and pairs with the `linux[:host]` environment: the
+baseline side of a stack comparison, no unikernel involved.
 
 **Bench per path.** `bench_paths` (matrix key) or `--bench-paths`
 (CSV) runs one wrk pass per target instead of only the health path.

@@ -12,6 +12,12 @@
 #     ~/projects/unikraft-staging
 #   git -C ~/projects/unikraft-staging checkout e5997419a9663a9595edf4aa57d721f37308fc8c
 
+# Native Linux baseline: same C source compiled with gcc through the
+# sample Makefile 'host' target. Runs directly on the host OS, no
+# unikernel. Used with the 'linux:<host>' environment.
+[variant.linux-gcc]
+build = "host"
+
 [variant.fork-netkraft]
 defconfig = "defconfig-netkraft"
 

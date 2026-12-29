@@ -17,8 +17,14 @@
  * Static routes reply from pre-baked buffers. The echo route builds its
  * reply into a per-connection buffer, so pipelined bytes stay in the
  * request buffer untouched.
+ *
+ * The file also builds on Linux (make host) as the native baseline in
+ * the stack matrix: plain POSIX, no unikraft headers under __linux__.
  */
 
+#ifdef __linux__
+#define _GNU_SOURCE /* accept4, SOCK_NONBLOCK; scoped so unikraft builds keep their exact header environment */
+#endif
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,7 +36,9 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
+#ifndef __linux__
 #include <uk/config.h>
+#endif
 
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -103,7 +111,9 @@ static void init_responses(void)
 
 static const char *stack_label(void)
 {
-#if defined(CONFIG_LIBNETKRAFT)
+#if defined(__linux__)
+	return "linux";
+#elif defined(CONFIG_LIBNETKRAFT)
 	return "netkraft";
 #elif defined(CONFIG_LIBLWIP)
 	return "lwip";
@@ -245,7 +255,7 @@ static void try_flush(int fd, struct conn *c)
 static int on_readable(int epfd, int fd, struct conn *c)
 {
 	for (;;) {
-		char *end;
+		const char *end;
 		size_t head_len, consumed;
 		struct response r;
 		int close_after;
@@ -327,10 +337,15 @@ static void on_accept(int epfd, int lfd)
 	}
 }
 
-static int listen_socket(int port)
+/*
+ * Listen on port. Port 0 asks for an ephemeral port; the real one is
+ * written to *bound_port so the caller can report it.
+ */
+static int listen_socket(int port, int *bound_port)
 {
 	struct sockaddr_in addr;
 	int fd, one = 1;
+	socklen_t alen = sizeof(addr);
 
 	fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
 	if (fd < 0) {
@@ -355,6 +370,9 @@ static int listen_socket(int port)
 		close(fd);
 		return -1;
 	}
+	if (port == 0 && getsockname(fd, (struct sockaddr *)&addr, &alen) == 0)
+		port = ntohs(addr.sin_port);
+	*bound_port = port;
 	return fd;
 }
 
@@ -368,7 +386,7 @@ int main(int argc, char **argv)
 		port = atoi(argv[1]);
 	init_responses();
 
-	lfd = listen_socket(port);
+	lfd = listen_socket(port, &port);
 	if (lfd < 0)
 		return 1;
 
