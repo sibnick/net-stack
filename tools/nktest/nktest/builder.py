@@ -176,8 +176,18 @@ def _build_host_binary(
 ) -> BuildArtifact:
     """Build the Linux host-platform binary (build/netkraft_host) without Unikraft."""
     host_bin = REPO_ROOT / "build" / "netkraft_host"
-    build_hash = compute_build_hash(sample, f"host-platform:{cell.cell_id}", None)
-    if not no_cache and host_bin.is_file():
+    marker = REPO_ROOT / "build" / ".netkraft_host.hash"
+    main_d = REPO_ROOT / "samples" / "host" / "main.d"
+    # compute_build_hash fingerprints src/ mtimes, so stack and plat
+    # edits change the hash; main.d is outside src/, so hash its text.
+    hash_text = "host-platform\n" + main_d.read_text(encoding="utf-8")
+    build_hash = compute_build_hash(sample, hash_text, None)
+    if (
+        not no_cache
+        and host_bin.is_file()
+        and marker.is_file()
+        and marker.read_text(encoding="utf-8").strip() == build_hash
+    ):
         return BuildArtifact(
             build_hash=build_hash,
             kernel_path=host_bin,
@@ -197,6 +207,7 @@ def _build_host_binary(
         raise RuntimeError(
             f"Host build failed for {cell.cell_id} (rc={proc.returncode}), see {log_path}"
         )
+    marker.write_text(build_hash, encoding="utf-8")
 
     return BuildArtifact(
         build_hash=build_hash,
@@ -219,10 +230,15 @@ def _build_variant_host_binary(
     Used by variants that declare `build = "host"` in variants.toml.
     The cache key hashes every app source file, so any app edit
     invalidates it without involving Unikraft trees or defconfigs.
+    When the build also produced `initramfs-linux.cpio` (apex-micro
+    does), it is attached as the artifact initrd for the linux-qemu
+    driver.
     """
     h = hashlib.sha256()
     h.update(f"variant-host:{cell.variant}:{cell.cell_id}".encode("utf-8"))
-    for src in sorted(sample.directory.glob("*.[ch]")):
+    for src in sorted(sample.directory.rglob("*.[ch]")):
+        if "workdir" in src.parts:
+            continue
         h.update(src.name.encode("utf-8"))
         h.update(_file_sha256(src).encode("ascii"))
     build_hash = h.hexdigest()
@@ -237,12 +253,14 @@ def _build_variant_host_binary(
         meta = json.loads(cache_meta.read_text(encoding="utf-8"))
         cached_bin = Path(meta["kernel_path"])
         if cached_bin.is_file():
+            cached_dir = Path(meta["build_dir"])
+            cached_initrd = cached_dir / "initramfs-linux.cpio"
             return BuildArtifact(
                 build_hash=build_hash,
                 kernel_path=cached_bin,
-                initrd_path=None,
+                initrd_path=cached_initrd if cached_initrd.is_file() else None,
                 defconfig_path=sample.directory / "Makefile",
-                build_dir=Path(meta["build_dir"]),
+                build_dir=cached_dir,
                 cached=True,
             )
 
@@ -269,6 +287,7 @@ def _build_variant_host_binary(
             "must produce exactly one"
         )
     host_bin = candidates[0]
+    initrd_candidate = build_dir / "initramfs-linux.cpio"
     cache_meta.write_text(
         json.dumps(
             {"kernel_path": str(host_bin), "build_dir": str(build_dir)}, indent=2
@@ -278,7 +297,7 @@ def _build_variant_host_binary(
     return BuildArtifact(
         build_hash=build_hash,
         kernel_path=host_bin,
-        initrd_path=None,
+        initrd_path=initrd_candidate if initrd_candidate.is_file() else None,
         defconfig_path=sample.directory / "Makefile",
         build_dir=build_dir,
         cached=False,

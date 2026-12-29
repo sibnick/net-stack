@@ -23,6 +23,7 @@ import core.stdc.stdlib : exit;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
 
 import netkraft.net.ipv4.dispatch : Ipv4Config;
+import netkraft.plat.host.apex;
 import netkraft.plat.host.apps;
 import netkraft.plat.host.device;
 import netkraft.plat.host.runtime;
@@ -39,6 +40,7 @@ private struct Sample
 {
     HostRuntime rt;
     Services svc;
+    ApexServer apex;
 }
 
 @trusted void main(string[] args)
@@ -113,13 +115,15 @@ private struct Sample
         die("stack init failed");
     if (!s.svc.setup(&s.rt.tbl))
         die("service listeners failed");
+    if (!s.apex.setup(&s.rt.tbl))
+        die("apex listener failed");
 
     log("up");
     if (useTap)
         logDev(tapName[0 .. tapLen], ip);
     else
         log("device=loopback (private pair, no external peer)");
-    log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9");
+    log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 apex/3000");
 
     s.run();
     s.rt.close();
@@ -143,6 +147,7 @@ private:
         const ulong nowMs = (monotonicNs() - started) / 1_000_000UL;
         s.rt.step(nowMs, &deviceSink, &s.rt.dev);
         s.svc.step(nowMs, &deviceSink, &s.rt.dev);
+        s.apex.step(nowMs, &deviceSink, &s.rt.dev);
     }
 }
 

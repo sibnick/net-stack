@@ -12,7 +12,13 @@ from pathlib import Path
 from ..builder import BuildArtifact
 from ..config import EnvConfig, HostConfig, SampleSpec
 from ..planner import MatrixCell
-from ..workloads import WorkloadOutcome, parse_wrk_output, run_host_workload
+from ..workloads import (
+    WorkloadOutcome,
+    parse_bench_entry,
+    parse_wrk_output,
+    remote_bench_script,
+    run_host_workload,
+)
 from . import Driver, RunOptions
 
 
@@ -60,11 +66,17 @@ class HostDriver(Driver):
         if alias == "loopback":
             return self._run_local_loopback(artifact, cell_dir)
         if alias:
-            host_cfg = env_cfg.hosts.get(alias) or HostConfig(name=alias, ssh_target=alias)
-            return self._run_remote_tap(cell, sample, artifact, host_cfg, cell_dir, opts)
+            host_cfg = env_cfg.hosts.get(alias) or HostConfig(
+                name=alias, ssh_target=alias
+            )
+            return self._run_remote_tap(
+                cell, sample, artifact, host_cfg, cell_dir, opts
+            )
         return self._run_local_tap(cell, sample, artifact, env_cfg, cell_dir, opts)
 
-    def _run_local_loopback(self, artifact: BuildArtifact, cell_dir: Path) -> tuple[WorkloadOutcome, str]:
+    def _run_local_loopback(
+        self, artifact: BuildArtifact, cell_dir: Path
+    ) -> tuple[WorkloadOutcome, str]:
         """Unprivileged liveness check using private socketpair loopback."""
         serial_path = cell_dir / "serial.log"
         proc: subprocess.Popen[str] | None = None
@@ -98,7 +110,11 @@ class HostDriver(Driver):
                 except subprocess.TimeoutExpired:
                     proc.kill()
 
-        serial_text = serial_path.read_text(encoding="utf-8", errors="replace") if serial_path.is_file() else ""
+        serial_text = (
+            serial_path.read_text(encoding="utf-8", errors="replace")
+            if serial_path.is_file()
+            else ""
+        )
         return outcome, serial_text
 
     def _run_local_tap(
@@ -144,6 +160,8 @@ class HostDriver(Driver):
                     bench_conns=opts.bench_conns,
                     bench_dur_s=opts.bench_dur_s,
                     bench_threads=opts.bench_threads,
+                    bench_paths=opts.bench_paths,
+                    wrk_log_dir=cell_dir,
                     ready_timeout_s=15.0,
                 )
                 if outcome.smoke_ok and "smoke" in cell.suites:
@@ -161,7 +179,11 @@ class HostDriver(Driver):
                 except subprocess.TimeoutExpired:
                     proc.kill()
 
-        serial_text = serial_path.read_text(encoding="utf-8", errors="replace") if serial_path.is_file() else ""
+        serial_text = (
+            serial_path.read_text(encoding="utf-8", errors="replace")
+            if serial_path.is_file()
+            else ""
+        )
         return outcome, serial_text
 
     def _run_remote_tap(
@@ -174,16 +196,30 @@ class HostDriver(Driver):
         opts: RunOptions,
     ) -> tuple[WorkloadOutcome, str]:
         """Sync static build/netkraft_host to remote host (e.g. msi) and run against TAP."""
-        ssh_base = ["ssh", "-o", "BatchMode=yes", *host_cfg.extra_ssh_args, host_cfg.ssh_target]
+        ssh_base = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            *host_cfg.extra_ssh_args,
+            host_cfg.ssh_target,
+        ]
         remote_bin_dir = f"{host_cfg.remote_dir}/bins/{artifact.build_hash}"
         remote_run_dir = f"{host_cfg.remote_dir}/runs/{opts.run_id}/{cell.cell_id}"
 
         subprocess.run(
-            [*ssh_base, f"mkdir -p {shlex.quote(remote_bin_dir)} {shlex.quote(remote_run_dir)}"],
+            [
+                *ssh_base,
+                f"mkdir -p {shlex.quote(remote_bin_dir)} {shlex.quote(remote_run_dir)}",
+            ],
             check=True,
         )
         subprocess.run(
-            ["rsync", "-az", str(artifact.kernel_path), f"{host_cfg.ssh_target}:{remote_bin_dir}/"],
+            [
+                "rsync",
+                "-az",
+                str(artifact.kernel_path),
+                f"{host_cfg.ssh_target}:{remote_bin_dir}/",
+            ],
             check=True,
         )
 
@@ -192,7 +228,13 @@ class HostDriver(Driver):
         tap_ip = host_cfg.host_tap_ip
         do_bench = "1" if ("bench" in cell.suites or "stress" in cell.suites) else "0"
         dur = opts.bench_dur_s * 2 if "stress" in cell.suites else opts.bench_dur_s
-        conns = max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
+        conns = (
+            max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
+        )
+        entries = [
+            parse_bench_entry(e) for e in (opts.bench_paths or [sample.health_path])
+        ]
+        bench_json = json.dumps(entries, separators=(",", ":"))
 
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -229,35 +271,28 @@ for i in 1 2 3 4 5; do
 done
 
 : > "$WRK_LOG"
-if [ "{do_bench}" = "1" ]; then
-  {shlex.quote(host_cfg.wrk_bin)} -t{opts.bench_threads} -c{conns} -d{dur}s --latency "$URL" > "$WRK_LOG" 2>&1 || true
-fi
-
-SMOKE_ERR="$SMOKE_ERR" WRK_LOG="$WRK_LOG" python3 - <<'PY' > "$RUN_DIR/result.json"
-import json, os, re
-txt = open(os.environ["WRK_LOG"]).read()
-def to_ms(v, u):
-    return round(v / 1000.0, 3) if u == "us" else (round(v * 1000.0, 3) if u == "s" else round(v, 3))
-req_m = re.search(r"Requests/sec:\\s*([0-9.]+)", txt)
-p50_m = re.search(r"^\\s*50%\\s+([0-9.]+)(us|ms|s)\\s*$", txt, re.M)
-p99_m = re.search(r"^\\s*99%\\s+([0-9.]+)(us|ms|s)\\s*$", txt, re.M)
-n2_m = re.search(r"Non-2xx or 3xx responses:\\s*(\\d+)", txt, re.I)
-se_m = re.search(r"Socket errors:\\s*connect\\s*(\\d+),\\s*read\\s*(\\d+),\\s*write\\s*(\\d+),\\s*timeout\\s*(\\d+)", txt)
-print(json.dumps({{
-    "smoke_ok": int(os.environ.get("SMOKE_ERR", "1")) == 0,
-    "req_s": float(req_m.group(1)) if req_m else 0.0,
-    "p50_ms": to_ms(float(p50_m.group(1)), p50_m.group(2)) if p50_m else 0.0,
-    "p99_ms": to_ms(float(p99_m.group(1)), p99_m.group(2)) if p99_m else 0.0,
-    "non2xx": int(n2_m.group(1)) if n2_m else 0,
-    "socket_errors": sum(int(se_m.group(i)) for i in range(1, 5)) if se_m else 0,
-    "error": "",
-}}))
+export RUN_DIR="$RUN_DIR"
+export WRK_LOG="$WRK_LOG"
+export WRK_BIN={shlex.quote(host_cfg.wrk_bin)}
+export THREADS={opts.bench_threads}
+export CONNS={conns}
+export DUR={dur}
+export TARGET="http://{shlex.quote(tap_ip)}:{sample.guest_port}"
+export SMOKE_ERR="$SMOKE_ERR"
+export BENCH_JSON={shlex.quote(bench_json if do_bench == "1" else "[]")}
+python3 - <<'PY' > "$RUN_DIR/result.json"
+{remote_bench_script()}
 PY
 """
         runner_local = cell_dir / "remote_host_runner.sh"
         runner_local.write_text(remote_script, encoding="utf-8")
         subprocess.run(
-            ["rsync", "-az", str(runner_local), f"{host_cfg.ssh_target}:{remote_run_dir}/run.sh"],
+            [
+                "rsync",
+                "-az",
+                str(runner_local),
+                f"{host_cfg.ssh_target}:{remote_run_dir}/run.sh",
+            ],
             check=True,
         )
         subprocess.run(
@@ -280,8 +315,16 @@ PY
         serial_path = cell_dir / "serial.log"
         wrk_path = cell_dir / "wrk.log"
         res_path = cell_dir / "result.json"
-        serial_text = serial_path.read_text(encoding="utf-8", errors="replace") if serial_path.is_file() else ""
-        wrk_text = wrk_path.read_text(encoding="utf-8", errors="replace") if wrk_path.is_file() else ""
+        serial_text = (
+            serial_path.read_text(encoding="utf-8", errors="replace")
+            if serial_path.is_file()
+            else ""
+        )
+        wrk_text = (
+            wrk_path.read_text(encoding="utf-8", errors="replace")
+            if wrk_path.is_file()
+            else ""
+        )
 
         if res_path.is_file():
             data = json.loads(res_path.read_text(encoding="utf-8"))
@@ -293,6 +336,7 @@ PY
                     p99_ms=float(data.get("p99_ms", 0.0)),
                     non2xx=int(data.get("non2xx", 0)),
                     socket_errors=int(data.get("socket_errors", 0)),
+                    bench=list(data.get("bench", [])),
                     error=str(data.get("error", "")),
                     raw_log=wrk_text,
                 ),
@@ -314,5 +358,7 @@ PY
             serial_text,
         )
 
-    def gc(self, env_cfg: EnvConfig, max_age_minutes: int = 60, dry_run: bool = False) -> list[str]:
+    def gc(
+        self, env_cfg: EnvConfig, max_age_minutes: int = 60, dry_run: bool = False
+    ) -> list[str]:
         return []

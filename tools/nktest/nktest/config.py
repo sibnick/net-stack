@@ -29,6 +29,9 @@ class HostConfig:
     host_tap_ip: str = "10.88.0.2"
     accel: str = "kvm"
     wrk_bin: str = "wrk"
+    # Kernel image for the linux-qemu arm. /boot images are often
+    # root-only on the guest host; copy one somewhere readable first.
+    linux_kernel: str = "/boot/vmlinuz"
     extra_ssh_args: list[str] = field(default_factory=list)
 
 
@@ -286,6 +289,7 @@ def load_env_config(config_path: Path | None = None) -> EnvConfig:
             host_tap_ip=htbl.get("host_tap_ip", "10.88.0.2"),
             accel=htbl.get("accel", "kvm"),
             wrk_bin=htbl.get("wrk_bin", "wrk"),
+            linux_kernel=htbl.get("linux_kernel", "/boot/vmlinuz"),
             extra_ssh_args=list(htbl.get("extra_ssh_args", [])),
         )
 

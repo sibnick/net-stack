@@ -29,5 +29,10 @@ HOST_CC    ?= gcc
 
 .PHONY: host
 host:
-	@mkdir -p "$(HOST_BUILD)"
+	@mkdir -p "$(HOST_BUILD)/initramfs"
 	$(HOST_CC) -O2 -std=gnu17 -Wall -o "$(HOST_BUILD)/micro_httpd" "$(CURDIR)/micro_httpd.c"
+	# Linux-in-QEMU arm: static init (PID 1) + static app, packed as an
+	# uncompressed newc initramfs. The guest kernel has virtio built in.
+	$(HOST_CC) -O2 -std=gnu17 -Wall -static -o "$(HOST_BUILD)/initramfs/init" "$(CURDIR)/linuxqemu/init.c"
+	$(HOST_CC) -O2 -std=gnu17 -Wall -static -o "$(HOST_BUILD)/initramfs/app" "$(CURDIR)/micro_httpd.c"
+	cd "$(HOST_BUILD)/initramfs" && printf 'init\napp\n' | cpio -o -H newc > ../initramfs-linux.cpio

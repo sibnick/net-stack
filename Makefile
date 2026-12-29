@@ -354,7 +354,7 @@ host: $(HOST_BIN)
 
 $(HOST_BIN): $(SRCS) $(HOST_SRCS)
 	@mkdir -p $(dir $@)
-	$(LDC2) $(TAPNET_DFLAGS) -link-defaultlib-shared=false -L-static $(SRCS) $(HOST_SRCS) -of=$@
+	$(LDC2) $(TAPNET_DFLAGS) -d-version=NETKRAFT_SERVE_LIMITS -link-defaultlib-shared=false -L-static $(SRCS) $(HOST_SRCS) -of=$@
 
 # Compile-and-link gate for the host binary. The loopback smoke
 # unittests (tests/netkraft/host_smoke.d) run inside make test.

@@ -29,6 +29,7 @@ from nktest.drivers.ec2 import Ec2Driver
 from nktest.drivers.gcp import GcpDriver
 from nktest.drivers.host import HostDriver
 from nktest.drivers.linux import LinuxDriver
+from nktest.drivers.linux_qemu import LinuxQemuDriver
 from nktest.drivers.qemu import QemuDriver
 from nktest.planner import expand_matrix
 from nktest.reporter import (
@@ -45,6 +46,7 @@ DRIVERS: dict[str, Driver] = {
     "ec2": Ec2Driver(),
     "gcp": GcpDriver(),
     "linux": LinuxDriver(),
+    "linux-qemu": LinuxQemuDriver(),
 }
 
 
