@@ -1,0 +1,10 @@
+# Multi-vCPU and multi-queue scaling sweep on the msi QEMU/KVM host.
+# Kernels are built locally and synced to msi by build hash.
+samples = ["nginx"]
+envs = ["qemu:msi"]
+vcpus = [1, 2, 4]
+queues = [1, 2, 4]
+suites = ["smoke", "bench"]
+conns = 64
+duration = 15
+threads = 4

@@ -22,28 +22,37 @@ import core.stdc.stdio : printf, fflush, stdout;
 import core.stdc.stdlib : exit;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
 
+import netkraft.meta.config : AppLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
+import netkraft.sample.apex;
 import netkraft.plat.host.apps;
 import netkraft.plat.host.device;
 import netkraft.plat.host.runtime;
 import netkraft.plat.host.time;
+import netkraft.proto.types : TcpState;
 import netkraft.posix.socket;
 
 @safe @nogc nothrow:
 
 private enum POLL_TIMEOUT_MS = 5;
+private enum STATS_INTERVAL_MS = 1000;
 
 /// Everything the sample owns, kept alive for every sink callback so
-/// the pointers passed through the C boundary never dangle.
+/// the pointers passed through the C boundary never dangle. Static:
+/// with the serve limits profile the socket table is tens of MB and
+/// must not live on main()'s stack.
 private struct Sample
 {
     HostRuntime rt;
-    Services svc;
+    Services!AppLimits svc;
+    ApexServer!AppLimits apex;
 }
+
+__gshared Sample g_sample;
 
 @trusted void main(string[] args)
 {
-    Sample s;
+    ref Sample s = g_sample; // static storage: too large for the stack
     bool useTap = false;
     char[16] tapName;
     size_t tapLen;
@@ -51,6 +60,7 @@ private struct Sample
     ubyte[4] netmask = [255, 255, 255, 0];
     ubyte[4] gateway = [0, 0, 0, 0];
     ubyte[6] mac = [0x02, 0, 0, 0, 0, 2];
+    bool showStats;
 
     for (size_t i = 1; i < args.length; ++i)
     {
@@ -59,6 +69,11 @@ private struct Sample
         {
             usage();
             return;
+        }
+        if (opt == "--stats")
+        {
+            showStats = true;
+            continue;
         }
         if (i + 1 >= args.length)
             die("option needs a value");
@@ -113,15 +128,17 @@ private struct Sample
         die("stack init failed");
     if (!s.svc.setup(&s.rt.tbl))
         die("service listeners failed");
+    if (!s.apex.setup(&s.rt.tbl))
+        die("apex listener failed");
 
     log("up");
     if (useTap)
         logDev(tapName[0 .. tapLen], ip);
     else
         log("device=loopback (private pair, no external peer)");
-    log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9");
+    log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 apex/3000");
 
-    s.run();
+    s.run(showStats);
     s.rt.close();
 }
 
@@ -131,9 +148,10 @@ private:
 /// round, then advance the services. Identical order to the tapnet
 /// runner, minus the mediator. The pollfd pointer crosses into C for
 /// the duration of one poll; run owns the frame.
-@trusted void run(ref Sample s)
+@trusted void run(ref Sample s, bool showStats)
 {
     const ulong started = monotonicNs();
+    ulong lastStats;
     while (true)
     {
         pollfd pfd = {cast(int) s.rt.dev.rxFd, POLLIN, 0};
@@ -143,7 +161,50 @@ private:
         const ulong nowMs = (monotonicNs() - started) / 1_000_000UL;
         s.rt.step(nowMs, &deviceSink, &s.rt.dev);
         s.svc.step(nowMs, &deviceSink, &s.rt.dev);
+        s.apex.step(nowMs, &deviceSink, &s.rt.dev);
+        if (showStats && nowMs - lastStats >= STATS_INTERVAL_MS)
+        {
+            lastStats = nowMs;
+            statsLine(s, nowMs);
+        }
     }
+}
+
+/// Per-second resource census: TCP slots per state in the socket
+/// table, the 2MSL table occupancy, and the apex listener backlog
+/// plus connection counters. Diagnoses accept-path wedges without a
+/// debugger: which table filled, and whether the listener starves or
+/// the app stopped draining it. [Ticket 4cc35e1a32]
+@trusted void statsLine(ref Sample s, ulong nowMs)
+{
+    size_t[TcpState.max + 1] n;
+    auto tbl = &s.rt.tbl;
+    for (int fd = tbl.descriptorBase(); fd < tbl.descriptorEnd(); ++fd)
+    {
+        TcpState st;
+        if (tbl.stateOf(fd, st))
+            n[cast(size_t) st] += 1;
+    }
+    size_t noStack, closed, pendStuck, rxWait;
+    s.apex.diag(noStack, closed, pendStuck, rxWait);
+    printf("stats t=%zu listen=%zu synRecv=%zu est=%zu closeWait=%zu finWait1=%zu"
+            ~ " finWait2=%zu lastAck=%zu closing=%zu usedClosed=%zu tw=%zu/%d | apex live=%zu"
+            ~ " acc=%zu cls=%zu nst=%zu clo=%zu pnd=%zu rxw=%zu dat=%zu eof=%zu"
+            ~ " err=%zu tmo=%zu rst=%zu wai=%zu backlog=%zu\n",
+            cast(size_t) nowMs, n[cast(size_t) TcpState.LISTEN],
+            n[cast(size_t) TcpState.SYN_RECEIVED], n[cast(size_t) TcpState.ESTABLISHED],
+            n[cast(size_t) TcpState.CLOSE_WAIT], n[cast(size_t) TcpState.FIN_WAIT_1],
+            n[cast(size_t) TcpState.FIN_WAIT_2], n[cast(size_t) TcpState.LAST_ACK],
+            n[cast(size_t) TcpState.CLOSING], n[cast(size_t) TcpState.CLOSED],
+            tbl.timeWaitCount(), cast(int) tbl.MAX_TIME_WAIT, s.apex.live(),
+            s.apex.statAccepts, s.apex.statCloses, noStack, closed, pendStuck,
+            rxWait, s.apex.statData, s.apex.statEof, s.apex.statErrClosed,
+            s.apex.statTimeout, s.apex.statReset, s.apex.statWait, tbl.backlogOf(s.apex.listenFd));
+    printf("codes");
+    foreach (k; 1 .. 11)
+        printf(" %zu", s.apex.statRecvCodes[k]);
+    printf("\n");
+    fflush(stdout);
 }
 
 @trusted private int pollOnce(scope pollfd* pfd)
@@ -210,7 +271,7 @@ int xdigit(dchar c) pure @nogc nothrow
 void usage()
 {
     log("usage: netkraft_host [--tap <name>] [--ip a.b.c.d] [--netmask a.b.c.d]");
-    log("                     [--gw a.b.c.d] [--mac xx:xx:xx:xx:xx:xx]");
+    log("                     [--gw a.b.c.d] [--mac xx:xx:xx:xx:xx:xx] [--stats]");
 }
 
 void enforce(bool cond, string msg) @nogc nothrow

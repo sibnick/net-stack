@@ -1,0 +1,3 @@
+$(eval $(call addlib,appapexmicro))
+
+APPAPEXMICRO_SRCS-y += $(APPAPEXMICRO_BASE)/micro_httpd.c

@@ -1,0 +1,34 @@
+# Build variants for the stack x core comparison [Ticket b726e4f015].
+#
+# Each variant names one defconfig file and extra make variables that
+# `nktest` appends to the sample make invocation. Empty make_args means
+# the sample Makefile defaults: STACK=netkraft on the pinned
+# sibnick/unikraft fork at .unikraft/unikraft.
+#
+# The staging variants build against the upstream Unikraft staging core
+# pinned at e5997419a in /home/nikolay/projects/unikraft-staging.
+# Recreate it with:
+#   git clone https://github.com/unikraft/unikraft.git \
+#     ~/projects/unikraft-staging
+#   git -C ~/projects/unikraft-staging checkout e5997419a9663a9595edf4aa57d721f37308fc8c
+
+# Native Linux baseline: same C source compiled with gcc through the
+# sample Makefile 'host' target. Runs directly on the host OS, no
+# unikernel. Used with the 'linux:<host>' environment.
+[variant.linux-gcc]
+build = "host"
+
+[variant.fork-netkraft]
+defconfig = "defconfig-netkraft"
+
+[variant.staging-netkraft]
+defconfig = "defconfig-netkraft"
+make_args = ["UK_ROOT=/home/nikolay/projects/unikraft-staging"]
+
+[variant.fork-lwip]
+defconfig = "defconfig-lwip"
+make_args = ["STACK=lwip"]
+
+[variant.staging-lwip]
+defconfig = "defconfig-lwip"
+make_args = ["STACK=lwip", "UK_ROOT=/home/nikolay/projects/unikraft-staging"]

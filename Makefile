@@ -48,7 +48,7 @@ TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast $(CHECKED_DFLAGS)
 # Host platform sample server (ticket 890759119f). The stack running
 # on Linux without Unikraft, through the plat/host device layer.
 HOST_BIN     := $(BUILD_DIR)/netkraft_host
-HOST_SRCS    := samples/host/main.d
+HOST_SRCS    := samples/host/main.d samples/host/apex.d
 TFB_HOST_BIN := $(BUILD_DIR)/tfb_ena_host_test
 # Frame mutation fuzz session budget in seconds (ticket f399c309c6).
 FUZZ_SECS   ?= 600
@@ -354,7 +354,7 @@ host: $(HOST_BIN)
 
 $(HOST_BIN): $(SRCS) $(HOST_SRCS)
 	@mkdir -p $(dir $@)
-	$(LDC2) $(TAPNET_DFLAGS) -link-defaultlib-shared=false -L-static $(SRCS) $(HOST_SRCS) -of=$@
+	$(LDC2) $(TAPNET_DFLAGS) -d-version=NETKRAFT_SERVE_LIMITS -link-defaultlib-shared=false -L-static $(SRCS) $(HOST_SRCS) -of=$@
 
 # Compile-and-link gate for the host binary. The loopback smoke
 # unittests (tests/netkraft/host_smoke.d) run inside make test.
@@ -371,9 +371,11 @@ $(TFB_HOST_BIN): samples/tfb-ena/tests/host_test.c samples/tfb-ena/tfb_http.h sa
 
 # Ticket 41f6a196e6: the -betterC library build is a hard prerequisite of
 # make test, so a -betterC break can never pass the test gate silently.
-test: $(LIB_TARGET) test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host test-tfb-ena $(SRCS) $(TESTS)
+test: $(LIB_TARGET) test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host test-tfb-ena $(SRCS) $(TESTS) samples/host/apex.d
 	@mkdir -p $(BUILD_DIR)
-	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) $(TESTS) -of=$(TEST_BIN)
+	# samples/host/apex.d joins the unit-test link for its unittests;
+	# main.d cannot (it owns the sample's own main()).
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) samples/host/apex.d $(TESTS) -of=$(TEST_BIN)
 	$(TEST_BIN)
 
 unikraft: test-unikraft

@@ -1,0 +1,9 @@
+config APPAPEXMICRO
+	bool "apex-micro benchmark HTTP server (POSIX sockets)"
+	default y
+	help
+	  Micro HTTP server matching the apex 1.3 benchmark entry. It
+	  needs lib/posix-socket and lib/posix-poll. The stack behind
+	  AF_INET comes from the defconfig: libnetkraft, liblwip, or an
+	  upstream staging build of either. No stack library is selected
+	  here so the same app builds against every variant.

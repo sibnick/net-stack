@@ -1,0 +1,7 @@
+# Fast non-Unikraft host-platform check (make host -> build/netkraft_host).
+# Uses unprivileged loopback by default; switch env to "host" or "host:msi" for TAP + wrk.
+samples = ["host"]
+envs = ["host:loopback"]
+vcpus = [1]
+queues = [1]
+suites = ["smoke"]

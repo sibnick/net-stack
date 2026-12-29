@@ -1,0 +1,29 @@
+# apex-micro 2x2 stack x core comparison on the msi QEMU/KVM host.
+# [Ticket b726e4f015]
+#
+# 1 vCPU and 1 queue: the topology msi offers with one active queue
+# pair. Kernels are built locally and synced to msi by build hash.
+# preflight_smoke boots each kernel locally and runs smoke before the
+# kernel is synced and benched on msi. A broken build fails there in
+# seconds instead of costing a remote run.
+# Bench runs wrk once per path: the empty-reply route, the echo route,
+# and the POST route, matching the apex benchmark entry.
+#
+# Run once per wrk concurrency level, matching the apex benchmark
+# levels of 64, 256, and 512 connections:
+#
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --run-id apex-micro-c64
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --conns 256 --run-id apex-micro-c256
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --conns 512 --run-id apex-micro-c512
+
+samples = ["apex-micro"]
+variants = ["fork-netkraft", "staging-netkraft", "fork-lwip", "staging-lwip"]
+envs = ["qemu:msi"]
+vcpus = [1]
+queues = [1]
+suites = ["smoke", "bench"]
+bench_paths = ["/", "/user/42", "POST /user"]
+preflight_smoke = true
+conns = 64
+duration = 15
+threads = 4
