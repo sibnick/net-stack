@@ -9,8 +9,17 @@
 ///   nc 10.88.0.2 7          # TCP echo
 ///   curl http://10.88.0.2/  # fixed HTTP responder
 ///
-/// Without --tap it opens a private loopback pair: no privilege, no
-/// external peer, useful as a liveness check of this binary.
+/// Run it on a live interface (in-guest transport, ticket 940513cdd2):
+///
+///   build/netkraft_host --dev eth0 --ip 10.0.2.15 --gw 10.0.2.2
+///
+/// --dev claims the interface with an AF_PACKET socket; the kernel IP
+/// stack on it must be unused. The interface MAC is read from the
+/// device unless --mac overrides it.
+///
+/// Without --tap or --dev it opens a private loopback pair: no
+/// privilege, no external peer, useful as a liveness check of this
+/// binary.
 ///
 /// The app drives HostRuntime (device pump) plus the plat/host app
 /// suite (TCP/UDP echo 7, HTTP 80, control 9) with the real
@@ -29,6 +38,7 @@ import netkraft.plat.host.apps;
 import netkraft.plat.host.device;
 import netkraft.plat.host.runtime;
 import netkraft.plat.host.time;
+import netkraft.plat.host.tuntap : hwAddress;
 import netkraft.proto.types : TcpState;
 import netkraft.posix.socket;
 
@@ -53,13 +63,15 @@ __gshared Sample g_sample;
 @trusted void main(string[] args)
 {
     ref Sample s = g_sample; // static storage: too large for the stack
-    bool useTap = false;
-    char[16] tapName;
-    size_t tapLen;
+    bool useTap;
+    bool useRaw;
+    char[16] devName;
+    size_t devLen;
     ubyte[4] ip = [10, 88, 0, 2];
     ubyte[4] netmask = [255, 255, 255, 0];
     ubyte[4] gateway = [0, 0, 0, 0];
     ubyte[6] mac = [0x02, 0, 0, 0, 0, 2];
+    bool macGiven;
     bool showStats;
 
     for (size_t i = 1; i < args.length; ++i)
@@ -81,9 +93,17 @@ __gshared Sample g_sample;
         if (opt == "--tap")
         {
             enforce(val.length > 0 && val.length <= 15, "bad --tap name");
-            tapName[0 .. val.length] = cast(char[]) val;
-            tapLen = val.length;
+            devName[0 .. val.length] = cast(char[]) val;
+            devLen = val.length;
             useTap = true;
+            i += 1;
+        }
+        else if (opt == "--dev")
+        {
+            enforce(val.length > 0 && val.length <= 15, "bad --dev name");
+            devName[0 .. val.length] = cast(char[]) val;
+            devLen = val.length;
+            useRaw = true;
             i += 1;
         }
         else if (opt == "--ip")
@@ -104,17 +124,26 @@ __gshared Sample g_sample;
         else if (opt == "--mac")
         {
             enforce(parseMacStr(val, mac), "bad --mac");
+            macGiven = true;
             i += 1;
         }
         else
             die("unknown option");
     }
+    enforce(!(useTap && useRaw), "--tap and --dev are exclusive");
 
     NetDevice dev;
     if (useTap)
     {
-        if (!dev.openTapDevice(tapName[0 .. tapLen]))
+        if (!dev.openTapDevice(devName[0 .. devLen]))
             die("cannot open TAP device (missing /dev/net/tun or CAP_NET_ADMIN?)");
+    }
+    else if (useRaw)
+    {
+        if (!macGiven && !hwAddress(devName[0 .. devLen], mac))
+            die("cannot read interface MAC (bad --dev name or no CAP_NET_ADMIN?)");
+        if (!dev.openRawDevice(devName[0 .. devLen]))
+            die("cannot open raw device (no CAP_NET_RAW or interface is down?)");
     }
     else if (!dev.openLoopback())
         die("cannot open loopback socketpair");
@@ -132,8 +161,8 @@ __gshared Sample g_sample;
         die("apex listener failed");
 
     log("up");
-    if (useTap)
-        logDev(tapName[0 .. tapLen], ip);
+    if (useTap || useRaw)
+        logDev(devName[0 .. devLen], ip);
     else
         log("device=loopback (private pair, no external peer)");
     log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 apex/3000");
@@ -270,8 +299,9 @@ int xdigit(dchar c) pure @nogc nothrow
 
 void usage()
 {
-    log("usage: netkraft_host [--tap <name>] [--ip a.b.c.d] [--netmask a.b.c.d]");
-    log("                     [--gw a.b.c.d] [--mac xx:xx:xx:xx:xx:xx] [--stats]");
+    log("usage: netkraft_host [--tap <name> | --dev <ifname>] [--ip a.b.c.d]");
+    log("                     [--netmask a.b.c.d] [--gw a.b.c.d]");
+    log("                     [--mac xx:xx:xx:xx:xx:xx] [--stats]");
 }
 
 void enforce(bool cond, string msg) @nogc nothrow
