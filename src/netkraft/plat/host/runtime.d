@@ -9,10 +9,11 @@
 /// read themselves.
 module netkraft.plat.host.runtime;
 
+import netkraft.meta.config : AppLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6Stack;
-import netkraft.net.tcp.endpoint : TcpEndpoint;
-import netkraft.net.udp.endpoint : UdpEndpoint;
+import netkraft.net.tcp.endpoint : TcpEndpointT;
+import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.plat.host.device;
 import netkraft.plat.host.tuntap : readFrame, writeFrame;
 import netkraft.posix.socket;
@@ -44,9 +45,15 @@ struct HostRuntime
     Ipv4Stack stack;
     Ipv6Stack stack6;
     bool hasIpv6;
-    UdpEndpoint udp;
-    TcpEndpoint tcp;
-    SocketTable tbl;
+    UdpEndpointT!AppLimits udp;
+    TcpEndpointT!AppLimits tcp;
+    // AppLimits, not the plain SocketTable alias: the alias carries
+    // the small test profile (8 TCP slots, backlog 4, 16 TIME_WAIT),
+    // which cannot hold a benchmark's concurrency and wedges the
+    // accept path under connection churn. The Unikraft runtime uses
+    // the same AppLimits profile; -d-version=NETKRAFT_SERVE_LIMITS
+    // selects the serve profile. [Ticket 4cc35e1a32]
+    SocketTableT!AppLimits tbl;
     NetDevice dev;
     ubyte[HOST_FRAME_MAX] rx;
     ubyte[HOST_FRAME_MAX] tx;

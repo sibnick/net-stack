@@ -24,6 +24,7 @@ import core.sys.posix.unistd : read, write, close;
 private enum FILE_MODE = 420;
 import netkraft.conformance.tapnet.mediator;
 import netkraft.conformance.tapnet.scenario;
+import netkraft.meta.config : TestLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
@@ -42,7 +43,7 @@ private struct Runner
     UdpEndpoint udp;
     TcpEndpoint tcp;
     SocketTable tbl;
-    Services svc;
+    Services!TestLimits svc; // table on this struct is the test profile
     Mediator med;
     ubyte[SCENARIO_CAP] scenarioBuf;
     ubyte[1518] rx;

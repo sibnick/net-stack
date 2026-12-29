@@ -17,6 +17,7 @@
 ///   close                          close the newest open connector
 module netkraft.plat.host.apps;
 
+import netkraft.meta.config : AppLimits, SocketLimits;
 import netkraft.plat.host.runtime : FrameSink;
 import netkraft.posix.socket;
 
@@ -66,10 +67,14 @@ private struct HttpConn
     bool headerDone;
 }
 
-struct Services
+/// The plat/host service suite over a socket table of any limits
+/// profile. The default is AppLimits, the runtime profile; conformance
+/// runners keep the small stack-allocated test profile. [Ticket
+/// 4cc35e1a32]
+struct Services(SocketLimits L = AppLimits)
 {
 @safe @nogc nothrow:
-    SocketTable* tbl;
+    SocketTableT!L* tbl;
     int tcpListenFd = -1;
     int udpFd = -1;
     int httpListenFd = -1;
@@ -90,7 +95,7 @@ private:
 
 public:
     /// Creates and binds the three listeners. Call after link().
-    bool setup(SocketTable* t)
+    bool setup(SocketTableT!L* t)
     {
         static immutable ubyte[4] anyIp = [0, 0, 0, 0];
         tbl = t;

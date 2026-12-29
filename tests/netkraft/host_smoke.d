@@ -65,7 +65,7 @@ private void emitBytes(ref HostRuntime rt, int fd, const(ubyte)[] data, ulong no
 @("loopback TCP echo: self-connect handshakes, echoes, and closes")
 unittest
 {
-    HostRuntime rt;
+    static HostRuntime rt; // serve-profile table is tens of MB: not stack
     assert(setUp(rt));
     ulong now = 1_000;
 
@@ -168,7 +168,7 @@ unittest
 @("loopback UDP echo: self sendTo returns on the same bind")
 unittest
 {
-    HostRuntime rt;
+    static HostRuntime rt; // serve-profile table is tens of MB: not stack
     assert(setUp(rt));
     ulong now = 5_000;
 
@@ -192,8 +192,8 @@ unittest
         if (!sent)
         {
             size_t written, txLen;
-            const SocketError e = rt.tbl.sendTo(fd, SMOKE_IP, 7, cast(const(ubyte)[]) MSG, now,
-                    rt.tx[], written, txLen);
+            const SocketError e = rt.tbl.sendTo(fd, SMOKE_IP, 7,
+                    cast(const(ubyte)[]) MSG, now, rt.tx[], written, txLen);
             if (txLen > 0)
                 assert(writeFrame(rt.dev.txFd, rt.tx[0 .. txLen]));
             if (e == SocketError.ok && written == MSG.length)
@@ -216,7 +216,7 @@ unittest
 @("device pump round on a quiet loopback emits nothing")
 unittest
 {
-    HostRuntime rt;
+    static HostRuntime rt; // serve-profile table is tens of MB: not stack
     assert(setUp(rt));
     // One round with no inbound frame and no due timer sinks zero frames.
     assert(rt.step(10_000, &deviceSink, &rt.dev) == 0);

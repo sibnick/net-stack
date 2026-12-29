@@ -12,8 +12,9 @@
 /// stack. Build with -d-version=NETKRAFT_SERVE_LIMITS so the stack
 /// carries enough TCP descriptors for the wrk concurrency levels the
 /// benchmark drives.
-module netkraft.plat.host.apex;
+module netkraft.sample.apex;
 
+import netkraft.meta.config : AppLimits, SocketLimits;
 import netkraft.plat.host.runtime : FrameSink;
 import netkraft.posix.socket;
 
@@ -56,14 +57,64 @@ struct ApexConn
 /// `= void`: the slots need their fd = -1 initial values.
 __gshared ApexConn[MAX_APEX] g_apexConns;
 
-struct ApexServer
+struct ApexServer(SocketLimits L = AppLimits)
 {
 @safe @nogc nothrow:
-    SocketTable* tbl;
+    SocketTableT!L* tbl;
     int listenFd = -1;
+    // Diagnostics counters for --stats: accepted children and closed
+    // connections since boot. [Ticket 4cc35e1a32]
+    size_t statAccepts;
+    size_t statCloses;
+    // Pump-outcome counters for --stats: which recv arm the loop
+    // takes each round. [Ticket 4cc35e1a32]
+    size_t statData;
+    size_t statEof;
+    size_t statErrClosed;
+    size_t statWait;
+    size_t statTimeout;
+    size_t statReset;
+    // Per-code histogram of every recv outcome (SocketError ordinal).
+    size_t[16] statRecvCodes;
+
+    /// Accepted children currently open in the connection table.
+    size_t live() const @trusted
+    {
+        size_t n;
+        foreach (ref const ApexConn c; g_apexConns)
+            if (c.fd >= 0)
+                n += 1;
+        return n;
+    }
+
+    /// Diagnostics: classify live slots. noStack: the descriptor no
+    /// longer resolves (stack released it). closed: resolves to a
+    /// detached CLOSED slot. pendStuck: a queued reply never drained.
+    /// rxWait: plain read-wait. [Ticket 4cc35e1a32]
+    void diag(out size_t noStack, out size_t closed, out size_t pendStuck, out size_t rxWait) const @trusted
+    {
+        noStack = 0;
+        closed = 0;
+        pendStuck = 0;
+        rxWait = 0;
+        foreach (ref const ApexConn c; g_apexConns)
+        {
+            if (c.fd < 0)
+                continue;
+            TcpState st;
+            if (!tbl.stateOf(c.fd, st))
+                noStack += 1;
+            else if (st == TcpState.CLOSED)
+                closed += 1;
+            if (c.pend.length > 0)
+                pendStuck += 1;
+            else if (c.fd >= 0 && tbl.stateOf(c.fd, st) && st != TcpState.CLOSED)
+                rxWait += 1;
+        }
+    }
 
     /// Creates and binds the :3000 listener. Call after link().
-    bool setup(SocketTable* t)
+    bool setup(SocketTableT!L* t)
     {
         static immutable ubyte[4] anyIp = [0, 0, 0, 0];
         tbl = t;
@@ -99,6 +150,7 @@ struct ApexServer
                 dead = true;
             if (dead)
             {
+                statCloses += 1;
                 c = ApexConn.init;
                 closeFd(fd, nowMs, tx, sink, ctx);
             }
@@ -120,6 +172,8 @@ private:
                 return;
             if (!addConn(child))
                 closeFd(child, nowMs, tx, sink, ctx);
+            else
+                statAccepts += 1;
         }
     }
 
@@ -148,8 +202,8 @@ private:
                     tx[], written, txLen);
             if (txLen > 0)
                 sink(tx[0 .. txLen], ctx);
-            if (e == SocketError.closed || e == SocketError.connRefused || e == SocketError.invalid)
-                return false;
+            if (e != SocketError.ok && e != SocketError.wouldBlock)
+                return false; // gone or latched: retrying cannot help
             if (written == 0) // window full: retry the rest on the next step
                 return true;
             c.pendOff += written;
@@ -174,8 +228,10 @@ private:
                 return true; // drain the pending reply before parsing
             size_t n;
             const SocketError e = tbl.recv(fd, c.rx[c.rxLen .. $], n);
+            statRecvCodes[cast(int) e] += 1;
             if (e == SocketError.ok && n > 0)
             {
+                statData += 1;
                 c.rxLen += n;
                 const(ubyte)[] block = headerBlock(c.rx[0 .. c.rxLen]);
                 if (block.length == 0)
@@ -193,10 +249,27 @@ private:
                 return true;
             }
             if (e == SocketError.ok) // n == 0: peer FIN, EOF
+            {
+                statEof += 1;
                 return false;
-            if (e == SocketError.closed || e == SocketError.connRefused || e == SocketError.invalid)
-                return false;
-            return true; // timeout or wouldBlock: try again next step
+            }
+            if (e == SocketError.wouldBlock)
+            {
+                statWait += 1; // open and quiet: retry next step
+                return true;
+            }
+            if (e == SocketError.timeout)
+                statTimeout += 1;
+            else if (e == SocketError.connReset)
+                statReset += 1;
+            else
+                statErrClosed += 1;
+            // Terminal outcomes: closed, refused, invalid, timeout, and
+            // the latched connReset. The stack repeats the latched codes
+            // until close, so retrying them never ends: this was the
+            // leak of detached slots spinning at 200 rounds/second.
+            // [Ticket 4cc35e1a32]
+            return false;
         }
         return true;
     }

@@ -67,8 +67,8 @@ import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_KEEP_I
     TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
-import netkraft.net.wire.checksum : ipv6TransportChecksum, partialChecksumSeed, tcpChecksum,
-    tcpv6Checksum, transportChecksum;
+import netkraft.net.wire.checksum : ipv6TransportChecksum, partialChecksumSeed,
+    tcpChecksum, tcpv6Checksum, transportChecksum;
 import netkraft.net.wire.endian : readU32BE, writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header,
     TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader,
@@ -1518,8 +1518,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             s.rxHead = (s.rxHead + m) & (s.rxRing.length - 1);
             s.rxCount = subExact(s.rxCount, m);
             if (m > 0 && !s.rxShutdown && (s.state == TcpState.ESTABLISHED
-                    || s.state == TcpState.FIN_WAIT_1
-                    || s.state == TcpState.FIN_WAIT_2))
+                    || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2))
             {
                 s.rxWindowDirty = true;
                 noteDeadline(0);
@@ -1743,8 +1742,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             size_t flen;
             s.finSent = true;
-            sendSlotSegment(*s, TCP_FIN | TCP_ACK, s.sndNxt.raw,
-                    s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+            sendSlotSegment(*s, TCP_FIN | TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                    false, null, nowMs, txFrameBuf, flen);
             s.sndNxt = s.sndNxt.add(1);
             txLen = flen;
             s.state = s.state == TcpState.ESTABLISHED ? TcpState.FIN_WAIT_1 : TcpState.LAST_ACK;
@@ -1959,6 +1958,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return false;
         st = tslots[tidx].state;
         return true;
+    }
+
+    /// Completed-but-unaccepted connections queued on a listening
+    /// descriptor; 0 for any other fd. Diagnostics: a listener whose
+    /// backlog stays full while the app polls is the accept-path
+    /// smoking gun. [Ticket 4cc35e1a32]
+    size_t backlogOf(int fd) const
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return 0;
+        const TcpSlot* s = &tslots[tidx];
+        return s.state == TcpState.LISTEN ? s.blCount : 0;
     }
 
     /// Local port of an open descriptor (0 before bind).
@@ -2495,8 +2507,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return FlowTuple.fromBytes(localIp, localPort, peerIp, peerPort, IPPROTO_TCP);
     }
 
-    private static FlowTuple connKey6(const ref ubyte[16] localIp6, ushort localPort,
-            const ref ubyte[16] peerIp6, ushort peerPort) pure @nogc nothrow
+    private static FlowTuple connKey6(const ref ubyte[16] localIp6,
+            ushort localPort, const ref ubyte[16] peerIp6, ushort peerPort) pure @nogc nothrow
     {
         return FlowTuple.fromV6Bytes(localIp6, localPort, peerIp6, peerPort, IPPROTO_TCP);
     }
@@ -2604,9 +2616,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         TcpSlot* s = &tslots[tidx];
         if (!s.hasPeer)
             return;
-        FlowTuple key = s.peerIsIpv6
-            ? connKey6(s.localIp6, s.localPort, s.peerIp6, s.peerPort)
-            : connKey(s.localIp, s.localPort, s.peerIp, s.peerPort);
+        FlowTuple key = s.peerIsIpv6 ? connKey6(s.localIp6, s.localPort,
+                s.peerIp6, s.peerPort) : connKey(s.localIp, s.localPort, s.peerIp, s.peerPort);
         int cur;
         if (tcpConnMap.lookup(key, cur) && cur == tidx)
             tcpConnMap.remove(key);
@@ -3008,10 +3019,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
     /// Build one TCP-over-IPv6 segment, write the RFC 8200 pseudo-header
     /// checksum, and hand it to Ipv6Stack.sendPacket.
-    private SegSend buildTcpSegmentV6(const ref ubyte[16] srcIp6, const ref ubyte[16] dstIp6,
-            ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
-            bool withOpts, const(ubyte)[] data, ulong nowMs,
-            ubyte[] txFrameBuf, out size_t frameLen)
+    private SegSend buildTcpSegmentV6(const ref ubyte[16] srcIp6,
+            const ref ubyte[16] dstIp6, ushort sp, ushort dp, uint seq, uint ack,
+            ubyte flags, ushort wnd, bool withOpts, const(ubyte)[] data,
+            ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
     {
         frameLen = 0;
         if (stack6_ is null || data.length > POSIX_TCP6_MSS)
@@ -3138,7 +3149,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // progress. Without a sink the pump stages the frame itself,
         // mark included, and keeps the merge.
         size_t gsoSize = 0;
-        if (trivial && !s.peerIsIpv6 && stack_.config.txSegmentOffload && (emitSink is null || emitSinkGso))
+        if (trivial && !s.peerIsIpv6 && stack_.config.txSegmentOffload
+                && (emitSink is null || emitSinkGso))
         {
             // Ticket 322fc89639: the merged frame must fit the caller's
             // staging buffer. Cap the merge at the buffer minus the
@@ -4092,10 +4104,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Opens a passive child descriptor from a verified `deliver_in_1` output state.
-    private size_t spawnPassiveChild(int listenIdx,
-            ref const(FlatSocketState) childFs, ulong nowMs, ubyte[] txFrameBuf,
-            bool isV6 = false, ubyte[16] localIp6 = (ubyte[16]).init,
-            ubyte[16] peerIp6 = (ubyte[16]).init)
+    private size_t spawnPassiveChild(int listenIdx, ref const(FlatSocketState) childFs,
+            ulong nowMs, ubyte[] txFrameBuf, bool isV6 = false,
+            ubyte[16] localIp6 = (ubyte[16]).init, ubyte[16] peerIp6 = (ubyte[16]).init)
     {
         TcpSlot* s = &tslots[listenIdx];
         if (s.blCount >= s.backlogLimit)
@@ -4365,13 +4376,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 size_t flen;
                 if (isV6)
-                    buildTcpSegmentV6(v6Local, v6Peer, th.dstPort(),
-                            th.srcPort(), 0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
+                    buildTcpSegmentV6(v6Local, v6Peer, th.dstPort(), th.srcPort(),
+                            0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
                 else
                 {
                     ubyte[4] srcIp = ipHdr.dstAddr;
                     buildTcpSegment(srcIp, ipHdr.srcAddr, th.dstPort(),
-                            th.srcPort(), 0, 0, TCP_RST, 0, false, null, 0, nowMs, txFrameBuf, flen);
+                            th.srcPort(), 0, 0, TCP_RST, 0, false, null, 0,
+                            nowMs, txFrameBuf, flen);
                 }
                 return flen;
             }
@@ -4707,7 +4719,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 if (s.rxShutdown)
                 {
                     DiscardSink sink;
-                    rb.insert(SeqForeign(th.seqNum()), data, cast(uint) s.rxRing.length, &sink.put);
+                    rb.insert(SeqForeign(th.seqNum()), data,
+                            cast(uint) s.rxRing.length, &sink.put);
                 }
                 else
                 {
@@ -4963,8 +4976,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             fakeIp4.srcAddr = [192, 0, 2, 1];
         fakeIp4.dstAddr = stack_.config.localIp;
 
-        int midx = tcpMatchSlotV6(d6.ipHdr.srcAddr, th.srcPort(),
-                d6.ipHdr.dstAddr, th.dstPort());
+        int midx = tcpMatchSlotV6(d6.ipHdr.srcAddr, th.srcPort(), d6.ipHdr.dstAddr, th.dstPort());
         if (midx >= 0)
             return tcpSlotEvent(midx, false, fakeIp4, th, ro, data, nowMs,
                     txFrameBuf, true, d6.ipHdr.dstAddr, d6.ipHdr.srcAddr);
@@ -4977,9 +4989,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (th.isRst())
             return 0;
         size_t flen;
-        buildTcpSegmentV6(d6.ipHdr.dstAddr, d6.ipHdr.srcAddr, th.dstPort(), th.srcPort(),
-                th.isAck() ? th.ackNum() : 0, 0, TCP_RST, 0, false, null,
-                nowMs, txFrameBuf, flen);
+        buildTcpSegmentV6(d6.ipHdr.dstAddr, d6.ipHdr.srcAddr, th.dstPort(),
+                th.srcPort(), th.isAck() ? th.ackNum() : 0, 0, TCP_RST, 0, false,
+                null, nowMs, txFrameBuf, flen);
         return flen;
     }
 }
@@ -6491,7 +6503,6 @@ version (Unikraft)
         return bridgeGetV6Only(fd);
     }
 }
-
 
 @("dual-stack SocketTable: AF_INET6 IPV6_V6ONLY, UDPv6 sendtoV6/recvfromV6, and IPv4-mapped")
 @trusted unittest

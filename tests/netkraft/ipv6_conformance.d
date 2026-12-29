@@ -29,9 +29,8 @@ import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, IPPROTO_TCP,
 import netkraft.net.wire.ipv6 : ExtHdrVerdict, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST,
     ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_PACKET_TOO_BIG, ICMPV6_PARAM_PROBLEM,
     ICMPV6_PP_ERRONEOUS_HDR, ICMPV6_PP_UNKNOWN_NEXT_HDR, ICMPV6_PP_UNKNOWN_OPT,
-    IPPROTO_DSTOPTS, IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_ICMPV6, IPPROTO_NONE,
-    IPPROTO_ROUTING, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Header, walkIpv6ExtHeaders,
-    writeIpv6Header;
+    IPPROTO_DSTOPTS, IPPROTO_FRAGMENT, IPPROTO_HOPOPTS, IPPROTO_ICMPV6, IPPROTO_NONE, IPPROTO_ROUTING,
+    IPV6_HLEN, IPV6_MIN_MTU, Ipv6Header, walkIpv6ExtHeaders, writeIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice;
 import netkraft.plat.host.device : NetDevice, openLoopback;
 import netkraft.plat.host.runtime : HostRuntime;
@@ -43,7 +42,9 @@ import netkraft.posix.socket : SocketError, SocketTable, SocketType;
 unittest
 {
     NdpCache cache;
-    immutable ubyte[16] peer = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+    immutable ubyte[16] peer = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9
+    ];
     immutable ubyte[6] mac1 = [0x02, 0, 0, 0, 0, 0x11];
     immutable ubyte[6] mac2 = [0x02, 0, 0, 0, 0, 0x22];
     ubyte[6] outMac;
@@ -193,7 +194,9 @@ unittest
     ip.dstAddr = cfg.localIp;
     auto m = MutPacketSlice(req[]);
     assert(writeEthHeader(m, eth) && writeIpv6Header(m, ip));
-    ubyte[12] icmp = [ICMPV6_ECHO_REQUEST, 0, 0, 0, 0x01, 0x02, 0x00, 0x09, 'n', 'k', 'v', '6'];
+    ubyte[12] icmp = [
+        ICMPV6_ECHO_REQUEST, 0, 0, 0, 0x01, 0x02, 0x00, 0x09, 'n', 'k', 'v', '6'
+    ];
     ushort c = icmpv6Checksum(peerIp, cfg.localIp, icmp[]);
     icmp[2] = cast(ubyte)(c >> 8);
     icmp[3] = cast(ubyte)(c & 0xFF);
@@ -213,8 +216,10 @@ unittest
 unittest
 {
     PolicyState pol;
-    ubyte[16] key = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
-                     0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01];
+    ubyte[16] key = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0,
+        0xD0, 0xE0, 0xF0, 0x01
+    ];
     pol.installKey(7, key);
     pol.synCookieEnabled = true;
     pol.udpTokenEnabled = true;
@@ -265,7 +270,7 @@ unittest
     c6b.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
     c6b.localMac = c4b.localMac;
 
-    HostRuntime rtA, rtB;
+    static HostRuntime rtA, rtB; // serve-profile tables must not hit the stack
     assert(rtA.initDual(c4a, c6a, devA));
     assert(rtB.initDual(c4b, c6b, devB));
     assert(rtA.hasIpv6 && rtB.hasIpv6 && rtA.tbl.hasIpv6() && rtB.tbl.hasIpv6());
