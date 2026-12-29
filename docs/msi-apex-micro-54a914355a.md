@@ -4,6 +4,9 @@ Workload: the-benchmarker "apex" semantics, reproduced as
 `samples/apex-micro`. Replies are byte-identical across all arms.
 Ports: 3000 (bench), 80 (same responder), health `GET /user/health`.
 
+Public companion with raw wrk evidence:
+<https://gist.github.com/sibnick/1e4e96f0e6c1680f899c5cef42177649>
+
 ## Method
 
 - Revision: `54a914355a` (branch `feature/b726e4f015-apex-micro`)
@@ -80,7 +83,7 @@ The dip is run noise (host scheduling), not a stack change.
 
 \* fork-netkraft at c512 failed the error gate: 1-18 responses per
 path arrived without a status line, plus 0-4 timeouts (reproduced 4/4
-runs at this revision; captured evidence in ticket `b92045f7de`). The
+runs at this revision; captured evidence in the issue tracker). The
 run shown is the second of two tip runs; the first recorded
 39,536 / 38,506 / 38,348 with the same error signature. Throughput is
 otherwise stable. lwIP variants showed 0 errors at every level.
@@ -99,13 +102,13 @@ otherwise stable. lwIP variants showed 0 errors at every level.
   levels; the 1-vCPU Linux guest hit 2.27/9.88/32.01 ms.
 - Correctness: the linux-qemu arm and every lwIP cell passed all
   error gates. fork-netkraft lost response status lines at c512 only
-  (ticket `b92045f7de`), so its c512 row is a best-of-noise figure.
+  (filed in the issue tracker), so its c512 row is a best-of-noise figure.
 - The monitors earned their keep twice: the wedge and the c512
   status-line loss both pass as clean numbers without them.
 
 ## Findings during the run
 
-- Host-platform wedge (ticket `4cc35e1a32`): the host runtime built
+- Host-platform wedge (fixed in this revision): the host runtime built
   its socket table from the test profile (8 TCP slots, backlog 4, 16
   TIME_WAIT entries). wrk round 4 wedged every listener. Fixed to the
   app-limit profile; 8/8 rounds healthy afterwards.
@@ -115,7 +118,7 @@ otherwise stable. lwIP variants showed 0 errors at every level.
   accepts == closes, zero live slots after each round.
 - Both fixes are in `54a914355a`. Unikernel arms are unaffected: the
   only shared change is a read-only getter plus formatting.
-- Status-line loss at c512 (ticket `b92045f7de`): fork-netkraft lost
+- Status-line loss at c512 (filed, open): fork-netkraft lost
   the first segment of responses under 512 connections (1-18 per
   path per run, 4/4 runs). A wrk lua hook captured the damaged
   responses: valid headers, no status line. micro_httpd writes the
