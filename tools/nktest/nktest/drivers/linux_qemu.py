@@ -52,7 +52,7 @@ class LinuxQemuDriver(Driver):
             raise RuntimeError(
                 f"artifact {artifact.build_hash[:10]} has no initramfs-linux.cpio; "
                 "build the linux-gcc variant of a sample whose Makefile "
-                "produces one (samples/apex-micro does)"
+                "produces one (samples/micro-httpd does)"
             )
         host_cfg = env_cfg.hosts.get(cell.host_alias) or HostConfig(
             name=cell.host_alias, ssh_target=cell.host_alias

@@ -1,0 +1,3 @@
+$(eval $(call addlib,appmicrohttpd))
+
+APPMICROHTTPD_SRCS-y += $(APPMICROHTTPD_BASE)/micro_httpd.c

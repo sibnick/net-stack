@@ -72,8 +72,8 @@ class NktestCoreTests(unittest.TestCase):
         for cell in plan.cells:
             self.assertLessEqual(cell.queues, cell.vcpus)
 
-    def test_apex_micro_sample_declares_variants(self) -> None:
-        sample = load_sample("apex-micro", REPO_ROOT)
+    def test_micro_httpd_sample_declares_variants(self) -> None:
+        sample = load_sample("micro-httpd", REPO_ROOT)
         self.assertEqual(sample.kind, "native")
         self.assertEqual(sample.guest_port, 3000)
         self.assertEqual(
@@ -96,7 +96,7 @@ class NktestCoreTests(unittest.TestCase):
     def test_expand_matrix_expands_variants_into_cell_ids(self) -> None:
         cfg = load_env_config(NKTEST_ROOT / "env.example.toml")
         plan = expand_matrix(
-            samples=["apex-micro"],
+            samples=["micro-httpd"],
             envs=["qemu:msi"],
             vcpus_list=[1],
             queues_list=[1],
@@ -108,26 +108,26 @@ class NktestCoreTests(unittest.TestCase):
         self.assertEqual(
             [c.cell_id for c in plan.cells],
             [
-                "apex-micro-fork-netkraft__qemu-msi__v1_q1",
-                "apex-micro-fork-lwip__qemu-msi__v1_q1",
+                "micro-httpd-fork-netkraft__qemu-msi__v1_q1",
+                "micro-httpd-fork-lwip__qemu-msi__v1_q1",
             ],
         )
         # Cells without variants keep the original ID shape.
         plain = expand_matrix(
-            samples=["apex-micro"],
+            samples=["micro-httpd"],
             envs=["qemu:msi"],
             vcpus_list=[1],
             queues_list=[1],
             suites=["smoke"],
             env_cfg=cfg,
         )
-        self.assertEqual(plain.cells[0].cell_id, "apex-micro__qemu-msi__v1_q1")
+        self.assertEqual(plain.cells[0].cell_id, "micro-httpd__qemu-msi__v1_q1")
 
     def test_compose_defconfig_selects_variant_defconfig(self) -> None:
         cfg = load_env_config(NKTEST_ROOT / "env.example.toml")
-        sample = load_sample("apex-micro", REPO_ROOT)
+        sample = load_sample("micro-httpd", REPO_ROOT)
         lwip_cell = MatrixCell(
-            sample="apex-micro",
+            sample="micro-httpd",
             env_spec="qemu:msi",
             vcpus=1,
             queues=1,
@@ -140,7 +140,7 @@ class NktestCoreTests(unittest.TestCase):
         self.assertNotIn("CONFIG_LIBNETKRAFT=y", merged)
 
         netkraft_cell = MatrixCell(
-            sample="apex-micro",
+            sample="micro-httpd",
             env_spec="qemu:msi",
             vcpus=1,
             queues=1,
@@ -155,9 +155,9 @@ class NktestCoreTests(unittest.TestCase):
     def test_unknown_variant_raises(self) -> None:
         from nktest.builder import variant_spec
 
-        sample = load_sample("apex-micro", REPO_ROOT)
+        sample = load_sample("micro-httpd", REPO_ROOT)
         cell = MatrixCell(
-            sample="apex-micro",
+            sample="micro-httpd",
             env_spec="qemu",
             vcpus=1,
             queues=1,
@@ -171,12 +171,12 @@ class NktestCoreTests(unittest.TestCase):
         from nktest.builder import _build_variant_host_binary
         from nktest.config import load_matrix_file
 
-        sample = load_sample("apex-micro", REPO_ROOT)
+        sample = load_sample("micro-httpd", REPO_ROOT)
         self.assertEqual(sample.variants["linux-gcc"]["build"], "host")
         self.assertEqual(sample.variants["fork-lwip"]["build"], "unikernel")
 
         cell = MatrixCell(
-            sample="apex-micro",
+            sample="micro-httpd",
             env_spec="linux:msi",
             vcpus=1,
             queues=1,
@@ -189,7 +189,7 @@ class NktestCoreTests(unittest.TestCase):
             self.assertIn("micro_httpd", artifact.kernel_path.name)
 
         m = load_matrix_file(
-            REPO_ROOT / "tools" / "nktest" / "matrices" / "apex-micro-linux-msi.toml"
+            REPO_ROOT / "tools" / "nktest" / "matrices" / "micro-httpd-linux-msi.toml"
         )
         self.assertEqual(m["envs"], ["linux:msi"])
         self.assertEqual(m["variants"], ["linux-gcc"])
@@ -208,11 +208,11 @@ class NktestCoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_bench_entry(bad)
 
-    def test_apex_matrix_declares_bench_paths_and_preflight(self) -> None:
+    def test_micro_httpd_matrix_declares_bench_paths_and_preflight(self) -> None:
         from nktest.config import load_matrix_file
 
         m = load_matrix_file(
-            REPO_ROOT / "tools" / "nktest" / "matrices" / "apex-micro-msi.toml"
+            REPO_ROOT / "tools" / "nktest" / "matrices" / "micro-httpd-msi.toml"
         )
         self.assertEqual(m["bench_paths"], ["/", "/user/42", "POST /user"])
         self.assertTrue(m["preflight_smoke"])

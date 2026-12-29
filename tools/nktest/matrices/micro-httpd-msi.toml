@@ -1,4 +1,4 @@
-# apex-micro 2x2 stack x core comparison on the msi QEMU/KVM host.
+# micro-httpd 2x2 stack x core comparison on the msi QEMU/KVM host.
 # [Ticket b726e4f015]
 #
 # 1 vCPU and 1 queue: the topology msi offers with one active queue
@@ -12,11 +12,11 @@
 # Run once per wrk concurrency level, matching the apex benchmark
 # levels of 64, 256, and 512 connections:
 #
-#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --run-id apex-micro-c64
-#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --conns 256 --run-id apex-micro-c256
-#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --conns 512 --run-id apex-micro-c512
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-msi.toml --run-id micro-httpd-c64
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-msi.toml --conns 256 --run-id micro-httpd-c256
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-msi.toml --conns 512 --run-id micro-httpd-c512
 
-samples = ["apex-micro"]
+samples = ["micro-httpd"]
 variants = ["fork-netkraft", "staging-netkraft", "fork-lwip", "staging-lwip"]
 envs = ["qemu:msi"]
 vcpus = [1]

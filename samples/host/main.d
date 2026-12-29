@@ -33,7 +33,7 @@ import core.sys.posix.poll : poll, pollfd, POLLIN;
 
 import netkraft.meta.config : AppLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
-import netkraft.sample.apex;
+import netkraft.sample.micro_httpd;
 import netkraft.plat.host.apps;
 import netkraft.plat.host.device;
 import netkraft.plat.host.runtime;
@@ -55,7 +55,7 @@ private struct Sample
 {
     HostRuntime rt;
     Services!AppLimits svc;
-    ApexServer!AppLimits apex;
+    MicroServer!AppLimits micro;
 }
 
 __gshared Sample g_sample;
@@ -157,15 +157,15 @@ __gshared Sample g_sample;
         die("stack init failed");
     if (!s.svc.setup(&s.rt.tbl))
         die("service listeners failed");
-    if (!s.apex.setup(&s.rt.tbl))
-        die("apex listener failed");
+    if (!s.micro.setup(&s.rt.tbl))
+        die("micro listener failed");
 
     log("up");
     if (useTap || useRaw)
         logDev(devName[0 .. devLen], ip);
     else
         log("device=loopback (private pair, no external peer)");
-    log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 apex/3000");
+    log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 micro/3000");
 
     s.run(showStats);
     s.rt.close();
@@ -190,7 +190,7 @@ private:
         const ulong nowMs = (monotonicNs() - started) / 1_000_000UL;
         s.rt.step(nowMs, &deviceSink, &s.rt.dev);
         s.svc.step(nowMs, &deviceSink, &s.rt.dev);
-        s.apex.step(nowMs, &deviceSink, &s.rt.dev);
+        s.micro.step(nowMs, &deviceSink, &s.rt.dev);
         if (showStats && nowMs - lastStats >= STATS_INTERVAL_MS)
         {
             lastStats = nowMs;
@@ -200,7 +200,7 @@ private:
 }
 
 /// Per-second resource census: TCP slots per state in the socket
-/// table, the 2MSL table occupancy, and the apex listener backlog
+/// table, the 2MSL table occupancy, and the micro listener backlog
 /// plus connection counters. Diagnoses accept-path wedges without a
 /// debugger: which table filled, and whether the listener starves or
 /// the app stopped draining it. [Ticket 4cc35e1a32]
@@ -215,9 +215,9 @@ private:
             n[cast(size_t) st] += 1;
     }
     size_t noStack, closed, pendStuck, rxWait;
-    s.apex.diag(noStack, closed, pendStuck, rxWait);
+    s.micro.diag(noStack, closed, pendStuck, rxWait);
     printf("stats t=%zu listen=%zu synRecv=%zu est=%zu closeWait=%zu finWait1=%zu"
-            ~ " finWait2=%zu lastAck=%zu closing=%zu usedClosed=%zu tw=%zu/%d | apex live=%zu"
+            ~ " finWait2=%zu lastAck=%zu closing=%zu usedClosed=%zu tw=%zu/%d | micro live=%zu"
             ~ " acc=%zu cls=%zu nst=%zu clo=%zu pnd=%zu rxw=%zu dat=%zu eof=%zu"
             ~ " err=%zu tmo=%zu rst=%zu wai=%zu backlog=%zu\n",
             cast(size_t) nowMs, n[cast(size_t) TcpState.LISTEN],
@@ -225,13 +225,14 @@ private:
             n[cast(size_t) TcpState.CLOSE_WAIT], n[cast(size_t) TcpState.FIN_WAIT_1],
             n[cast(size_t) TcpState.FIN_WAIT_2], n[cast(size_t) TcpState.LAST_ACK],
             n[cast(size_t) TcpState.CLOSING], n[cast(size_t) TcpState.CLOSED],
-            tbl.timeWaitCount(), cast(int) tbl.MAX_TIME_WAIT, s.apex.live(),
-            s.apex.statAccepts, s.apex.statCloses, noStack, closed, pendStuck,
-            rxWait, s.apex.statData, s.apex.statEof, s.apex.statErrClosed,
-            s.apex.statTimeout, s.apex.statReset, s.apex.statWait, tbl.backlogOf(s.apex.listenFd));
+            tbl.timeWaitCount(), cast(int) tbl.MAX_TIME_WAIT, s.micro.live(),
+            s.micro.statAccepts, s.micro.statCloses, noStack, closed,
+            pendStuck, rxWait, s.micro.statData, s.micro.statEof,
+            s.micro.statErrClosed, s.micro.statTimeout, s.micro.statReset,
+            s.micro.statWait, tbl.backlogOf(s.micro.listenFd));
     printf("codes");
     foreach (k; 1 .. 11)
-        printf(" %zu", s.apex.statRecvCodes[k]);
+        printf(" %zu", s.micro.statRecvCodes[k]);
     printf("\n");
     fflush(stdout);
 }

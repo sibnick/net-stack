@@ -1,4 +1,4 @@
-# apex-micro over stock lib-lwip [Ticket b726e4f015].
+# micro-httpd over stock lib-lwip [Ticket b726e4f015].
 #
 # lib-lwip registers AF_INET through lib/posix-socket, so the app sees
 # the same socket and epoll API as on NetKraft. Only the connection
@@ -8,7 +8,7 @@
 CONFIG_ARCH_X86_64=y
 CONFIG_PLAT_KVM=y
 
-CONFIG_APPAPEXMICRO=y
+CONFIG_APPMICROHTTPD=y
 
 CONFIG_LIBLWIP=y
 CONFIG_LWIP_THREADS=y

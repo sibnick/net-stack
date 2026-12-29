@@ -1,4 +1,4 @@
-# apex-micro
+# micro-httpd
 
 A micro HTTP server that reproduces the `apex` 1.3 benchmark entry from
 [the-benchmarker/web-frameworks](https://github.com/the-benchmarker/web-frameworks)
@@ -72,23 +72,23 @@ of the three routes with wrk and gates every kernel with a local
 preflight smoke before syncing it to the remote host:
 
 ```sh
-tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --run-id apex-micro-c64
-tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --conns 256 --run-id apex-micro-c256
-tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-msi.toml --conns 512 --run-id apex-micro-c512
+tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-msi.toml --run-id micro-httpd-c64
+tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-msi.toml --conns 256 --run-id micro-httpd-c256
+tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-msi.toml --conns 512 --run-id micro-httpd-c512
 ```
 
 The native Linux baseline uses its own matrix. It builds the same
 source with gcc and runs it directly on msi, benched over loopback:
 
 ```sh
-tools/nktest/nktest.py run --matrix tools/nktest/matrices/apex-micro-linux-msi.toml --run-id apex-micro-linux-c64
+tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-linux-msi.toml --run-id micro-httpd-linux-c64
 ```
 
-Two more arms close the comparison. `apex-micro-linuxqemu-msi.toml`
+Two more arms close the comparison. `micro-httpd-linuxqemu-msi.toml`
 boots Linux as a QEMU guest (msi's own kernel + this sample's
 `initramfs-linux.cpio`) under the unikernel cells' exact topology.
-`apex-micro-nk-host-msi.toml` runs the NetKraft host-platform binary
-(`samples/apex-host`) natively on msi over the `nktap0` TAP device:
+`micro-httpd-nk-host-msi.toml` runs the NetKraft host-platform binary
+(`samples/micro-httpd-host`) natively on msi over the `nktap0` TAP device:
 NetKraft as a userspace stack, no unikernel, no QEMU.
 
 Results land in `build/nktest/<run-id>/summary.{json,md}`.

@@ -230,7 +230,7 @@ def _build_variant_host_binary(
     Used by variants that declare `build = "host"` in variants.toml.
     The cache key hashes every app source file, so any app edit
     invalidates it without involving Unikraft trees or defconfigs.
-    When the build also produced `initramfs-linux.cpio` (apex-micro
+    When the build also produced `initramfs-linux.cpio` (micro-httpd
     does), it is attached as the artifact initrd for the linux-qemu
     driver.
     """

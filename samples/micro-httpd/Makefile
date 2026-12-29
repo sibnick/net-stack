@@ -1,4 +1,4 @@
-# apex-micro unified stack sample [Ticket b726e4f015].
+# micro-httpd unified stack sample [Ticket b726e4f015].
 #
 # Targets:
 #   make                (default: STACK=netkraft on the pinned fork)

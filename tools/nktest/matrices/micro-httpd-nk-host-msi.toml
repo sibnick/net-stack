@@ -1,0 +1,22 @@
+# micro-httpd with NetKraft as a native userspace stack on the msi
+# host, over the TAP device (no Unikraft, no QEMU). [Ticket b726e4f015]
+#
+# The app is the D micro responder inside build/netkraft_host (the host
+# platform, ticket 890759119f). wrk runs on msi against the guest IP
+# on nktap0. Pair with micro-httpd-linuxqemu-msi.toml for kernel TCP
+# under the same conditions, and micro-httpd-msi.toml for the unikernel
+# cells.
+#
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-nk-host-msi.toml --run-id micro-httpd-nkhost-c64
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-nk-host-msi.toml --conns 256 --run-id micro-httpd-nkhost-c256
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-nk-host-msi.toml --conns 512 --run-id micro-httpd-nkhost-c512
+
+samples = ["micro-httpd-host"]
+envs = ["host:msi"]
+vcpus = [1]
+queues = [1]
+suites = ["smoke", "bench"]
+bench_paths = ["/", "/user/42", "POST /user"]
+conns = 64
+duration = 15
+threads = 4

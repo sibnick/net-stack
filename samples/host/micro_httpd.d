@@ -1,7 +1,7 @@
-/// apex responder for the host platform [Ticket b726e4f015].
+/// micro HTTP responder for the host platform (the apex benchmark routes) [Ticket b726e4f015].
 ///
 /// Serves the apex benchmark routes on port 3000 with the same
-/// semantics as samples/apex-micro/micro_httpd.c: HTTP/1.1
+/// semantics as samples/micro-httpd/micro_httpd.c: HTTP/1.1
 /// keep-alive, pipelined requests, three routes, byte-identical
 /// replies. The app drives the same SocketTable as the fixed
 /// responder in netkraft.plat.host.apps, so a run measures NetKraft
@@ -12,7 +12,7 @@
 /// stack. Build with -d-version=NETKRAFT_SERVE_LIMITS so the stack
 /// carries enough TCP descriptors for the wrk concurrency levels the
 /// benchmark drives.
-module netkraft.sample.apex;
+module netkraft.sample.micro_httpd;
 
 import netkraft.meta.config : AppLimits, SocketLimits;
 import netkraft.plat.host.runtime : FrameSink;
@@ -20,10 +20,10 @@ import netkraft.posix.socket;
 
 @safe @nogc nothrow:
 
-/// apex benchmark port. Matches samples/apex-micro.
-enum ushort APEX_PORT = 3000;
+/// apex benchmark port. Matches samples/micro-httpd.
+enum ushort MICRO_PORT = 3000;
 
-private enum MAX_APEX = 768; // accepted children: wrk c512 plus churn
+private enum MAX_MICRO = 768; // accepted children: wrk c512 plus churn
 private enum RX_CAP = 1600; // per-connection request room (C: REQ_BUF_SZ)
 private enum REPLY_CAP = 256; // echo reply room (C: REPLY_BUF_SZ)
 private enum MAX_ID_LEN = 128; // longest /user/:id id (C: MAX_ID_LEN)
@@ -41,7 +41,7 @@ enum string BAD_REQUEST_REPLY = "HTTP/1.1 400 Bad Request\r\n"
 /// One accepted connection: a gather buffer, one pending reply, and
 /// the close-after-flush flag. The pending reply may point into
 /// reply for echo bodies or into one of the static strings.
-struct ApexConn
+struct MicroConn
 {
 @safe @nogc nothrow:
     int fd = -1;
@@ -55,9 +55,9 @@ struct ApexConn
 
 /// Module state so the table never lands on main()'s stack. No
 /// `= void`: the slots need their fd = -1 initial values.
-__gshared ApexConn[MAX_APEX] g_apexConns;
+__gshared MicroConn[MAX_MICRO] g_microConns;
 
-struct ApexServer(SocketLimits L = AppLimits)
+struct MicroServer(SocketLimits L = AppLimits)
 {
 @safe @nogc nothrow:
     SocketTableT!L* tbl;
@@ -81,7 +81,7 @@ struct ApexServer(SocketLimits L = AppLimits)
     size_t live() const @trusted
     {
         size_t n;
-        foreach (ref const ApexConn c; g_apexConns)
+        foreach (ref const MicroConn c; g_microConns)
             if (c.fd >= 0)
                 n += 1;
         return n;
@@ -97,7 +97,7 @@ struct ApexServer(SocketLimits L = AppLimits)
         closed = 0;
         pendStuck = 0;
         rxWait = 0;
-        foreach (ref const ApexConn c; g_apexConns)
+        foreach (ref const MicroConn c; g_microConns)
         {
             if (c.fd < 0)
                 continue;
@@ -119,7 +119,7 @@ struct ApexServer(SocketLimits L = AppLimits)
         static immutable ubyte[4] anyIp = [0, 0, 0, 0];
         tbl = t;
         listenFd = tbl.socket(SocketType.stream);
-        if (listenFd < 0 || tbl.bind(listenFd, anyIp, APEX_PORT) != SocketError.ok)
+        if (listenFd < 0 || tbl.bind(listenFd, anyIp, MICRO_PORT) != SocketError.ok)
             return false;
         return tbl.listen(listenFd, 256) == SocketError.ok;
     }
@@ -130,7 +130,7 @@ struct ApexServer(SocketLimits L = AppLimits)
     {
         ubyte[2048] tx;
         acceptChildren(nowMs, sink, ctx);
-        foreach (ref ApexConn c; g_apexConns)
+        foreach (ref MicroConn c; g_microConns)
         {
             if (c.fd < 0)
                 continue;
@@ -151,7 +151,7 @@ struct ApexServer(SocketLimits L = AppLimits)
             if (dead)
             {
                 statCloses += 1;
-                c = ApexConn.init;
+                c = MicroConn.init;
                 closeFd(fd, nowMs, tx, sink, ctx);
             }
         }
@@ -179,11 +179,11 @@ private:
 
     bool addConn(int fd) @trusted
     {
-        foreach (ref ApexConn c; g_apexConns)
+        foreach (ref MicroConn c; g_microConns)
         {
             if (c.fd < 0)
             {
-                c = ApexConn.init; // resets buffers: cheap enough per accept
+                c = MicroConn.init; // resets buffers: cheap enough per accept
                 c.fd = fd;
                 return true;
             }
@@ -193,7 +193,7 @@ private:
 
     /// Writes pending reply bytes until the stack stops accepting
     /// them. Reports false when the connection is gone.
-    bool flush(int fd, ref ApexConn c, ulong nowMs, ref ubyte[2048] tx, FrameSink sink, void* ctx)
+    bool flush(int fd, ref MicroConn c, ulong nowMs, ref ubyte[2048] tx, FrameSink sink, void* ctx)
     {
         while (c.pendOff < c.pend.length)
         {
@@ -217,7 +217,7 @@ private:
     /// Parses one complete request per call and queues its reply. A
     /// pending reply blocks parsing, mirroring micro_httpd.c. Reports
     /// false when the connection is dead.
-    bool pumpRequest(int fd, ref ApexConn c, ulong nowMs, ref ubyte[2048] tx,
+    bool pumpRequest(int fd, ref MicroConn c, ulong nowMs, ref ubyte[2048] tx,
             FrameSink sink, void* ctx)
     {
         size_t round;
@@ -277,7 +277,7 @@ private:
     /// Routes a header block ending at the blank line. The block
     /// excludes the trailing CRLF CRLF. Echo replies build into
     /// conn.reply before the caller compacts the request buffer.
-    void routeBlock(const(ubyte)[] block, ref ApexConn c, ulong)
+    void routeBlock(const(ubyte)[] block, ref MicroConn c, ulong)
     {
         closeFlag(block, c);
         if (block.length < 5)
@@ -330,12 +330,12 @@ private:
         queue(c, cast(const(ubyte)[]) NOT_FOUND_REPLY);
     }
 
-    void closeFlag(const(ubyte)[] block, ref ApexConn c)
+    void closeFlag(const(ubyte)[] block, ref MicroConn c)
     {
         c.closeAfter = contains(block, "Connection: close");
     }
 
-    void queue(ref ApexConn c, const(ubyte)[] resp)
+    void queue(ref MicroConn c, const(ubyte)[] resp)
     {
         c.pend = resp;
         c.pendOff = 0;
@@ -343,7 +343,7 @@ private:
 
     /// Drops the consumed request (header block plus its blank line)
     /// and keeps any pipelined bytes for the next call.
-    void compact(ref ApexConn c, size_t consumed)
+    void compact(ref MicroConn c, size_t consumed)
     {
         c.rx[0 .. c.rxLen - consumed] = c.rx[consumed .. c.rxLen];
         c.rxLen -= consumed;
@@ -430,7 +430,7 @@ private size_t writeEchoHeader(ref ubyte[REPLY_CAP] buf, size_t bodyLen) pure no
 @trusted unittest
 {
     // Every slot must read as free; a `= void` table would read 0.
-    foreach (ref ApexConn c; g_apexConns)
+    foreach (ref MicroConn c; g_microConns)
         assert(c.fd == -1);
     // Replies match micro_httpd.c byte for byte.
     assert(OK_REPLY == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" ~ "Connection: keep-alive\r\n\r\n");
