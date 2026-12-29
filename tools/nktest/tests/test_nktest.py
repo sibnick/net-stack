@@ -82,6 +82,7 @@ class NktestCoreTests(unittest.TestCase):
                 "fork-lwip",
                 "fork-netkraft",
                 "linux-gcc",
+                "nk-guest",
                 "staging-lwip",
                 "staging-netkraft",
             ],
@@ -89,6 +90,7 @@ class NktestCoreTests(unittest.TestCase):
         self.assertEqual(sample.variants["fork-lwip"]["defconfig"], "defconfig-lwip")
         self.assertEqual(sample.variants["fork-lwip"]["make_args"], ["STACK=lwip"])
         self.assertEqual(sample.variants["fork-netkraft"]["make_args"], [])
+        self.assertEqual(sample.variants["nk-guest"]["build"], "nk-guest")
         self.assertEqual(
             sample.variants["staging-netkraft"]["defconfig"], "defconfig-netkraft"
         )
@@ -343,6 +345,54 @@ class NktestCoreTests(unittest.TestCase):
         self.assertIn("load anomaly", out["error"])
         self.assertLess(out["server_busy_pct"], 50.0)
         self.assertGreaterEqual(out["server_busy_pct"], 0.0)
+
+    def test_remote_bench_remote_sampling_via_stat_cmd(self) -> None:
+        # The generator runs on another machine: busy% comes from
+        # SERVER_STAT_CMD (an ssh cat of the server's stat file), and
+        # the smoke suite runs locally through SMOKE_PROBES. A frozen
+        # stat fixture means zero CPU delta.
+        with tempfile.TemporaryDirectory() as td:
+            stat = Path(td) / "stat"
+            stat.write_text(
+                "42 (qemu-system-x86) S 1 42 0 0 -1 0 0 0 0 0 100 50 0 0 "
+                "1 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                encoding="utf-8",
+            )
+            fake_wrk = Path(td) / "fake-wrk"
+            fake_wrk.write_text(
+                "#!/bin/sh\necho 'Requests/sec: 1234.50'\n", encoding="utf-8"
+            )
+            fake_wrk.chmod(0o755)
+            out = self._run_remote_bench(
+                {
+                    "BENCH_JSON": '[{"method": "GET", "path": "/"}]',
+                    "WRK_BIN": str(fake_wrk),
+                    "TARGET": "http://h:1",
+                    "SERVER_STAT_CMD": f"cat {stat}",
+                    "EXPECT_BUSY_MIN": "0",
+                    "SMOKE_PROBES": "2",
+                },
+                td,
+            )
+        self.assertTrue(out["smoke_ok"])  # SMOKE_ERR 0, probes pass
+        self.assertEqual(out["bench"][0]["server_busy_pct"], 0.0)
+        self.assertEqual(out["req_s"], 1234.5)
+
+    def test_load_env_config_remote_generator_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "env.toml"
+            cfg_path.write_text(
+                "[hosts.gen]\n"
+                'ssh_target = "gen"\n'
+                'bench_from = "local"\n'
+                'bench_bind = "192.168.2.119"\n',
+                encoding="utf-8",
+            )
+            cfg = load_env_config(cfg_path)
+        host = cfg.hosts["gen"]
+        self.assertEqual(host.bench_from, "local")
+        self.assertEqual(host.bench_bind, "192.168.2.119")
+        self.assertEqual(host.bench_dial, "")
 
     def test_expand_matrix_resume_skips_passed(self) -> None:
         cfg = load_env_config(NKTEST_ROOT / "env.example.toml")

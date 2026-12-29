@@ -1,20 +1,23 @@
-# micro-httpd with Linux as a QEMU guest on msi: the kernel TCP stack
-# under exactly the unikernel cells' conditions (1 vCPU, KVM,
-# virtio-net-pci, passt forward, wrk on the hypervisor).
-# [Ticket b726e4f015]
+# micro-httpd with Linux as a QEMU guest on msi: the ruler cell
+# (kernel TCP stack, variant linux-gcc) plus the in-guest NetKraft
+# cell (variant nk-guest: netkraft_host claims the virtio NIC with an
+# AF_PACKET socket inside the same guest kernel). Both run under
+# exactly the unikernel cells' conditions (1 vCPU, KVM,
+# virtio-net-pci, passt forward).
+# [Ticket b726e4f015, Ticket 940513cdd2]
 #
-# The guest is msi's own kernel image (HostConfig.linux_kernel) plus a
-# tiny initramfs holding the static init and a statically linked
-# micro_httpd. Compare with micro-httpd-msi.toml (unikernels),
-# micro-httpd-nk-host-msi.toml (NetKraft native), and
-# micro-httpd-linux-msi.toml (Linux native on the host OS).
+# With HostConfig.bench_from = "local" wrk runs on the nktest machine
+# across the LAN instead of on msi; the hostfwd then binds
+# HostConfig.bench_bind. Compare with micro-httpd-msi.toml
+# (unikernels). The native Linux and native NetKraft hosts are out of
+# the round-2 matrix.
 #
 #   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-linuxqemu-msi.toml --run-id micro-httpd-linqemu-c64
 #   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-linuxqemu-msi.toml --conns 256 --run-id micro-httpd-linqemu-c256
 #   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-linuxqemu-msi.toml --conns 512 --run-id micro-httpd-linqemu-c512
 
 samples = ["micro-httpd"]
-variants = ["linux-gcc"]
+variants = ["linux-gcc", "nk-guest"]
 envs = ["linux-qemu:msi"]
 vcpus = [1]
 queues = [1]

@@ -22,7 +22,7 @@ from ..workloads import (
     remote_bench_script,
     run_host_workload,
 )
-from . import Driver, RunOptions
+from . import Driver, RunOptions, generator_bench_cell
 
 # The per-path bench script lives in workloads.py so the Linux
 # driver shares it. The alias keeps in-module references valid.
@@ -82,7 +82,9 @@ class QemuDriver(Driver):
             host_cfg = env_cfg.hosts.get(cell.host_alias) or HostConfig(
                 name=cell.host_alias, ssh_target=cell.host_alias
             )
-            return self._run_remote(cell, sample, artifact, host_cfg, cell_dir, opts)
+            return self._run_remote(
+                cell, sample, artifact, host_cfg, env_cfg, cell_dir, opts
+            )
         return self._run_local(cell, sample, artifact, env_cfg, cell_dir, opts)
 
     def _run_local(
@@ -232,6 +234,7 @@ class QemuDriver(Driver):
         sample: SampleSpec,
         artifact: BuildArtifact,
         host_cfg: HostConfig,
+        env_cfg: EnvConfig,
         cell_dir: Path,
         opts: RunOptions,
     ) -> tuple[WorkloadOutcome, str]:
@@ -280,6 +283,18 @@ class QemuDriver(Driver):
         ]
         bench_json = json.dumps(bench_entries)
 
+        # bench_from = "local": wrk runs on the nktest machine, so the
+        # forward binds the host address the generator can reach.
+        bench_local = host_cfg.bench_from == "local"
+        if bench_local and cell.queues > 1:
+            raise RuntimeError(
+                f"bench_from=local supports only the single-queue "
+                f"passt/user path; cell {cell.cell_id} has "
+                f"{cell.queues} queues (the TAP network is host-local)"
+            )
+        bind = host_cfg.bench_bind if bench_local else "127.0.0.1"
+        dial = host_cfg.bench_dial or host_cfg.bench_bind
+
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 RUN_DIR={shlex.quote(remote_run_dir)}
@@ -303,17 +318,17 @@ if [ "{cell.queues}" -gt 1 ]; then
   TARGET_HOST={shlex.quote(host_cfg.tap_guest_ip)}
   TARGET_PORT={sample.guest_port}
 else
-  HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+  HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("{bind}",0)); print(s.getsockname()[1]); s.close()')
   if [ "{sample.net_mode}" = "passt" ] && command -v passt >/dev/null 2>&1; then
-    passt -1 -f -q -s "$PASST_SOCK" -m 1500 -a 10.0.2.15 -n 24 -g 10.0.2.2 -a fd00::15 -g fd00::2 -t "127.0.0.1/${{HOST_PORT}}:{sample.guest_port}" >/dev/null 2>&1 &
+    passt -1 -f -q -s "$PASST_SOCK" -m 1500 -a 10.0.2.15 -n 24 -g 10.0.2.2 -a fd00::15 -g fd00::2 -t "{bind}/${{HOST_PORT}}:{sample.guest_port}" >/dev/null 2>&1 &
     PASST_PID=$!
     for _ in $(seq 1 50); do [ -S "$PASST_SOCK" ] && break; sleep 0.05; done
     NETDEV="stream,id=net0,server=off,addr.type=unix,addr.path=$PASST_SOCK"
   else
-    NETDEV="user,id=net0,hostfwd=tcp:127.0.0.1:${{HOST_PORT}}-:{sample.guest_port}"
+    NETDEV="user,id=net0,hostfwd=tcp:{bind}:${{HOST_PORT}}-:{sample.guest_port}"
   fi
   DEV="virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"
-  TARGET_HOST="127.0.0.1"
+  TARGET_HOST="{bind}"
   TARGET_PORT="$HOST_PORT"
 fi
 
@@ -346,6 +361,15 @@ if [ "$READY" != "1" ]; then
   exit 0
 fi
 
+if [ "{int(bench_local)}" = "1" ]; then
+  # The generator runs on the nktest machine: leave the VM up, report
+  # the forward port and the qemu pid, and let the driver clean up.
+  echo "$QEMU_PID $PASST_PID" > "$RUN_DIR/server.pid"
+  trap - EXIT INT TERM
+  echo "NKTEST_SERVER_UP ${{TARGET_PORT}} ${{QEMU_PID}}"
+  exit 0
+fi
+
 SMOKE_ERR=0
 for i in 1 2 3 4 5; do
   CODE=$(curl -s -o /dev/null --max-time 5 -w "%{{http_code}}" "$URL" || echo 000)
@@ -370,22 +394,58 @@ PY
             ],
             check=True,
         )
-        subprocess.run(
+        run = subprocess.run(
             [*ssh_base, f"bash {shlex.quote(remote_run_dir + '/run.sh')}"],
+            capture_output=True,
+            text=True,
             check=True,
             timeout=opts.timeout_s,
         )
-        subprocess.run(
-            [
-                "rsync",
-                "-az",
-                f"{host_cfg.ssh_target}:{remote_run_dir}/serial.log",
-                f"{host_cfg.ssh_target}:{remote_run_dir}/wrk.log",
-                f"{host_cfg.ssh_target}:{remote_run_dir}/result.json",
-                f"{cell_dir}/",
-            ],
-            check=False,
-        )
+        if bench_local:
+            generator_bench_cell(
+                cell=cell,
+                sample=sample,
+                env_cfg=env_cfg,
+                cell_dir=cell_dir,
+                ssh_base=ssh_base,
+                server_up=run.stdout,
+                entries=bench_entries,
+                do_bench=do_bench == "1",
+                conns=conns,
+                dur=dur,
+                dial=dial,
+                opts=opts,
+            )
+            subprocess.run(
+                [
+                    *ssh_base,
+                    f"kill $(cat {shlex.quote(remote_run_dir + '/server.pid')}) 2>/dev/null || true",
+                ],
+                check=False,
+            )
+            # serial.log holds the guest's final lines only after the
+            # VM is gone; the bench artifacts are already local.
+            subprocess.run(
+                [
+                    "rsync",
+                    "-az",
+                    f"{host_cfg.ssh_target}:{remote_run_dir}/serial.log",
+                    f"{cell_dir}/",
+                ],
+                check=False,
+            )
+        else:
+            subprocess.run(
+                [
+                    "rsync",
+                    "-az",
+                    f"{host_cfg.ssh_target}:{remote_run_dir}/serial.log",
+                    f"{host_cfg.ssh_target}:{remote_run_dir}/wrk.log",
+                    f"{host_cfg.ssh_target}:{remote_run_dir}/result.json",
+                    f"{cell_dir}/",
+                ],
+                check=False,
+            )
 
         serial_path = cell_dir / "serial.log"
         wrk_path = cell_dir / "wrk.log"
