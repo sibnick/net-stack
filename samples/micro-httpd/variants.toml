@@ -32,3 +32,11 @@ make_args = ["STACK=lwip"]
 [variant.staging-lwip]
 defconfig = "defconfig-lwip"
 make_args = ["STACK=lwip", "UK_ROOT=/home/nikolay/projects/unikraft-staging"]
+
+# In-guest NetKraft arm [Ticket 940513cdd2]: the same guest kernel as
+# the linux-gcc cells, but init execs netkraft_host, which claims the
+# NIC with an AF_PACKET socket and serves the routes on the NetKraft
+# stack. The app is the repo host binary (make host). Used with the
+# 'linux-qemu:<host>' environment.
+[variant.nk-guest]
+build = "nk-guest"

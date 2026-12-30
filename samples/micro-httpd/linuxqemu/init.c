@@ -1,4 +1,4 @@
-/* Static C init for linux-in-qemu apex cells. [Ticket b726e4f015]
+/* Static C init for linux-in-qemu micro-httpd cells. [Ticket b726e4f015]
  * Brings up eth0 with a static IPv4 taken from the kernel cmdline and
  * execs /app. Built with gcc -static; runs as PID 1 in a tiny
  * initramfs. virtio_pci and virtio_net are built into the guest
@@ -49,7 +49,7 @@ static void set_if(int s, unsigned long req, struct ifreq *ifr,
 		       sizeof(*addr));
 	}
 	if (ioctl(s, req, ifr) < 0) {
-		printf("apex-linux-init: %s failed: %s\n", what, strerror(errno));
+		printf("micro-httpd-init: %s failed: %s\n", what, strerror(errno));
 		fflush(stdout);
 		exit(1);
 	}
@@ -79,33 +79,33 @@ int main(void)
 	(void)cfg_val(cmdline, "nk_mask", mask_s, sizeof(mask_s));
 	(void)cfg_val(cmdline, "nk_port", port_s, sizeof(port_s));
 	if (inet_aton(ip_s, &ip) == 0 || inet_aton(mask_s, &mask) == 0) {
-		printf("apex-linux-init: bad nk_ip/nk_mask\n");
+		printf("micro-httpd-init: bad nk_ip/nk_mask\n");
 		return 1;
 	}
 
 	s = socket(AF_INET, SOCK_DGRAM, 0);
 	if (s < 0) {
-		printf("apex-linux-init: socket failed\n");
+		printf("micro-httpd-init: socket failed\n");
 		return 1;
 	}
 	memset(&ifr, 0, sizeof(ifr));
 	snprintf(ifr.ifr_name, IFNAMSIZ, "eth0");
 	if (ioctl(s, SIOCGIFINDEX, &ifr) < 0) {
-		printf("apex-linux-init: eth0 missing: %s\n", strerror(errno));
+		printf("micro-httpd-init: eth0 missing: %s\n", strerror(errno));
 		return 1;
 	}
 	set_if(s, SIOCSIFADDR, &ifr, &ip, "SIOCSIFADDR");
 	set_if(s, SIOCSIFNETMASK, &ifr, &mask, "SIOCSIFNETMASK");
 	if (ioctl(s, SIOCGIFFLAGS, &ifr) < 0) {
-		printf("apex-linux-init: SIOCGIFFLAGS: %s\n", strerror(errno));
+		printf("micro-httpd-init: SIOCGIFFLAGS: %s\n", strerror(errno));
 		return 1;
 	}
 	ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
 	set_if(s, SIOCSIFFLAGS, &ifr, NULL, "SIOCSIFFLAGS");
 
-	printf("apex-micro: serving on :%s over linux-qemu\n", port_s);
+	printf("micro-httpd: serving on :%s over linux-qemu\n", port_s);
 	fflush(stdout);
-	execl("/app", "apex-micro", port_s, (char *)NULL);
-	printf("apex-linux-init: exec /app failed: %s\n", strerror(errno));
+	execl("/app", "micro-httpd", port_s, (char *)NULL);
+	printf("micro-httpd-init: exec /app failed: %s\n", strerror(errno));
 	return 1;
 }

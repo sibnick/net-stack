@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -304,12 +305,17 @@ def remote_bench_script() -> str:
     {"method","path"}), WRK_BIN, WRK_LOG, THREADS, CONNS, DUR, TARGET,
     SMOKE_ERR, plus monitors: SERVER_PID (server or VM pid; CPU busy%
     is sampled from /proc during each path), HEALTH_URL and
-    HEALTH_EXPECT (liveness probe after each path). Writes one
-    wrk-<i>.log per path and prints one JSON object: per-path rows
-    under "bench" (each with health_after and server_busy_pct), plus
-    legacy top-level metrics mirroring the first path with error
-    counters summed over all paths. A cell where every probe fails at
-    0 req/s is reported as a dead target, not a number.
+    HEALTH_EXPECT (liveness probe after each path). For a remote
+    server, SERVER_STAT_CMD replaces the /proc read: a shell command
+    that prints /proc/<pid>/stat over ssh, so the generator can run
+    on another machine. SMOKE_PROBES (default 0) runs that many local
+    health fetches before benching and folds them into smoke_ok, so a
+    local generator owns the smoke suite too. Writes one wrk-<i>.log
+    per path and prints one JSON object: per-path rows under "bench"
+    (each with health_after and server_busy_pct), plus legacy
+    top-level metrics mirroring the first path with error counters
+    summed over all paths. A cell where every probe fails at 0 req/s
+    is reported as a dead target, not a number.
 
     Kept as a plain string so brace-heavy Python needs no f-string
     escaping.
@@ -342,18 +348,34 @@ probe_fail = 0
 # server at saturation reads ~100. Missing sample -> -1.
 cpu_busy_pct = []
 srv_pid = int(os.environ.get("SERVER_PID", "0"))
+# Remote server: print /proc/<pid>/stat over ssh instead of reading it.
+srv_stat_cmd = os.environ.get("SERVER_STAT_CMD", "")
 clk = os.sysconf("SC_CLK_TCK")
 
 
 def server_busy():
-    if srv_pid <= 0:
+    if srv_stat_cmd:
+        try:
+            out = subprocess.run(
+                srv_stat_cmd, shell=True, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, timeout=10,
+            ).stdout
+        except Exception:
+            return -1.0
+        if ") " not in out:
+            return -1.0
+    elif srv_pid > 0:
+        try:
+            with open("/proc/%d/stat" % srv_pid) as fh:
+                out = fh.read()
+        except OSError:
+            return -1.0
+    else:
         return -1.0
-    try:
-        with open("/proc/%d/stat" % srv_pid) as fh:
-            fields = fh.read().rsplit(") ", 1)[1].split()
-        return (int(fields[11]) + int(fields[12])) / clk  # seconds
-    except OSError:
-        return -1.0
+    # /proc field 14+15 (0-based 11+12 after the comm field) are
+    # utime+stime in clock ticks.
+    fields = out.rsplit(") ", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / clk  # seconds
 
 
 def probe():
@@ -371,6 +393,13 @@ def probe():
     except Exception:
         return False
 
+
+# A local generator owns the smoke suite: probe the target before
+# any load so the smoke count measures the same path wrk will drive.
+smoke_err = int(os.environ.get("SMOKE_ERR", "1"))
+for _ in range(int(os.environ.get("SMOKE_PROBES", "0"))):
+    if not probe():
+        smoke_err += 1
 
 for idx, e in enumerate(entries):
     args = [os.environ["WRK_BIN"],
@@ -412,7 +441,7 @@ out = {k: first[k] for k in ("req_s", "p50_ms", "p99_ms")}
 # another path's broken route.
 out["non2xx"] = sum(r["non2xx"] for r in bench)
 out["socket_errors"] = sum(r["socket_errors"] for r in bench)
-out["smoke_ok"] = int(os.environ.get("SMOKE_ERR", "1")) == 0
+out["smoke_ok"] = smoke_err == 0
 out["bench"] = bench
 out["probe_fail"] = probe_fail
 # Classify a collapsed cell: wrk returned but the target answers no
@@ -445,3 +474,70 @@ if os.path.exists(src):
         dst.write(fh.read())
 print(json.dumps(out))
 """
+
+
+def generator_bench(
+    *,
+    target: str,
+    bench_entries: list[dict[str, str]],
+    run_dir: Path,
+    wrk_bin: str,
+    threads: int,
+    conns: int,
+    dur_s: int,
+    health_url: str,
+    health_expect: int,
+    expect_busy_min: float = 50.0,
+    server_stat_cmd: str = "",
+    smoke_probes: int = 0,
+    timeout_s: int = 600,
+) -> dict[str, Any]:
+    """Run the bench suite on this machine against a remote server.
+
+    Runs remote_bench_script() locally: wrk and the health probes
+    come from this machine across the network, and server CPU comes
+    from server_stat_cmd, a shell command that prints the server's
+    /proc/<pid>/stat (ssh cat on the server host). Writes wrk-<i>.log
+    and wrk.log into run_dir and returns the parsed result dict.
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.update(
+        {
+            "RUN_DIR": str(run_dir),
+            "BENCH_JSON": json.dumps(bench_entries, separators=(",", ":")),
+            "WRK_BIN": wrk_bin,
+            "WRK_LOG": str(run_dir / "wrk.log"),
+            "THREADS": str(threads),
+            "CONNS": str(conns),
+            "DUR": str(dur_s),
+            "TARGET": target,
+            "SMOKE_ERR": "0",
+            "SMOKE_PROBES": str(smoke_probes),
+            "HEALTH_URL": health_url,
+            "HEALTH_EXPECT": str(health_expect),
+            "EXPECT_BUSY_MIN": str(expect_busy_min),
+            "SERVER_STAT_CMD": server_stat_cmd,
+        }
+    )
+    try:
+        proc = subprocess.run(
+            ["python3", "-c", remote_bench_script()],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "smoke_ok": False,
+            "error": f"local generator timed out after {timeout_s}s",
+        }
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("{"):
+            return json.loads(line)
+    tail = proc.stdout.strip().splitlines()
+    detail = tail[-1] if tail else f"rc={proc.returncode}"
+    return {"smoke_ok": False, "error": f"local generator failed: {detail}"}

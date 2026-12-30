@@ -11,6 +11,18 @@ Prerequisites on the host: a kernel image readable by the runner user
 (HostConfig.linux_kernel; /boot images are often root-only, copy one),
 QEMU, and python3. The initramfs comes from the sample's host build:
 workdir/build-host-nktest-<variant>/initramfs-linux.cpio.
+
+Variant nk-guest (samples/micro-httpd) swaps the initramfs for one
+that runs NetKraft as a userspace stack inside this Linux guest:
+netkraft_host --dev eth0 claims the virtio NIC over AF_PACKET, and
+the device's checksum and TSO features are negotiated off because a
+packet socket sees frames before the kernel completes offload.
+
+HostConfig.bench_from = "local" runs wrk on the nktest machine
+against host_cfg.bench_bind instead of on the QEMU host. The QEMU
+forward stays loopback-bound (this passt build stalls off-loopback
+client flows) and socat on the host relays the LAN port to it, so
+the host needs socat in that mode.
 """
 
 from __future__ import annotations
@@ -28,7 +40,7 @@ from ..workloads import (
     parse_bench_entry,
     remote_bench_script,
 )
-from . import Driver, RunOptions
+from . import Driver, RunOptions, generator_bench_cell
 
 
 class LinuxQemuDriver(Driver):
@@ -52,12 +64,14 @@ class LinuxQemuDriver(Driver):
             raise RuntimeError(
                 f"artifact {artifact.build_hash[:10]} has no initramfs-linux.cpio; "
                 "build the linux-gcc variant of a sample whose Makefile "
-                "produces one (samples/apex-micro does)"
+                "produces one (samples/micro-httpd does)"
             )
         host_cfg = env_cfg.hosts.get(cell.host_alias) or HostConfig(
             name=cell.host_alias, ssh_target=cell.host_alias
         )
-        return self._run_remote(cell, sample, artifact, host_cfg, cell_dir, opts)
+        return self._run_remote(
+            cell, sample, artifact, host_cfg, env_cfg, cell_dir, opts
+        )
 
     def _run_remote(
         self,
@@ -65,6 +79,7 @@ class LinuxQemuDriver(Driver):
         sample: SampleSpec,
         artifact: BuildArtifact,
         host_cfg: HostConfig,
+        env_cfg: EnvConfig,
         cell_dir: Path,
         opts: RunOptions,
     ) -> tuple[WorkloadOutcome, str]:
@@ -109,6 +124,24 @@ class LinuxQemuDriver(Driver):
         ]
         bench_json = json.dumps(entries, separators=(",", ":"))
 
+        # In-guest NetKraft reads frames off a raw socket before the
+        # kernel completes checksum offload, so the virtio device must
+        # not advertise the offloads it would otherwise negotiate.
+        offload_off = (
+            ",guest_csum=off,guest_tso4=off,guest_tso6=off,guest_ecn=off"
+            if cell.variant == "nk-guest"
+            else ""
+        )
+        bench_local = host_cfg.bench_from == "local"
+        if bench_local and cell.queues > 1:
+            raise RuntimeError(
+                f"bench_from=local supports only the single-queue "
+                f"passt/user path; cell {cell.cell_id} has "
+                f"{cell.queues} queues (the TAP network is host-local)"
+            )
+        bind = host_cfg.bench_bind if bench_local else "127.0.0.1"
+        dial = host_cfg.bench_dial or host_cfg.bench_bind
+
         # The netdev block mirrors qemu.py's remote runner exactly so the
         # Linux guest sees the same NIC path as the unikernel cells.
         remote_script = f"""#!/usr/bin/env bash
@@ -120,23 +153,31 @@ SERIAL="$RUN_DIR/serial.log"
 WRK_LOG="$RUN_DIR/wrk.log"
 QEMU_PID=""
 PASST_PID=""
+SOCAT_PID=""
 cleanup() {{
   [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
   [ -n "$PASST_PID" ] && kill "$PASST_PID" 2>/dev/null || true
+  [ -n "$SOCAT_PID" ] && kill "$SOCAT_PID" 2>/dev/null || true
   rm -f "$RUN_DIR/passt.sock"
 }}
 trap cleanup EXIT INT TERM
 
 if [ "{cell.queues}" -gt 1 ]; then
   NETDEV="tap,id=net0,ifname={host_cfg.tap_if},script=no,downscript=no,queues={cell.queues}"
-  DEV="virtio-net-pci,netdev=net0,mac={host_cfg.tap_mac},mq=on,vectors={vectors}"
+  DEV="virtio-net-pci,netdev=net0,mac={host_cfg.tap_mac},mq=on,vectors={vectors}{offload_off}"
   GUEST_IP={shlex.quote(host_cfg.tap_guest_ip)}
+  GUEST_GW={shlex.quote(host_cfg.tap_host_ip)}
   TARGET_HOST="$GUEST_IP"
   TARGET_PORT={sample.guest_port}
 else
   HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+  EXT_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("{bind}",0)); print(s.getsockname()[1]); s.close()')
   GUEST_IP="10.0.2.15"
+  GUEST_GW="10.0.2.2"
   if [ "{sample.net_mode}" = "passt" ] && command -v passt >/dev/null 2>&1; then
+    # passt stays loopback-bound: this build stalls flows whose client
+    # source is off-loopback. LAN reach comes from socat instead, so
+    # passt only ever sees loopback clients.
     passt -1 -f -q -s "$RUN_DIR/passt.sock" -m 1500 -a 10.0.2.15 -n 24 -g 10.0.2.2 \\
       -t "127.0.0.1/${{HOST_PORT}}:{sample.guest_port}" >/dev/null 2>&1 &
     PASST_PID=$!
@@ -145,9 +186,21 @@ else
   else
     NETDEV="user,id=net0,hostfwd=tcp:127.0.0.1:${{HOST_PORT}}-:{sample.guest_port}"
   fi
-  DEV="virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"
-  TARGET_HOST="127.0.0.1"
-  TARGET_PORT="$HOST_PORT"
+  DEV="virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56{offload_off}"
+  if [ "{int(bench_local)}" = "1" ]; then
+    if ! command -v socat >/dev/null 2>&1; then
+      echo '{{"smoke_ok": false, "error": "bench_from=local needs socat on the host"}}' > "$RUN_DIR/result.json"
+      exit 0
+    fi
+    socat "TCP-LISTEN:${{EXT_PORT}},fork,reuseaddr,bind={bind},backlog=4096" \\
+      "TCP:127.0.0.1:${{HOST_PORT}}" >/dev/null 2>&1 &
+    SOCAT_PID=$!
+    TARGET_HOST="{bind}"
+    TARGET_PORT="$EXT_PORT"
+  else
+    TARGET_HOST="127.0.0.1"
+    TARGET_PORT="$HOST_PORT"
+  fi
 fi
 
 MACHINE_FLAGS="-cpu qemu64,+pdpe1gb,+rdrand,+rdseed"
@@ -155,7 +208,7 @@ if [ "{host_cfg.accel}" = "kvm" ] && [ -w /dev/kvm ]; then
   MACHINE_FLAGS="-machine pc,accel=kvm -cpu host"
 fi
 
-APPEND="console=ttyS0 nk_ip=$GUEST_IP nk_mask=255.255.255.0 nk_port={sample.guest_port}"
+APPEND="console=ttyS0 nk_ip=$GUEST_IP nk_mask=255.255.255.0 nk_gw=$GUEST_GW nk_port={sample.guest_port}"
 # shellcheck disable=SC2086
 qemu-system-x86_64 $MACHINE_FLAGS -smp {cell.vcpus} -m {max(sample.mem_mb, 512)} \\
   -kernel "$KERNEL" -initrd "$INITRD" -append "$APPEND" \\
@@ -172,6 +225,15 @@ for i in $(seq 1 60); do
 done
 if [ "$READY" != "1" ]; then
   echo '{{"smoke_ok": false, "error": "linux guest health timeout"}}' > "$RUN_DIR/result.json"
+  exit 0
+fi
+
+if [ "{int(bench_local)}" = "1" ]; then
+  # The generator runs on the nktest machine: leave the VM running,
+  # report the forward port and the qemu pid, clean up over ssh.
+  echo "$QEMU_PID $PASST_PID $SOCAT_PID" > "$RUN_DIR/server.pid"
+  trap - EXIT INT TERM
+  echo "NKTEST_SERVER_UP ${{TARGET_PORT}} ${{QEMU_PID}}"
   exit 0
 fi
 
@@ -210,22 +272,58 @@ PY
             ],
             check=True,
         )
-        subprocess.run(
+        run = subprocess.run(
             [*ssh_base, f"bash {shlex.quote(remote_run_dir + '/run.sh')}"],
+            capture_output=True,
+            text=True,
             check=True,
             timeout=opts.timeout_s,
         )
-        subprocess.run(
-            [
-                "rsync",
-                "-az",
-                f"{host_cfg.ssh_target}:{remote_run_dir}/serial.log",
-                f"{host_cfg.ssh_target}:{remote_run_dir}/wrk.log",
-                f"{host_cfg.ssh_target}:{remote_run_dir}/result.json",
-                f"{cell_dir}/",
-            ],
-            check=False,
-        )
+        if bench_local:
+            self._generator_bench(
+                cell=cell,
+                sample=sample,
+                env_cfg=env_cfg,
+                cell_dir=cell_dir,
+                ssh_base=ssh_base,
+                stdout=run.stdout,
+                entries=entries,
+                do_bench=do_bench == "1",
+                conns=conns,
+                dur=dur,
+                dial=dial,
+                opts=opts,
+            )
+            subprocess.run(
+                [
+                    *ssh_base,
+                    f"kill $(cat {shlex.quote(remote_run_dir + '/server.pid')}) 2>/dev/null || true",
+                ],
+                check=False,
+            )
+            # serial.log holds the guest's final lines only after the
+            # VM is gone; the bench artifacts are already local.
+            subprocess.run(
+                [
+                    "rsync",
+                    "-az",
+                    f"{host_cfg.ssh_target}:{remote_run_dir}/serial.log",
+                    f"{cell_dir}/",
+                ],
+                check=False,
+            )
+        else:
+            subprocess.run(
+                [
+                    "rsync",
+                    "-az",
+                    f"{host_cfg.ssh_target}:{remote_run_dir}/serial.log",
+                    f"{host_cfg.ssh_target}:{remote_run_dir}/wrk.log",
+                    f"{host_cfg.ssh_target}:{remote_run_dir}/result.json",
+                    f"{cell_dir}/",
+                ],
+                check=False,
+            )
 
         serial_path = cell_dir / "serial.log"
         wrk_path = cell_dir / "wrk.log"
@@ -264,6 +362,37 @@ PY
                 raw_log=wrk_text,
             ),
             serial_text,
+        )
+
+    def _generator_bench(
+        self,
+        *,
+        cell: MatrixCell,
+        sample: SampleSpec,
+        env_cfg: EnvConfig,
+        cell_dir: Path,
+        ssh_base: list[str],
+        stdout: str,
+        entries: list[dict[str, str]],
+        do_bench: bool,
+        conns: int,
+        dur: int,
+        dial: str,
+        opts: RunOptions,
+    ) -> None:
+        generator_bench_cell(
+            cell=cell,
+            sample=sample,
+            env_cfg=env_cfg,
+            cell_dir=cell_dir,
+            ssh_base=ssh_base,
+            server_up=stdout,
+            entries=entries,
+            do_bench=do_bench,
+            conns=conns,
+            dur=dur,
+            dial=dial,
+            opts=opts,
         )
 
     def gc(

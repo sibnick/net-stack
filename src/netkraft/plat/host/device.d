@@ -20,14 +20,16 @@ version (linux)
 else
     private enum int NK_SOCK_CLOEXEC = 0;
 
-@safe @nogc nothrow:
+    @safe @nogc nothrow:
 
-private alias closeFd = close;
+    private alias closeFd = close;
 
 /// How a device carries frames.
 enum DeviceKind
 {
     tap, /// A Linux TAP interface: real traffic with host peers.
+    raw, /// An AF_PACKET socket on a live interface: the kernel IP
+    /// stack is bypassed [Ticket 940513cdd2].
     loopback, /// A socketpair: frames return to the stack itself.
 }
 
@@ -74,6 +76,29 @@ bool openTapDevice(ref NetDevice dev, const char[] name)
     dev.rxFd = fd;
     dev.txFd = fd;
     dev.kind = DeviceKind.tap;
+    return true;
+}
+
+/// Opens name as a raw AF_PACKET device in nonblocking mode. The
+/// interface must exist and be administratively settable; needs
+/// CAP_NET_ADMIN for IFF_PROMISC and CAP_NET_RAW for the socket.
+/// On failure returns false with errno set.
+bool openRawDevice(ref NetDevice dev, const char[] name)
+{
+    const int fd = openRaw(name);
+    if (fd < 0)
+        return false;
+    if (!setNonBlocking(fd))
+    {
+        immutable int saved = errno;
+        closeFd(fd);
+        errno = saved;
+        return false;
+    }
+    dev.close();
+    dev.rxFd = fd;
+    dev.txFd = fd;
+    dev.kind = DeviceKind.raw;
     return true;
 }
 
@@ -126,6 +151,15 @@ unittest
     // A tap name the kernel rejects leaves errno set and the device closed.
     NetDevice dev;
     assert(!dev.openTapDevice("this-name-is-far-too-long-for-ifnamsiz"));
+    assert(errno == EINVAL);
+    assert(dev.rxFd == -1);
+}
+
+unittest
+{
+    // A raw name the kernel rejects leaves errno set and the device closed.
+    NetDevice dev;
+    assert(!dev.openRawDevice("this-name-is-far-too-long-for-ifnamsiz"));
     assert(errno == EINVAL);
     assert(dev.rxFd == -1);
 }

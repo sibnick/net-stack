@@ -9,8 +9,17 @@
 ///   nc 10.88.0.2 7          # TCP echo
 ///   curl http://10.88.0.2/  # fixed HTTP responder
 ///
-/// Without --tap it opens a private loopback pair: no privilege, no
-/// external peer, useful as a liveness check of this binary.
+/// Run it on a live interface (in-guest transport, ticket 940513cdd2):
+///
+///   build/netkraft_host --dev eth0 --ip 10.0.2.15 --gw 10.0.2.2
+///
+/// --dev claims the interface with an AF_PACKET socket; the kernel IP
+/// stack on it must be unused. The interface MAC is read from the
+/// device unless --mac overrides it.
+///
+/// Without --tap or --dev it opens a private loopback pair: no
+/// privilege, no external peer, useful as a liveness check of this
+/// binary.
 ///
 /// The app drives HostRuntime (device pump) plus the plat/host app
 /// suite (TCP/UDP echo 7, HTTP 80, control 9) with the real
@@ -24,11 +33,12 @@ import core.sys.posix.poll : poll, pollfd, POLLIN;
 
 import netkraft.meta.config : AppLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
-import netkraft.sample.apex;
+import netkraft.sample.micro_httpd;
 import netkraft.plat.host.apps;
 import netkraft.plat.host.device;
 import netkraft.plat.host.runtime;
 import netkraft.plat.host.time;
+import netkraft.plat.host.tuntap : hwAddress;
 import netkraft.proto.types : TcpState;
 import netkraft.posix.socket;
 
@@ -45,7 +55,7 @@ private struct Sample
 {
     HostRuntime rt;
     Services!AppLimits svc;
-    ApexServer!AppLimits apex;
+    MicroServer!AppLimits micro;
 }
 
 __gshared Sample g_sample;
@@ -53,13 +63,15 @@ __gshared Sample g_sample;
 @trusted void main(string[] args)
 {
     ref Sample s = g_sample; // static storage: too large for the stack
-    bool useTap = false;
-    char[16] tapName;
-    size_t tapLen;
+    bool useTap;
+    bool useRaw;
+    char[16] devName;
+    size_t devLen;
     ubyte[4] ip = [10, 88, 0, 2];
     ubyte[4] netmask = [255, 255, 255, 0];
     ubyte[4] gateway = [0, 0, 0, 0];
     ubyte[6] mac = [0x02, 0, 0, 0, 0, 2];
+    bool macGiven;
     bool showStats;
 
     for (size_t i = 1; i < args.length; ++i)
@@ -81,9 +93,17 @@ __gshared Sample g_sample;
         if (opt == "--tap")
         {
             enforce(val.length > 0 && val.length <= 15, "bad --tap name");
-            tapName[0 .. val.length] = cast(char[]) val;
-            tapLen = val.length;
+            devName[0 .. val.length] = cast(char[]) val;
+            devLen = val.length;
             useTap = true;
+            i += 1;
+        }
+        else if (opt == "--dev")
+        {
+            enforce(val.length > 0 && val.length <= 15, "bad --dev name");
+            devName[0 .. val.length] = cast(char[]) val;
+            devLen = val.length;
+            useRaw = true;
             i += 1;
         }
         else if (opt == "--ip")
@@ -104,17 +124,26 @@ __gshared Sample g_sample;
         else if (opt == "--mac")
         {
             enforce(parseMacStr(val, mac), "bad --mac");
+            macGiven = true;
             i += 1;
         }
         else
             die("unknown option");
     }
+    enforce(!(useTap && useRaw), "--tap and --dev are exclusive");
 
     NetDevice dev;
     if (useTap)
     {
-        if (!dev.openTapDevice(tapName[0 .. tapLen]))
+        if (!dev.openTapDevice(devName[0 .. devLen]))
             die("cannot open TAP device (missing /dev/net/tun or CAP_NET_ADMIN?)");
+    }
+    else if (useRaw)
+    {
+        if (!macGiven && !hwAddress(devName[0 .. devLen], mac))
+            die("cannot read interface MAC (bad --dev name or no CAP_NET_ADMIN?)");
+        if (!dev.openRawDevice(devName[0 .. devLen]))
+            die("cannot open raw device (no CAP_NET_RAW or interface is down?)");
     }
     else if (!dev.openLoopback())
         die("cannot open loopback socketpair");
@@ -128,15 +157,15 @@ __gshared Sample g_sample;
         die("stack init failed");
     if (!s.svc.setup(&s.rt.tbl))
         die("service listeners failed");
-    if (!s.apex.setup(&s.rt.tbl))
-        die("apex listener failed");
+    if (!s.micro.setup(&s.rt.tbl))
+        die("micro listener failed");
 
     log("up");
-    if (useTap)
-        logDev(tapName[0 .. tapLen], ip);
+    if (useTap || useRaw)
+        logDev(devName[0 .. devLen], ip);
     else
         log("device=loopback (private pair, no external peer)");
-    log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 apex/3000");
+    log("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 micro/3000");
 
     s.run(showStats);
     s.rt.close();
@@ -161,7 +190,7 @@ private:
         const ulong nowMs = (monotonicNs() - started) / 1_000_000UL;
         s.rt.step(nowMs, &deviceSink, &s.rt.dev);
         s.svc.step(nowMs, &deviceSink, &s.rt.dev);
-        s.apex.step(nowMs, &deviceSink, &s.rt.dev);
+        s.micro.step(nowMs, &deviceSink, &s.rt.dev);
         if (showStats && nowMs - lastStats >= STATS_INTERVAL_MS)
         {
             lastStats = nowMs;
@@ -171,7 +200,7 @@ private:
 }
 
 /// Per-second resource census: TCP slots per state in the socket
-/// table, the 2MSL table occupancy, and the apex listener backlog
+/// table, the 2MSL table occupancy, and the micro listener backlog
 /// plus connection counters. Diagnoses accept-path wedges without a
 /// debugger: which table filled, and whether the listener starves or
 /// the app stopped draining it. [Ticket 4cc35e1a32]
@@ -186,9 +215,9 @@ private:
             n[cast(size_t) st] += 1;
     }
     size_t noStack, closed, pendStuck, rxWait;
-    s.apex.diag(noStack, closed, pendStuck, rxWait);
+    s.micro.diag(noStack, closed, pendStuck, rxWait);
     printf("stats t=%zu listen=%zu synRecv=%zu est=%zu closeWait=%zu finWait1=%zu"
-            ~ " finWait2=%zu lastAck=%zu closing=%zu usedClosed=%zu tw=%zu/%d | apex live=%zu"
+            ~ " finWait2=%zu lastAck=%zu closing=%zu usedClosed=%zu tw=%zu/%d | micro live=%zu"
             ~ " acc=%zu cls=%zu nst=%zu clo=%zu pnd=%zu rxw=%zu dat=%zu eof=%zu"
             ~ " err=%zu tmo=%zu rst=%zu wai=%zu backlog=%zu\n",
             cast(size_t) nowMs, n[cast(size_t) TcpState.LISTEN],
@@ -196,13 +225,14 @@ private:
             n[cast(size_t) TcpState.CLOSE_WAIT], n[cast(size_t) TcpState.FIN_WAIT_1],
             n[cast(size_t) TcpState.FIN_WAIT_2], n[cast(size_t) TcpState.LAST_ACK],
             n[cast(size_t) TcpState.CLOSING], n[cast(size_t) TcpState.CLOSED],
-            tbl.timeWaitCount(), cast(int) tbl.MAX_TIME_WAIT, s.apex.live(),
-            s.apex.statAccepts, s.apex.statCloses, noStack, closed, pendStuck,
-            rxWait, s.apex.statData, s.apex.statEof, s.apex.statErrClosed,
-            s.apex.statTimeout, s.apex.statReset, s.apex.statWait, tbl.backlogOf(s.apex.listenFd));
+            tbl.timeWaitCount(), cast(int) tbl.MAX_TIME_WAIT, s.micro.live(),
+            s.micro.statAccepts, s.micro.statCloses, noStack, closed,
+            pendStuck, rxWait, s.micro.statData, s.micro.statEof,
+            s.micro.statErrClosed, s.micro.statTimeout, s.micro.statReset,
+            s.micro.statWait, tbl.backlogOf(s.micro.listenFd));
     printf("codes");
     foreach (k; 1 .. 11)
-        printf(" %zu", s.apex.statRecvCodes[k]);
+        printf(" %zu", s.micro.statRecvCodes[k]);
     printf("\n");
     fflush(stdout);
 }
@@ -270,8 +300,9 @@ int xdigit(dchar c) pure @nogc nothrow
 
 void usage()
 {
-    log("usage: netkraft_host [--tap <name>] [--ip a.b.c.d] [--netmask a.b.c.d]");
-    log("                     [--gw a.b.c.d] [--mac xx:xx:xx:xx:xx:xx] [--stats]");
+    log("usage: netkraft_host [--tap <name> | --dev <ifname>] [--ip a.b.c.d]");
+    log("                     [--netmask a.b.c.d] [--gw a.b.c.d]");
+    log("                     [--mac xx:xx:xx:xx:xx:xx] [--stats]");
 }
 
 void enforce(bool cond, string msg) @nogc nothrow

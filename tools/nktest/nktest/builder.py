@@ -230,7 +230,7 @@ def _build_variant_host_binary(
     Used by variants that declare `build = "host"` in variants.toml.
     The cache key hashes every app source file, so any app edit
     invalidates it without involving Unikraft trees or defconfigs.
-    When the build also produced `initramfs-linux.cpio` (apex-micro
+    When the build also produced `initramfs-linux.cpio` (micro-httpd
     does), it is attached as the artifact initrd for the linux-qemu
     driver.
     """
@@ -304,6 +304,83 @@ def _build_variant_host_binary(
     )
 
 
+def _build_variant_nk_guest(
+    sample: SampleSpec,
+    cell: MatrixCell,
+    log_path: Path,
+    no_cache: bool = False,
+) -> BuildArtifact:
+    """Pack netkraft_host into an initramfs for the in-guest arm.
+
+    The initramfs init execs netkraft_host with --dev eth0, so the
+    NetKraft stack runs as a userspace server inside the same Linux
+    guest kernel the linux-gcc cells boot. The app binary is the repo
+    host build, so its hash rides along: any stack or responder edit
+    rebuilds the initramfs.
+    """
+    host_art = _build_host_binary(sample, cell, log_path, no_cache=no_cache)
+    h = hashlib.sha256()
+    h.update(f"nk-guest:{host_art.build_hash}".encode("utf-8"))
+    for src in (
+        sample.directory / "linuxqemu" / "init-nk.c",
+        sample.directory / "Makefile",
+    ):
+        h.update(src.name.encode("utf-8"))
+        h.update(_file_sha256(src).encode("ascii"))
+    build_hash = h.hexdigest()
+
+    cache_root = REPO_ROOT / "build" / "nktest" / ".build-cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_meta = cache_root / f"{build_hash}.json"
+    build_dir = sample.directory / "workdir" / f"build-nktest-{cell.variant}"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    initrd_candidate = build_dir / "initramfs-nk.cpio"
+
+    if not no_cache and cache_meta.is_file():
+        meta = json.loads(cache_meta.read_text(encoding="utf-8"))
+        cached_initrd = Path(meta["initrd_path"])
+        if cached_initrd.is_file():
+            return BuildArtifact(
+                build_hash=build_hash,
+                kernel_path=cached_initrd,
+                initrd_path=cached_initrd,
+                defconfig_path=sample.directory / "Makefile",
+                build_dir=build_dir,
+                cached=True,
+            )
+
+    cmd = [
+        "make",
+        "-C",
+        str(sample.directory),
+        "nk-guest",
+        f"NK_BUILD={build_dir}",
+        f"NETKRAFT_HOST={host_art.kernel_path}",
+    ]
+    with open(log_path, "w", encoding="utf-8") as log_fh:
+        log_fh.write(f"# CMD: {' '.join(cmd)}\n")
+        proc = subprocess.run(
+            cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True, check=False
+        )
+    if proc.returncode != 0 or not initrd_candidate.is_file():
+        raise RuntimeError(
+            f"nk-guest build failed for {cell.cell_id} "
+            f"(rc={proc.returncode}), see {log_path}"
+        )
+    cache_meta.write_text(
+        json.dumps({"initrd_path": str(initrd_candidate)}, indent=2),
+        encoding="utf-8",
+    )
+    return BuildArtifact(
+        build_hash=build_hash,
+        kernel_path=initrd_candidate,
+        initrd_path=initrd_candidate,
+        defconfig_path=sample.directory / "Makefile",
+        build_dir=build_dir,
+        cached=False,
+    )
+
+
 def build_cell(
     sample: SampleSpec,
     cell: MatrixCell,
@@ -314,6 +391,8 @@ def build_cell(
     """Build the unikernel (or Linux host binary) locally for one matrix cell."""
     if cell.driver_name == "host" or sample.kind == "host":
         return _build_host_binary(sample, cell, log_path, no_cache=no_cache)
+    if variant_spec(sample, cell).get("build") == "nk-guest":
+        return _build_variant_nk_guest(sample, cell, log_path, no_cache=no_cache)
     if variant_spec(sample, cell).get("build") == "host":
         return _build_variant_host_binary(sample, cell, log_path, no_cache=no_cache)
     initrd_candidate = sample.directory / (

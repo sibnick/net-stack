@@ -1,4 +1,4 @@
-# apex-micro over NetKraft [Ticket b726e4f015].
+# micro-httpd over NetKraft [Ticket b726e4f015].
 #
 # Same shape on the pinned sibnick/unikraft fork (inline epoll hook
 # present) and on upstream staging (runtime_init.c detects the missing
@@ -7,7 +7,7 @@
 CONFIG_ARCH_X86_64=y
 CONFIG_PLAT_KVM=y
 
-CONFIG_APPAPEXMICRO=y
+CONFIG_APPMICROHTTPD=y
 
 CONFIG_LIBNETKRAFT=y
 CONFIG_LIBNETKRAFT_AUTO_RUNTIME=y

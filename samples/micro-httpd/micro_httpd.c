@@ -1,5 +1,5 @@
 /*
- * apex-micro: a micro HTTP server that reproduces the apex 1.3 benchmark
+ * micro-httpd: a micro HTTP server that reproduces the apex 1.3 benchmark
  * entry from the-benchmarker/web-frameworks (c/apex/server.c). [Ticket
  * b726e4f015] It serves three routes on port 3000:
  *
@@ -44,7 +44,7 @@
 #define TCP_NODELAY 1
 #endif
 
-#define APP_NAME "apex-micro"
+#define APP_NAME "micro-httpd"
 #define DEFAULT_PORT 3000
 
 /* One slot per open fd. Fds above the bound are refused at accept. */

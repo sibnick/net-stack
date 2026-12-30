@@ -32,6 +32,18 @@ class HostConfig:
     # Kernel image for the linux-qemu arm. /boot images are often
     # root-only on the guest host; copy one somewhere readable first.
     linux_kernel: str = "/boot/vmlinuz"
+    # Where the load generator runs. "host": wrk runs on this host
+    # against 127.0.0.1 (phase-1 behavior). "local": wrk runs on the
+    # machine running nktest, across the network to this host. The
+    # QEMU forward then binds bench_bind, and server CPU is sampled
+    # over ssh. Single-queue (passt/user) nets only.
+    bench_from: str = "host"
+    # Address the QEMU/passt forward binds on this host when
+    # bench_from = "local", e.g. the host LAN address.
+    bench_bind: str = "127.0.0.1"
+    # Address the local generator dials when bench_from = "local".
+    # Defaults to bench_bind.
+    bench_dial: str = ""
     extra_ssh_args: list[str] = field(default_factory=list)
 
 
@@ -290,6 +302,9 @@ def load_env_config(config_path: Path | None = None) -> EnvConfig:
             accel=htbl.get("accel", "kvm"),
             wrk_bin=htbl.get("wrk_bin", "wrk"),
             linux_kernel=htbl.get("linux_kernel", "/boot/vmlinuz"),
+            bench_from=htbl.get("bench_from", "host"),
+            bench_bind=htbl.get("bench_bind", "127.0.0.1"),
+            bench_dial=htbl.get("bench_dial", ""),
             extra_ssh_args=list(htbl.get("extra_ssh_args", [])),
         )
 
