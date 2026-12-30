@@ -1,24 +1,15 @@
-// Simultaneous close with a forced FIN race (ticket 1b2416a05d).
-// NetKraft actively opens through the control port, and the peer
-// sends three octets that stay unread: the connector runs no echo
-// service, so the advertised window shows the buffered bytes and the
-// connect side never puts data octets on the wire. The control port
-// orders a close() shortly before the script puts the peer FIN on the
-// wire. NetKraft closes first: exactly one FIN,ACK at its own next
-// sequence number (FIN-WAIT-1 emits no second FIN). The close then
-// remembers the quad without a timer, so the crossing peer FIN and
-// the final acknowledgements produce no further segments at all.
-// RFC 1122 delayed ACK (ticket 85f7fd8cdb): the octets stay unread and
-// no frame follows, so the ACK waits for its 200 ms deadline.
+// Simultaneous close with a forced FIN race (tickets 1b2416a05d, 980d9858f3).
+// NetKraft opens an active connection through the control port with no
+// unread RX data, so close() sends a normal FIN,ACK instead of the
+// RFC 1122 4.2.2.13 abort RST. The crossing peer FIN and duplicate
+// final ACKs produce no extra FIN or reply segments.
 
 +0 `/bin/bash -c 'echo -n "connect 192.0.2.55 7" > /dev/udp/10.88.0.2/9'`
 +0 > S 0:0(0) win 2048 <mss 1460>
 +.05 < S. 0:0(0) ack 1 win 14600
 +.002 > . 1:1(0) ack 1 win 2048
-+.05 < . 1:4(3) ack 1 win 14600
-+.2 > . 1:1(0) ack 4 win 2045
 +.05 `/bin/bash -c 'echo -n close > /dev/udp/10.88.0.2/9'`
-+.001 > F. 1:1(0) ack 4 win 2045
-+.05 < F. 4:4(0) ack 1 win 14600
++.001 > F. 1:1(0) ack 1 win 2048
++.05 < F. 1:1(0) ack 1 win 14600
 +.05 < . 2:2(0) ack 2 win 14600
 +.05 < . 2:2(0) ack 2 win 14600

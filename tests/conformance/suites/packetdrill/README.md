@@ -74,7 +74,8 @@ setup.sh verifies the change inside the image.
 | synack_accept | SYN,ACK acceptance rule on a connect socket |
 | simultaneous_open | crossing SYNs, SYN-RECEIVED transition |
 | close_passive | FIN exchange, silence after the final ACK |
-| close_race | simultaneous close, one FIN only |
+| close_race | simultaneous close, one FIN only (no unread RX bytes) |
+| close_unread_rst | RFC 1122 4.2.2.13 abort with RST+ACK on close with unread RX bytes |
 | reorder_gap | out-of-order segments, gap ACK, in-order release |
 | duplicate_discard | duplicated segment, discard, single release |
 
