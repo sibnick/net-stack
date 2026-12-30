@@ -44,6 +44,7 @@ cfg() {
     simultaneous_open)   echo "1 30000" ;;
     close_passive)       echo "1 15000" ;;
     close_race)          echo "1 50000" ;;
+    close_unread_rst)    echo "1 50000" ;;
     reorder_gap)         echo "1 15000 reorder_gap" ;;
     duplicate_discard)   echo "1 15000 duplicate_discard" ;;
     *)                   echo "" ;;
@@ -52,7 +53,7 @@ cfg() {
 
 scripts=(handshake_options scale_bounds zero_window_persist
          rexmt_backoff syn_rto_backoff synack_accept simultaneous_open
-         close_passive close_race reorder_gap duplicate_discard)
+         close_passive close_race close_unread_rst reorder_gap duplicate_discard)
 
 pass=0
 fail=0

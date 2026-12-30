@@ -1,0 +1,14 @@
+// RFC 1122 4.2.2.13 abort on close with unread RX data (ticket 980d9858f3).
+// NetKraft opens an active connection through the control port, and the
+// peer sends three octets that stay unread. The 200 ms delayed ACK
+// reports win 2045. When close() runs with buffered unread bytes,
+// NetKraft aborts the connection with RST+ACK.
+
++0 `/bin/bash -c 'echo -n "connect 192.0.2.55 7" > /dev/udp/10.88.0.2/9'`
++0 > S 0:0(0) win 2048 <mss 1460>
++.05 < S. 0:0(0) ack 1 win 14600
++.002 > . 1:1(0) ack 1 win 2048
++.05 < . 1:4(3) ack 1 win 14600
++.2 > . 1:1(0) ack 4 win 2045
++.05 `/bin/bash -c 'echo -n close > /dev/udp/10.88.0.2/9'`
++.001 > R. 1:1(0) ack 4 win 2045
