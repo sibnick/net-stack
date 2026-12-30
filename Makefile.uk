@@ -68,7 +68,7 @@ $(LIBNETKRAFT_BUILD)/d/%.o: $(LIBNETKRAFT_BASE)/src/%.d $(LIBNETKRAFT_BASE)/spec
 	@mkdir -p $(@D)
 	$(LDC2) $(LIBNETKRAFT_DFLAGS-y) -c $< -of=$@
 
-LIBNETKRAFT_CSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.c' | grep -v -E '/(ffm_abi|runtime_init)\.c$$' | sort)
+LIBNETKRAFT_CSRCS-y := $(shell find $(LIBNETKRAFT_BASE)/src -name '*.c' | grep -v '/plat/host/' | grep -v -E '/(ffm_abi|runtime_init)\.c$$' | sort)
 LIBNETKRAFT_CSRCS-$(CONFIG_LIBNETKRAFT_FFM) += $(LIBNETKRAFT_BASE)/src/netkraft/plat/unikraft/ffm_abi.c
 LIBNETKRAFT_CSRCS-$(CONFIG_LIBNETKRAFT_AUTO_RUNTIME) += $(LIBNETKRAFT_BASE)/src/netkraft/plat/unikraft/runtime_init.c
 ifeq ($(CONFIG_LIBNETKRAFT_AUTO_RUNTIME),y)

@@ -31,7 +31,7 @@ SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
 # runner.d carries the real main() of the tapnet runner; make test
 # builds it through its own target instead (ticket 729b145583).
-TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d tests/netkraft/af_xdp_veth.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
+TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d tests/netkraft/af_xdp_veth.d tests/netkraft/xdp_steer_veth.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 SHARED_SRCS := $(filter-out src/netkraft/plat/unikraft/%,$(SRCS)) src/netkraft/plat/unikraft/clock.d
@@ -39,6 +39,10 @@ SHARED_OBJS := $(patsubst src/%.d,$(BUILD_DIR)/pic/%.o,$(SHARED_SRCS)) $(BUILD_D
 SHARED_TARGET := $(BUILD_DIR)/libnetkraft.so
 SHARED_TEST_BIN := $(BUILD_DIR)/netkraft_shared_test
 AF_XDP_VETH_BIN := $(BUILD_DIR)/netkraft_af_xdp_veth
+XDP_BPF_SRC := src/netkraft/plat/host/xdp_port_steer.bpf.c
+XDP_BPF_OBJ := $(BUILD_DIR)/xdp_port_steer.bpf.o
+XDP_STEER_VETH_BIN := $(BUILD_DIR)/netkraft_xdp_steer_veth
+CLANG ?= clang
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
 NETSEM_BIN  := $(BUILD_DIR)/netkraft_trace_replay
 PKT_BIN     := $(BUILD_DIR)/netkraft_packet_replay
@@ -85,7 +89,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared test-shared test-xdp-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared test-shared test-xdp-veth xdp-bpf test-xdp-steer test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -374,14 +378,14 @@ $(BUILD_DIR)/pic/ldc_runtime.o: src/netkraft/plat/unikraft/ldc_runtime.c
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -fPIC -c $< -o $@
 
-shared: $(SHARED_TARGET)
+shared: $(SHARED_TARGET) $(XDP_BPF_OBJ)
 
 $(SHARED_TARGET): $(SHARED_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) -shared -Wl,--no-undefined -Wl,-soname,libnetkraft.so.0 $^ -o $@
 	ln -sf libnetkraft.so $(BUILD_DIR)/libnetkraft.so.0
 
-test-shared: $(SHARED_TARGET) tests/netkraft/shared_abi_test.c
+test-shared: $(SHARED_TARGET) $(XDP_BPF_OBJ) tests/netkraft/shared_abi_test.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -Isrc tests/netkraft/shared_abi_test.c -L$(BUILD_DIR) -lnetkraft -Wl,-rpath,$(abspath $(BUILD_DIR)) -o $(SHARED_TEST_BIN)
 	$(SHARED_TEST_BIN)
@@ -398,6 +402,31 @@ test-xdp-veth: $(AF_XDP_VETH_BIN)
 		echo "SKIP test-xdp-veth (unshare -Urn unavailable)"; \
 	fi
 
+# XDP eBPF port-steering program compiled with kernel UAPI headers only (ticket 583f9a28aa).
+xdp-bpf: $(XDP_BPF_OBJ)
+
+$(XDP_BPF_OBJ): $(XDP_BPF_SRC) src/netkraft/plat/host/bpf_helpers_min.h
+	@mkdir -p $(dir $@)
+	$(CLANG) -O2 -g -target bpf -D__TARGET_ARCH_x86 -I/usr/include/x86_64-linux-gnu -c $(XDP_BPF_SRC) -o $@
+
+$(XDP_STEER_VETH_BIN): $(SRCS) tests/netkraft/xdp_steer_veth.d
+	@mkdir -p $(dir $@)
+	$(LDC2) $(TAPNET_DFLAGS) $(SRCS) tests/netkraft/xdp_steer_veth.d -of=$@
+
+# Unprivileged runs verify discoverHostIf and libbpf.so.1 ELF/BTF/map inspection.
+# Root/CAP_BPF runs also verify simultaneous port 2222 + 3000 traffic and SIGKILL detach.
+test-xdp-steer: $(XDP_BPF_OBJ) $(XDP_STEER_VETH_BIN)
+	@if unshare -Urn true 2>/dev/null; then \
+		unshare -Urn bash -c 'ip link add nkxs0 type veth peer name nkxs1 && ip addr add 10.91.0.2/24 dev nkxs0 && ip addr add 10.91.0.1/24 dev nkxs1 && ip link set nkxs0 up && ip link set nkxs1 up && ip route add default via 10.91.0.1 dev nkxs0 && $(CURDIR)/$(XDP_STEER_VETH_BIN) --if nkxs0 --bpf $(CURDIR)/$(XDP_BPF_OBJ)'; \
+	else \
+		echo "SKIP test-xdp-steer netns (unshare -Urn unavailable)"; \
+	fi
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		unshare -n bash -c 'set -euo pipefail; ip link add nkxs0 type veth peer name nkxs1; ip addr add 10.91.0.2/24 dev nkxs0; ip addr add 10.91.0.1/24 dev nkxs1; ip link set nkxs0 up; ip link set nkxs1 up; ip route add default via 10.91.0.1 dev nkxs0; python3 -c "import socket,threading; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"10.91.0.2\",2222)); s.listen(4); c,_=s.accept(); d=c.recv(64); c.sendall(d); c.close(); s.close()" & PY_PID=$$!; $(CURDIR)/$(XDP_STEER_VETH_BIN) --if nkxs0 --bpf $(CURDIR)/$(XDP_BPF_OBJ) --live-port 3000 > /tmp/nk_xdp_ready.log & NK_PID=$$!; for i in $$(seq 1 50); do grep -q READY /tmp/nk_xdp_ready.log && break; sleep 0.1; done; grep -q READY /tmp/nk_xdp_ready.log; python3 -c "import socket; s1=socket.create_connection((\"10.91.0.2\",2222),2); s1.sendall(b\"K\"); assert s1.recv(1)==b\"K\"; s1.close(); s2=socket.create_connection((\"10.91.0.2\",3000),2); s2.sendall(b\"X\"); assert s2.recv(1)==b\"X\"; s2.close()"; kill -9 $$NK_PID; wait $$NK_PID 2>/dev/null || true; wait $$PY_PID 2>/dev/null || true; ! ip link show nkxs0 | grep -q xdp; rm -f /tmp/nk_xdp_ready.log; echo "xdp_steer_live: PASS"'; \
+	else \
+		echo "SKIP test-xdp-steer live attach (requires root/CAP_BPF)"; \
+	fi
+
 # TFB sample host checks use the same HTTP and response-queue headers as
 # the Unikraft app. The queue test forces a non-blocking send retry.
 test-tfb-ena: $(TFB_HOST_BIN)
@@ -409,7 +438,7 @@ $(TFB_HOST_BIN): samples/tfb-ena/tests/host_test.c samples/tfb-ena/tfb_http.h sa
 
 # Ticket 41f6a196e6: the -betterC library build is a hard prerequisite of
 # make test, so a -betterC break can never pass the test gate silently.
-test: $(LIB_TARGET) test-shared test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host test-tfb-ena $(SRCS) $(TESTS) samples/host/micro_httpd.d
+test: $(LIB_TARGET) $(XDP_BPF_OBJ) test-shared test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host test-tfb-ena $(SRCS) $(TESTS) samples/host/micro_httpd.d
 	@mkdir -p $(BUILD_DIR)
 	# samples/host/micro_httpd.d joins the unit-test link for its unittests;
 	# main.d cannot (it owns the sample's own main()).

@@ -6,5 +6,6 @@ public import netkraft.plat.host.af_xdp;
 public import netkraft.plat.host.device;
 public import netkraft.plat.host.fd_queue;
 public import netkraft.plat.host.time;
+public import netkraft.plat.host.xdp_steer;
 public import netkraft.plat.host.runtime;
 public import netkraft.plat.host.apps;
