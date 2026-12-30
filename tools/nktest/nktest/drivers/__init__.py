@@ -8,10 +8,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from typing import Any
+
 from ..builder import BuildArtifact
 from ..config import EnvConfig, SampleSpec
+from ..functional import run_functional_suite
 from ..planner import MatrixCell
-from ..workloads import WorkloadOutcome, generator_bench
+from ..workloads import WorkloadOutcome, build_functional_config, generator_bench
 
 
 @dataclass
@@ -30,6 +33,7 @@ class RunOptions:
     # bench cell must exceed it; below it the cell ran unloaded or the
     # bench never touched the server, so the number is not valid.
     min_server_busy_pct: float = 50.0
+    functional_cfg: dict[str, Any] = field(default_factory=dict)
 
 
 def generator_bench_cell(
@@ -87,6 +91,14 @@ def generator_bench_cell(
             smoke_probes=5 if "smoke" in cell.suites else 0,
             timeout_s=max(dur * max(len(entries), 1) + 180, 300),
         )
+        if "functional" in cell.suites:
+            fcfg = build_functional_config(sample, opts.functional_cfg)
+            func_ok, func_checks, _func_log = run_functional_suite(dial, port, fcfg)
+            result["functional_ok"] = func_ok
+            result["functional"] = func_checks
+            if not func_ok and not result.get("error"):
+                failed = [c["name"] for c in func_checks if c["status"] == "FAIL"]
+                result["error"] = f"functional checks failed: {', '.join(failed)}"
     (cell_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
 
 

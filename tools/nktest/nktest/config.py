@@ -123,6 +123,14 @@ class SampleSpec:
     supported_envs: list[str] = field(default_factory=lambda: ["qemu", "ec2", "gcp"])
     extra_env: dict[str, str] = field(default_factory=dict)
     variants: dict[str, dict[str, Any]] = field(default_factory=dict)
+    functional_download_path: str = ""
+    functional_download_min_bytes: int = 1048576
+    functional_download_sha256: str = ""
+    functional_upload_path: str = ""
+    functional_upload_bytes: int = 1048576
+    functional_upload_verify_sha256: bool = False
+    functional_tcp_echo_port: int = 0
+    functional_udp_echo_port: int = 0
 
 
 def parse_shell_env(path: Path) -> dict[str, str]:
@@ -219,6 +227,7 @@ def load_sample(name: str, repo_root: Path = REPO_ROOT) -> SampleSpec:
     protos = env_map.get("BENCH_PROTOS", "ipv4").split()
     default_envs = "host" if kind == "host" else "qemu ec2 gcp"
     envs = env_map.get("SUPPORTED_ENVS", default_envs).split()
+    echo_default = "7" if kind == "host" else "0"
 
     return SampleSpec(
         name=env_map.get("SAMPLE_NAME", name),
@@ -236,6 +245,22 @@ def load_sample(name: str, repo_root: Path = REPO_ROOT) -> SampleSpec:
         supported_envs=envs,
         extra_env=env_map,
         variants=load_variants(sample_dir),
+        functional_download_path=env_map.get("FUNCTIONAL_DOWNLOAD_PATH", ""),
+        functional_download_min_bytes=int(
+            env_map.get("FUNCTIONAL_DOWNLOAD_MIN_BYTES", "1048576")
+        ),
+        functional_download_sha256=env_map.get("FUNCTIONAL_DOWNLOAD_SHA256", ""),
+        functional_upload_path=env_map.get("FUNCTIONAL_UPLOAD_PATH", ""),
+        functional_upload_bytes=int(env_map.get("FUNCTIONAL_UPLOAD_BYTES", "1048576")),
+        functional_upload_verify_sha256=(
+            env_map.get("FUNCTIONAL_UPLOAD_VERIFY_SHA256", "0") == "1"
+        ),
+        functional_tcp_echo_port=int(
+            env_map.get("FUNCTIONAL_TCP_ECHO_PORT", echo_default)
+        ),
+        functional_udp_echo_port=int(
+            env_map.get("FUNCTIONAL_UDP_ECHO_PORT", echo_default)
+        ),
     )
 
 

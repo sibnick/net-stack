@@ -7,13 +7,16 @@ import shlex
 import socket
 import subprocess
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from ..builder import BuildArtifact
 from ..config import EnvConfig, HostConfig, SampleSpec
+from ..functional import __file__ as FUNCTIONAL_SCRIPT_PATH
 from ..planner import MatrixCell
 from ..workloads import (
     WorkloadOutcome,
+    build_functional_config,
     parse_bench_entry,
     parse_wrk_output,
     remote_bench_script,
@@ -129,7 +132,11 @@ class HostDriver(Driver):
         tap_if = env_cfg.local_host_tap_if
         tap_ip = env_cfg.local_host_tap_ip
         if not Path(f"/sys/class/net/{tap_if}").exists():
-            if "bench" in cell.suites or "stress" in cell.suites:
+            if (
+                "bench" in cell.suites
+                or "stress" in cell.suites
+                or "functional" in cell.suites
+            ):
                 return (
                     WorkloadOutcome(
                         smoke_ok=False,
@@ -163,8 +170,13 @@ class HostDriver(Driver):
                     bench_paths=opts.bench_paths,
                     wrk_log_dir=cell_dir,
                     ready_timeout_s=15.0,
+                    functional_overrides=opts.functional_cfg,
                 )
-                if outcome.smoke_ok and "smoke" in cell.suites:
+                if (
+                    outcome.smoke_ok
+                    and "smoke" in cell.suites
+                    and "functional" not in cell.suites
+                ):
                     tcp_ok, tcp_msg = _check_tcp_echo(tap_ip)
                     udp_ok, udp_msg = _check_udp_echo(tap_ip)
                     outcome.raw_log += f"[TCP_ECHO] ok={tcp_ok} {tcp_msg}\n[UDP_ECHO] ok={udp_ok} {udp_msg}\n"
@@ -227,6 +239,7 @@ class HostDriver(Driver):
         tap_if = host_cfg.host_tap_if
         tap_ip = host_cfg.host_tap_ip
         do_bench = "1" if ("bench" in cell.suites or "stress" in cell.suites) else "0"
+        do_func = "1" if "functional" in cell.suites else "0"
         dur = opts.bench_dur_s * 2 if "stress" in cell.suites else opts.bench_dur_s
         conns = (
             max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
@@ -235,6 +248,10 @@ class HostDriver(Driver):
             parse_bench_entry(e) for e in (opts.bench_paths or [sample.health_path])
         ]
         bench_json = json.dumps(entries, separators=(",", ":"))
+        func_cfg_json = json.dumps(
+            asdict(build_functional_config(sample, opts.functional_cfg)),
+            separators=(",", ":"),
+        )
 
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -304,16 +321,38 @@ export BENCH_JSON={shlex.quote(bench_json if do_bench == "1" else "[]")}
 python3 - <<'PY' > "$RUN_DIR/result.json"
 {remote_bench_script()}
 PY
+if [ "{do_func}" = "1" ]; then
+  python3 "$RUN_DIR/functional.py" --host {shlex.quote(tap_ip)} --port {sample.guest_port} --config-json {shlex.quote(func_cfg_json)} --json > "$RUN_DIR/functional.json" || true
+  python3 - "$RUN_DIR/result.json" "$RUN_DIR/functional.json" <<'PY'
+import json, sys
+res_path, func_path = sys.argv[1], sys.argv[2]
+res = json.load(open(res_path))
+func = json.load(open(func_path))
+res["functional_ok"] = bool(func.get("functional_ok", False))
+res["functional"] = list(func.get("checks", []))
+if not res["functional_ok"] and not res.get("error"):
+    res["error"] = str(func.get("error", "functional checks failed"))
+with open(res_path, "w") as fh:
+    json.dump(res, fh)
+PY
+fi
 """
         runner_local = cell_dir / "remote_host_runner.sh"
         runner_local.write_text(remote_script, encoding="utf-8")
+        sync_files = [str(runner_local)]
+        if do_func == "1":
+            sync_files.append(str(FUNCTIONAL_SCRIPT_PATH))
         subprocess.run(
             [
                 "rsync",
                 "-az",
-                str(runner_local),
-                f"{host_cfg.ssh_target}:{remote_run_dir}/run.sh",
+                *sync_files,
+                f"{host_cfg.ssh_target}:{remote_run_dir}/",
             ],
+            check=True,
+        )
+        subprocess.run(
+            [*ssh_base, f"mv {shlex.quote(remote_run_dir + '/' + runner_local.name)} {shlex.quote(remote_run_dir + '/run.sh')}"],
             check=True,
         )
         subprocess.run(
@@ -358,6 +397,8 @@ PY
                     non2xx=int(data.get("non2xx", 0)),
                     socket_errors=int(data.get("socket_errors", 0)),
                     bench=list(data.get("bench", [])),
+                    functional_ok=bool(data.get("functional_ok", True)),
+                    functional=list(data.get("functional", [])),
                     error=str(data.get("error", "")),
                     raw_log=wrk_text,
                 ),

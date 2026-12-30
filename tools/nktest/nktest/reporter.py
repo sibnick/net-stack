@@ -43,6 +43,7 @@ class CellResult:
     shards_seen: list[int] = field(default_factory=list)
     lock_failures: dict[str, int] = field(default_factory=dict)
     bench: list[dict[str, Any]] = field(default_factory=list)
+    functional: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
     serial_log: str = ""
     workload_log: str = ""
@@ -138,6 +139,25 @@ def write_reports(
                     f"{float(row.get('p99_ms', 0.0)):.2f} | "
                     f"{int(row.get('non2xx', 0))} | "
                     f"{int(row.get('socket_errors', 0))} |"
+                )
+
+    if any(r.functional for r in results):
+        md_lines.extend(
+            [
+                "",
+                "## Functional checks",
+                "",
+                "| Cell | Check | Status | Time (ms) | Detail |",
+                "| :--- | :--- | :--- | ---: | :--- |",
+            ]
+        )
+        for r in results:
+            for row in r.functional:
+                md_lines.append(
+                    f"| `{r.cell_id}` | `{row.get('name', '?')}` | "
+                    f"**{row.get('status', '?')}** | "
+                    f"{float(row.get('duration_ms', 0.0)):.1f} | "
+                    f"{row.get('detail', '')} |"
                 )
 
     md_path = run_dir / "summary.md"

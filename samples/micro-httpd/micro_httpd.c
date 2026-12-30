@@ -169,8 +169,10 @@ static struct response route_request(struct conn *c, const char *block,
 	const char *path_end;
 	size_t path_len;
 
-	*close_after = mem_find(block, block_len, "Connection: close",
-	                        block_len) != NULL;
+	static const char close_hdr[] = "Connection: close";
+
+	*close_after = mem_find(block, block_len, close_hdr,
+	                        sizeof(close_hdr) - 1) != NULL;
 
 	if (block_len < 5)
 		return resp_not_found;

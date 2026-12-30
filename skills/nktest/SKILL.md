@@ -108,3 +108,16 @@ boots locally and must pass smoke before nktest syncs it to the remote
 host. A broken build fails the cell as
 `FAIL: preflight smoke failed: ...` in seconds, with local serial and
 passt logs, instead of costing a remote boot and bench.
+
+**Functional E2E suite.** Pass `--suite functional` (or add
+`"functional"` to `suites` in a matrix TOML file) to run
+`tools/nktest/nktest/functional.py`. It tests keep-alive reuse,
+sequential connection churn past `RuntimeLimits` (72 connections),
+byte-by-byte slowloris requests, abrupt client RST, half-close
+(`SHUT_WR`), and optional large download/upload SHA-256 and TCP/UDP
+echo checks. Configure optional sample defaults in `sample.env`
+(`FUNCTIONAL_DOWNLOAD_PATH`, `FUNCTIONAL_UPLOAD_PATH`,
+`FUNCTIONAL_TCP_ECHO_PORT`, `FUNCTIONAL_UDP_ECHO_PORT`) or override
+them in a matrix `[functional]` table. When `BENCH_PROTOS` includes
+`ipv6`, `QemuDriver` also forwards `::1` via `passt` and runs IPv6
+functional checks.

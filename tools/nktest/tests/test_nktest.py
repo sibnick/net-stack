@@ -546,5 +546,372 @@ lockstat: ukallocbbuddy b->lock acq=100 failed=0
         self.assertEqual(dry_data["estimated_cost_usd"], 0.0)
 
 
+def _start_functional_fixture(
+    *, force_close: bool = False, blob: bytes = b"", ipv6: bool = False
+) -> tuple[object, list[object], int, int, int, int]:
+    """Start in-process HTTP (+ optional TCP echo, UDP echo, IPv6 HTTP) servers."""
+    import hashlib
+    import http.server
+    import socket
+    import threading
+
+    blob_sha = hashlib.sha256(blob).hexdigest()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def _send(self, code: int, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            if force_close or self.headers.get("Connection", "").lower() == "close":
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            else:
+                self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/user/health":
+                self._send(200, b"health")
+            elif self.path == "/blob":
+                self._send(200, blob)
+            else:
+                self._send(404, b"not found")
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path == "/upload":
+                length = int(self.headers.get("Content-Length", "0"))
+                data = self.rfile.read(length)
+                digest = hashlib.sha256(data).hexdigest().encode("ascii")
+                self._send(200, digest)
+            else:
+                self._send(404, b"not found")
+
+    class ThreadedHTTP(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+        request_queue_size = 128
+
+    class ThreadedHTTP6(ThreadedHTTP):
+        address_family = socket.AF_INET6
+
+    servers: list[object] = []
+    threads: list[threading.Thread] = []
+
+    httpd = ThreadedHTTP(("127.0.0.1", 0), Handler)
+    http_port = int(httpd.server_address[1])
+    t_http = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t_http.start()
+    servers.append(httpd)
+    threads.append(t_http)
+
+    # TCP echo server.
+    tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    tcp_srv.bind(("127.0.0.1", 0))
+    tcp_srv.listen(16)
+    tcp_port = int(tcp_srv.getsockname()[1])
+    stop_flag = threading.Event()
+
+    def tcp_loop() -> None:
+        tcp_srv.settimeout(0.2)
+        while not stop_flag.is_set():
+            try:
+                conn, _ = tcp_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                while True:
+                    data = conn.recv(65536)
+                    if not data:
+                        break
+                    conn.sendall(data)
+
+    t_tcp = threading.Thread(target=tcp_loop, daemon=True)
+    t_tcp.start()
+
+    # UDP echo server.
+    udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_srv.bind(("127.0.0.1", 0))
+    udp_port = int(udp_srv.getsockname()[1])
+
+    def udp_loop() -> None:
+        udp_srv.settimeout(0.2)
+        while not stop_flag.is_set():
+            try:
+                data, addr = udp_srv.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            udp_srv.sendto(data, addr)
+
+    t_udp = threading.Thread(target=udp_loop, daemon=True)
+    t_udp.start()
+
+    http6_port = 0
+    if ipv6:
+        try:
+            httpd6 = ThreadedHTTP6(("::1", 0), Handler)
+            http6_port = int(httpd6.server_address[1])
+            t_http6 = threading.Thread(target=httpd6.serve_forever, daemon=True)
+            t_http6.start()
+            servers.append(httpd6)
+            threads.append(t_http6)
+        except OSError:
+            http6_port = 0
+
+    def cleanup() -> None:
+        stop_flag.set()
+        for srv in servers:
+            srv.shutdown()  # type: ignore[attr-defined]
+            srv.server_close()  # type: ignore[attr-defined]
+        tcp_srv.close()
+        udp_srv.close()
+        t_tcp.join(timeout=2)
+        t_udp.join(timeout=2)
+        for th in threads:
+            th.join(timeout=2)
+
+    _ = blob_sha
+    return cleanup, servers, http_port, tcp_port, udp_port, http6_port
+
+
+class NktestFunctionalTests(unittest.TestCase):
+    def test_functional_suite_full_pass_against_fixture(self) -> None:
+        import hashlib
+
+        from nktest.functional import FunctionalConfig, run_functional_suite
+
+        blob = (b"blob-data-0123456789abcdef" * 42000)[:1048576]
+        cleanup, _srvs, port, tcp_port, udp_port, port6 = _start_functional_fixture(
+            blob=blob, ipv6=True
+        )
+        try:
+            cfg = FunctionalConfig(
+                health_path="/user/health",
+                health_expect_status=200,
+                health_expect_regex="^health$",
+                keep_alive_requests=50,
+                churn_connections=68,
+                download_path="/blob",
+                download_min_bytes=1048576,
+                download_sha256=hashlib.sha256(blob).hexdigest(),
+                upload_path="/upload",
+                upload_bytes=1048576,
+                upload_verify_sha256=True,
+                tcp_echo_port=tcp_port,
+                udp_echo_port=udp_port,
+                timeout_s=5.0,
+            )
+            ok, checks, _log = run_functional_suite(
+                "127.0.0.1",
+                port,
+                cfg,
+                ipv6_host="::1" if port6 else "",
+                ipv6_port=port6,
+            )
+        finally:
+            cleanup()
+
+        self.assertTrue(ok, checks)
+        by_name = {c["name"]: c for c in checks}
+        for name in (
+            "keep_alive_reuse",
+            "fd_churn_sequential",
+            "slowloris_byte_by_byte",
+            "abrupt_client_rst",
+            "half_close_shut_wr",
+            "large_download_sha256",
+            "large_upload_sha256",
+            "tcp_echo",
+            "udp_echo",
+        ):
+            self.assertEqual(by_name[name]["status"], "PASS", by_name[name])
+        if port6:
+            self.assertEqual(by_name["ipv6_functional"]["status"], "PASS")
+
+    def test_functional_suite_skips_optional_paths(self) -> None:
+        from nktest.functional import FunctionalConfig, run_functional_suite
+
+        cleanup, _srvs, port, _tcp, _udp, _p6 = _start_functional_fixture()
+        try:
+            cfg = FunctionalConfig(
+                health_path="/user/health",
+                health_expect_status=200,
+                health_expect_regex="^health$",
+                keep_alive_requests=10,
+                churn_connections=10,
+                timeout_s=5.0,
+            )
+            ok, checks, _log = run_functional_suite("127.0.0.1", port, cfg)
+        finally:
+            cleanup()
+
+        self.assertTrue(ok)
+        by_name = {c["name"]: c for c in checks}
+        self.assertEqual(by_name["large_download_sha256"]["status"], "SKIP")
+        self.assertEqual(by_name["large_upload_sha256"]["status"], "SKIP")
+        self.assertNotIn("tcp_echo", by_name)
+        self.assertNotIn("udp_echo", by_name)
+
+    def test_functional_suite_detects_download_and_keepalive_failures(self) -> None:
+        from nktest.functional import FunctionalConfig, run_functional_suite
+
+        # Bad SHA-256 and short download body.
+        cleanup, _srvs, port, _tcp, _udp, _p6 = _start_functional_fixture(
+            blob=b"short"
+        )
+        try:
+            cfg = FunctionalConfig(
+                health_path="/user/health",
+                health_expect_status=200,
+                health_expect_regex="^health$",
+                keep_alive_requests=5,
+                churn_connections=5,
+                download_path="/blob",
+                download_min_bytes=1024,
+                download_sha256="0" * 64,
+                timeout_s=5.0,
+            )
+            ok, checks, _log = run_functional_suite("127.0.0.1", port, cfg)
+        finally:
+            cleanup()
+
+        self.assertFalse(ok)
+        by_name = {c["name"]: c for c in checks}
+        self.assertEqual(by_name["large_download_sha256"]["status"], "FAIL")
+
+        # Server closes connection after first request -> keep_alive_reuse must fail.
+        cleanup2, _srvs2, port2, _tcp2, _udp2, _p62 = _start_functional_fixture(
+            force_close=True
+        )
+        try:
+            cfg2 = FunctionalConfig(
+                health_path="/user/health",
+                health_expect_status=200,
+                health_expect_regex="^health$",
+                keep_alive_requests=5,
+                churn_connections=5,
+                timeout_s=5.0,
+            )
+            ok2, checks2, _log2 = run_functional_suite("127.0.0.1", port2, cfg2)
+        finally:
+            cleanup2()
+
+        self.assertFalse(ok2)
+        by_name2 = {c["name"]: c for c in checks2}
+        self.assertEqual(by_name2["keep_alive_reuse"]["status"], "FAIL")
+
+    def test_build_passt_cmd_ipv6_forward(self) -> None:
+        from nktest.drivers.qemu import _build_passt_cmd
+
+        cmd_v4 = _build_passt_cmd("/tmp/p.sock", 12345, 3000)
+        self.assertIn("127.0.0.1/12345:3000", cmd_v4)
+        self.assertFalse(any("::1/" in arg for arg in cmd_v4))
+
+        cmd_v6 = _build_passt_cmd("/tmp/p.sock", 12345, 3000, host_port6=23456)
+        self.assertIn("127.0.0.1/12345:3000", cmd_v6)
+        self.assertIn("::1/23456:3000", cmd_v6)
+
+    def test_write_reports_includes_functional_section(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            json_path, md_path = write_reports(
+                out_dir,
+                "func-run",
+                [
+                    CellResult(
+                        cell_id="micro-httpd__qemu__v1_q1",
+                        sample="micro-httpd",
+                        env="qemu",
+                        vcpus=1,
+                        queues=1,
+                        instance_type="",
+                        status="PASS",
+                        duration_s=2.5,
+                        functional=[
+                            {
+                                "name": "keep_alive_reuse",
+                                "status": "PASS",
+                                "duration_ms": 12.3,
+                                "detail": "60 requests on 1 socket",
+                            }
+                        ],
+                    )
+                ],
+                skipped=[],
+            )
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                data["cells"][0]["functional"][0]["name"], "keep_alive_reuse"
+            )
+            md = md_path.read_text(encoding="utf-8")
+            self.assertIn("## Functional checks", md)
+            self.assertIn("keep_alive_reuse", md)
+
+    def test_functional_cli_json_and_nktest_dry_run(self) -> None:
+        cleanup, _srvs, port, _tcp, _udp, _p6 = _start_functional_fixture()
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(NKTEST_ROOT / "nktest" / "functional.py"),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--config-json",
+                    json.dumps(
+                        {
+                            "health_path": "/user/health",
+                            "health_expect_status": 200,
+                            "health_expect_regex": "^health$",
+                            "keep_alive_requests": 8,
+                            "churn_connections": 8,
+                            "timeout_s": 5.0,
+                        }
+                    ),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        finally:
+            cleanup()
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["functional_ok"])
+        self.assertEqual(payload["error"], "")
+
+        cli = str(NKTEST_ROOT / "nktest.py")
+        res_dry = subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "run",
+                "--sample",
+                "micro-httpd",
+                "--env",
+                "qemu",
+                "--suite",
+                "functional",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        dry = json.loads(res_dry.stdout)
+        self.assertEqual(dry["cells"][0]["suites"], ["functional"])
+
+
 if __name__ == "__main__":
     unittest.main()
