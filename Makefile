@@ -57,6 +57,7 @@ TAPNET_DFLAGS ?= -O2 -w -Isrc -Itests -Jspec/ast $(CHECKED_DFLAGS)
 # Host platform sample server (ticket 890759119f). The stack running
 # on Linux without Unikraft, through the plat/host device layer.
 HOST_BIN     := $(BUILD_DIR)/netkraft_host
+HOST_XDP_BIN := $(BUILD_DIR)/netkraft_host_xdp
 HOST_SRCS    := samples/host/main.d samples/host/micro_httpd.d
 TFB_HOST_BIN := $(BUILD_DIR)/tfb_ena_host_test
 # Frame mutation fuzz session budget in seconds (ticket f399c309c6).
@@ -89,7 +90,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared test-shared test-xdp-veth xdp-bpf test-xdp-steer test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -204,7 +205,7 @@ test-sharding:
 # be sanitized: the guest has no sanitizer runtime.
 test-tsan:
 	@mkdir -p $(BUILD_DIR)
-	$(LDC2) $(TEST_DFLAGS) -fsanitize=thread -main $(SRCS) tests/netkraft/flow_sharding.d -of=$(BUILD_DIR)/netkraft_tsan
+	$(LDC2) $(TEST_DFLAGS) -fsanitize=thread -main $(SRCS) tests/netkraft/flow_sharding.d tests/netkraft/host_ffm_linux.d -of=$(BUILD_DIR)/netkraft_tsan
 	TSAN_OPTIONS=halt_on_error=0 $(BUILD_DIR)/netkraft_tsan
 
 # Legacy name for the same gate (ticket 14d9afcff4).
@@ -365,9 +366,21 @@ $(HOST_BIN): $(SRCS) $(HOST_SRCS)
 	@mkdir -p $(dir $@)
 	$(LDC2) $(TAPNET_DFLAGS) -d-version=NETKRAFT_SERVE_LIMITS -link-defaultlib-shared=false -L-static $(SRCS) $(HOST_SRCS) -of=$@
 
-# Compile-and-link gate for the host binary. The loopback smoke
+# Compile-and-link gate for the host binaries. The loopback smoke
 # unittests (tests/netkraft/host_smoke.d) run inside make test.
-test-host: $(HOST_BIN)
+host-xdp: $(HOST_XDP_BIN)
+
+$(HOST_XDP_BIN): $(SRCS) $(HOST_SRCS) $(XDP_BPF_OBJ)
+	@mkdir -p $(dir $@)
+	$(LDC2) $(TAPNET_DFLAGS) -d-version=NETKRAFT_SERVE_LIMITS $(SRCS) $(HOST_SRCS) -of=$@
+
+test-host: $(HOST_BIN) $(HOST_XDP_BIN)
+
+# Standalone multi-shard HostShardRuntime FFM v4 test (ticket 55a19fe866).
+test-host-ffm:
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/host_ffm_linux.d -of=$(BUILD_DIR)/netkraft_host_ffm
+	$(BUILD_DIR)/netkraft_host_ffm
 
 # Linux shared library build (-betterC PIC, zero Druntime dependency).
 $(BUILD_DIR)/pic/%.o: src/%.d $(AST_SPECS) $(IPV6_AST_SPECS)

@@ -538,6 +538,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// ulong.max means no timer is armed or no arm is noted.
     private ulong nextTimerDeadlineMs = ulong.max;
 
+    /// Earliest armed TCP or 2MSL timer deadline in milliseconds, or ulong.max.
+    ulong earliestTimerDeadlineMs() const pure
+    {
+        immutable ulong twExp = twHead < 0 ? ulong.max : timeWaits[twHead].expireMs;
+        return nextTimerDeadlineMs < twExp ? nextTimerDeadlineMs : twExp;
+    }
+
     /// Sticky per-descriptor event masks (ticket 583967efd0). A mark
     /// says the descriptor readiness may have changed since the last
     /// consumer pass. Two masks, one per consumer, because they run at

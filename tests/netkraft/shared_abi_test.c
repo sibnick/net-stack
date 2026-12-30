@@ -26,6 +26,7 @@ int main(void)
 
 	/* Verify binary layout invariants across both C headers. */
 	assert(sizeof(struct netkraft_ffm_abi) == 208u);
+	assert(sizeof(struct netkraft_host_config) == 64u);
 	assert(NK_HOST_ABI_VERSION == 1u);
 	hcfg.struct_size = (uint32_t)sizeof(hcfg);
 	hcfg.backend = NK_HOST_BACKEND_LOOPBACK;
@@ -62,7 +63,35 @@ int main(void)
 	assert(netkraft_ffm_is_active() == 1);
 	assert(g_hook_calls == 1);
 
-	printf("shared_abi_test: PASS (abi=%s v%u %uB)\n",
-	       env_val, abi->version, abi->struct_size);
+	/* Clear registry and exercise multi-shard HostShardRuntime across C ABI. */
+	netkraft_ffm_unregister();
+	assert(netkraft_ffm_get_abi() == NULL);
+	assert(netkraft_ffm_is_active() == 0);
+
+	hcfg.queues = 2u;
+	hcfg.spin_us = 10u;
+	abi = netkraft_host_init(&hcfg);
+	assert(abi != NULL);
+	assert(abi->version == NK_FFM_VERSION_4);
+	assert(abi->shard_count() == 2);
+
+	int lfd = abi->socket_tcp();
+	assert(lfd >= 0);
+	assert(abi->bind(lfd, 0u, 3000) == 0);
+	assert(abi->listen(lfd, 64) == 0);
+	assert(abi->shard_listen_fd(0) == lfd);
+	assert(abi->shard_listen_fd(1) >= abi->fd_stride());
+
+	int ev[16];
+	assert(abi->poll_events_shard(0, ev, 8) >= 0);
+	assert(abi->poll_events_shard(1, ev, 8) >= 0);
+	assert(abi->flush_tx_shard(0) >= 0);
+	assert(abi->flush_tx_shard(1) >= 0);
+	assert(abi->wakeup_shard(1) == 0);
+	assert(abi->wait_shard(1, 5000000LL) == 1);
+	assert(netkraft_host_shutdown() == 0);
+
+	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard host runtime ok)\n",
+	       env_val, NK_FFM_VERSION_4, (unsigned)sizeof(struct netkraft_ffm_abi));
 	return 0;
 }

@@ -99,6 +99,9 @@ void netkraft_ffm_set_activate_hook(netkraft_ffm_activate_hook_t fn);
  * Returns the written length without the trailing NUL, or -1 on error. */
 int netkraft_ffm_format_addr(char *buf, size_t buf_len);
 
+/* Clears the registered table and active flag so a host runtime can re-init. */
+void netkraft_ffm_unregister(void);
+
 /* Returns 1 after the runtime has called activate(), else 0. */
 int netkraft_ffm_is_active(void);
 

@@ -1,0 +1,179 @@
+/// Multi-shard Linux HostShardRuntime and FFM v4 C ABI tests.
+///
+/// Exercises all 24 slots of struct netkraft_ffm_abi v4 across 4 loopback
+/// shards, validates multi-threaded wait_shard / wakeup_shard under TSan,
+/// and verifies netkraft_host_init_from_env() + clean shutdown/re-init.
+module netkraft.host_ffm_linux;
+
+import core.atomic : MemoryOrder, atomicLoad, atomicStore;
+import core.sys.posix.stdlib : setenv, unsetenv;
+import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
+import core.sys.posix.time : nanosleep, timespec;
+import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V4_SIZE,
+    NK_FFM_VERSION_4, ipv4ToBe;
+import netkraft.ffm.registry : netkraft_ffm_is_active;
+import netkraft.plat.host.shard_runtime : HostFfmOps, NK_HOST_BACKEND_LOOPBACK,
+    NetkraftHostConfig, netkraft_host_init, netkraft_host_init_from_env,
+    netkraft_host_shutdown;
+import netkraft.plat.host.time : monotonicNs;
+
+private struct WaitArg
+{
+    const(FfmAbiTable)* abi;
+    int shard;
+    long timeoutNs;
+    int rc;
+    ulong elapsedNs;
+    shared uint entered;
+}
+
+extern (C) private void* waitThread(void* raw) @trusted @nogc nothrow
+{
+    auto a = cast(WaitArg*) raw;
+    immutable ulong t0 = monotonicNs();
+    atomicStore!(MemoryOrder.rel)(a.entered, 1u);
+    a.rc = a.abi.waitShard(a.shard, a.timeoutNs);
+    a.elapsedNs = monotonicNs() - t0;
+    return null;
+}
+
+private void sleepMs(uint ms) @trusted @nogc nothrow
+{
+    timespec req;
+    req.tv_sec = ms / 1000;
+    req.tv_nsec = cast(long)(ms % 1000) * 1_000_000L;
+    nanosleep(&req, null);
+}
+
+@("HostShardRuntime: all 24 FFM v4 slots across 4 loopback shards")
+@trusted unittest
+{
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 4;
+    cfg.spin_us = 10;
+
+    // Invalid config rejected cleanly.
+    NetkraftHostConfig bad = cfg;
+    bad.struct_size = 8;
+    assert(netkraft_host_init(&bad) is null);
+    bad = cfg;
+    bad.queues = 99;
+    assert(netkraft_host_init(&bad) is null);
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.magic == NK_FFM_MAGIC);
+    assert(abi.version_ == NK_FFM_VERSION_4);
+    assert(abi.structSize == NK_FFM_V4_SIZE);
+
+    // Double init refused while running.
+    assert(netkraft_host_init(&cfg) is null);
+
+    // Slots 0..4: diagnostics, clock, activate, localIp.
+    assert(abi.ping(17, 25) == 42);
+    static immutable ubyte[4] bytes = [1, 2, 3, 4];
+    assert(abi.sumBytes(bytes.ptr, bytes.length) == 10);
+    assert(abi.clockMs() >= 0);
+    assert(abi.activate() == 0);
+    assert(netkraft_ffm_is_active() == 1);
+    static immutable ubyte[4] expectIp = [10, 88, 0, 2];
+    assert(abi.localIp() == ipv4ToBe(expectIp));
+
+    // Slots 16..17: shard discovery.
+    assert(abi.shardCount() == 4);
+    assert(abi.fdStride() == HostFfmOps.FD_STRIDE);
+
+    // Slots 5..7 + 18: socket, bind, listen fan-out across all 4 shards.
+    immutable int lfd = abi.socketTcp();
+    assert(lfd >= 0);
+    assert(abi.bind(lfd, 0, 3000) == 0);
+    assert(abi.listen(lfd, 64) == 0);
+    assert(abi.listen(lfd, 64) == -16); // -EBUSY after fan-out
+
+    foreach (int s; 0 .. 4)
+    {
+        immutable int sfd = abi.shardListenFd(s);
+        assert(sfd >= s * HostFfmOps.FD_STRIDE);
+        assert(sfd < (s + 1) * HostFfmOps.FD_STRIDE);
+    }
+    assert(abi.shardListenFd(4) == -1);
+
+    // Slots 8..15 + 19 + 22..23: accept, recv, send, shutdownWr, ready, flush, poll, yield, close.
+    uint pip;
+    int pport;
+    assert(abi.accept(lfd, &pip, &pport) == -11); // -EAGAIN
+    ubyte[8] rx;
+    assert(abi.recv(999999, rx.ptr, rx.length) == -22);
+    assert(abi.send(999999, bytes.ptr, bytes.length, 1) == -22);
+    assert(abi.shutdownWr(999999) == -22);
+    assert(abi.ready(lfd) >= 0);
+    assert(abi.flushTx() >= 0);
+    foreach (int s; 0 .. 4)
+        assert(abi.flushTxShard(s) >= 0);
+
+    int[32] ev;
+    assert(abi.pollEvents(ev.ptr, 16) >= 0);
+    foreach (int s; 0 .. 4)
+        assert(abi.pollEventsShard(s, ev.ptr, 16) >= 0);
+    assert(abi.idleYield() == 0);
+
+    foreach (int s; 0 .. 4)
+        assert(abi.close(abi.shardListenFd(s)) == 0);
+
+    // Idempotent shutdown.
+    assert(netkraft_host_shutdown() == 0);
+    assert(netkraft_host_shutdown() == 0);
+}
+
+@("HostShardRuntime: adaptive wait_shard/wakeup_shard and init_from_env")
+@trusted unittest
+{
+    netkraft_host_shutdown();
+    scope (exit)
+    {
+        netkraft_host_shutdown();
+        unsetenv("NETKRAFT_BACKEND");
+        unsetenv("NETKRAFT_QUEUES");
+        unsetenv("NETKRAFT_SPIN_US");
+    }
+
+    setenv("NETKRAFT_BACKEND", "loopback", 1);
+    setenv("NETKRAFT_QUEUES", "2", 1);
+    setenv("NETKRAFT_SPIN_US", "50", 1);
+
+    const(FfmAbiTable)* abi = netkraft_host_init_from_env();
+    assert(abi !is null);
+    assert(abi.shardCount() == 2);
+
+    // Invalid shard and zero timeout checks.
+    assert(abi.waitShard(-1, 1_000_000) == -1);
+    assert(abi.waitShard(2, 1_000_000) == -1);
+    assert(abi.waitShard(0, 0) == 0);
+    assert(abi.wakeupShard(-1) == -1);
+    assert(abi.wakeupShard(2) == -1);
+
+    // Cross-thread wakeup wakes parked waitShard well before 500 ms timeout.
+    WaitArg warg;
+    warg.abi = abi;
+    warg.shard = 1;
+    warg.timeoutNs = 500_000_000L;
+
+    pthread_t tid;
+    assert(pthread_create(&tid, null, &waitThread, &warg) == 0);
+    while (atomicLoad!(MemoryOrder.acq)(warg.entered) == 0u)
+        sleepMs(1);
+    sleepMs(10);
+    assert(abi.wakeupShard(1) == 0);
+    assert(pthread_join(tid, null) == 0);
+    assert(warg.rc == 1);
+    assert(warg.elapsedNs < 250_000_000UL);
+
+    // Pure timeout returns 0.
+    assert(abi.waitShard(0, 5_000_000L) == 0);
+}

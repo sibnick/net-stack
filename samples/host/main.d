@@ -28,15 +28,20 @@ module netkraft.sample.host;
 
 import core.stdc.errno : errno, EINTR;
 import core.stdc.stdio : printf, fflush, stdout;
-import core.stdc.stdlib : exit;
+import core.stdc.stdlib : calloc, exit, free;
+import core.sys.posix.stdlib : setenv;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
+import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
 
+import netkraft.ffm.abi : FfmAbiTable, ipv4ToBe;
 import netkraft.meta.config : AppLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.sample.micro_httpd;
 import netkraft.plat.host.apps;
 import netkraft.plat.host.device;
 import netkraft.plat.host.runtime;
+import netkraft.plat.host.shard_runtime : HOST_MAX_SHARDS, NK_HOST_BACKEND_AF_XDP,
+    NetkraftHostConfig, netkraft_host_init, netkraft_host_shutdown;
 import netkraft.plat.host.time;
 import netkraft.plat.host.tuntap : hwAddress;
 import netkraft.proto.types : TcpState;
@@ -65,14 +70,24 @@ __gshared Sample g_sample;
     ref Sample s = g_sample; // static storage: too large for the stack
     bool useTap;
     bool useRaw;
+    bool useXdp;
     char[16] devName;
     size_t devLen;
+    char[256] bpfPath;
+    size_t bpfLen;
     ubyte[4] ip = [10, 88, 0, 2];
     ubyte[4] netmask = [255, 255, 255, 0];
     ubyte[4] gateway = [0, 0, 0, 0];
     ubyte[6] mac = [0x02, 0, 0, 0, 0, 2];
+    bool ipGiven;
+    bool maskGiven;
+    bool gwGiven;
     bool macGiven;
     bool showStats;
+    ushort queues = 1;
+    uint spinUs = 50;
+    ushort[64] xdpPorts;
+    uint xdpPortCount;
 
     for (size_t i = 1; i < args.length; ++i)
     {
@@ -106,19 +121,54 @@ __gshared Sample g_sample;
             useRaw = true;
             i += 1;
         }
+        else if (opt == "--xdp")
+        {
+            enforce(val.length > 0 && val.length <= 15, "bad --xdp name");
+            devName[0 .. val.length] = cast(char[]) val;
+            devLen = val.length;
+            useXdp = true;
+            i += 1;
+        }
+        else if (opt == "--queues")
+        {
+            uint qv;
+            enforce(parseUintStr(val, qv) && qv >= 1 && qv <= HOST_MAX_SHARDS, "bad --queues");
+            queues = cast(ushort) qv;
+            i += 1;
+        }
+        else if (opt == "--spin-us")
+        {
+            enforce(parseUintStr(val, spinUs), "bad --spin-us");
+            i += 1;
+        }
+        else if (opt == "--ports")
+        {
+            enforce(parsePortsStr(val, xdpPorts[], xdpPortCount), "bad --ports");
+            i += 1;
+        }
+        else if (opt == "--bpf")
+        {
+            enforce(val.length > 0 && val.length < bpfPath.length, "bad --bpf path");
+            bpfPath[0 .. val.length] = cast(char[]) val;
+            bpfLen = val.length;
+            i += 1;
+        }
         else if (opt == "--ip")
         {
             enforce(parseIpStr(val, ip), "bad --ip");
+            ipGiven = true;
             i += 1;
         }
         else if (opt == "--netmask")
         {
             enforce(parseIpStr(val, netmask), "bad --netmask");
+            maskGiven = true;
             i += 1;
         }
         else if (opt == "--gw")
         {
             enforce(parseIpStr(val, gateway), "bad --gw");
+            gwGiven = true;
             i += 1;
         }
         else if (opt == "--mac")
@@ -130,7 +180,41 @@ __gshared Sample g_sample;
         else
             die("unknown option");
     }
-    enforce(!(useTap && useRaw), "--tap and --dev are exclusive");
+    enforce((useTap ? 1 : 0) + (useRaw ? 1 : 0) + (useXdp ? 1 : 0) <= 1,
+            "--tap, --dev, and --xdp are exclusive");
+
+    if (useXdp)
+    {
+        if (xdpPortCount == 0)
+        {
+            xdpPorts[0] = MICRO_PORT;
+            xdpPortCount = 1;
+        }
+        if (bpfLen > 0)
+        {
+            bpfPath[bpfLen] = '\0';
+            setenv("NETKRAFT_BPF_OBJ", bpfPath.ptr, 1);
+        }
+        devName[devLen] = '\0';
+        NetkraftHostConfig hcfg;
+        hcfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+        hcfg.backend = NK_HOST_BACKEND_AF_XDP;
+        hcfg.dev_name = devName.ptr;
+        hcfg.ip_be = ipGiven ? ipv4ToBe(ip) : 0;
+        hcfg.netmask_be = maskGiven ? ipv4ToBe(netmask) : 0;
+        hcfg.gw_be = gwGiven ? ipv4ToBe(gateway) : 0;
+        if (macGiven)
+        {
+            hcfg.mac = mac;
+            hcfg.has_mac = 1;
+        }
+        hcfg.queues = queues;
+        hcfg.spin_us = spinUs;
+        hcfg.ports = xdpPorts.ptr;
+        hcfg.port_count = xdpPortCount;
+        runXdpServer(&hcfg, devName[0 .. devLen]);
+        return;
+    }
 
     NetDevice dev;
     if (useTap)
@@ -300,9 +384,323 @@ int xdigit(dchar c) pure @nogc nothrow
 
 void usage()
 {
-    log("usage: netkraft_host [--tap <name> | --dev <ifname>] [--ip a.b.c.d]");
-    log("                     [--netmask a.b.c.d] [--gw a.b.c.d]");
+    log("usage: netkraft_host [--tap <name> | --dev <ifname> | --xdp <ifname>]");
+    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--bpf path]");
+    log("                     [--ip a.b.c.d] [--netmask a.b.c.d] [--gw a.b.c.d]");
     log("                     [--mac xx:xx:xx:xx:xx:xx] [--stats]");
+}
+
+private bool parseUintStr(const string s, out uint val) pure @nogc nothrow
+{
+    val = 0;
+    if (s.length == 0)
+        return false;
+    foreach (c; s)
+    {
+        if (c < '0' || c > '9')
+            return false;
+        immutable uint d = cast(uint)(c - '0');
+        if (val > (uint.max - d) / 10)
+            return false;
+        val = val * 10 + d;
+    }
+    return true;
+}
+
+private bool parsePortsStr(const string s, ushort[] outPorts, out uint count) pure @nogc nothrow
+{
+    count = 0;
+    size_t i = 0;
+    while (i < s.length)
+    {
+        while (i < s.length && (s[i] == ',' || s[i] == ' '))
+            i += 1;
+        if (i >= s.length)
+            break;
+        size_t start = i;
+        while (i < s.length && s[i] != ',' && s[i] != ' ')
+            i += 1;
+        uint p;
+        if (!parseUintStr(s[start .. i], p) || p == 0 || p > 65535 || count >= outPorts.length)
+            return false;
+        outPorts[count] = cast(ushort) p;
+        count += 1;
+    }
+    return count > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-shard AF_XDP FFM v4 worker loop
+// ---------------------------------------------------------------------------
+
+private enum size_t XDP_MAX_CONNS = 1024;
+private enum size_t XDP_RX_CAP = 1600;
+private enum size_t XDP_REPLY_CAP = 256;
+
+private struct XdpHttpConn
+{
+    int fd = -1;
+    ubyte[XDP_RX_CAP] rx;
+    size_t rxLen;
+    ubyte[XDP_REPLY_CAP] reply;
+    const(ubyte)[] pend;
+    size_t pendOff;
+    bool closeAfter;
+}
+
+private struct XdpWorkerCtx
+{
+    const(FfmAbiTable)* abi;
+    int shard;
+    int listenFd;
+    XdpHttpConn[XDP_MAX_CONNS] conns;
+}
+
+@trusted private void runXdpServer(const(NetkraftHostConfig)* hcfg, const char[] devName)
+{
+    const(FfmAbiTable)* abi = netkraft_host_init(hcfg);
+    if (abi is null)
+        die("netkraft_host_init (AF_XDP) failed");
+    scope (exit)
+        netkraft_host_shutdown();
+
+    immutable int lfd = abi.socketTcp();
+    if (lfd < 0 || abi.bind(lfd, 0, MICRO_PORT) != 0 || abi.listen(lfd, 512) != 0)
+        die("AF_XDP listener setup failed");
+
+    immutable int sc = abi.shardCount();
+    log("up");
+    printf("netkraft-host: backend=af_xdp device=%.*s shards=%d port=%u\n",
+            cast(int) devName.length, devName.ptr, sc, cast(uint) MICRO_PORT);
+    fflush(stdout);
+
+    pthread_t[HOST_MAX_SHARDS] threads;
+    XdpWorkerCtx*[HOST_MAX_SHARDS] ctxs;
+
+    for (int s = 0; s < sc; s++)
+    {
+        auto ctx = cast(XdpWorkerCtx*) calloc(1, XdpWorkerCtx.sizeof);
+        if (ctx is null)
+            die("calloc failed");
+        ctx.abi = abi;
+        ctx.shard = s;
+        ctx.listenFd = abi.shardListenFd(s);
+        foreach (ref c; ctx.conns)
+            c.fd = -1;
+        ctxs[s] = ctx;
+    }
+
+    for (int s = 1; s < sc; s++)
+    {
+        if (pthread_create(&threads[s], null, &xdpWorkerMain, ctxs[s]) != 0)
+            die("pthread_create failed");
+    }
+
+    xdpWorkerMain(ctxs[0]);
+
+    for (int s = 1; s < sc; s++)
+        pthread_join(threads[s], null);
+    for (int s = 0; s < sc; s++)
+        free(ctxs[s]);
+}
+
+@trusted extern (C) private void* xdpWorkerMain(void* arg) @nogc nothrow
+{
+    auto w = cast(XdpWorkerCtx*) arg;
+    const(FfmAbiTable)* abi = w.abi;
+    int[128] evPairs;
+
+    while (true)
+    {
+        abi.pollEventsShard(w.shard, evPairs.ptr, 64);
+
+        // Accept pending connections on this shard's listener.
+        foreach (_; 0 .. 16)
+        {
+            uint pip;
+            int pport;
+            immutable int cfd = abi.accept(w.listenFd, &pip, &pport);
+            if (cfd < 0)
+                break;
+            bool stored = false;
+            foreach (ref c; w.conns)
+            {
+                if (c.fd < 0)
+                {
+                    c.fd = cfd;
+                    c.rxLen = 0;
+                    c.pend = null;
+                    c.pendOff = 0;
+                    c.closeAfter = false;
+                    stored = true;
+                    break;
+                }
+            }
+            if (!stored)
+                abi.close(cfd);
+        }
+
+        // Drive open HTTP keep-alive connections on this shard.
+        foreach (ref c; w.conns)
+        {
+            if (c.fd < 0)
+                continue;
+            if (!stepXdpConn(abi, c))
+            {
+                abi.close(c.fd);
+                c.fd = -1;
+                c.rxLen = 0;
+                c.pend = null;
+                c.pendOff = 0;
+                c.closeAfter = false;
+            }
+        }
+
+        abi.flushTxShard(w.shard);
+        abi.waitShard(w.shard, 5_000_000L);
+    }
+}
+
+@trusted private bool stepXdpConn(const(FfmAbiTable)* abi, ref XdpHttpConn c) @nogc nothrow
+{
+    if (c.pend.length > 0 && !flushXdpReply(abi, c))
+        return false;
+    foreach (_; 0 .. 4)
+    {
+        if (c.pend.length > 0)
+            break;
+        if (c.rxLen >= c.rx.length)
+            return false;
+        immutable long n = abi.recv(c.fd, c.rx.ptr + c.rxLen, c.rx.length - c.rxLen);
+        if (n == -11) // -EAGAIN
+            break;
+        if (n <= 0)
+            return false;
+        c.rxLen += cast(size_t) n;
+        if (!parseXdpRequests(c))
+            return false;
+    }
+    if (c.pend.length > 0 && !flushXdpReply(abi, c))
+        return false;
+    if (c.pend.length == 0 && c.closeAfter)
+        return false;
+    return true;
+}
+
+@trusted private bool flushXdpReply(const(FfmAbiTable)* abi, ref XdpHttpConn c) @nogc nothrow
+{
+    while (c.pendOff < c.pend.length)
+    {
+        immutable long n = abi.send(c.fd, c.pend.ptr + c.pendOff,
+                c.pend.length - c.pendOff, 0);
+        if (n == -11)
+            return true;
+        if (n <= 0)
+            return false;
+        c.pendOff += cast(size_t) n;
+    }
+    c.pend = null;
+    c.pendOff = 0;
+    return true;
+}
+
+private bool parseXdpRequests(ref XdpHttpConn c) pure @nogc nothrow
+{
+    if (c.rxLen < 4)
+        return true;
+    for (size_t i = 0; i + 3 < c.rxLen; i++)
+    {
+        if (c.rx[i] == '\r' && c.rx[i + 1] == '\n'
+                && c.rx[i + 2] == '\r' && c.rx[i + 3] == '\n')
+        {
+            const(ubyte)[] block = c.rx[0 .. i];
+            c.closeAfter = bytesContains(block, "Connection: close");
+            if (bytesStartsWith(block, "GET / "))
+                c.pend = cast(const(ubyte)[]) OK_REPLY;
+            else if (bytesStartsWith(block, "POST /user "))
+                c.pend = cast(const(ubyte)[]) OK_REPLY;
+            else if (bytesStartsWith(block, "GET /user/"))
+            {
+                const(ubyte)[] rest = block[10 .. $];
+                size_t sp = 0;
+                while (sp < rest.length && rest[sp] != ' ')
+                    sp += 1;
+                if (sp == 0 || sp > 128)
+                    c.pend = cast(const(ubyte)[]) NOT_FOUND_REPLY;
+                else
+                {
+                    size_t hlen = writeXdpEchoHdr(c.reply[], sp);
+                    if (hlen == 0 || hlen + sp > c.reply.length)
+                        c.pend = cast(const(ubyte)[]) NOT_FOUND_REPLY;
+                    else
+                    {
+                        c.reply[hlen .. hlen + sp] = rest[0 .. sp];
+                        c.pend = c.reply[0 .. hlen + sp];
+                    }
+                }
+            }
+            else
+                c.pend = cast(const(ubyte)[]) NOT_FOUND_REPLY;
+            c.pendOff = 0;
+            immutable size_t consumed = i + 4;
+            immutable size_t rem = c.rxLen - consumed;
+            foreach (k; 0 .. rem)
+                c.rx[k] = c.rx[consumed + k];
+            c.rxLen = rem;
+            return true;
+        }
+    }
+    return true;
+}
+
+private size_t writeXdpEchoHdr(ubyte[] dst, size_t bodyLen) pure @nogc nothrow
+{
+    static immutable string PFX = "HTTP/1.1 200 OK\r\nContent-Length: ";
+    static immutable string SFX = "\r\nConnection: keep-alive\r\n\r\n";
+    char[20] num;
+    size_t nd = 0;
+    size_t v = bodyLen;
+    if (v == 0)
+        num[nd++] = '0';
+    else
+    {
+        char[20] rev;
+        size_t rn = 0;
+        while (v != 0)
+        {
+            rev[rn++] = cast(char)('0' + (v % 10));
+            v /= 10;
+        }
+        foreach (j; 0 .. rn)
+            num[nd++] = rev[rn - 1 - j];
+    }
+    immutable size_t total = PFX.length + nd + SFX.length;
+    if (total > dst.length)
+        return 0;
+    dst[0 .. PFX.length] = cast(const(ubyte)[]) PFX;
+    dst[PFX.length .. PFX.length + nd] = cast(const(ubyte)[]) num[0 .. nd];
+    dst[PFX.length + nd .. total] = cast(const(ubyte)[]) SFX;
+    return total;
+}
+
+private bool bytesStartsWith(const(ubyte)[] hay, string pfx) pure @nogc nothrow
+{
+    if (hay.length < pfx.length)
+        return false;
+    foreach (i; 0 .. pfx.length)
+        if (hay[i] != cast(ubyte) pfx[i])
+            return false;
+    return true;
+}
+
+private bool bytesContains(const(ubyte)[] hay, string needle) pure @nogc nothrow
+{
+    if (needle.length == 0 || hay.length < needle.length)
+        return false;
+    for (size_t i = 0; i + needle.length <= hay.length; i++)
+        if (bytesStartsWith(hay[i .. $], needle))
+            return true;
+    return false;
 }
 
 void enforce(bool cond, string msg) @nogc nothrow
