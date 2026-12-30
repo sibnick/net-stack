@@ -19,7 +19,10 @@ the device's checksum and TSO features are negotiated off because a
 packet socket sees frames before the kernel completes offload.
 
 HostConfig.bench_from = "local" runs wrk on the nktest machine
-against host_cfg.bench_bind instead of on the QEMU host.
+against host_cfg.bench_bind instead of on the QEMU host. The QEMU
+forward stays loopback-bound (this passt build stalls off-loopback
+client flows) and socat on the host relays the LAN port to it, so
+the host needs socat in that mode.
 """
 
 from __future__ import annotations
@@ -150,9 +153,11 @@ SERIAL="$RUN_DIR/serial.log"
 WRK_LOG="$RUN_DIR/wrk.log"
 QEMU_PID=""
 PASST_PID=""
+SOCAT_PID=""
 cleanup() {{
   [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
   [ -n "$PASST_PID" ] && kill "$PASST_PID" 2>/dev/null || true
+  [ -n "$SOCAT_PID" ] && kill "$SOCAT_PID" 2>/dev/null || true
   rm -f "$RUN_DIR/passt.sock"
 }}
 trap cleanup EXIT INT TERM
@@ -165,21 +170,37 @@ if [ "{cell.queues}" -gt 1 ]; then
   TARGET_HOST="$GUEST_IP"
   TARGET_PORT={sample.guest_port}
 else
-  HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("{bind}",0)); print(s.getsockname()[1]); s.close()')
+  HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+  EXT_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("{bind}",0)); print(s.getsockname()[1]); s.close()')
   GUEST_IP="10.0.2.15"
   GUEST_GW="10.0.2.2"
   if [ "{sample.net_mode}" = "passt" ] && command -v passt >/dev/null 2>&1; then
+    # passt stays loopback-bound: this build stalls flows whose client
+    # source is off-loopback. LAN reach comes from socat instead, so
+    # passt only ever sees loopback clients.
     passt -1 -f -q -s "$RUN_DIR/passt.sock" -m 1500 -a 10.0.2.15 -n 24 -g 10.0.2.2 \\
-      -t "{bind}/${{HOST_PORT}}:{sample.guest_port}" >/dev/null 2>&1 &
+      -t "127.0.0.1/${{HOST_PORT}}:{sample.guest_port}" >/dev/null 2>&1 &
     PASST_PID=$!
     for _ in $(seq 1 50); do [ -S "$RUN_DIR/passt.sock" ] && break; sleep 0.05; done
     NETDEV="stream,id=net0,server=off,addr.type=unix,addr.path=$RUN_DIR/passt.sock"
   else
-    NETDEV="user,id=net0,hostfwd=tcp:{bind}:${{HOST_PORT}}-:{sample.guest_port}"
+    NETDEV="user,id=net0,hostfwd=tcp:127.0.0.1:${{HOST_PORT}}-:{sample.guest_port}"
   fi
   DEV="virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56{offload_off}"
-  TARGET_HOST="{bind}"
-  TARGET_PORT="$HOST_PORT"
+  if [ "{int(bench_local)}" = "1" ]; then
+    if ! command -v socat >/dev/null 2>&1; then
+      echo '{{"smoke_ok": false, "error": "bench_from=local needs socat on the host"}}' > "$RUN_DIR/result.json"
+      exit 0
+    fi
+    socat "TCP-LISTEN:${{EXT_PORT}},fork,reuseaddr,bind={bind},backlog=4096" \\
+      "TCP:127.0.0.1:${{HOST_PORT}}" >/dev/null 2>&1 &
+    SOCAT_PID=$!
+    TARGET_HOST="{bind}"
+    TARGET_PORT="$EXT_PORT"
+  else
+    TARGET_HOST="127.0.0.1"
+    TARGET_PORT="$HOST_PORT"
+  fi
 fi
 
 MACHINE_FLAGS="-cpu qemu64,+pdpe1gb,+rdrand,+rdseed"
@@ -208,9 +229,9 @@ if [ "$READY" != "1" ]; then
 fi
 
 if [ "{int(bench_local)}" = "1" ]; then
-  # The generator runs on the nktest machine: leave the VM up, report
-  # the forward port and the qemu pid, and let the driver clean up.
-  echo "$QEMU_PID $PASST_PID" > "$RUN_DIR/server.pid"
+  # The generator runs on the nktest machine: leave the VM running,
+  # report the forward port and the qemu pid, clean up over ssh.
+  echo "$QEMU_PID $PASST_PID $SOCAT_PID" > "$RUN_DIR/server.pid"
   trap - EXIT INT TERM
   echo "NKTEST_SERVER_UP ${{TARGET_PORT}} ${{QEMU_PID}}"
   exit 0
