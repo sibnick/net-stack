@@ -89,6 +89,16 @@ const struct netkraft_ffm_abi *netkraft_ffm_get_abi(void);
 /* Publishes the registered table address in NETKRAFT_FFM_TABLE. Returns 0 on success. */
 int netkraft_ffm_publish_env(void);
 
+/* Optional callback invoked after default activate() marks FFM active.
+ * Platform glue installs synchronization hooks here without coupling the
+ * core registry to Unikraft locks. */
+typedef void (*netkraft_ffm_activate_hook_t)(void);
+void netkraft_ffm_set_activate_hook(netkraft_ffm_activate_hook_t fn);
+
+/* Formats the registered table pointer as "0x<hex>" into buf.
+ * Returns the written length without the trailing NUL, or -1 on error. */
+int netkraft_ffm_format_addr(char *buf, size_t buf_len);
+
 /* Returns 1 after the runtime has called activate(), else 0. */
 int netkraft_ffm_is_active(void);
 

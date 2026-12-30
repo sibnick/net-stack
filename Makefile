@@ -34,6 +34,10 @@ OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
 TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
+SHARED_SRCS := $(filter-out src/netkraft/plat/unikraft/%,$(SRCS)) src/netkraft/plat/unikraft/clock.d
+SHARED_OBJS := $(patsubst src/%.d,$(BUILD_DIR)/pic/%.o,$(SHARED_SRCS)) $(BUILD_DIR)/pic/ldc_runtime.o
+SHARED_TARGET := $(BUILD_DIR)/libnetkraft.so
+SHARED_TEST_BIN := $(BUILD_DIR)/netkraft_shared_test
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
 NETSEM_BIN  := $(BUILD_DIR)/netkraft_trace_replay
 PKT_BIN     := $(BUILD_DIR)/netkraft_packet_replay
@@ -80,7 +84,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared test-shared test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -360,6 +364,27 @@ $(HOST_BIN): $(SRCS) $(HOST_SRCS)
 # unittests (tests/netkraft/host_smoke.d) run inside make test.
 test-host: $(HOST_BIN)
 
+# Linux shared library build (-betterC PIC, zero Druntime dependency).
+$(BUILD_DIR)/pic/%.o: src/%.d $(AST_SPECS) $(IPV6_AST_SPECS)
+	@mkdir -p $(dir $@)
+	$(LDC2) $(DFLAGS) -relocation-model=pic -c $< -of=$@
+
+$(BUILD_DIR)/pic/ldc_runtime.o: src/netkraft/plat/unikraft/ldc_runtime.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -fPIC -c $< -o $@
+
+shared: $(SHARED_TARGET)
+
+$(SHARED_TARGET): $(SHARED_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) -shared -Wl,--no-undefined -Wl,-soname,libnetkraft.so.0 $^ -o $@
+	ln -sf libnetkraft.so $(BUILD_DIR)/libnetkraft.so.0
+
+test-shared: $(SHARED_TARGET) tests/netkraft/shared_abi_test.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -Isrc tests/netkraft/shared_abi_test.c -L$(BUILD_DIR) -lnetkraft -Wl,-rpath,$(abspath $(BUILD_DIR)) -o $(SHARED_TEST_BIN)
+	$(SHARED_TEST_BIN)
+
 # TFB sample host checks use the same HTTP and response-queue headers as
 # the Unikraft app. The queue test forces a non-blocking send retry.
 test-tfb-ena: $(TFB_HOST_BIN)
@@ -371,7 +396,7 @@ $(TFB_HOST_BIN): samples/tfb-ena/tests/host_test.c samples/tfb-ena/tfb_http.h sa
 
 # Ticket 41f6a196e6: the -betterC library build is a hard prerequisite of
 # make test, so a -betterC break can never pass the test gate silently.
-test: $(LIB_TARGET) test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host test-tfb-ena $(SRCS) $(TESTS) samples/host/micro_httpd.d
+test: $(LIB_TARGET) test-shared test-hygiene test-meta test-spec test-reference test-packetref test-qemu-host test-host test-tfb-ena $(SRCS) $(TESTS) samples/host/micro_httpd.d
 	@mkdir -p $(BUILD_DIR)
 	# samples/host/micro_httpd.d joins the unit-test link for its unittests;
 	# main.d cannot (it owns the sample's own main()).
