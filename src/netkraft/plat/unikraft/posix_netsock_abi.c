@@ -73,6 +73,10 @@ extern int netkraft_posix_create6(int type);
 extern int netkraft_posix_create6_on_shard(int shard_id, int type);
 extern int netkraft_posix_bind6(int fd, const unsigned char *ip6, int port);
 extern int netkraft_posix_accept6(int fd, unsigned char *peer_ip6, int *peer_port);
+extern long netkraft_posix_sendto6(int fd, const unsigned char *ip6, int port,
+                                   const unsigned char *data, size_t len);
+extern long netkraft_posix_recvfrom6(int fd, unsigned char *buf, size_t len,
+                                     unsigned char *src_ip6, int *src_port);
 extern int netkraft_posix_getsockname6(int fd, unsigned char *ip6, int *port);
 extern int netkraft_posix_getpeername6(int fd, unsigned char *ip6, int *port);
 extern int netkraft_posix_set_v6only(int fd, int v6only);
@@ -1210,6 +1214,17 @@ static ssize_t nk_sendto_locked(posix_sock *sock, const void *buf, size_t len,
 	unsigned char ip[4] = { 0, 0, 0, 0 };
 	int port = 0;
 
+	if (nk_is_v6(sock) && nk_dgram(sock) && addr &&
+	    addrlen >= sizeof(struct sockaddr_in6) &&
+	    addr->sa_family == AF_INET6) {
+		struct sockaddr_in6 sin6;
+
+		memcpy(&sin6, addr, sizeof(sin6));
+		return netkraft_posix_sendto6(nk_fd(sock),
+		                              sin6.sin6_addr.s6_addr,
+		                              nk_ntohs(sin6.sin6_port),
+		                              buf, len);
+	}
 	if (addr) {
 		int rc = nk_ipv4(addr, addrlen, ip, &port);
 
@@ -1253,6 +1268,17 @@ static ssize_t nk_recvfrom_locked(posix_sock *sock, void *restrict buf,
                                   struct sockaddr *restrict from,
                                   socklen_t *restrict fromlen)
 {
+	if (nk_is_v6(sock) && nk_dgram(sock)) {
+		unsigned char ip6[16];
+		int port = 0;
+		long n;
+
+		memset(ip6, 0, sizeof(ip6));
+		n = netkraft_posix_recvfrom6(nk_fd(sock), buf, len, ip6, &port);
+		if (n >= 0)
+			nk_fill6(from, fromlen, ip6, port);
+		return n;
+	}
 	unsigned char ip[4] = { 0, 0, 0, 0 };
 	int port = 0;
 	long n = netkraft_posix_recvfrom(nk_fd(sock), buf, len, ip, &port);

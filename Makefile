@@ -80,7 +80,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -397,6 +397,12 @@ test-qemu-smp:
 
 test-qemu-ddos: test-unikraft
 	python3 tests/unikraft/ddos_priority_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu-ddos
+
+# Dual-stack IPv6 auto-runtime QEMU gate [Ticket fc2ddde967].
+test-qemu-ipv6:
+	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) VARIANT=ipv6 all
+	python3 -B tests/unikraft/check_frames.py $(UK_KERNEL).dbg
+	python3 tests/unikraft/qemu_ipv6_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu-ipv6
 
 # Unified E2E orchestrator tiers (ticket 276a884731).
 # Defaults stay local; pass E2E_NKTEST_ENV=qemu:msi to target msi.

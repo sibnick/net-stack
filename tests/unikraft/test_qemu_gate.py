@@ -10,6 +10,7 @@ import unittest
 
 import ddos_priority_gate as ddos_gate
 import qemu_gate as gate
+import qemu_ipv6_gate as v6_gate
 
 
 def arp_reply():
@@ -263,6 +264,103 @@ class GateTests(unittest.TestCase):
                 [
                     sys.executable,
                     ddos_gate.__file__,
+                    "--kernel",
+                    "missing",
+                    "--log-dir",
+                    directory,
+                    "--qemu",
+                    "/missing/qemu",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((logdir / "guest.log").exists())
+            self.assertIn("FAIL:", (logdir / "test.log").read_text())
+
+    def test_ipv6_ndp_and_icmpv6_validators(self):
+        # Guest proactive NS: GUEST_IP6 -> sol_node(HOST_IP6), target=HOST_IP6.
+        ns = v6_gate.ndp_ns_frame(v6_gate.GUEST_MAC, v6_gate.GUEST_IP6, v6_gate.HOST_IP6)
+        self.assertTrue(v6_gate.is_proactive_ndp_ns(ns))
+        v6_gate.check_proactive_ndp_ns(ns)
+
+        # Guest solicited NA: GUEST_IP6 -> HOST_IP6, target=GUEST_IP6.
+        na = v6_gate.ndp_na_frame(
+            v6_gate.GUEST_MAC, v6_gate.HOST_MAC, v6_gate.GUEST_IP6, v6_gate.HOST_IP6, v6_gate.GUEST_IP6
+        )
+        v6_gate.check_ndp_na(na, v6_gate.GUEST_IP6)
+
+        bad_hlim = v6_gate.ndp_na_frame(
+            v6_gate.GUEST_MAC,
+            v6_gate.HOST_MAC,
+            v6_gate.GUEST_IP6,
+            v6_gate.HOST_IP6,
+            v6_gate.GUEST_IP6,
+            hlim=64,
+        )
+        with self.assertRaisesRegex(RuntimeError, "hop limit"):
+            v6_gate.check_ndp_na(bad_hlim, v6_gate.GUEST_IP6)
+
+        # ICMPv6 echo reply.
+        body = struct.pack("!BBHHH", v6_gate.ICMPV6_ECHO_REPLY, 0, 0, 0x4261, 1) + v6_gate.ICMP6_PAYLOAD
+        csum = v6_gate.v6_checksum(v6_gate.GUEST_IP6, v6_gate.HOST_IP6, v6_gate.IPPROTO_ICMPV6, body)
+        body = body[:2] + struct.pack("!H", csum) + body[4:]
+        reply = v6_gate._ipv6_frame(
+            v6_gate.HOST_MAC, v6_gate.GUEST_MAC, v6_gate.GUEST_IP6, v6_gate.HOST_IP6, v6_gate.IPPROTO_ICMPV6, body
+        )
+        v6_gate.check_icmpv6_echo_reply(reply, 0x4261, 1, v6_gate.ICMP6_PAYLOAD)
+
+        bad_icmp = bytearray(reply)
+        bad_icmp[-1] ^= 1
+        with self.assertRaisesRegex(RuntimeError, "ICMPv6 checksum"):
+            v6_gate.check_icmpv6_echo_reply(bad_icmp, 0x4261, 1, v6_gate.ICMP6_PAYLOAD)
+
+    def test_ipv6_udp_and_tcp_validators(self):
+        udp = struct.pack("!HHHH", v6_gate.ECHO_PORT, v6_gate.UDP6_HOST_PORT, 8 + len(v6_gate.UDP6_PAYLOAD), 0)
+        udp += v6_gate.UDP6_PAYLOAD
+        csum = v6_gate.v6_checksum(v6_gate.GUEST_IP6, v6_gate.HOST_IP6, v6_gate.IPPROTO_UDP, udp)
+        udp = udp[:6] + struct.pack("!H", csum or 0xFFFF) + udp[8:]
+        uframe = v6_gate._ipv6_frame(
+            v6_gate.HOST_MAC, v6_gate.GUEST_MAC, v6_gate.GUEST_IP6, v6_gate.HOST_IP6, v6_gate.IPPROTO_UDP, udp
+        )
+        v6_gate.check_udp6_echo_reply(uframe, v6_gate.UDP6_PAYLOAD)
+
+        zero_udp = bytearray(uframe)
+        zero_udp[54 + 6 : 54 + 8] = b"\x00\x00"
+        with self.assertRaisesRegex(RuntimeError, "non-zero"):
+            v6_gate.check_udp6_echo_reply(zero_udp, v6_gate.UDP6_PAYLOAD)
+
+        def tcp6_reply(seq, ack, flags, payload=b"", opts=b""):
+            padded = opts + b"\x00" * ((4 - len(opts) % 4) % 4)
+            doff = (20 + len(padded)) // 4
+            seg = struct.pack("!HHIIBBHHH", v6_gate.ECHO_PORT, v6_gate.TCP6_HOST_PORT, seq, ack, doff << 4, flags, 2048, 0, 0)
+            seg += padded + payload
+            cs = v6_gate.v6_checksum(v6_gate.GUEST_IP6, v6_gate.HOST_IP6, v6_gate.IPPROTO_TCP, seg)
+            seg = seg[:16] + struct.pack("!H", cs) + seg[18:]
+            return v6_gate._ipv6_frame(
+                v6_gate.HOST_MAC, v6_gate.GUEST_MAC, v6_gate.GUEST_IP6, v6_gate.HOST_IP6, v6_gate.IPPROTO_TCP, seg
+            )
+
+        synack = tcp6_reply(7000, 2001, v6_gate.TCP_SYN | v6_gate.TCP_ACK, opts=struct.pack("!BBH", 2, 4, 1440))
+        self.assertEqual(v6_gate.check_tcp6_synack(synack, 2000), 7000)
+
+        echo = tcp6_reply(7001, 2021, v6_gate.TCP_ACK | v6_gate.TCP_PSH, v6_gate.TCP6_PAYLOAD)
+        v6_gate.check_tcp6_echo(echo, v6_gate.TCP6_PAYLOAD, 2021)
+        bad_tcp = bytearray(echo)
+        bad_tcp[-1] ^= 1
+        with self.assertRaisesRegex(RuntimeError, "TCPv6 checksum"):
+            v6_gate.parse_tcp6(bad_tcp)
+
+        fin = tcp6_reply(7021, 2022, v6_gate.TCP_FIN | v6_gate.TCP_ACK)
+        v6_gate.check_tcp6_fin(fin, 2022)
+
+    def test_ipv6_missing_qemu_fails_with_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logdir = pathlib.Path(directory)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    v6_gate.__file__,
                     "--kernel",
                     "missing",
                     "--log-dir",

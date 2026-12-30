@@ -49,10 +49,10 @@ class E2eRunTests(unittest.TestCase):
     def test_parse_make_targets_against_repo_makefile(self) -> None:
         makefile = REPO_ROOT / "Makefile"
         targets = e2e_run.parse_make_targets(makefile)
-        for name in ("test-qemu", "test-tapnet", "test-packetdrill", "test-scapy", "e2e-fast", "e2e-full", "e2e-release"):
+        for name in ("test-qemu", "test-qemu-ipv6", "test-tapnet", "test-packetdrill", "test-scapy", "test-scapy-v6", "test-packetdrill-v6", "e2e-fast", "e2e-full", "e2e-release"):
             self.assertIn(name, targets)
             self.assertTrue(e2e_run.has_make_target(makefile, name))
-        for absent in ("test-qemu-ipv6", "test-transport"):
+        for absent in ("test-transport", "test-qemu-offload"):
             self.assertNotIn(absent, targets)
             self.assertFalse(e2e_run.has_make_target(makefile, absent))
 
