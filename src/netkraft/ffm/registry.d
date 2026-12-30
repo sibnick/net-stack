@@ -125,6 +125,17 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
     return 0;
 }
 
+/// Clears the registered table and active flag so a host runtime can re-init.
+/// Preserves the platform activate hook.
+export extern (C) void netkraft_ffm_unregister() @trusted @nogc nothrow
+{
+    atomicStore!(MemoryOrder.rel)(g_nk_ffm_registered, 0);
+    atomicStore!(MemoryOrder.rel)(g_nk_ffm_active, 0);
+    ubyte* dst = cast(ubyte*) &g_nk_ffm_abi;
+    foreach (i; 0 .. FfmAbiTable.sizeof)
+        dst[i] = 0;
+}
+
 /// Returns the registered static FFM ABI table pointer, or null.
 export extern (C) const(FfmAbiTable)* netkraft_ffm_get_abi() @trusted @nogc nothrow
 {

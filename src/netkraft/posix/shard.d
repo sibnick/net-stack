@@ -276,6 +276,12 @@ struct SocketShardT(SocketLimits L = TestLimits)
         return table.descriptorEnd();
     }
 
+    /// Returns the earliest armed timer deadline on this shard in ms, or ulong.max.
+    ulong nextTimerDeadlineMs() const pure
+    {
+        return initialized ? table.earliestTimerDeadlineMs() : ulong.max;
+    }
+
     /// Returns true when fd belongs to this shard's descriptor range.
     bool ownsFd(int fd) const pure
     {

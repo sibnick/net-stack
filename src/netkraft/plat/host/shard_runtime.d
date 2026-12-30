@@ -1,0 +1,1130 @@
+/// Multi-shard Linux host runtime exporting all 24 FFM v4 ABI slots.
+///
+/// Allocates SocketShardT!ServeLimits[1..16] and backend queues once at
+/// startup via mmap (+ MADV_HUGEPAGE hint) to avoid static .bss bloat while
+/// keeping zero heap allocation on the packet hot path.
+///
+/// Implements the C lifecycle API declared in src/netkraft/plat/host/host_abi.h:
+///   - netkraft_host_init
+///   - netkraft_host_init_from_env
+///   - netkraft_host_shutdown
+module netkraft.plat.host.shard_runtime;
+
+import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
+import core.stdc.errno : errno, EAGAIN, EINTR, EWOULDBLOCK;
+import core.stdc.stdlib : getenv;
+import core.stdc.string : strlen;
+import core.sys.posix.poll : poll, pollfd, POLLIN;
+import core.sys.posix.unistd : close, read, write;
+import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC,
+    NK_FFM_V4_SIZE, NK_FFM_VERSION_4, beToIpv4, ipv4ToBe;
+import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
+    netkraft_ffm_register, netkraft_ffm_unregister;
+import netkraft.meta.config : ServeLimits, SocketLimits;
+import netkraft.net.flow_steer : FlowSteerConfig, MAX_FLOW_SHARDS;
+import netkraft.net.ipv4.dispatch : Ipv4Config;
+import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, MAP_ANONYMOUS,
+    MAP_PRIVATE, PROT_READ, PROT_WRITE;
+import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice,
+    openTapDevice;
+import netkraft.plat.host.fd_queue : FdQueue;
+import netkraft.plat.host.time : monotonicNs;
+import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo, XdpSteer,
+    discoverHostIf;
+import netkraft.posix.shard : ArpPropagationBus, SocketShardT;
+
+@safe @nogc nothrow:
+
+/// Host ABI version matching host_abi.h.
+enum uint NK_HOST_ABI_VERSION = 1u;
+
+/// Backend selector matching enum netkraft_host_backend in host_abi.h.
+enum uint NK_HOST_BACKEND_LOOPBACK = 0u;
+enum uint NK_HOST_BACKEND_TAP = 1u;
+enum uint NK_HOST_BACKEND_RAW = 2u;
+enum uint NK_HOST_BACKEND_AF_XDP = 3u;
+
+/// Maximum shards supported by HostShardRuntime.
+enum ushort HOST_MAX_SHARDS = MAX_FLOW_SHARDS;
+
+/// Per-shard limits profile (2048 TCP slots, 1024 backlog, 4 KiB rings).
+alias HostShardLimits = ServeLimits;
+alias HostShard = SocketShardT!HostShardLimits;
+alias HostFfmOps = FfmShardOpsT!HostShardLimits;
+
+/// Binary-compatible D mirror of struct netkraft_host_config in host_abi.h.
+extern (C) struct NetkraftHostConfig
+{
+    uint struct_size;
+    uint backend;
+    const(char)* dev_name;
+    uint ip_be;
+    uint netmask_be;
+    uint gw_be;
+    ubyte[6] mac;
+    ubyte has_mac;
+    ubyte reserved;
+    ushort queues;
+    uint spin_us;
+    const(ushort)* ports;
+    uint port_count;
+}
+
+static assert(NetkraftHostConfig.sizeof == 64);
+static assert(NetkraftHostConfig.dev_name.offsetof == 8);
+static assert(NetkraftHostConfig.ip_be.offsetof == 16);
+static assert(NetkraftHostConfig.mac.offsetof == 28);
+static assert(NetkraftHostConfig.queues.offsetof == 36);
+static assert(NetkraftHostConfig.spin_us.offsetof == 40);
+static assert(NetkraftHostConfig.ports.offsetof == 48);
+static assert(NetkraftHostConfig.port_count.offsetof == 56);
+
+private enum int MADV_HUGEPAGE = 14;
+private enum int EFD_NONBLOCK = 0x800;
+private enum int EFD_CLOEXEC = 0x80000;
+private enum size_t PAGE_SIZE = 4096;
+private enum void* MAP_FAILED = cast(void*) -1;
+
+private extern (C) @nogc nothrow
+{
+    void* mmap(void* addr, size_t length, int prot, int flags, int fd, long offset);
+    int munmap(void* addr, size_t length);
+    int madvise(void* addr, size_t length, int advice);
+    int eventfd(uint initval, int flags);
+    int sched_yield();
+}
+
+private size_t roundUpPage(size_t n) pure
+{
+    return (n + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+}
+
+private void* allocArena(size_t bytes, out size_t mappedBytes, bool tryHugepage) @trusted
+{
+    mappedBytes = 0;
+    if (bytes == 0)
+        return null;
+    immutable size_t rounded = roundUpPage(bytes);
+    void* p = mmap(null, rounded, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED)
+        return null;
+    if (tryHugepage)
+        madvise(p, rounded, MADV_HUGEPAGE);
+    mappedBytes = rounded;
+    return p;
+}
+
+private void freeArena(void* p, ref size_t mappedBytes) @trusted
+{
+    if (p !is null && mappedBytes > 0)
+        munmap(p, mappedBytes);
+    mappedBytes = 0;
+}
+
+private uint atomicExchangeU32(ref shared uint target, uint newVal) @trusted
+{
+    uint cur = atomicLoad!(MemoryOrder.acq)(target);
+    while (!cas(&target, cur, newVal))
+        cur = atomicLoad!(MemoryOrder.acq)(target);
+    return cur;
+}
+
+// ---------------------------------------------------------------------------
+// Module runtime instance (zero static shard array bloat)
+// ---------------------------------------------------------------------------
+
+private struct HostShardState
+{
+    HostShard* shards;
+    size_t shardsBytes;
+
+    AfXdpQueue* xdpQueues;
+    size_t xdpQueuesBytes;
+
+    FdQueue* fdQueues;
+    size_t fdQueuesBytes;
+
+    NetDevice[HOST_MAX_SHARDS] fdDevs;
+    XdpSteer steer;
+    ArpPropagationBus arpBus;
+
+    int[HOST_MAX_SHARDS] wakeFds = -1;
+    shared uint[HOST_MAX_SHARDS] wakeFlags;
+    shared uint[HOST_MAX_SHARDS] sleepingFlags;
+
+    int[HOST_MAX_SHARDS] listenFds = -1;
+    shared uint shardsReady;
+    ubyte[4] listenIp;
+    ushort listenPort;
+
+    ulong startNs;
+    uint localIpBe;
+    uint spinUs;
+    ushort activeShards;
+    uint backend;
+    bool running;
+}
+
+private __gshared HostShardState g_rt;
+
+private struct RxCtx
+{
+    int shard;
+    ulong nowMs;
+}
+
+private ulong rtClockMs() @trusted
+{
+    return (monotonicNs() - g_rt.startNs) / 1_000_000UL;
+}
+
+private int shardOfFd(int fd) @trusted
+{
+    if (fd < 0)
+        return -1;
+    immutable int s = fd / HostFfmOps.FD_STRIDE;
+    return (s >= 0 && s < cast(int) g_rt.activeShards) ? s : -1;
+}
+
+private bool rxDirectXdpSink(void* ctx, const(ubyte)[] frame, ulong tsNs, bool hwCsumValid) @trusted @nogc nothrow
+{
+    auto rx = cast(RxCtx*) ctx;
+    immutable int s = rx.shard;
+    immutable ulong pktMs = tsNs >= g_rt.startNs ? (tsNs - g_rt.startNs) / 1_000_000UL : rx.nowMs;
+    if (pktMs > rx.nowMs)
+        rx.nowMs = pktMs;
+    immutable size_t txLen = g_rt.shards[s].ingest(frame, rx.nowMs,
+            g_rt.shards[s].txBuf[], hwCsumValid);
+    if (txLen > 0 && !g_rt.shards[s].stageTxOrHold(g_rt.xdpQueues[s], txLen))
+        return false;
+    return true;
+}
+
+private bool rxDirectFdSink(void* ctx, const(ubyte)[] frame, ulong tsNs, bool hwCsumValid) @trusted @nogc nothrow
+{
+    auto rx = cast(RxCtx*) ctx;
+    immutable int s = rx.shard;
+    immutable ulong pktMs = tsNs >= g_rt.startNs ? (tsNs - g_rt.startNs) / 1_000_000UL : rx.nowMs;
+    if (pktMs > rx.nowMs)
+        rx.nowMs = pktMs;
+    immutable size_t txLen = g_rt.shards[s].ingest(frame, rx.nowMs,
+            g_rt.shards[s].txBuf[], hwCsumValid);
+    if (txLen > 0 && !g_rt.shards[s].stageTxOrHold(g_rt.fdQueues[s], txLen))
+        return false;
+    return true;
+}
+
+private int rxFdOfShard(int s) @trusted
+{
+    if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+        return g_rt.xdpQueues !is null ? g_rt.xdpQueues[s].xskFd() : -1;
+    return g_rt.fdQueues !is null ? g_rt.fdQueues[s].rxFd() : -1;
+}
+
+private void drainEventFd(int fd) @trusted
+{
+    if (fd < 0)
+        return;
+    ulong val;
+    while (read(fd, &val, ulong.sizeof) > 0)
+    {
+        // Drain all queued wake counts.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 24 FFM v4 ABI callbacks
+// ---------------------------------------------------------------------------
+
+private extern (C) @trusted @nogc nothrow
+{
+    long host_ffm_ping(long a, long b)
+    {
+        return a + b;
+    }
+
+    long host_ffm_sum_bytes(const(ubyte)* data, size_t len)
+    {
+        if (data is null && len > 0)
+            return -22;
+        long total = 0;
+        for (size_t i = 0; i < len; i++)
+            total += data[i];
+        return total;
+    }
+
+    long host_ffm_clock_ms()
+    {
+        return g_rt.running ? cast(long) rtClockMs() : 0;
+    }
+
+    uint host_ffm_local_ip()
+    {
+        return g_rt.running ? g_rt.localIpBe : 0;
+    }
+
+    int host_ffm_shard_count()
+    {
+        return g_rt.running ? cast(int) g_rt.activeShards : 0;
+    }
+
+    int host_ffm_fd_stride()
+    {
+        return HostFfmOps.FD_STRIDE;
+    }
+
+    int host_ffm_shard_listen_fd(int shard)
+    {
+        if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
+            return -1;
+        return g_rt.listenFds[shard];
+    }
+
+    int host_ffm_socket_tcp()
+    {
+        if (!g_rt.running || g_rt.shards is null)
+            return -22;
+        return HostFfmOps.socketTcp(g_rt.shards[0]);
+    }
+
+    int host_ffm_bind(int fd, uint ipBe, int port)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0 || port < 0 || port > 65535)
+            return -22;
+        g_rt.listenIp = beToIpv4(ipBe);
+        g_rt.listenPort = cast(ushort) port;
+        return HostFfmOps.bind(g_rt.shards[s], fd, ipBe, port);
+    }
+
+    int host_ffm_listen(int fd, int backlog)
+    {
+        if (!g_rt.running)
+            return -22;
+        if (atomicLoad!(MemoryOrder.acq)(g_rt.shardsReady) != 0u)
+            return -16; // -EBUSY
+        immutable int s0 = shardOfFd(fd);
+        if (s0 != 0)
+            return -22;
+        immutable int rc0 = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
+        if (rc0 != 0)
+            return rc0;
+        g_rt.listenFds[0] = fd;
+
+        immutable uint ipBe = ipv4ToBe(g_rt.listenIp);
+        immutable int port = cast(int) g_rt.listenPort;
+        for (int s = 1; s < cast(int) g_rt.activeShards; s++)
+        {
+            immutable int lfd = HostFfmOps.socketTcp(g_rt.shards[s]);
+            if (lfd < 0)
+            {
+                closeSecondaryListeners(s);
+                return lfd;
+            }
+            immutable int brc = HostFfmOps.bind(g_rt.shards[s], lfd, ipBe, port);
+            if (brc != 0)
+            {
+                closeFdOnShard(s, lfd);
+                closeSecondaryListeners(s);
+                return brc;
+            }
+            immutable int lrc = HostFfmOps.listen(g_rt.shards[s], lfd, backlog);
+            if (lrc != 0)
+            {
+                closeFdOnShard(s, lfd);
+                closeSecondaryListeners(s);
+                return lrc;
+            }
+            g_rt.listenFds[s] = lfd;
+        }
+
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.listenPort != 0
+                && g_rt.steer.isAttached())
+        {
+            g_rt.steer.addTcpPort(g_rt.listenPort);
+        }
+
+        atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 1u);
+        return 0;
+    }
+
+    int host_ffm_accept(int fd, uint* ip, int* port)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.accept(g_rt.shards[s], fd, ip, port);
+    }
+
+    long host_ffm_recv(int fd, ubyte* buf, size_t len)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.recv(g_rt.shards[s], fd, buf, len);
+    }
+
+    long host_ffm_send(int fd, const(ubyte)* data, size_t len, int flushNow)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        immutable ulong nowMs = rtClockMs();
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+            return HostFfmOps.send(g_rt.shards[s], g_rt.xdpQueues[s], fd, data, len, nowMs, flushNow);
+        return HostFfmOps.send(g_rt.shards[s], g_rt.fdQueues[s], fd, data, len, nowMs, flushNow);
+    }
+
+    int host_ffm_shutdown_wr(int fd)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        immutable ulong nowMs = rtClockMs();
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+            return HostFfmOps.shutdownWr(g_rt.shards[s], g_rt.xdpQueues[s], fd, nowMs);
+        return HostFfmOps.shutdownWr(g_rt.shards[s], g_rt.fdQueues[s], fd, nowMs);
+    }
+
+    int host_ffm_close(int fd)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        immutable ulong nowMs = rtClockMs();
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+            return HostFfmOps.close(g_rt.shards[s], g_rt.xdpQueues[s], fd, nowMs);
+        return HostFfmOps.close(g_rt.shards[s], g_rt.fdQueues[s], fd, nowMs);
+    }
+
+    int host_ffm_ready(int fd)
+    {
+        if (!g_rt.running)
+            return 0;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return 0;
+        return HostFfmOps.ready(g_rt.shards[s], fd);
+    }
+
+    int host_ffm_flush_tx()
+    {
+        return host_ffm_flush_tx_shard(0);
+    }
+
+    int host_ffm_flush_tx_shard(int shard)
+    {
+        if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
+            return -22;
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+        {
+            if (g_rt.shards[shard].txHoldLen > 0)
+            {
+                g_rt.xdpQueues[shard].flushAllTx();
+                g_rt.shards[shard].retryHeldTx(g_rt.xdpQueues[shard]);
+            }
+            return cast(int) g_rt.xdpQueues[shard].flushAllTx();
+        }
+        if (g_rt.shards[shard].txHoldLen > 0)
+        {
+            g_rt.fdQueues[shard].flushAllTx();
+            g_rt.shards[shard].retryHeldTx(g_rt.fdQueues[shard]);
+        }
+        return cast(int) g_rt.fdQueues[shard].flushAllTx();
+    }
+
+    int host_ffm_poll_events_shard(int shard, int* outPairs, int maxEvents)
+    {
+        if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
+            return 0;
+        if (shard > 0 && atomicLoad!(MemoryOrder.acq)(g_rt.shardsReady) == 0u)
+            return 0;
+
+        if (g_rt.activeShards > 1)
+            g_rt.shards[shard].syncArpUpdates();
+
+        RxCtx rxCtx;
+        rxCtx.shard = shard;
+        rxCtx.nowMs = rtClockMs();
+
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+        {
+            auto q = &g_rt.xdpQueues[shard];
+            if (g_rt.shards[shard].txHoldLen > 0)
+            {
+                q.flushAllTx();
+                g_rt.shards[shard].retryHeldTx(*q);
+            }
+            if (g_rt.shards[shard].txHoldLen == 0)
+            {
+                size_t len;
+                ulong tsNs;
+                bool hwCsum;
+                while (g_rt.shards[shard].txHoldLen == 0
+                        && q.recvPacketChecked(g_rt.shards[shard].rxBuf[], len, tsNs, hwCsum))
+                {
+                    immutable ulong pktMs = tsNs >= g_rt.startNs
+                        ? (tsNs - g_rt.startNs) / 1_000_000UL : rxCtx.nowMs;
+                    if (pktMs > rxCtx.nowMs)
+                        rxCtx.nowMs = pktMs;
+                    immutable size_t txLen = g_rt.shards[shard].ingest(
+                            g_rt.shards[shard].rxBuf[0 .. len], rxCtx.nowMs,
+                            g_rt.shards[shard].txBuf[], hwCsum);
+                    if (txLen > 0 && !g_rt.shards[shard].stageTxOrHold(*q, txLen))
+                        break;
+                }
+                if (g_rt.shards[shard].txHoldLen == 0)
+                    q.pollRxDirect(&rxDirectXdpSink, &rxCtx, 64);
+            }
+            g_rt.shards[shard].tickShardTimers(*q, rxCtx.nowMs);
+            if (q.txPending() > 0)
+                q.flushAllTx();
+        }
+        else
+        {
+            auto q = &g_rt.fdQueues[shard];
+            if (g_rt.shards[shard].txHoldLen > 0)
+            {
+                q.flushAllTx();
+                g_rt.shards[shard].retryHeldTx(*q);
+            }
+            if (g_rt.shards[shard].txHoldLen == 0)
+            {
+                size_t len;
+                ulong tsNs;
+                bool hwCsum;
+                while (g_rt.shards[shard].txHoldLen == 0
+                        && q.recvPacketChecked(g_rt.shards[shard].rxBuf[], len, tsNs, hwCsum))
+                {
+                    immutable ulong pktMs = tsNs >= g_rt.startNs
+                        ? (tsNs - g_rt.startNs) / 1_000_000UL : rxCtx.nowMs;
+                    if (pktMs > rxCtx.nowMs)
+                        rxCtx.nowMs = pktMs;
+                    immutable size_t txLen = g_rt.shards[shard].ingest(
+                            g_rt.shards[shard].rxBuf[0 .. len], rxCtx.nowMs,
+                            g_rt.shards[shard].txBuf[], hwCsum);
+                    if (txLen > 0 && !g_rt.shards[shard].stageTxOrHold(*q, txLen))
+                        break;
+                }
+                if (g_rt.shards[shard].txHoldLen == 0)
+                    q.pollRxDirect(&rxDirectFdSink, &rxCtx, 64);
+            }
+            g_rt.shards[shard].tickShardTimers(*q, rxCtx.nowMs);
+            if (q.txPending() > 0)
+                q.flushAllTx();
+        }
+
+        return HostFfmOps.drainWakeEvents(g_rt.shards[shard], outPairs, maxEvents);
+    }
+
+    int host_ffm_poll_events(int* outPairs, int maxEvents)
+    {
+        return host_ffm_poll_events_shard(0, outPairs, maxEvents);
+    }
+
+    int host_ffm_idle_yield()
+    {
+        sched_yield();
+        return 0;
+    }
+
+    int host_ffm_wait_shard(int shard, long timeoutNs)
+    {
+        if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
+            return -1;
+        if (timeoutNs <= 0)
+            return 0;
+
+        if (atomicExchangeU32(g_rt.wakeFlags[shard], 0u) != 0u)
+        {
+            drainEventFd(g_rt.wakeFds[shard]);
+            return 1;
+        }
+
+        immutable ulong nowNs = monotonicNs();
+        ulong deadlineNs = cast(ulong) timeoutNs > ulong.max - nowNs
+            ? ulong.max : nowNs + cast(ulong) timeoutNs;
+
+        // Bound sleep by the earliest armed TCP or 2MSL timer on this shard.
+        immutable ulong tMs = g_rt.shards[shard].nextTimerDeadlineMs();
+        if (tMs != ulong.max)
+        {
+            immutable ulong timerOffNs = tMs > ulong.max / 1_000_000UL
+                ? ulong.max : tMs * 1_000_000UL;
+            immutable ulong timerNs = timerOffNs > ulong.max - g_rt.startNs
+                ? ulong.max : g_rt.startNs + timerOffNs;
+            if (timerNs <= nowNs)
+                return 1;
+            if (timerNs < deadlineNs)
+                deadlineNs = timerNs;
+        }
+
+        immutable int rxFd = rxFdOfShard(shard);
+        immutable int wfd = g_rt.wakeFds[shard];
+
+        // Short adaptive busy-spin avoids syscalls under steady load.
+        if (g_rt.spinUs > 0)
+        {
+            immutable ulong spinBudgetNs = cast(ulong) g_rt.spinUs * 1_000UL;
+            immutable ulong spinEnd = spinBudgetNs > ulong.max - nowNs
+                ? deadlineNs
+                : (nowNs + spinBudgetNs < deadlineNs ? nowNs + spinBudgetNs : deadlineNs);
+            while (monotonicNs() < spinEnd)
+            {
+                if (atomicExchangeU32(g_rt.wakeFlags[shard], 0u) != 0u)
+                {
+                    drainEventFd(wfd);
+                    return 1;
+                }
+                if (rxFd >= 0)
+                {
+                    pollfd rp = {rxFd, POLLIN, 0};
+                    if (poll(&rp, 1, 0) > 0)
+                        return 1;
+                }
+            }
+        }
+
+        atomicStore!(MemoryOrder.seq)(g_rt.sleepingFlags[shard], 1u);
+        if (atomicExchangeU32(g_rt.wakeFlags[shard], 0u) != 0u)
+        {
+            atomicStore!(MemoryOrder.rel)(g_rt.sleepingFlags[shard], 0u);
+            drainEventFd(wfd);
+            return 1;
+        }
+
+        immutable ulong curNs = monotonicNs();
+        if (curNs >= deadlineNs)
+        {
+            atomicStore!(MemoryOrder.rel)(g_rt.sleepingFlags[shard], 0u);
+            return tMs != ulong.max ? 1 : 0;
+        }
+
+        immutable ulong remNs = deadlineNs - curNs;
+        ulong remMs = (remNs + 999_999UL) / 1_000_000UL;
+        if (remMs == 0)
+            remMs = 1;
+        if (remMs > cast(ulong) int.max)
+            remMs = cast(ulong) int.max;
+
+        pollfd[2] pfds;
+        uint nfds = 0;
+        if (rxFd >= 0)
+        {
+            pfds[nfds] = pollfd(rxFd, POLLIN, 0);
+            nfds += 1;
+        }
+        if (wfd >= 0)
+        {
+            pfds[nfds] = pollfd(wfd, POLLIN, 0);
+            nfds += 1;
+        }
+
+        int pr = 0;
+        while (nfds > 0)
+        {
+            pr = poll(pfds.ptr, nfds, cast(int) remMs);
+            if (pr >= 0 || errno != EINTR)
+                break;
+        }
+
+        atomicStore!(MemoryOrder.rel)(g_rt.sleepingFlags[shard], 0u);
+        drainEventFd(wfd);
+        if (atomicExchangeU32(g_rt.wakeFlags[shard], 0u) != 0u)
+            return 1;
+        return pr > 0 ? 1 : 0;
+    }
+
+    int host_ffm_wakeup_shard(int shard)
+    {
+        if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
+            return -1;
+        atomicStore!(MemoryOrder.seq)(g_rt.wakeFlags[shard], 1u);
+        if (atomicLoad!(MemoryOrder.seq)(g_rt.sleepingFlags[shard]) != 0u)
+        {
+            immutable int wfd = g_rt.wakeFds[shard];
+            if (wfd >= 0)
+            {
+                ulong one = 1;
+                write(wfd, &one, ulong.sizeof);
+            }
+        }
+        return 0;
+    }
+}
+
+private void closeFdOnShard(int s, int fd) @trusted
+{
+    immutable ulong nowMs = rtClockMs();
+    if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.xdpQueues !is null)
+        HostFfmOps.close(g_rt.shards[s], g_rt.xdpQueues[s], fd, nowMs);
+    else if (g_rt.fdQueues !is null)
+        HostFfmOps.close(g_rt.shards[s], g_rt.fdQueues[s], fd, nowMs);
+}
+
+private void closeSecondaryListeners(int upto) @trusted
+{
+    for (int j = 1; j < upto; j++)
+    {
+        if (g_rt.listenFds[j] >= 0)
+        {
+            closeFdOnShard(j, g_rt.listenFds[j]);
+            g_rt.listenFds[j] = -1;
+        }
+    }
+    g_rt.listenFds[0] = -1;
+}
+
+// ---------------------------------------------------------------------------
+// Public C lifecycle API (src/netkraft/plat/host/host_abi.h)
+// ---------------------------------------------------------------------------
+
+/// Starts the Linux multi-shard host runtime, registers FFM v4, and returns
+/// the registered ABI table pointer. Returns null on error.
+export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfig)* cfg) @trusted @nogc nothrow
+{
+    if (g_rt.running || cfg is null || cfg.struct_size < NetkraftHostConfig.sizeof)
+        return null;
+    if (cfg.backend > NK_HOST_BACKEND_AF_XDP)
+        return null;
+
+    ushort nq = cfg.queues == 0 ? 1 : cfg.queues;
+    if (nq > HOST_MAX_SHARDS)
+        return null;
+    if ((cfg.backend == NK_HOST_BACKEND_TAP || cfg.backend == NK_HOST_BACKEND_RAW) && nq != 1)
+        return null;
+
+    const(char)[] devName;
+    if (cfg.dev_name !is null)
+    {
+        immutable size_t dlen = strlen(cfg.dev_name);
+        if (dlen > 15)
+            return null;
+        devName = cfg.dev_name[0 .. dlen];
+    }
+    if (cfg.backend != NK_HOST_BACKEND_LOOPBACK && devName.length == 0)
+        return null;
+
+    ubyte[4] ip = cfg.ip_be != 0 ? beToIpv4(cfg.ip_be) : cast(ubyte[4])[10, 88, 0, 2];
+    ubyte[4] netmask = cfg.netmask_be != 0 ? beToIpv4(cfg.netmask_be) : cast(ubyte[4])[255, 255, 255, 0];
+    ubyte[4] gw = cfg.gw_be != 0 ? beToIpv4(cfg.gw_be) : cast(ubyte[4])[10, 88, 0, 1];
+    ubyte[6] mac = cfg.has_mac != 0 ? cfg.mac : cast(ubyte[6])[0x02, 0, 0, 0, 0, 2];
+
+    if (devName.length > 0)
+    {
+        HostIfInfo info;
+        if (discoverHostIf(devName, info))
+        {
+            if (cfg.ip_be == 0 && info.hasIp)
+                ip = info.ip;
+            if (cfg.netmask_be == 0 && info.hasNetmask)
+                netmask = info.netmask;
+            if (cfg.gw_be == 0 && info.hasGateway)
+                gw = info.gateway;
+            if (cfg.has_mac == 0 && info.hasMac)
+                mac = info.mac;
+        }
+    }
+
+    g_rt = HostShardState.init;
+    g_rt.backend = cfg.backend;
+    g_rt.activeShards = nq;
+    g_rt.spinUs = cfg.spin_us;
+    g_rt.localIpBe = ipv4ToBe(ip);
+    g_rt.startNs = monotonicNs();
+
+    // Allocate shards via mmap (+ MADV_HUGEPAGE hint) to avoid static BSS bloat.
+    g_rt.shards = cast(HostShard*) allocArena(cast(size_t) nq * HostShard.sizeof,
+            g_rt.shardsBytes, true);
+    if (g_rt.shards is null)
+    {
+        netkraft_host_shutdown();
+        return null;
+    }
+
+    Ipv4Config icfg;
+    icfg.localIp = ip;
+    icfg.netmask = netmask;
+    icfg.gateway = gw;
+    icfg.localMac = mac;
+
+    g_rt.arpBus.init(nq);
+    immutable FlowSteerConfig steerCfg = (cfg.backend == NK_HOST_BACKEND_AF_XDP && nq > 1)
+        ? FlowSteerConfig.hardwareTrust()
+        : FlowSteerConfig.defaultSoftware();
+
+    foreach (ushort s; 0 .. nq)
+    {
+        if (!g_rt.shards[s].init(s, nq, icfg, steerCfg))
+        {
+            netkraft_host_shutdown();
+            return null;
+        }
+        g_rt.shards[s].attachArpBus(&g_rt.arpBus);
+        g_rt.listenFds[s] = -1;
+        g_rt.wakeFds[s] = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (g_rt.wakeFds[s] < 0)
+        {
+            netkraft_host_shutdown();
+            return null;
+        }
+    }
+
+    if (cfg.backend == NK_HOST_BACKEND_AF_XDP)
+    {
+        g_rt.xdpQueues = cast(AfXdpQueue*) allocArena(cast(size_t) nq * AfXdpQueue.sizeof,
+                g_rt.xdpQueuesBytes, false);
+        if (g_rt.xdpQueues is null)
+        {
+            netkraft_host_shutdown();
+            return null;
+        }
+        AfXdpConfig xcfg;
+        foreach (ushort s; 0 .. nq)
+        {
+            if (!g_rt.xdpQueues[s].open(devName, s, xcfg))
+            {
+                netkraft_host_shutdown();
+                return null;
+            }
+        }
+        const(char)* bpfEnv = getenv("NETKRAFT_BPF_OBJ");
+        const(char)[] bpfPath = bpfEnv !is null && bpfEnv[0] != '\0'
+            ? bpfEnv[0 .. strlen(bpfEnv)]
+            : DEFAULT_XDP_BPF_OBJ;
+        if (!g_rt.steer.attach(devName, bpfPath, g_rt.localIpBe, true))
+        {
+            netkraft_host_shutdown();
+            return null;
+        }
+        if (cfg.ports !is null && cfg.port_count > 0)
+        {
+            foreach (i; 0 .. cfg.port_count)
+                g_rt.steer.addTcpPort(cfg.ports[i]);
+        }
+        foreach (ushort s; 0 .. nq)
+        {
+            if (!g_rt.steer.registerXsk(s, g_rt.xdpQueues[s].xskFd()))
+            {
+                netkraft_host_shutdown();
+                return null;
+            }
+        }
+    }
+    else
+    {
+        g_rt.fdQueues = cast(FdQueue*) allocArena(cast(size_t) nq * FdQueue.sizeof,
+                g_rt.fdQueuesBytes, false);
+        if (g_rt.fdQueues is null)
+        {
+            netkraft_host_shutdown();
+            return null;
+        }
+        if (cfg.backend == NK_HOST_BACKEND_LOOPBACK)
+        {
+            foreach (ushort s; 0 .. nq)
+            {
+                if (!g_rt.fdDevs[s].openLoopback()
+                        || !g_rt.fdQueues[s].init(&g_rt.fdDevs[s], s))
+                {
+                    netkraft_host_shutdown();
+                    return null;
+                }
+            }
+        }
+        else if (cfg.backend == NK_HOST_BACKEND_TAP)
+        {
+            if (!g_rt.fdDevs[0].openTapDevice(devName)
+                    || !g_rt.fdQueues[0].init(&g_rt.fdDevs[0], 0))
+            {
+                netkraft_host_shutdown();
+                return null;
+            }
+        }
+        else
+        {
+            if (!g_rt.fdDevs[0].openRawDevice(devName)
+                    || !g_rt.fdQueues[0].init(&g_rt.fdDevs[0], 0))
+            {
+                netkraft_host_shutdown();
+                return null;
+            }
+        }
+    }
+
+    FfmAbiTable ops;
+    ops.magic = NK_FFM_MAGIC;
+    ops.version_ = NK_FFM_VERSION_4;
+    ops.structSize = cast(uint) NK_FFM_V4_SIZE;
+    ops.ping = &host_ffm_ping;
+    ops.sumBytes = &host_ffm_sum_bytes;
+    ops.clockMs = &host_ffm_clock_ms;
+    ops.localIp = &host_ffm_local_ip;
+    ops.socketTcp = &host_ffm_socket_tcp;
+    ops.bind = &host_ffm_bind;
+    ops.listen = &host_ffm_listen;
+    ops.accept = &host_ffm_accept;
+    ops.recv = &host_ffm_recv;
+    ops.send = &host_ffm_send;
+    ops.close = &host_ffm_close;
+    ops.ready = &host_ffm_ready;
+    ops.flushTx = &host_ffm_flush_tx;
+    ops.pollEvents = &host_ffm_poll_events;
+    ops.idleYield = &host_ffm_idle_yield;
+    ops.shardCount = &host_ffm_shard_count;
+    ops.fdStride = &host_ffm_fd_stride;
+    ops.shardListenFd = &host_ffm_shard_listen_fd;
+    ops.pollEventsShard = &host_ffm_poll_events_shard;
+    ops.waitShard = &host_ffm_wait_shard;
+    ops.wakeupShard = &host_ffm_wakeup_shard;
+    ops.flushTxShard = &host_ffm_flush_tx_shard;
+    ops.shutdownWr = &host_ffm_shutdown_wr;
+
+    if (netkraft_ffm_register(&ops) != 0)
+    {
+        netkraft_host_shutdown();
+        return null;
+    }
+    netkraft_ffm_publish_env();
+    g_rt.running = true;
+    return netkraft_ffm_get_abi();
+}
+
+/// Reads NETKRAFT_* environment variables and calls netkraft_host_init().
+export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @nogc nothrow
+{
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 1;
+
+    if (const(char)* b = getenv("NETKRAFT_BACKEND"))
+    {
+        const(char)[] s = b[0 .. strlen(b)];
+        if (s == "loopback")
+            cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+        else if (s == "tap")
+            cfg.backend = NK_HOST_BACKEND_TAP;
+        else if (s == "raw")
+            cfg.backend = NK_HOST_BACKEND_RAW;
+        else if (s == "xdp" || s == "af_xdp")
+            cfg.backend = NK_HOST_BACKEND_AF_XDP;
+        else
+            return null;
+    }
+
+    cfg.dev_name = getenv("NETKRAFT_DEV");
+
+    ubyte[4] tmp4;
+    if (const(char)* s = getenv("NETKRAFT_IP"))
+    {
+        if (!parseEnvIpv4(s[0 .. strlen(s)], tmp4))
+            return null;
+        cfg.ip_be = ipv4ToBe(tmp4);
+    }
+    if (const(char)* s = getenv("NETKRAFT_MASK"))
+    {
+        if (!parseEnvIpv4(s[0 .. strlen(s)], tmp4))
+            return null;
+        cfg.netmask_be = ipv4ToBe(tmp4);
+    }
+    if (const(char)* s = getenv("NETKRAFT_GW"))
+    {
+        if (!parseEnvIpv4(s[0 .. strlen(s)], tmp4))
+            return null;
+        cfg.gw_be = ipv4ToBe(tmp4);
+    }
+    if (const(char)* s = getenv("NETKRAFT_MAC"))
+    {
+        if (!parseEnvMac(s[0 .. strlen(s)], cfg.mac))
+            return null;
+        cfg.has_mac = 1;
+    }
+    if (const(char)* s = getenv("NETKRAFT_QUEUES"))
+    {
+        uint v;
+        if (!parseEnvUint(s[0 .. strlen(s)], v) || v == 0 || v > HOST_MAX_SHARDS)
+            return null;
+        cfg.queues = cast(ushort) v;
+    }
+    if (const(char)* s = getenv("NETKRAFT_SPIN_US"))
+    {
+        uint v;
+        if (!parseEnvUint(s[0 .. strlen(s)], v))
+            return null;
+        cfg.spin_us = v;
+    }
+
+    ushort[64] ports;
+    uint portCount = 0;
+    if (const(char)* s = getenv("NETKRAFT_PORTS"))
+    {
+        if (!parseEnvPorts(s[0 .. strlen(s)], ports[], portCount))
+            return null;
+        cfg.ports = ports.ptr;
+        cfg.port_count = portCount;
+    }
+
+    return netkraft_host_init(&cfg);
+}
+
+/// Stops all shards, detaches XDP, closes descriptors, and unmaps arenas.
+/// Safe to call more than once.
+export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
+{
+    g_rt.running = false;
+    atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 0u);
+    netkraft_ffm_unregister();
+
+    g_rt.steer.detach();
+
+    if (g_rt.xdpQueues !is null)
+    {
+        foreach (s; 0 .. g_rt.activeShards)
+            g_rt.xdpQueues[s].close();
+        freeArena(g_rt.xdpQueues, g_rt.xdpQueuesBytes);
+        g_rt.xdpQueues = null;
+    }
+
+    foreach (s; 0 .. HOST_MAX_SHARDS)
+    {
+        g_rt.fdDevs[s].close();
+        if (g_rt.wakeFds[s] >= 0)
+        {
+            close(g_rt.wakeFds[s]);
+            g_rt.wakeFds[s] = -1;
+        }
+        atomicStore!(MemoryOrder.raw)(g_rt.wakeFlags[s], 0u);
+        atomicStore!(MemoryOrder.raw)(g_rt.sleepingFlags[s], 0u);
+        g_rt.listenFds[s] = -1;
+    }
+
+    if (g_rt.fdQueues !is null)
+    {
+        freeArena(g_rt.fdQueues, g_rt.fdQueuesBytes);
+        g_rt.fdQueues = null;
+    }
+    if (g_rt.shards !is null)
+    {
+        freeArena(g_rt.shards, g_rt.shardsBytes);
+        g_rt.shards = null;
+    }
+
+    g_rt.activeShards = 0;
+    g_rt.localIpBe = 0;
+    g_rt.spinUs = 0;
+    g_rt.backend = 0;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal @nogc env parsers
+// ---------------------------------------------------------------------------
+
+private bool parseEnvUint(const(char)[] s, out uint val) pure
+{
+    val = 0;
+    if (s.length == 0)
+        return false;
+    foreach (c; s)
+    {
+        if (c < '0' || c > '9')
+            return false;
+        immutable uint d = cast(uint)(c - '0');
+        if (val > (uint.max - d) / 10)
+            return false;
+        val = val * 10 + d;
+    }
+    return true;
+}
+
+private bool parseEnvIpv4(const(char)[] s, out ubyte[4] ip) pure
+{
+    size_t i = 0;
+    foreach (o; 0 .. 4)
+    {
+        uint v = 0;
+        size_t digits = 0;
+        while (i < s.length && s[i] >= '0' && s[i] <= '9')
+        {
+            v = v * 10 + cast(uint)(s[i] - '0');
+            digits += 1;
+            i += 1;
+            if (v > 255 || digits > 3)
+                return false;
+        }
+        if (digits == 0)
+            return false;
+        ip[o] = cast(ubyte) v;
+        if (o < 3)
+        {
+            if (i >= s.length || s[i] != '.')
+                return false;
+            i += 1;
+        }
+    }
+    return i == s.length;
+}
+
+private bool parseEnvMac(const(char)[] s, out ubyte[6] mac) pure
+{
+    if (s.length != 17)
+        return false;
+    foreach (k; 0 .. 6)
+    {
+        int hi = hexDigit(s[3 * k]);
+        int lo = hexDigit(s[3 * k + 1]);
+        if (hi < 0 || lo < 0 || (k < 5 && s[3 * k + 2] != ':'))
+            return false;
+        mac[k] = cast(ubyte)((hi << 4) | lo);
+    }
+    return true;
+}
+
+private int hexDigit(char c) pure
+{
+    if (c >= '0' && c <= '9')
+        return cast(int)(c - '0');
+    if (c >= 'a' && c <= 'f')
+        return cast(int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F')
+        return cast(int)(c - 'A' + 10);
+    return -1;
+}
+
+private bool parseEnvPorts(const(char)[] s, ushort[] outPorts, out uint count) pure
+{
+    count = 0;
+    size_t i = 0;
+    while (i < s.length)
+    {
+        while (i < s.length && (s[i] == ',' || s[i] == ' '))
+            i += 1;
+        if (i >= s.length)
+            break;
+        size_t start = i;
+        while (i < s.length && s[i] != ',' && s[i] != ' ')
+            i += 1;
+        uint p = 0;
+        if (!parseEnvUint(s[start .. i], p) || p == 0 || p > 65535)
+            return false;
+        if (count >= outPorts.length)
+            return false;
+        outPorts[count] = cast(ushort) p;
+        count += 1;
+    }
+    return true;
+}
