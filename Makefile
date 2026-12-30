@@ -80,7 +80,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint clean
+.PHONY: all test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -309,7 +309,7 @@ test-tapnet: $(TAPNET_BIN)
 # directory lands, then runs it in the harness container. The runner
 # binary is a prerequisite: the container bind-mounts it from build/,
 # so a clean tree must build it before the gate runs.
-test-packetdrill test-tcpreq test-scapy: $(TAPNET_BIN)
+test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6: $(TAPNET_BIN)
 	@bash tests/conformance/suite.sh $(patsubst test-%,%,$@)
 
 # Frame mutation fuzz (ticket f399c309c6). FUZZ_SECS sizes the
@@ -397,6 +397,27 @@ test-qemu-smp:
 
 test-qemu-ddos: test-unikraft
 	python3 tests/unikraft/ddos_priority_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu-ddos
+
+# Dual-stack IPv6 auto-runtime QEMU gate [Ticket fc2ddde967].
+test-qemu-ipv6:
+	$(MAKE) -C tests/unikraft UK_ROOT=$(UK_ROOT) VARIANT=ipv6 all
+	python3 -B tests/unikraft/check_frames.py $(UK_KERNEL).dbg
+	python3 tests/unikraft/qemu_ipv6_gate.py --kernel $(UK_KERNEL) --log-dir $(BUILD_DIR)/qemu-ipv6
+
+# Unified E2E orchestrator tiers (ticket 276a884731).
+# Defaults stay local; pass E2E_NKTEST_ENV=qemu:msi to target msi.
+E2E_OUT_DIR    ?= $(BUILD_DIR)/e2e
+E2E_NKTEST_ENV ?= qemu
+E2E_EXTRA_ARGS ?=
+
+e2e-fast:
+	python3 tools/e2e_run.py --tier fast --out-dir $(E2E_OUT_DIR) --nktest-env $(E2E_NKTEST_ENV) $(E2E_EXTRA_ARGS)
+
+e2e-full:
+	python3 tools/e2e_run.py --tier full --out-dir $(E2E_OUT_DIR) --nktest-env $(E2E_NKTEST_ENV) $(E2E_EXTRA_ARGS)
+
+e2e-release:
+	python3 tools/e2e_run.py --tier release --out-dir $(E2E_OUT_DIR) --nktest-env $(E2E_NKTEST_ENV) $(E2E_EXTRA_ARGS)
 
 clean:
 	rm -rf $(BUILD_DIR)

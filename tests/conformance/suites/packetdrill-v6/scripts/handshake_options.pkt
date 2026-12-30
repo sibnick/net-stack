@@ -1,0 +1,9 @@
+// IPv6 SYN option transparency and SYN,ACK shape (ticket f85098f086).
+// NetKraft advertises MSS 1440 on IPv6 (POSIX_TCP6_MSS) and echoes no
+// unsupported options. RFC 1122 delayed ACK rides the echo reply.
+
++0 < S 0:0(0) win 14600 <mss 1440,sackOK,nop,nop,wscale 7,nop>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1440>
++0 < . 1:1(0) ack 1 win 14600
++.05 < . 1:4(3) ack 1 win 14600
++.001 > P. 1:4(3) ack 4 win 2048

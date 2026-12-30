@@ -977,6 +977,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int idx;
         if (!resolveUdp(fd, idx))
             return SocketError.invalid;
+        markEvent(FD_UDP_BASE + idx);
         if (uslots[idx].endpointSlot < 0)
             return SocketError.wouldBlock;
         UdpPacket pkt;
@@ -989,6 +990,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         nread = copyLen;
         srcPort = pkt.srcPort;
         srcIp6 = pkt.isIpv6 ? pkt.srcIp6 : IpAddr.v4(pkt.srcIp).toIpv4Mapped().asV6();
+        if (uslots[idx].endpointSlot >= 0 && udp_.queued(uslots[idx].endpointSlot) == 0)
+            uslots[idx].wakeDipRx = true;
         return SocketError.ok;
     }
 
@@ -5035,6 +5038,10 @@ struct PosixGlueOps
     bool function(void* ctx, int fd, out ubyte[16] peerIp6, out ushort peerPort) @trusted peerOfV6Fn;
     SocketError function(void* ctx, int fd, bool v6Only) @trusted setV6OnlyFn;
     SocketError function(void* ctx, int fd, out bool v6Only) @trusted getV6OnlyFn;
+    SocketError function(void* ctx, int fd, const ref ubyte[16] dstIp6, ushort dstPort,
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen) @trusted sendToV6Fn;
+    SocketError function(void* ctx, int fd, ubyte[] buf, out size_t nread,
+            out ubyte[16] srcIp6, out ushort srcPort) @trusted recvFromV6Fn;
 }
 
 /// Returns the PosixGlueOps table for SocketTableT!L.
@@ -5105,6 +5112,12 @@ immutable(PosixGlueOps)* posixGlueOpsFor(SocketLimits L)() @trusted @nogc nothro
         return (cast(Tbl*) ctx).setIpv6V6Only(fd, v6Only);
     }, function SocketError(void* ctx, int fd, out bool v6Only) @trusted {
         return (cast(Tbl*) ctx).getIpv6V6Only(fd, v6Only);
+    }, function SocketError(void* ctx, int fd, const ref ubyte[16] dstIp6, ushort dstPort,
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen) @trusted {
+        return (cast(Tbl*) ctx).sendToV6(fd, dstIp6, dstPort, data, nowMs, txFrameBuf, txLen);
+    }, function SocketError(void* ctx, int fd, ubyte[] buf, out size_t nread,
+            out ubyte[16] srcIp6, out ushort srcPort) @trusted {
+        return (cast(Tbl*) ctx).recvFromV6(fd, buf, nread, srcIp6, srcPort);
     },);
     return &ops;
 }
@@ -5954,6 +5967,47 @@ int bridgeAccept6(int fd, ubyte* peerIp6, int* peerPort) @trusted @nogc nothrow
     return child;
 }
 
+long bridgeSendTo6(int fd, const(ubyte)* ip6, int port, const(ubyte)* data,
+        size_t len, ulong curMs) @trusted @nogc nothrow
+{
+    if (ip6 is null || (len > 0 && data is null))
+        return -E_FAULT;
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    ubyte[16] a = fromPtr16(ip6);
+    size_t txLen;
+    const(ubyte)[] slice = len > 0 ? data[0 .. len] : null;
+    immutable SocketError e = b.ops.sendToV6Fn(b.ctx, fd, a, cast(ushort) port,
+            slice, curMs, b.txScratch[], txLen);
+    pushShard(b, txLen);
+    return e == SocketError.ok ? cast(long) len : errOf(e);
+}
+
+long bridgeRecvFrom6(int fd, ubyte* buf, size_t len, ubyte* srcIp6,
+        int* srcPort) @trusted @nogc nothrow
+{
+    if (len > 0 && buf is null)
+        return -E_FAULT;
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    size_t n;
+    ubyte[16] sip6;
+    ushort sport;
+    ubyte[] slice = len > 0 ? buf[0 .. len] : null;
+    immutable SocketError e = b.ops.recvFromV6Fn(b.ctx, fd, slice, n, sip6, sport);
+    if (e == SocketError.ok)
+    {
+        if (srcIp6 !is null)
+            toPtr16(srcIp6, sip6);
+        if (srcPort !is null)
+            *srcPort = sport;
+        return cast(long) n;
+    }
+    return errOf(e);
+}
+
 int bridgeGetSockName6(int fd, ubyte* ip6, int* port) @trusted @nogc nothrow
 {
     if (ip6 is null || port is null)
@@ -6481,6 +6535,18 @@ version (Unikraft)
     extern (C) int netkraft_posix_accept6(int fd, ubyte* peerIp6, int* peerPort) @trusted
     {
         return bridgeAccept6(fd, peerIp6, peerPort);
+    }
+
+    extern (C) long netkraft_posix_sendto6(int fd, const(ubyte)* ip6, int port,
+            const(ubyte)* data, size_t len) @trusted
+    {
+        return bridgeSendTo6(fd, ip6, port, data, len, nowMs());
+    }
+
+    extern (C) long netkraft_posix_recvfrom6(int fd, ubyte* buf, size_t len,
+            ubyte* srcIp6, int* srcPort) @trusted
+    {
+        return bridgeRecvFrom6(fd, buf, len, srcIp6, srcPort);
     }
 
     extern (C) int netkraft_posix_getsockname6(int fd, ubyte* ip6, int* port) @trusted

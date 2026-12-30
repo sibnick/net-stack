@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import SampleSpec
+from .functional import FunctionalConfig, format_url_host, run_functional_suite
 
 
 REQ_SEC_RE = re.compile(r"Requests/sec:\s*([0-9]+(?:\.[0-9]+)?)")
@@ -39,6 +40,33 @@ class WorkloadOutcome:
     # "non2xx", "socket_errors"}. The top-level metrics mirror the
     # first row so single-path runs report unchanged.
     bench: list[dict[str, Any]] = field(default_factory=list)
+    functional_ok: bool = True
+    functional: list[dict[str, Any]] = field(default_factory=list)
+
+
+def build_functional_config(
+    sample: SampleSpec, overrides: dict[str, Any] | None = None
+) -> FunctionalConfig:
+    """Build a FunctionalConfig from SampleSpec defaults and matrix overrides."""
+    base: dict[str, Any] = {
+        "health_path": sample.health_path,
+        "health_expect_status": sample.health_expect_status,
+        "health_expect_regex": sample.health_expect_regex,
+        "download_path": sample.functional_download_path,
+        "download_min_bytes": sample.functional_download_min_bytes,
+        "download_sha256": sample.functional_download_sha256,
+        "upload_path": sample.functional_upload_path,
+        "upload_bytes": sample.functional_upload_bytes,
+        "upload_verify_sha256": sample.functional_upload_verify_sha256,
+        "tcp_echo_port": sample.functional_tcp_echo_port,
+        "udp_echo_port": sample.functional_udp_echo_port,
+    }
+    if overrides:
+        valid = set(FunctionalConfig.__dataclass_fields__.keys())
+        for k, v in overrides.items():
+            if k in valid:
+                base[k] = v
+    return FunctionalConfig(**base)
 
 
 def _to_ms(value: float, unit: str) -> float:
@@ -72,7 +100,7 @@ def wait_for_http_ready(
     sample: SampleSpec,
     timeout_s: float = 45.0,
 ) -> tuple[bool, str]:
-    url = f"http://{host}:{port}{sample.health_path}"
+    url = f"http://{format_url_host(host)}:{port}{sample.health_path}"
     deadline = time.monotonic() + timeout_s
     last_err = "timeout"
     while time.monotonic() < deadline:
@@ -121,8 +149,11 @@ def run_host_workload(
     ready_timeout_s: float = 45.0,
     bench_paths: list[str] | None = None,
     wrk_log_dir: Path | None = None,
+    ipv6_host: str = "",
+    ipv6_port: int = 0,
+    functional_overrides: dict[str, Any] | None = None,
 ) -> WorkloadOutcome:
-    """Run smoke/bench/stress suites directly from the local host against host:port."""
+    """Run smoke/functional/bench/stress suites directly from the local host."""
     logs: list[str] = []
     outcome = WorkloadOutcome()
 
@@ -134,7 +165,7 @@ def run_host_workload(
         return outcome
 
     outcome.smoke_ok = True
-    url = f"http://{host}:{port}{sample.health_path}"
+    url = f"http://{format_url_host(host)}:{port}{sample.health_path}"
 
     if "smoke" in suites:
         for i in range(5):
@@ -150,6 +181,32 @@ def run_host_workload(
                 outcome.socket_errors += 1
                 logs.append(f"[SMOKE {i}] error: {exc}")
         logs.append(f"[SMOKE] ok={outcome.smoke_ok}")
+        if ipv6_host and ipv6_port > 0:
+            ok6, msg6 = wait_for_http_ready(
+                ipv6_host, ipv6_port, sample, timeout_s=15.0
+            )
+            logs.append(f"[SMOKE6] ok={ok6} msg={msg6}")
+            if not ok6:
+                outcome.smoke_ok = False
+                outcome.socket_errors += 1
+                if not outcome.error:
+                    outcome.error = f"ipv6 smoke failed: {msg6}"
+
+    if "functional" in suites:
+        fcfg = build_functional_config(sample, functional_overrides)
+        func_ok, func_checks, func_log = run_functional_suite(
+            host,
+            port,
+            fcfg,
+            ipv6_host=ipv6_host,
+            ipv6_port=ipv6_port,
+        )
+        outcome.functional_ok = func_ok
+        outcome.functional = func_checks
+        logs.append(func_log)
+        if not func_ok and not outcome.error:
+            failed = [c["name"] for c in func_checks if c["status"] == "FAIL"]
+            outcome.error = f"functional checks failed: {', '.join(failed)}"
 
     if "bench" in suites or "stress" in suites:
         dur = bench_dur_s * 2 if "stress" in suites else bench_dur_s

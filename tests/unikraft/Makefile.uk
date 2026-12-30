@@ -1,5 +1,6 @@
 $(eval $(call addlib,appnetkraft_test))
 
+ifneq ($(CONFIG_LIBNETKRAFT_AUTO_RUNTIME),y)
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/main.c
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/posix_selftest.c
 APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/posix_smp_stress.c
@@ -18,3 +19,8 @@ endif
 $(APPNETKRAFT_TEST_BUILD)/guest.o: $(APPNETKRAFT_TEST_BASE)/guest.d $(shell find $(LIBNETKRAFT_BASE)/src -name '*.d')
 	@mkdir -p $(@D)
 	$(LDC2) -betterC -enable-asserts=true -checkaction=halt -O2 -w -d-version=Unikraft $(GUEST_DFLAGS) -I$(LIBNETKRAFT_BASE)/src -J$(LIBNETKRAFT_BASE)/spec/ast -c $< -of=$@
+else
+# Built-in auto-runtime already supplies runtime.d, runtime_init.c, and
+# posix_selftest.c (when CONFIG_LIBNETKRAFT_SELFTEST=y).
+APPNETKRAFT_TEST_SRCS-y += $(APPNETKRAFT_TEST_BASE)/main_auto.c
+endif

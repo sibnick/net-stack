@@ -87,6 +87,7 @@ class LinuxDriver(Driver):
                     bench_threads=opts.bench_threads,
                     bench_paths=opts.bench_paths,
                     wrk_log_dir=cell_dir,
+                    functional_overrides=opts.functional_cfg,
                 )
         finally:
             if proc is not None and proc.poll() is None:

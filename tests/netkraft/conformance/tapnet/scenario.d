@@ -65,6 +65,13 @@ enum RuleField : ubyte
     udpDport,
     udpLen,
     udpChecksum, // corrupt only
+    ipv6HopLimit,
+    ipv6NextHeader,
+    ipv6TrafficClass,
+    ipv6ExtNextHeader,
+    icmpv6Type,
+    icmpv6Code,
+    icmpv6Checksum, // corrupt only
 }
 
 /// One parsed rule. Match fields apply only when their has flag is set.
@@ -72,11 +79,15 @@ struct Rule
 {
     RuleDir dir = RuleDir.both;
     bool hasProto;
-    ushort proto; // 0x0806 arp, 4 ip-any, 1 icmp, 6 tcp, 17 udp
+    ushort proto; // 0x0806 arp, 0x86DD ipv6, 4 ip-any, 1 icmp, 58 icmpv6, 6 tcp, 17 udp
     bool hasSrc;
     ubyte[4] srcIp;
     bool hasDst;
     ubyte[4] dstIp;
+    bool hasSrc6;
+    ubyte[16] srcIp6;
+    bool hasDst6;
+    ubyte[16] dstIp6;
     bool hasSport;
     ushort sport;
     bool hasDport;
@@ -375,18 +386,37 @@ private bool parseMatch(ref Curs c, ref Rule r)
         {
             const(char)[] s;
             ubyte[4] ip;
-            if (!parseStr(c, s) || !parseIp(s, ip))
+            ubyte[16] ip6;
+            if (!parseStr(c, s))
                 return false;
-            if (mk == "src")
+            if (parseIp(s, ip))
             {
-                r.srcIp = ip;
-                r.hasSrc = true;
+                if (mk == "src")
+                {
+                    r.srcIp = ip;
+                    r.hasSrc = true;
+                }
+                else
+                {
+                    r.dstIp = ip;
+                    r.hasDst = true;
+                }
+            }
+            else if (parseIpv6(s, ip6))
+            {
+                if (mk == "src")
+                {
+                    r.srcIp6 = ip6;
+                    r.hasSrc6 = true;
+                }
+                else
+                {
+                    r.dstIp6 = ip6;
+                    r.hasDst6 = true;
+                }
             }
             else
-            {
-                r.dstIp = ip;
-                r.hasDst = true;
-            }
+                return false;
         }
         else if (mk == "proto")
         {
@@ -398,8 +428,20 @@ private bool parseMatch(ref Curs c, ref Rule r)
                     r.proto = 0x0806;
                 else if (s == "ip")
                     r.proto = 4;
+                else if (s == "ipv6")
+                    r.proto = 0x86DD;
                 else if (s == "icmp")
                     r.proto = 1;
+                else if (s == "icmpv6")
+                    r.proto = 58;
+                else if (s == "hopopts")
+                    r.proto = 0;
+                else if (s == "routing")
+                    r.proto = 43;
+                else if (s == "fragment")
+                    r.proto = 44;
+                else if (s == "dstopts")
+                    r.proto = 60;
                 else if (s == "tcp")
                     r.proto = 6;
                 else if (s == "udp")
@@ -456,10 +498,14 @@ private bool validRule(const ref Rule r) pure @nogc nothrow
     case RuleAction.mutate:
         return r.field != RuleField.none
             && r.field != RuleField.ipChecksum
-            && r.field != RuleField.tcpChecksum && r.field != RuleField.udpChecksum;
+            && r.field != RuleField.tcpChecksum
+            && r.field != RuleField.udpChecksum
+            && r.field != RuleField.icmpv6Checksum;
     case RuleAction.corrupt:
         return r.field == RuleField.ipChecksum
-            || r.field == RuleField.tcpChecksum || r.field == RuleField.udpChecksum;
+            || r.field == RuleField.tcpChecksum
+            || r.field == RuleField.udpChecksum
+            || r.field == RuleField.icmpv6Checksum;
     }
 }
 
@@ -495,6 +541,20 @@ private bool fieldName(const(char)[] s, out RuleField f) pure @nogc nothrow
         f = RuleField.udpLen;
     else if (s == "udp.checksum")
         f = RuleField.udpChecksum;
+    else if (s == "ipv6.hlim" || s == "ipv6.hop_limit")
+        f = RuleField.ipv6HopLimit;
+    else if (s == "ipv6.nh" || s == "ipv6.next_header")
+        f = RuleField.ipv6NextHeader;
+    else if (s == "ipv6.tc")
+        f = RuleField.ipv6TrafficClass;
+    else if (s == "ipv6.ext_nh")
+        f = RuleField.ipv6ExtNextHeader;
+    else if (s == "icmpv6.type")
+        f = RuleField.icmpv6Type;
+    else if (s == "icmpv6.code")
+        f = RuleField.icmpv6Code;
+    else if (s == "icmpv6.checksum")
+        f = RuleField.icmpv6Checksum;
     else
         return false;
     return true;
@@ -529,6 +589,105 @@ bool parseIp(const(char)[] s, out ubyte[4] ip) pure @nogc nothrow
         i = j + 1;
     }
     return part == 4;
+}
+
+private int hexDigit(char ch) pure @nogc nothrow
+{
+    if (ch >= '0' && ch <= '9')
+        return cast(int)(ch - '0');
+    if (ch >= 'a' && ch <= 'f')
+        return cast(int)(ch - 'a') + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return cast(int)(ch - 'A') + 10;
+    return -1;
+}
+
+/// Parses an RFC 4291 IPv6 address (with optional :: zero compression).
+/// Allocation-free and rejects malformed or oversized inputs.
+bool parseIpv6(const(char)[] s, out ubyte[16] ip) pure @nogc nothrow
+{
+    ip = (ubyte[16]).init;
+    if (s.length < 2)
+        return false;
+
+    ushort[8] head;
+    ushort[8] tail;
+    size_t headLen;
+    size_t tailLen;
+    bool seenDouble;
+    size_t i;
+
+    if (s[0] == ':')
+    {
+        if (s[1] != ':')
+            return false;
+        seenDouble = true;
+        i = 2;
+        if (i == s.length)
+            return true; // "::"
+    }
+
+    while (i < s.length)
+    {
+        uint val;
+        size_t digits;
+        while (i < s.length && s[i] != ':')
+        {
+            immutable int d = hexDigit(s[i]);
+            if (d < 0 || digits >= 4)
+                return false;
+            val = (val << 4) | cast(uint) d;
+            digits += 1;
+            i += 1;
+        }
+        if (digits == 0)
+            return false;
+        if (!seenDouble)
+        {
+            if (headLen >= 8)
+                return false;
+            head[headLen++] = cast(ushort) val;
+        }
+        else
+        {
+            if (headLen + tailLen >= 7)
+                return false;
+            tail[tailLen++] = cast(ushort) val;
+        }
+        if (i == s.length)
+            break;
+        // s[i] == ':'
+        i += 1;
+        if (i == s.length)
+            return false; // stray trailing ':'
+        if (s[i] == ':')
+        {
+            if (seenDouble)
+                return false; // multiple "::"
+            seenDouble = true;
+            i += 1;
+            if (i == s.length)
+                break; // trailing "::"
+        }
+    }
+
+    if (!seenDouble && headLen != 8)
+        return false;
+    if (seenDouble && headLen + tailLen >= 8)
+        return false;
+
+    foreach (k; 0 .. headLen)
+    {
+        ip[k * 2] = cast(ubyte)(head[k] >> 8);
+        ip[k * 2 + 1] = cast(ubyte)(head[k] & 0xFF);
+    }
+    immutable size_t tailStart = 8 - tailLen;
+    foreach (k; 0 .. tailLen)
+    {
+        ip[(tailStart + k) * 2] = cast(ubyte)(tail[k] >> 8);
+        ip[(tailStart + k) * 2 + 1] = cast(ubyte)(tail[k] & 0xFF);
+    }
+    return true;
 }
 
 unittest
@@ -588,4 +747,46 @@ unittest
     assert(parseIp("10.88.0.2", ip) && ip == [10, 88, 0, 2]);
     assert(!parseIp("256.0.0.1", ip));
     assert(!parseIp("1.2.3", ip));
+
+    ubyte[16] ip6;
+    assert(parseIpv6("::", ip6) && ip6 == (ubyte[16]).init);
+    assert(parseIpv6("::1", ip6) && ip6[15] == 1 && ip6[0 .. 15] == (ubyte[15]).init);
+    assert(parseIpv6("fd00:88::2", ip6) && ip6[0] == 0xfd && ip6[3] == 0x88 && ip6[15] == 2);
+    assert(parseIpv6("2001:DB8::", ip6) && ip6[0] == 0x20 && ip6[1] == 0x01
+            && ip6[2] == 0x0d && ip6[3] == 0xb8 && ip6[15] == 0);
+    assert(parseIpv6("2001:0db8:0000:0000:0000:0000:0000:0001", ip6)
+            && ip6[0] == 0x20 && ip6[15] == 1);
+    static immutable string[] badV6 = [
+        "", ":", ":::", "1::2::3", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7",
+        "12345::", "fd00:xyz::1", ":1:2", "1:2:", "1:2:3:4:5:6:7:8::"
+    ];
+    foreach (s; badV6)
+        assert(!parseIpv6(s, ip6), s);
+
+    static immutable string goodV6 = `{
+        "rules": [
+            { "dir": "in", "match": { "src": "fd00::1", "dst": "fd00::2", "proto": "icmpv6" },
+              "action": "drop" },
+            { "dir": "in", "match": { "proto": "ipv6", "dport": 7 },
+              "action": "mutate", "field": "ipv6.hlim", "value": 254 },
+            { "dir": "in", "match": { "proto": "dstopts" },
+              "action": "mutate", "field": "ipv6.ext_nh", "value": 6 },
+            { "dir": "in", "match": { "proto": "icmpv6" },
+              "action": "mutate", "field": "icmpv6.type", "value": 128 },
+            { "dir": "in", "match": { "proto": "icmpv6" },
+              "action": "corrupt", "field": "icmpv6.checksum" }
+        ]
+    }`;
+    assert(parseScenario(goodV6[], sc, line));
+    assert(sc.count == 5);
+    assert(sc.rules[0].hasSrc6 && sc.rules[0].hasDst6 && sc.rules[0].proto == 58);
+    assert(sc.rules[1].proto == 0x86DD && sc.rules[1].field == RuleField.ipv6HopLimit);
+    assert(sc.rules[2].proto == 60 && sc.rules[2].field == RuleField.ipv6ExtNextHeader);
+    assert(sc.rules[3].field == RuleField.icmpv6Type);
+    assert(sc.rules[4].action == RuleAction.corrupt && sc.rules[4].field == RuleField.icmpv6Checksum);
+
+    static immutable string badMutCsum6 = `{ "rules": [ { "action": "mutate", "field": "icmpv6.checksum", "value": 1 } ] }`;
+    assert(!parseScenario(badMutCsum6[], sc, line));
+    static immutable string badCorHlim = `{ "rules": [ { "action": "corrupt", "field": "ipv6.hlim" } ] }`;
+    assert(!parseScenario(badCorHlim[], sc, line));
 }

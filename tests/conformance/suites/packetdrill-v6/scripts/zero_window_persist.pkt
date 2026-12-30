@@ -1,0 +1,13 @@
+// IPv6 zero window and persist probes (ticket f85098f086).
+// Runner clock runs at speed 10.
+
++0 < S 0:0(0) win 14600 <mss 1440>
++0 > S. 0:0(0) ack 1 win 2048 <mss 1440>
++0 < . 1:1(0) ack 1 win 0
++.05 < P. 1:2(1) ack 1 win 0
++.02 > . 1:1(0) ack 2 win 2048
++.58 > . 1:1(0) ack 2 win 2048
++1.2 > . 1:1(0) ack 2 win 2048
++.1 < . 2:2(0) ack 1 win 5000
++.001 > P. 1:2(1) ack 2 win 2048
++.05 < . 2:3(1) ack 2 win 5000

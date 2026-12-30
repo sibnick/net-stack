@@ -131,6 +131,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     bench_paths: list[str] = []
     preflight = args.preflight_smoke
     min_busy_pct = 50.0
+    functional_cfg: dict[str, object] = {}
 
     if args.matrix:
         m = load_matrix_file(Path(args.matrix))
@@ -153,6 +154,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         bench_paths = [str(p) for p in m.get("bench_paths", bench_paths)]
         preflight = bool(m.get("preflight_smoke", preflight))
         min_busy_pct = float(m.get("min_server_busy_pct", 50.0))
+        functional_cfg = dict(m.get("functional", {}))
 
     if args.sample:
         samples = _csv_str(args.sample)
@@ -247,6 +249,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         min_server_busy_pct=min_busy_pct,
         timeout_s=args.timeout,
         bench_paths=bench_paths,
+        functional_cfg=functional_cfg,
     )
 
     results: list[CellResult] = []
@@ -364,6 +367,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             ser_info = analyze_serial_log(serial_text)
             failed = (
                 not outcome.smoke_ok
+                or not outcome.functional_ok
                 or bool(outcome.error)
                 or outcome.non2xx > 0
                 or outcome.socket_errors > 0
@@ -397,6 +401,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     shards_seen=ser_info["shards_seen"],
                     lock_failures=ser_info["lock_failures"],
                     bench=list(outcome.bench),
+                    functional=list(outcome.functional),
                     error=outcome.error,
                     serial_log=str(serial_log_path),
                     workload_log=str(workload_log_path),
@@ -490,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--queues", default="", help="Comma-separated queue counts (e.g. 1,2,4)."
     )
     p_run.add_argument(
-        "--suite", default="", help="Comma-separated suites (smoke,bench,stress)."
+        "--suite", default="", help="Comma-separated suites (smoke,functional,bench,stress)."
     )
     p_run.add_argument(
         "--variants",

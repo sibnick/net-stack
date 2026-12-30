@@ -30,6 +30,7 @@ exec podman run --rm -i \
     --cap-add=NET_RAW \
     --group-add keep-groups \
     --sysctl net.ipv4.ip_forward=1 \
+    --sysctl net.ipv6.conf.all.forwarding=1 \
     -v "${repo}:/netkraft:ro" \
     -v "${artifacts}:/artifacts" \
     -w /netkraft \

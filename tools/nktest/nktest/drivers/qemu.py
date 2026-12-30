@@ -16,13 +16,16 @@ import subprocess
 import tempfile
 import time
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 
 from ..builder import BuildArtifact
 from ..config import EnvConfig, HostConfig, SampleSpec
+from ..functional import __file__ as FUNCTIONAL_SCRIPT_PATH
 from ..planner import MatrixCell
 from ..workloads import (
     WorkloadOutcome,
+    build_functional_config,
     parse_bench_entry,
     parse_wrk_output,
     remote_bench_script,
@@ -39,6 +42,45 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _find_free_port6() -> int:
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+        sock.bind(("::1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _build_passt_cmd(
+    passt_sock: Path | str,
+    host_port: int,
+    guest_port: int,
+    host_port6: int | None = None,
+) -> list[str]:
+    cmd = [
+        "passt",
+        "-1",
+        "-f",
+        "-q",
+        "-s",
+        str(passt_sock),
+        "-m",
+        "1500",
+        "-a",
+        "10.0.2.15",
+        "-n",
+        "24",
+        "-g",
+        "10.0.2.2",
+        "-a",
+        "fd00::15",
+        "-g",
+        "fd00::2",
+        "-t",
+        f"127.0.0.1/{host_port}:{guest_port}",
+    ]
+    if host_port6 is not None:
+        cmd.extend(["-t", f"::1/{host_port6}:{guest_port}"])
+    return cmd
 
 
 def _build_qemu_cmd(
@@ -115,6 +157,8 @@ class QemuDriver(Driver):
         serial_path = cell_dir / "serial.log"
 
         try:
+            ipv6_host = ""
+            ipv6_port = 0
             if cell.queues > 1:
                 netdev_arg = (
                     f"tap,id=net0,ifname={env_cfg.local_tap_if},"
@@ -125,33 +169,22 @@ class QemuDriver(Driver):
                 mac = env_cfg.local_tap_mac
             elif sample.net_mode == "passt":
                 host_port = _find_free_port()
+                host_port6: int | None = None
+                if "ipv6" in sample.bench_protos:
+                    host_port6 = _find_free_port6()
+                    ipv6_host = "::1"
+                    ipv6_port = host_port6
                 if passt_sock.exists():
                     passt_sock.unlink()
                 passt_log = cell_dir / "passt.log"
                 with open(passt_log, "wb") as passt_fh:
                     passt_proc = subprocess.Popen(
-                        [
-                            "passt",
-                            "-1",
-                            "-f",
-                            "-q",
-                            "-s",
-                            str(passt_sock),
-                            "-m",
-                            "1500",
-                            "-a",
-                            "10.0.2.15",
-                            "-n",
-                            "24",
-                            "-g",
-                            "10.0.2.2",
-                            "-a",
-                            "fd00::15",
-                            "-g",
-                            "fd00::2",
-                            "-t",
-                            f"127.0.0.1/{host_port}:{sample.guest_port}",
-                        ],
+                        _build_passt_cmd(
+                            passt_sock,
+                            host_port,
+                            sample.guest_port,
+                            host_port6=host_port6,
+                        ),
                         stdout=subprocess.DEVNULL,
                         stderr=passt_fh,
                         text=True,
@@ -210,6 +243,9 @@ class QemuDriver(Driver):
                     bench_threads=opts.bench_threads,
                     bench_paths=opts.bench_paths,
                     wrk_log_dir=cell_dir,
+                    ipv6_host=ipv6_host,
+                    ipv6_port=ipv6_port,
+                    functional_overrides=opts.functional_cfg,
                 )
         finally:
             if qemu_proc is not None and qemu_proc.poll() is None:
@@ -279,6 +315,8 @@ class QemuDriver(Driver):
         subprocess.run(rsync_cmd, check=True)
 
         do_bench = "1" if ("bench" in cell.suites or "stress" in cell.suites) else "0"
+        do_func = "1" if "functional" in cell.suites else "0"
+        want_ipv6 = "1" if "ipv6" in sample.bench_protos else "0"
         dur = opts.bench_dur_s * 2 if "stress" in cell.suites else opts.bench_dur_s
         conns = (
             max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
@@ -288,6 +326,10 @@ class QemuDriver(Driver):
             parse_bench_entry(e) for e in (opts.bench_paths or [sample.health_path])
         ]
         bench_json = json.dumps(bench_entries)
+        func_cfg_json = json.dumps(
+            asdict(build_functional_config(sample, opts.functional_cfg)),
+            separators=(",", ":"),
+        )
 
         # bench_from = "local": wrk runs on the nktest machine, so the
         # forward binds the host address the generator can reach.
@@ -325,14 +367,21 @@ if [ "{cell.queues}" -gt 1 ]; then
   DEV="virtio-net-pci,netdev=net0,mac={host_cfg.tap_mac},mq=on,vectors={vectors}"
   TARGET_HOST={shlex.quote(host_cfg.tap_guest_ip)}
   TARGET_PORT={sample.guest_port}
+  HOST_PORT6=""
 else
   HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
   EXT_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("{bind}",0)); print(s.getsockname()[1]); s.close()')
+  HOST_PORT6=""
+  if [ "{want_ipv6}" = "1" ]; then
+    HOST_PORT6=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET6); s.bind(("::1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || echo "")
+  fi
   if [ "{sample.net_mode}" = "passt" ] && command -v passt >/dev/null 2>&1; then
     # passt stays loopback-bound: this build stalls flows whose client
     # source is off-loopback. LAN reach comes from socat instead, so
     # passt only ever sees loopback clients.
-    passt -1 -f -q -s "$PASST_SOCK" -m 1500 -a 10.0.2.15 -n 24 -g 10.0.2.2 -a fd00::15 -g fd00::2 -t "127.0.0.1/${{HOST_PORT}}:{sample.guest_port}" >/dev/null 2>&1 &
+    PASST_FWD=(-t "127.0.0.1/${{HOST_PORT}}:{sample.guest_port}")
+    [ -n "$HOST_PORT6" ] && PASST_FWD+=(-t "::1/${{HOST_PORT6}}:{sample.guest_port}")
+    passt -1 -f -q -s "$PASST_SOCK" -m 1500 -a 10.0.2.15 -n 24 -g 10.0.2.2 -a fd00::15 -g fd00::2 "${{PASST_FWD[@]}}" >/dev/null 2>&1 &
     PASST_PID=$!
     for _ in $(seq 1 50); do [ -S "$PASST_SOCK" ] && break; sleep 0.05; done
     NETDEV="stream,id=net0,server=off,addr.type=unix,addr.path=$PASST_SOCK"
@@ -406,16 +455,40 @@ if [ "{do_bench}" != "1" ]; then BENCH_JSON='[]'; fi
 BENCH_JSON="$BENCH_JSON" WRK_BIN={shlex.quote(host_cfg.wrk_bin)} THREADS={opts.bench_threads} CONNS={conns} DUR={dur} TARGET="http://${{TARGET_HOST}}:${{TARGET_PORT}}" WRK_LOG="$WRK_LOG" RUN_DIR="$RUN_DIR" SMOKE_ERR="${{SMOKE_ERR:-1}}" SERVER_PID="$QEMU_PID" HEALTH_URL="$URL" HEALTH_EXPECT="{sample.health_expect_status}" EXPECT_BUSY_MIN={opts.min_server_busy_pct} python3 - <<'PY' > "$RUN_DIR/result.json"
 {_REMOTE_BENCH_PY}
 PY
+if [ "{do_func}" = "1" ]; then
+  FUNC_ARGS=(--host "$TARGET_HOST" --port "$TARGET_PORT" --config-json {shlex.quote(func_cfg_json)} --json)
+  [ -n "$HOST_PORT6" ] && FUNC_ARGS+=(--ipv6-host "::1" --ipv6-port "$HOST_PORT6")
+  python3 "$RUN_DIR/functional.py" "${{FUNC_ARGS[@]}}" > "$RUN_DIR/functional.json" || true
+  python3 - "$RUN_DIR/result.json" "$RUN_DIR/functional.json" <<'PY'
+import json, sys
+res_path, func_path = sys.argv[1], sys.argv[2]
+res = json.load(open(res_path))
+func = json.load(open(func_path))
+res["functional_ok"] = bool(func.get("functional_ok", False))
+res["functional"] = list(func.get("checks", []))
+if not res["functional_ok"] and not res.get("error"):
+    res["error"] = str(func.get("error", "functional checks failed"))
+with open(res_path, "w") as fh:
+    json.dump(res, fh)
+PY
+fi
 """
         runner_local = cell_dir / "remote_runner.sh"
         runner_local.write_text(remote_script, encoding="utf-8")
+        sync_runner = [str(runner_local)]
+        if do_func == "1" and not bench_local:
+            sync_runner.append(str(FUNCTIONAL_SCRIPT_PATH))
         subprocess.run(
             [
                 "rsync",
                 "-az",
-                str(runner_local),
-                f"{host_cfg.ssh_target}:{remote_run_dir}/run.sh",
+                *sync_runner,
+                f"{host_cfg.ssh_target}:{remote_run_dir}/",
             ],
+            check=True,
+        )
+        subprocess.run(
+            [*ssh_base, f"mv {shlex.quote(remote_run_dir + '/' + runner_local.name)} {shlex.quote(remote_run_dir + '/run.sh')}"],
             check=True,
         )
         run = subprocess.run(
@@ -497,6 +570,8 @@ PY
                 error=str(data.get("error", "")),
                 raw_log=wrk_text,
                 bench=list(data.get("bench", [])),
+                functional_ok=bool(data.get("functional_ok", True)),
+                functional=list(data.get("functional", [])),
             )
         else:
             parsed = parse_wrk_output(wrk_text)
