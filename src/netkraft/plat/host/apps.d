@@ -43,6 +43,7 @@ private enum MAX_ECHO = 6; // accepted echo children
 private enum MAX_HTTP = 3; // accepted HTTP children
 private enum MAX_CONNECT = 4; // active-open connector slots
 private enum RX_CAP = 2048; // per-connection HTTP gather room
+private enum ulong UDP_PENDING_TIMEOUT_MS = 3_500; // bound ARP/NDP retry loop
 
 /// One connector slot: a TCP descriptor the control port opened. The
 /// payload rides out once the handshake completes. needsSyn records a
@@ -94,6 +95,7 @@ private:
     ubyte[512] udpPeerData;
     size_t udpPeerLen;
     bool udpPending;
+    ulong udpPendingSinceMs;
 
 public:
     /// Creates and binds the service listeners. Uses dual-stack AF_INET6
@@ -300,6 +302,7 @@ private:
             udpPeerLen = n < udpPeerData.length ? n : udpPeerData.length;
             udpPeerData[0 .. udpPeerLen] = scratch[0 .. udpPeerLen];
             udpPending = true;
+            udpPendingSinceMs = nowMs;
         }
         size_t txLen;
         SocketError se;
@@ -316,8 +319,10 @@ private:
         }
         if (txLen > 0)
             sink(tx[0 .. txLen], ctx);
-        if (se == SocketError.ok)
-            udpPending = false; // wouldBlock keeps the reply queued
+        if (se == SocketError.ok || se != SocketError.wouldBlock
+                || (nowMs >= udpPendingSinceMs
+                    && nowMs - udpPendingSinceMs >= UDP_PENDING_TIMEOUT_MS))
+            udpPending = false; // drop permanent errors or expired retries
     }
 
     void stepAccepts(ulong nowMs, FrameSink sink, void* ctx)
@@ -366,7 +371,8 @@ private:
                 if (e == SocketError.ok) // n == 0: peer FIN drained, EOF
                     dead = true;
                 else if (e == SocketError.closed || e == SocketError.timeout
-                        || e == SocketError.connRefused || e == SocketError.invalid)
+                        || e == SocketError.connRefused || e == SocketError.connReset
+                        || e == SocketError.invalid)
                     dead = true;
                 break;
             }
@@ -410,7 +416,8 @@ private:
                     continue;
                 }
                 if (e == SocketError.ok || e == SocketError.closed || e == SocketError.timeout
-                        || e == SocketError.connRefused || e == SocketError.invalid)
+                        || e == SocketError.connRefused || e == SocketError.connReset
+                        || e == SocketError.invalid)
                     dead = true;
                 break;
             }

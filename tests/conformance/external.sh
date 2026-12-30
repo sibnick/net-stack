@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Umbrella gate for the external conformance groups (ticket 89e1009af9):
-# tapnet, packetdrill, tcpreq, and scapy. It prints one status line per
-# group, PASS, FAIL, or SKIP, and fails only on a FAIL. A machine
-# without podman, rootless namespaces, or /dev/net/tun therefore still
-# exits 0 and says why each group is skipped. `make conformance` stays
-# hermetic and unchanged.
+# tapnet, packetdrill, tcpreq, scapy, scapy-v6, and packetdrill-v6.
+# It prints one status line per group, PASS, FAIL, or SKIP, and fails
+# only on a FAIL. A machine without podman, rootless namespaces, or
+# /dev/net/tun therefore still exits 0 and says why each group is
+# skipped. `make conformance` stays hermetic and unchanged.
 #
 # Two gates stay out on purpose. The fuzzer is a long run with its own
 # budget (make test-fuzz), not a gate. The QEMU tap variant boots the
@@ -17,7 +17,7 @@ set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "${here}/../.." && pwd)"
 
-groups=(tapnet packetdrill tcpreq scapy)
+groups=(tapnet packetdrill tcpreq scapy scapy-v6 packetdrill-v6)
 
 pass=0
 fail=0

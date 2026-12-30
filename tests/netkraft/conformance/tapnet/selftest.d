@@ -53,6 +53,7 @@ private enum ushort PEER_PORT = 54321;
 // TCP flags, RFC 793.
 private enum ubyte TCP_FIN = 0x01;
 private enum ubyte TCP_SYN = 0x02;
+private enum ubyte TCP_RST = 0x04;
 private enum ubyte TCP_PSH = 0x08;
 private enum ubyte TCP_ACK = 0x10;
 
@@ -808,4 +809,88 @@ unittest
     assert(fCor.peerEmpty(), "corrupted IPv6 frames must be discarded");
     assert(fCor.traceHas(`"act":"corrupt"`));
     fCor.dispose();
+}
+
+@("apps regression: connReset frees echo slots and udpPending times out")
+unittest
+{
+    static size_t buildTcpPort(ushort sport, uint seq, uint ack, ubyte flags,
+            ushort window, ubyte[] buf) pure @nogc nothrow
+    {
+        size_t n = buildTcp(seq, ack, flags, window, null, buf);
+        putU16(buf[34 .. 36], sport);
+        putU16(buf[52 .. 54], 0);
+        putU16(buf[52 .. 54], tcpChecksum(PEER_IP, STACK_IP, buf[34 .. n]));
+        return n;
+    }
+
+    // 1. Eight sequential RST-closed connections exceed TestLimits's 6 child slots.
+    static Fixture fRst;
+    assert(fRst.bringUp(`{ "rules": [] }`));
+    ubyte[1518] buf;
+    size_t got;
+    assert(fRst.peerSend(buf[0 .. buildArpRequest(STACK_IP, buf[])]));
+    fRst.advance(2);
+    while (fRst.peerRecv(buf[], got)) {}
+    foreach (k; 0 .. 8)
+    {
+        immutable ushort sport = cast(ushort)(PEER_PORT + k);
+        immutable uint base = 3000 + cast(uint)(k * 100);
+        assert(fRst.peerSend(buf[0 .. buildTcpPort(sport, base, 0, TCP_SYN, 8192, buf[])]));
+        fRst.advance(2);
+        bool sawSynAck;
+        uint iss;
+        while (fRst.peerRecv(buf[], got))
+        {
+            if (isIpv4(buf[0 .. got]) && tcpFlagsOf(buf[0 .. got]) == (TCP_SYN | TCP_ACK))
+            {
+                sawSynAck = true;
+                iss = tcpSeqOf(buf[0 .. got]);
+            }
+        }
+        assert(sawSynAck, "RST-closed echo slot was not recycled");
+        assert(fRst.peerSend(buf[0 .. buildTcpPort(sport, base + 1, iss + 1, TCP_ACK, 8192, buf[])]));
+        fRst.advance(2);
+        assert(fRst.peerSend(buf[0 .. buildTcpPort(sport, base + 1, iss + 1, TCP_RST | TCP_ACK, 8192, buf[])]));
+        fRst.advance(3);
+        while (fRst.peerRecv(buf[], got)) {}
+    }
+    fRst.dispose();
+
+    // 2. Unresolved UDPv6 reply times out instead of flooding multicast NS forever.
+    static Fixture fUdp;
+    assert(fUdp.bringUpDual(`{ "rules": [] }`));
+    assert(fUdp.peerSend(buf[0 .. buildUdpV6(cast(const(ubyte)[]) "u6", buf[])]));
+    // Advance past UDP_PENDING_TIMEOUT_MS (3500 ms) plus the last NDP entry's 3 probes.
+    foreach (_; 0 .. 16)
+    {
+        fUdp.advance(500);
+        while (fUdp.peerRecv(buf[], got)) {}
+    }
+    // Verify multicast NS stopped.
+    bool sawLateNs;
+    foreach (_; 0 .. 4)
+    {
+        fUdp.advance(500);
+        while (fUdp.peerRecv(buf[], got))
+            if (isIpv6(buf[0 .. got]) && buf[20] == 58 && buf[54] == 135)
+                sawLateNs = true;
+    }
+    assert(!sawLateNs, "multicast NS continued after udpPending timeout");
+    // After NDP resolves, a new UDPv6 echo succeeds.
+    resolvePeerNdp(fUdp);
+    assert(fUdp.peerSend(buf[0 .. buildUdpV6(cast(const(ubyte)[]) "ok", buf[])]));
+    bool udp6Echoed;
+    foreach (_; 0 .. 5)
+    {
+        fUdp.advance(3);
+        while (fUdp.peerRecv(buf[], got))
+            if (isIpv6(buf[0 .. got]) && buf[20] == 17
+                    && got >= 64 && buf[62 .. 64] == cast(const(ubyte)[]) "ok")
+                udp6Echoed = true;
+        if (udp6Echoed)
+            break;
+    }
+    assert(udp6Echoed, "UDPv6 echo must recover after udpPending timeout");
+    fUdp.dispose();
 }

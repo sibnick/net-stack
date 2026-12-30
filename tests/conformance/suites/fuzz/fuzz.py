@@ -44,7 +44,22 @@ import threading
 import time
 from collections import Counter, OrderedDict, deque
 
-from scapy.all import ARP, Ether, IP, Raw, TCP, conf, wrpcap
+from scapy.all import (
+    ARP,
+    Ether,
+    ICMPv6EchoReply,
+    ICMPv6EchoRequest,
+    ICMPv6NDOptSrcLLAddr,
+    ICMPv6ND_NS,
+    IP,
+    IPv6,
+    IPv6ExtHdrRouting,
+    Raw,
+    TCP,
+    UDP,
+    conf,
+    wrpcap,
+)
 
 DEV = "nktap0"
 RUNNER = "/netkraft/build/conformance/bin/netkraft_tapnet"
@@ -52,8 +67,10 @@ PKT_DIR = "/netkraft/tests/packets"
 PKTD_DIR = "/netkraft/tests/conformance/suites/packetdrill"
 SCENARIO_DIR = "/netkraft/tests/conformance/suites/fuzz/scenarios"
 STACK_IP = "10.88.0.2"
+STACK_IP6 = "fd00:88::2"
 STACK_MAC = "02:00:00:00:00:02"
 PEER_IP = "10.88.0.1"
+PEER_IP6 = "fd00:88::1"
 ECHO_PORT = 7
 PKTD_REMOTE = "192.0.2.55"
 
@@ -133,13 +150,70 @@ def ip_cksum(w):
     put16(w, 24, ones_sum(w[14 : 14 + ihl]))
 
 
+def ipv6_present(w):
+    return len(w) >= 54 and be16(w, 12) == 0x86DD
+
+
+def ipv6_l4_offsets(w):
+    """Locate the upper-layer header of an IPv6 Ethernet frame.
+    Returns (next_header, l4_offset, end_offset), or None when the
+    frame is truncated, malformed, or a non-first fragment."""
+    if not ipv6_present(w) or (w[14] >> 4) != 6:
+        return None
+    end = 54 + be16(w, 18)
+    if end > len(w):
+        return None
+    nh = w[20]
+    off = 54
+    for _ in range(8):
+        if nh in (0, 43, 60):
+            if off + 8 > end:
+                return None
+            hlen = (w[off + 1] + 1) * 8
+            if off + hlen > end:
+                return None
+            nh = w[off]
+            off += hlen
+        elif nh == 44:
+            if off + 8 > end:
+                return None
+            frag_off = be16(w, off + 2) & 0xFFF8
+            if frag_off != 0:
+                return None
+            nh = w[off]
+            off += 8
+        else:
+            return nh, off, end
+    return None
+
+
 def repair(w):
-    """Restore the IPv4 header checksum and the TCP or UDP checksum
-    after structural edits, so the mutation stays the only observable
-    change. Skips the transport checksum when the frame is a non-first
-    fragment or the total-length field does not fit the wire bytes:
-    those mismatches are deliberate mutation."""
-    if len(w) < 34 or be16(w, 12) != 0x0800 or (w[14] >> 4) != 4:
+    """Restore IPv4 header and transport checksums, or IPv6 transport
+    checksums (TCPv6, UDPv6, ICMPv6), after structural edits."""
+    if len(w) < 34:
+        return
+    etype = be16(w, 12)
+    if etype == 0x86DD:
+        loc6 = ipv6_l4_offsets(w)
+        if loc6 is None:
+            return
+        nh, l4, end = loc6
+        seg_len = end - l4
+        if nh == 6 and seg_len >= 20:
+            put16(w, l4 + 16, 0)
+            pseudo = bytes(w[22:54]) + seg_len.to_bytes(4, "big") + bytes([0, 0, 0, 6])
+            put16(w, l4 + 16, ones_sum(pseudo + bytes(w[l4:end])))
+        elif nh == 17 and seg_len >= 8:
+            put16(w, l4 + 6, 0)
+            pseudo = bytes(w[22:54]) + seg_len.to_bytes(4, "big") + bytes([0, 0, 0, 17])
+            csum = ones_sum(pseudo + bytes(w[l4:end]))
+            put16(w, l4 + 6, csum if csum else 0xFFFF)
+        elif nh == 58 and seg_len >= 4:
+            put16(w, l4 + 2, 0)
+            pseudo = bytes(w[22:54]) + seg_len.to_bytes(4, "big") + bytes([0, 0, 0, 58])
+            put16(w, l4 + 2, ones_sum(pseudo + bytes(w[l4:end])))
+        return
+    if etype != 0x0800 or (w[14] >> 4) != 4:
         return
     ihl = (w[14] & 0xF) * 4
     if ihl < 20 or 14 + ihl > len(w):
@@ -154,10 +228,12 @@ def repair(w):
     l4 = 14 + ihl
     pseudo = bytes(w[26:34]) + bytes([0, proto])
     if proto == 6 and end >= l4 + 20:
+        put16(w, l4 + 16, 0)
         seg = bytes(w[l4:end])
         head = pseudo + len(seg).to_bytes(2, "big")
         put16(w, l4 + 16, ones_sum(head + seg))
     elif proto == 17 and end >= l4 + 8:
+        put16(w, l4 + 6, 0)
         seg = bytes(w[l4:end])
         head = pseudo + len(seg).to_bytes(2, "big")
         put16(w, l4 + 6, ones_sum(head + seg))
@@ -165,12 +241,12 @@ def repair(w):
 
 def tcp_of(raw):
     """The scapy TCP layer of a raw frame, or None when the frame is
-    not dissectible as IPv4 over TCP."""
+    not dissectible as IPv4 or IPv6 over TCP."""
     try:
         pkt = Ether(raw)
     except Exception:  # noqa: BLE001 - any dissect noise reads as no-TCP
         return None
-    if IP not in pkt or TCP not in pkt:
+    if (IP not in pkt and IPv6 not in pkt) or TCP not in pkt:
         return None
     return pkt[TCP]
 
@@ -179,13 +255,22 @@ def describe(raw):
     """One short line for a failure message."""
     t = tcp_of(raw)
     if t is not None:
-        ip = Ether(raw)[IP]
+        pkt = Ether(raw)
+        if IPv6 in pkt:
+            ip6 = pkt[IPv6]
+            return (
+                f"TCP6 [{ip6.src}]:{t.sport}->[{ip6.dst}]:{t.dport} "
+                f"flags={t.flags} seq={t.seq} len={len(t.payload)}"
+            )
+        ip = pkt[IP]
         return (
             f"TCP {ip.src}:{t.sport}->{ip.dst}:{t.dport} "
             f"flags={t.flags} seq={t.seq} len={len(t.payload)}"
         )
     try:
         pkt = Ether(raw)
+        if IPv6 in pkt:
+            return f"IPv6 {pkt[IPv6].src}->{pkt[IPv6].dst} nh={pkt[IPv6].nh}"
         if IP in pkt:
             return f"IP {pkt[IP].src}->{pkt[IP].dst} proto={pkt[IP].proto}"
         return pkt.summary()
@@ -202,9 +287,11 @@ def label_state(raw):
         pkt = Ether(raw)
     except Exception:  # noqa: BLE001
         return "corrupt-l2"
-    if IP not in pkt:
+    if IP not in pkt and IPv6 not in pkt:
         return "non-ip"
     if TCP not in pkt:
+        if IPv6 in pkt and pkt[IPv6].nh == 58:
+            return "icmpv6"
         return "non-tcp"
     flags = int(pkt[TCP].flags)
     if flags & 0x02 and not flags & 0x10:
@@ -229,6 +316,7 @@ ALL_STATES = [  # coverage table rows; wire-reachable states only
     "close-wait",
     "any-reset",
     "no-flags",
+    "icmpv6",
     "non-tcp",
     "non-ip",
 ]
@@ -630,6 +718,74 @@ def b_frag_nonfirst(rng, w):
     return True
 
 
+def b_ipv6_hlim(rng, w):
+    if not ipv6_present(w):
+        return False
+    w[21] = rng.choice([0, 1, 63, 64, 254, 255])
+    return True
+
+
+def b_ipv6_nh(rng, w):
+    if not ipv6_present(w):
+        return False
+    w[20] = rng.choice([0, 6, 17, 43, 44, 58, 59, 60, 143, 255])
+    return True
+
+
+def b_ipv6_paylen(rng, w):
+    if not ipv6_present(w):
+        return False
+    actual = len(w) - 54
+    put16(
+        w,
+        18,
+        rng.choice([0, 1, 8, 20, max(0, actual - 1), actual + 1, 65535]),
+    )
+    return True
+
+
+def b_ipv6_exthdr(rng, w):
+    if not ipv6_present(w) or (w[14] >> 4) != 6:
+        return False
+    orig_nh = w[20]
+    kind = rng.choice(["hbh", "dstopts", "rh0", "frag"])
+    if kind == "hbh":
+        ext = bytearray([orig_nh, 0, 1, 4, 0, 0, 0, 0])
+        new_nh = 0
+    elif kind == "dstopts":
+        opt_type = rng.choice([0x05, 0x45, 0x85, 0xC5])
+        ext = bytearray([orig_nh, 0, opt_type, 2, 0, 0, 1, 0])
+        new_nh = 60
+    elif kind == "rh0":
+        segleft = rng.choice([0, 1])
+        ext = bytearray([orig_nh, 2, 0, segleft, 0, 0, 0, 0]) + bytes(16)
+        new_nh = 43
+    else:
+        frag_off = rng.choice([0, 8, 0x1FFF])
+        ext = bytearray([orig_nh, 0, (frag_off >> 8) & 0xFF, frag_off & 0xFF, 0, 0, 0, 1])
+        new_nh = 44
+    if len(w) + len(ext) > MAX_WIRE:
+        return False
+    new_body = ext + w[54:]
+    new = bytearray(w[:54]) + new_body
+    new[20] = new_nh
+    put16(new, 18, len(new_body))
+    w[:] = new
+    return True
+
+
+def b_ipv6_icmp_type(rng, w):
+    loc6 = ipv6_l4_offsets(w)
+    if loc6 is None:
+        return False
+    nh, l4, end = loc6
+    if nh != 58 or end < l4 + 4:
+        return False
+    w[l4] = rng.choice([1, 2, 3, 4, 128, 129, 133, 134, 135, 136, 137, 255])
+    w[l4 + 1] = rng.choice([0, 1, 2, 4])
+    return True
+
+
 # Mutation branches, the second coverage dimension. Names are stable:
 # reports and soak diffs key on them.
 BRANCHES = [
@@ -646,6 +802,11 @@ BRANCHES = [
     ("ip.proto", b_ip_proto),
     ("ip.src", b_ip_src),
     ("ip.dst", b_ip_dst),
+    ("ipv6.hlim", b_ipv6_hlim),
+    ("ipv6.nh", b_ipv6_nh),
+    ("ipv6.paylen", b_ipv6_paylen),
+    ("ipv6.exthdr", b_ipv6_exthdr),
+    ("ipv6.icmp_type", b_ipv6_icmp_type),
     ("tcp.sport", b_tcp_sport),
     ("tcp.dport", b_tcp_dport),
     ("tcp.seq", b_tcp_seq),
@@ -671,6 +832,20 @@ def corrupt_last(rng, w):
     """Write wrong checksum values last, per the ticket rule. Returns
     the applied target names."""
     applied = []
+    if ipv6_present(w) and (w[14] >> 4) == 6:
+        loc6 = ipv6_l4_offsets(w)
+        if loc6 is not None:
+            nh, l4, end = loc6
+            if nh == 6 and end >= l4 + 20:
+                put16(w, l4 + 16, wrong(be16(w, l4 + 16)))
+                applied.append("chk.tcp6")
+            elif nh == 17 and end >= l4 + 8:
+                put16(w, l4 + 6, wrong(be16(w, l4 + 6)))
+                applied.append("chk.udp6")
+            elif nh == 58 and end >= l4 + 4:
+                put16(w, l4 + 2, wrong(be16(w, l4 + 2)))
+                applied.append("chk.icmp6")
+        return "+".join(applied) if applied else "chk.corrupt"
     if not ip_present(w) or (w[14] >> 4) != 4:
         return "chk.corrupt"
     ihl = (w[14] & 0xF) * 4
@@ -757,6 +932,10 @@ class Runner:
                 STACK_MAC,
                 "--gw",
                 PEER_IP,
+                "--ipv6",
+                STACK_IP6,
+                "--gw6",
+                PEER_IP6,
                 "--speed",
                 "10",
                 "--ready",
@@ -856,6 +1035,14 @@ class Net:
         )
         return self.send(bytes(frame), "clean")
 
+    def build6(self, l4, src_ip=PEER_IP6, dst_ip=STACK_IP6, dst_mac=STACK_MAC, hlim=64):
+        frame = (
+            Ether(dst=dst_mac, src=self.my_mac, type=0x86DD)
+            / IPv6(src=src_ip, dst=dst_ip, hlim=hlim)
+            / l4
+        )
+        return self.send(bytes(frame), "clean6")
+
     def mark(self):
         return len(self.captured)
 
@@ -868,7 +1055,11 @@ class Net:
             pkt = Ether(raw)
         except Exception:  # noqa: BLE001
             return False
-        return IP in pkt and pkt[IP].src == STACK_IP
+        if IP in pkt and pkt[IP].src == STACK_IP:
+            return True
+        if IPv6 in pkt and pkt[IPv6].src == STACK_IP6:
+            return True
+        return False
 
     def wait_stack(self, pred, timeout):
         """First stack-IP frame matching pred within the window, or
@@ -890,10 +1081,27 @@ class ProbeFail(Exception):
     """A live runner that stops answering the clean session path."""
 
 
+def prime_ndp6(net):
+    """Prime NetKraft's NDP cache with a valid NS containing SLLAO."""
+    raw = socket.inet_pton(socket.AF_INET6, STACK_IP6)
+    sn = socket.inet_ntop(
+        socket.AF_INET6, b"\xff\x02" + b"\x00" * 9 + b"\x01\xff" + raw[13:16]
+    )
+    sn_raw = socket.inet_pton(socket.AF_INET6, sn)
+    sn_mac = "33:33:" + ":".join(f"{b:02x}" for b in sn_raw[12:16])
+    ns = (
+        Ether(dst=sn_mac, src=net.my_mac, type=0x86DD)
+        / IPv6(src=PEER_IP6, dst=sn, hlim=255)
+        / ICMPv6ND_NS(tgt=STACK_IP6)
+        / ICMPv6NDOptSrcLLAddr(lladdr=net.my_mac)
+    )
+    net.send(bytes(ns), "ndp6-prime")
+    time.sleep(SETTLE)
+
+
 def liveness_probe(net, sport):
-    """One clean handshake, echo, and edge-RST teardown. The teardown
-    frees the child slot at ingest, so probes never leak descriptor
-    slots even at the fixed table bound."""
+    """One clean IPv4 TCP echo round-trip with teardown plus an ICMPv6
+    echo check."""
     syn = TCP(sport=sport, dport=ECHO_PORT, flags="S", seq=SYN_SEQ)
     if net.build(syn) is False:
         raise ProbeFail("probe SYN never reached the wire")
@@ -929,25 +1137,54 @@ def liveness_probe(net, sport):
             ack=ack_n,
         )
     )
+    # ICMPv6 Echo liveness check.
+    echo6_seq = sport & 0xFFFF
+    net.build6(ICMPv6EchoRequest(id=0x5555, seq=echo6_seq, data=b"v6ok"))
+
+    def want_echo6(r):
+        try:
+            pkt = Ether(r)
+            return (
+                ICMPv6EchoReply in pkt
+                and pkt[ICMPv6EchoReply].id == 0x5555
+                and pkt[ICMPv6EchoReply].seq == echo6_seq
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    if net.wait_stack(want_echo6, PROBE_WAIT) is None:
+        raise ProbeFail("no ICMPv6 EchoReply for probe seq " + str(echo6_seq))
 
 
 def scrub(net, syn_raw, synack_raw):
     """Edge RST that frees a half-open child the runner opened for a
-    fuzzer SYN. Left alone, those children would consume the fixed
-    descriptor-table slots until their retransmit timers expire."""
+    fuzzer IPv4 or IPv6 SYN."""
     try:
         syn, sa = Ether(syn_raw), Ether(synack_raw)
-        rst = (
-            Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
-            / IP(src=syn[IP].src, dst=STACK_IP)
-            / TCP(
-                sport=syn[TCP].sport,
-                dport=syn[TCP].dport,
-                flags="RA",
-                seq=(int(syn[TCP].seq) + 1) & 0xFFFFFFFF,
-                ack=(int(sa[TCP].seq) + 1) & 0xFFFFFFFF,
+        if IPv6 in syn and IPv6 in sa:
+            rst = (
+                Ether(dst=STACK_MAC, src=net.my_mac, type=0x86DD)
+                / IPv6(src=syn[IPv6].src, dst=STACK_IP6)
+                / TCP(
+                    sport=syn[TCP].sport,
+                    dport=syn[TCP].dport,
+                    flags="RA",
+                    seq=(int(syn[TCP].seq) + 1) & 0xFFFFFFFF,
+                    ack=(int(sa[TCP].seq) + 1) & 0xFFFFFFFF,
+                )
             )
-        )
+        else:
+            rst = (
+                Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+                / IP(src=syn[IP].src, dst=STACK_IP)
+                / TCP(
+                    sport=syn[TCP].sport,
+                    dport=syn[TCP].dport,
+                    flags="RA",
+                    seq=(int(syn[TCP].seq) + 1) & 0xFFFFFFFF,
+                    ack=(int(sa[TCP].seq) + 1) & 0xFFFFFFFF,
+                )
+            )
         raw = bytes(rst)  # scapy builds here: bad values surface now
     except Exception:  # noqa: BLE001 - odd pair: nothing to scrub
         return False
@@ -1006,8 +1243,50 @@ def scapy_phase(net, seeds, seen):
     remember("scapy/arp", mark)
 
     mark = net.mark()
-    liveness_probe(net, PROBE_TOP)  # handshake, data, echo, teardown
+    prime_ndp6(net)
+    raw6 = socket.inet_pton(socket.AF_INET6, STACK_IP6)
+    sn6 = socket.inet_ntop(
+        socket.AF_INET6, b"\xff\x02" + b"\x00" * 9 + b"\x01\xff" + raw6[13:16]
+    )
+    bad_ns = (
+        Ether(dst=STACK_MAC, src=net.my_mac, type=0x86DD)
+        / IPv6(src=PEER_IP6, dst=sn6, hlim=64)
+        / ICMPv6ND_NS(tgt=STACK_IP6)
+        / ICMPv6NDOptSrcLLAddr(lladdr=net.my_mac)
+    )
+    net.send(bytes(bad_ns), "seed-ndp6-badhlim")
+    time.sleep(SETTLE)
+    remember("scapy/ndp6", mark)
+
+    mark = net.mark()
+    net.build6(ICMPv6EchoRequest(id=0x4444, seq=1, data=b"seed6"))
+    time.sleep(SETTLE)
+    remember("scapy/icmpv6", mark)
+
+    mark = net.mark()
+    liveness_probe(net, PROBE_TOP)  # IPv4 session + ICMPv6 echo
     remember("scapy/session", mark)
+
+    mark = net.mark()
+    net.build6(TCP(sport=50141, dport=ECHO_PORT, flags="S", seq=SYN_SEQ))
+    sa6 = net.wait_stack(
+        lambda r: (lambda t: t is not None and (int(t.flags) & 0x12) == 0x12)(tcp_of(r)),
+        PROBE_WAIT,
+    )
+    if sa6 is not None:
+        iss6 = int(tcp_of(sa6).seq)
+        ack6 = (iss6 + 1) & 0xFFFFFFFF
+        net.build6(TCP(sport=50141, dport=ECHO_PORT, flags="A", seq=SYN_SEQ + 1, ack=ack6))
+        time.sleep(0.15)
+        net.build6(
+            TCP(sport=50141, dport=ECHO_PORT, flags="PA", seq=SYN_SEQ + 1, ack=ack6)
+            / Raw(load=b"seed-v6")
+        )
+        time.sleep(SETTLE)
+        net.build6(
+            TCP(sport=50141, dport=ECHO_PORT, flags="RA", seq=SYN_SEQ + 8, ack=ack6)
+        )
+    remember("scapy/session6", mark)
 
     mark = net.mark()
     net.build(TCP(sport=50041, dport=81, flags="S", seq=SYN_SEQ))  # closed port
@@ -1025,6 +1304,33 @@ def scapy_phase(net, seeds, seen):
     net.build(TCP(sport=50044, dport=ECHO_PORT, flags="SF", seq=SYN_SEQ))
     time.sleep(SETTLE)
     remember("scapy/hostile", mark)
+
+    mark = net.mark()
+    net.build6(
+        IPv6ExtHdrRouting(type=0, segleft=1, addresses=[PEER_IP6])
+        / ICMPv6EchoRequest(id=1, seq=1, data=b"rh0")
+    )
+    icmp_opt = bytes(
+        IPv6(src=PEER_IP6, dst=STACK_IP6)
+        / ICMPv6EchoRequest(id=1, seq=2, data=b"opt")
+    )[40:]
+    dstopts_pkt = (
+        Ether(dst=STACK_MAC, src=net.my_mac, type=0x86DD)
+        / IPv6(
+            src=PEER_IP6,
+            dst=STACK_IP6,
+            nh=60,
+            plen=8 + len(icmp_opt),
+            hlim=64,
+        )
+        / Raw(bytes([58, 0, 0xC5, 2, 0, 0, 1, 0]) + icmp_opt)
+    )
+    net.send(bytes(dstopts_pkt), "seed-dstopts6")
+    net.build6(ICMPv6EchoRequest(id=1, seq=3, cksum=0xBEEF, data=b"bad"))
+    net.build6(UDP(sport=5353, dport=ECHO_PORT, chksum=0) / Raw(b"u0"))
+    net.build6(TCP(sport=50144, dport=ECHO_PORT, flags="SF", seq=SYN_SEQ))
+    time.sleep(SETTLE)
+    remember("scapy/hostile6", mark)
     return None
 
 
@@ -1279,6 +1585,7 @@ def session(args):
     try:
         runner.start()
         net = Net(ring)
+        prime_ndp6(net)
 
         stats["preflight_failed"] = preflight(net, load_pinned_scenarios())
         if stats["preflight_failed"]:
@@ -1323,20 +1630,24 @@ def session(args):
             t = tcp_of(mutated)
             if t is not None:
                 flags = int(t.flags)
-                loc = (
-                    tcp_offsets(bytearray(mutated))
-                    if (flags & 0x02 and not flags & 0x10)
-                    else None
-                )
-                if loc is not None:
+                w_mut = bytearray(mutated)
+                sport_off = None
+                if flags & 0x02 and not flags & 0x10:
+                    loc4 = tcp_offsets(w_mut)
+                    if loc4 is not None:
+                        sport_off = loc4[1]
+                    else:
+                        loc6 = ipv6_l4_offsets(w_mut)
+                        if loc6 is not None and loc6[0] == 6 and loc6[2] >= loc6[1] + 20:
+                            sport_off = loc6[1]
+                if sport_off is not None:
                     # Fresh source port per SYN, so half-open children
                     # from the fuzz never collide. The SYN is kept for
                     # the scrub that frees its slot again.
-                    w = bytearray(mutated)
                     sport = POOL_BASE + (stats["injected"] % (POOL_TOP - POOL_BASE))
-                    put16(w, loc[1], sport)
-                    repair(w)
-                    mutated = bytes(w)
+                    put16(w_mut, sport_off, sport)
+                    repair(w_mut)
+                    mutated = bytes(w_mut)
                     note += " synpool" + str(sport)
                     syn_map[(sport, int(t.dport))] = mutated
                     while len(syn_map) > 256:
@@ -1480,6 +1791,7 @@ def replay(args):
                 )
                 break
         if problem is None:
+            prime_ndp6(net)
             try:
                 liveness_probe(net, PROBE_BASE + 1)
             except ProbeFail as why:
