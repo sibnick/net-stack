@@ -31,13 +31,14 @@ SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
 # runner.d carries the real main() of the tapnet runner; make test
 # builds it through its own target instead (ticket 729b145583).
-TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
+TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d tests/netkraft/af_xdp_veth.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 SHARED_SRCS := $(filter-out src/netkraft/plat/unikraft/%,$(SRCS)) src/netkraft/plat/unikraft/clock.d
 SHARED_OBJS := $(patsubst src/%.d,$(BUILD_DIR)/pic/%.o,$(SHARED_SRCS)) $(BUILD_DIR)/pic/ldc_runtime.o
 SHARED_TARGET := $(BUILD_DIR)/libnetkraft.so
 SHARED_TEST_BIN := $(BUILD_DIR)/netkraft_shared_test
+AF_XDP_VETH_BIN := $(BUILD_DIR)/netkraft_af_xdp_veth
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
 NETSEM_BIN  := $(BUILD_DIR)/netkraft_trace_replay
 PKT_BIN     := $(BUILD_DIR)/netkraft_packet_replay
@@ -84,7 +85,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared test-shared test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared test-shared test-xdp-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -384,6 +385,18 @@ test-shared: $(SHARED_TARGET) tests/netkraft/shared_abi_test.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -Isrc tests/netkraft/shared_abi_test.c -L$(BUILD_DIR) -lnetkraft -Wl,-rpath,$(abspath $(BUILD_DIR)) -o $(SHARED_TEST_BIN)
 	$(SHARED_TEST_BIN)
+
+# Hermetic Linux netns + veth AF_XDP integration test (ticket a4707b49e4).
+$(AF_XDP_VETH_BIN): $(SRCS) tests/netkraft/af_xdp_veth.d
+	@mkdir -p $(dir $@)
+	$(LDC2) $(TAPNET_DFLAGS) -link-defaultlib-shared=false -L-static $(SRCS) tests/netkraft/af_xdp_veth.d -of=$@
+
+test-xdp-veth: $(AF_XDP_VETH_BIN)
+	@if unshare -Urn true 2>/dev/null; then \
+		unshare -Urn bash -c 'ip link add nkx0 type veth peer name nkx1 && ip link set nkx0 up && ip link set nkx1 up && $(CURDIR)/$(AF_XDP_VETH_BIN) --tx-if nkx0 --rx-if nkx1'; \
+	else \
+		echo "SKIP test-xdp-veth (unshare -Urn unavailable)"; \
+	fi
 
 # TFB sample host checks use the same HTTP and response-queue headers as
 # the Unikraft app. The queue test forces a non-blocking send retry.
