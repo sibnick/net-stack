@@ -82,23 +82,48 @@ struct Services(SocketLimits L = AppLimits)
     int[MAX_ECHO] echoFds = -1;
     HttpConn[MAX_HTTP] httpConns;
     ConnSlot[MAX_CONNECT] conns;
+    bool dualStack;
 
 private:
     ubyte[1518] tx;
     ubyte[2048] scratch;
-    // One pending UDP reply while ARP resolves the peer.
+    // One pending UDP reply while ARP/NDP resolves the peer.
     ubyte[4] udpPeerIp;
+    ubyte[16] udpPeerIp6;
     ushort udpPeerPort;
     ubyte[512] udpPeerData;
     size_t udpPeerLen;
     bool udpPending;
 
 public:
-    /// Creates and binds the three listeners. Call after link().
+    /// Creates and binds the service listeners. Uses dual-stack AF_INET6
+    /// sockets when the table has an IPv6 stack linked. Call after link().
     bool setup(SocketTableT!L* t)
     {
         static immutable ubyte[4] anyIp = [0, 0, 0, 0];
+        static immutable ubyte[16] anyIp6 = (ubyte[16]).init;
         tbl = t;
+        dualStack = tbl.hasIpv6();
+        if (dualStack)
+        {
+            udpFd = tbl.socketV6(SocketType.dgram);
+            if (udpFd < 0 || tbl.bindV6(udpFd, anyIp6, UDP_ECHO_PORT) != SocketError.ok)
+                return false;
+            tcpListenFd = tbl.socketV6(SocketType.stream);
+            if (tcpListenFd < 0 || tbl.bindV6(tcpListenFd, anyIp6, TCP_ECHO_PORT) != SocketError.ok)
+                return false;
+            if (tbl.listen(tcpListenFd, 4) != SocketError.ok)
+                return false;
+            httpListenFd = tbl.socketV6(SocketType.stream);
+            if (httpListenFd < 0 || tbl.bindV6(httpListenFd, anyIp6, HTTP_PORT) != SocketError.ok)
+                return false;
+            if (tbl.listen(httpListenFd, 4) != SocketError.ok)
+                return false;
+            ctrlFd = tbl.socketV6(SocketType.dgram);
+            if (ctrlFd < 0 || tbl.bindV6(ctrlFd, anyIp6, CONTROL_PORT) != SocketError.ok)
+                return false;
+            return true;
+        }
         udpFd = tbl.socket(SocketType.dgram);
         if (udpFd < 0 || tbl.bind(udpFd, anyIp, UDP_ECHO_PORT) != SocketError.ok)
             return false;
@@ -136,9 +161,19 @@ private:
     void stepControl(ulong nowMs, FrameSink sink, void* ctx)
     {
         size_t n;
-        ubyte[4] src;
         ushort srcPort;
-        if (tbl.recvFrom(ctrlFd, scratch[], n, src, srcPort) == SocketError.ok && n > 0)
+        SocketError cmdErr;
+        if (dualStack)
+        {
+            ubyte[16] src6;
+            cmdErr = tbl.recvFromV6(ctrlFd, scratch[], n, src6, srcPort);
+        }
+        else
+        {
+            ubyte[4] src;
+            cmdErr = tbl.recvFrom(ctrlFd, scratch[], n, src, srcPort);
+        }
+        if (cmdErr == SocketError.ok && n > 0)
             runCommand(scratch[0 .. n], nowMs, sink, ctx);
         foreach (k; 0 .. MAX_CONNECT)
         {
@@ -243,20 +278,42 @@ private:
         if (!udpPending)
         {
             size_t n;
-            ubyte[4] src;
             ushort port;
-            const SocketError re = tbl.recvFrom(udpFd, scratch[], n, src, port);
-            if (re != SocketError.ok || n == 0)
-                return;
-            udpPeerIp = src;
+            SocketError re;
+            if (dualStack)
+            {
+                ubyte[16] src6;
+                re = tbl.recvFromV6(udpFd, scratch[], n, src6, port);
+                if (re != SocketError.ok || n == 0)
+                    return;
+                udpPeerIp6 = src6;
+            }
+            else
+            {
+                ubyte[4] src;
+                re = tbl.recvFrom(udpFd, scratch[], n, src, port);
+                if (re != SocketError.ok || n == 0)
+                    return;
+                udpPeerIp = src;
+            }
             udpPeerPort = port;
             udpPeerLen = n < udpPeerData.length ? n : udpPeerData.length;
             udpPeerData[0 .. udpPeerLen] = scratch[0 .. udpPeerLen];
             udpPending = true;
         }
-        size_t written, txLen;
-        const SocketError se = tbl.sendTo(udpFd, udpPeerIp, udpPeerPort,
-                udpPeerData[0 .. udpPeerLen], nowMs, tx[], written, txLen);
+        size_t txLen;
+        SocketError se;
+        if (dualStack)
+        {
+            se = tbl.sendToV6(udpFd, udpPeerIp6, udpPeerPort,
+                    udpPeerData[0 .. udpPeerLen], nowMs, tx[], txLen);
+        }
+        else
+        {
+            size_t written;
+            se = tbl.sendTo(udpFd, udpPeerIp, udpPeerPort,
+                    udpPeerData[0 .. udpPeerLen], nowMs, tx[], written, txLen);
+        }
         if (txLen > 0)
             sink(tx[0 .. txLen], ctx);
         if (se == SocketError.ok)
@@ -266,8 +323,19 @@ private:
     void stepAccepts(ulong nowMs, FrameSink sink, void* ctx)
     {
         int child;
-        ubyte[4] peerIp;
         ushort peerPort;
+        if (dualStack)
+        {
+            ubyte[16] peerIp6;
+            while (tbl.acceptV6(tcpListenFd, child, peerIp6, peerPort) == SocketError.ok)
+                if (!addEcho(child))
+                    closeFd(child, nowMs, sink, ctx);
+            while (tbl.acceptV6(httpListenFd, child, peerIp6, peerPort) == SocketError.ok)
+                if (!addHttp(child))
+                    closeFd(child, nowMs, sink, ctx);
+            return;
+        }
+        ubyte[4] peerIp;
         while (tbl.accept(tcpListenFd, child, peerIp, peerPort) == SocketError.ok)
             if (!addEcho(child))
                 closeFd(child, nowMs, sink, ctx);

@@ -21,6 +21,7 @@ import time
 
 IFACE = "nktap0"
 STACK_IP = sys.argv[1] if len(sys.argv) > 1 else "10.88.0.2"
+STACK_IP6 = sys.argv[2] if len(sys.argv) > 2 else ""
 PEER_IP = "10.88.0.1"
 PEER_MAC = None  # learned from the interface below
 ETH_P_ARP = 0x0806
@@ -128,8 +129,62 @@ def http_ok():
     print("PASS http: port 80 answered 200 OK")
 
 
+def tcp6_echo():
+    payload = b"tapnet-smoke-tcp6-7"
+    with socket.create_connection((STACK_IP6, 7), timeout=10) as s:
+        s.sendall(payload)
+        got = b""
+        deadline = time.time() + 10.0
+        while got != payload and time.time() < deadline:
+            chunk = s.recv(len(payload) - len(got))
+            if not chunk:
+                break
+            got += chunk
+    if got != payload:
+        raise AssertionError(f"tcp6 echo got {got!r}, want {payload!r}")
+    print("PASS tcp6-echo: port 7 echoed over IPv6")
+
+
+def udp6_echo():
+    payload = b"tapnet-smoke-udp6-7"
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    s.settimeout(10)
+    try:
+        for _ in range(3):  # retry covers initial NDP resolution
+            s.sendto(payload, (STACK_IP6, 7))
+            try:
+                got, _ = s.recvfrom(4096)
+                if got == payload:
+                    print("PASS udp6-echo: port 7 echoed over IPv6")
+                    return
+            except socket.timeout:
+                continue
+        raise AssertionError("udp6 echo mismatch or timeout")
+    finally:
+        s.close()
+
+
+def http6_ok():
+    with socket.create_connection((STACK_IP6, 80), timeout=10) as s:
+        s.sendall(b"GET /status HTTP/1.1\r\nHost: netkraft\r\n\r\n")
+        data = b""
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    if not data.startswith(b"HTTP/1.0 200 OK"):
+        raise AssertionError(f"http6 responder replied {data[:40]!r}")
+    if b"netkraft" not in data:
+        raise AssertionError("http6 body missing")
+    print("PASS http6: port 80 answered 200 OK over IPv6")
+
+
 def main():
     checks = [arp_probe, tcp_echo, udp_echo, http_ok]
+    if STACK_IP6:
+        checks.extend([tcp6_echo, udp6_echo, http6_ok])
     failed = 0
     for check in checks:
         try:

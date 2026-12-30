@@ -12,12 +12,16 @@ ready="${art}/runner.ready"
 device=nktap0
 stack_ip=10.88.0.2
 peer_ip=10.88.0.1
+stack_ip6=fd00:88::2
+peer_ip6=fd00:88::1
 
 rm -f "${ready}"
 "${runner}" \
     --device "${device}" \
     --ip "${stack_ip}" \
     --netmask 255.255.255.0 \
+    --ipv6 "${stack_ip6}" \
+    --gw6 "${peer_ip6}" \
     --mac 02:00:00:00:00:02 \
     --ready "${ready}" \
     --trace "${art}/tap-frames.jsonl" \
@@ -40,8 +44,10 @@ done
 
 ip link set "${device}" up || fail "cannot bring ${device} up"
 ip addr add "${peer_ip}/24" dev "${device}" || fail "cannot address ${device}"
+sysctl -qw "net.ipv6.conf.${device}.disable_ipv6=0" 2>/dev/null || true
+ip -6 addr add "${peer_ip6}/64" dev "${device}" nodad || fail "cannot add IPv6 address"
 
-python3 /netkraft/tests/conformance/smoke_peer.py "${stack_ip}"
+python3 /netkraft/tests/conformance/smoke_peer.py "${stack_ip}" "${stack_ip6}"
 rc=$?
 
 kill "${runner_pid}" 2>/dev/null

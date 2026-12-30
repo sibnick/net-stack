@@ -21,9 +21,12 @@ import netkraft.conformance.tapnet.mediator;
 import netkraft.conformance.tapnet.scenario;
 import netkraft.meta.config : TestLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6Stack;
+import netkraft.net.ipv6.ndp : buildNdpNaFrame, buildNdpNsFrame;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
-import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
+import netkraft.net.wire.checksum : icmpv6Checksum, internetChecksum,
+    tcpChecksum, tcpv6Checksum, udpv6Checksum;
 import netkraft.plat.host.apps;
 import netkraft.plat.host.tuntap : setNonBlocking;
 import netkraft.posix.socket;
@@ -36,6 +39,12 @@ private static immutable ubyte[4] STACK_IP = [10, 88, 0, 2];
 private static immutable ubyte[6] STACK_MAC = [0x02, 0, 0, 0, 0, 2];
 private static immutable ubyte[4] PEER_IP = [10, 88, 0, 1];
 private static immutable ubyte[6] PEER_MAC = [0x02, 0, 0, 0, 0, 1];
+private static immutable ubyte[16] STACK_IP6 = [
+    0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+];
+private static immutable ubyte[16] PEER_IP6 = [
+    0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+];
 private static immutable ubyte[6] BROADCAST = [
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 ];
@@ -57,6 +66,7 @@ private struct Fixture
     ubyte[8192] traceBuf;
     size_t traceLen;
     Ipv4Stack stack;
+    Ipv6Stack stack6;
     UdpEndpoint udp;
     TcpEndpoint tcp;
     SocketTable tbl;
@@ -113,6 +123,49 @@ public:
         cfg.gateway = [0, 0, 0, 0];
         cfg.localMac = STACK_MAC;
         if (!stack.init(cfg) || !tbl.link(&stack, &udp, &tcp))
+            return false;
+        linked = true;
+        if (!svc.setup(&tbl))
+            return false;
+        return med.setup(devFd, sc, traceFd);
+    }
+
+    /// Dual-stack socketpair fixture: IPv4 + IPv6 stacks + services + mediator.
+    @trusted bool bringUpDual(const(char)[] scenarioJson)
+    {
+        dispose();
+        traceLen = 0;
+        clock = 10_000;
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0)
+            return false;
+        peerFd = sv[0];
+        devFd = sv[1];
+        if (!setNonBlocking(peerFd) || !setNonBlocking(devFd))
+            return false;
+        int[2] fds;
+        if (pipe(fds) != 0)
+            return false;
+        traceReadFd = fds[0];
+        traceFd = fds[1];
+        if (!setNonBlocking(traceReadFd))
+            return false;
+        Scenario sc;
+        size_t line;
+        if (!parseScenario(scenarioJson, sc, line))
+            return false;
+        Ipv4Config cfg;
+        cfg.localIp = STACK_IP;
+        cfg.netmask = [255, 255, 255, 0];
+        cfg.gateway = [0, 0, 0, 0];
+        cfg.localMac = STACK_MAC;
+        Ipv6Config cfg6;
+        cfg6.localIp = STACK_IP6;
+        cfg6.prefixLen = 64;
+        cfg6.gateway = PEER_IP6;
+        cfg6.localMac = STACK_MAC;
+        cfg6.skipDad = true;
+        if (!stack.init(cfg) || !stack6.init(cfg6, clock)
+                || !tbl.link(&stack, &udp, &tcp) || !tbl.linkV6(&stack6))
             return false;
         linked = true;
         if (!svc.setup(&tbl))
@@ -506,4 +559,253 @@ unittest
     assert(echoed, "echo bytes must return through the mediator");
     assert(f.traceHas(`"act":"emit"`), "service frames are traced");
     f.dispose();
+}
+
+// -- IPv6 frame builders & dual-stack selftests -------------------------------
+
+private size_t buildIcmpv6Echo(const(ubyte)[] payload, ubyte[] buf) pure @nogc nothrow
+{
+    buf[0 .. 6] = STACK_MAC;
+    buf[6 .. 12] = PEER_MAC;
+    putU16(buf[12 .. 14], 0x86DD);
+    immutable size_t icmpLen = 8 + payload.length;
+    buf[14] = 0x60;
+    buf[15] = 0;
+    buf[16] = 0;
+    buf[17] = 0;
+    putU16(buf[18 .. 20], cast(ushort) icmpLen);
+    buf[20] = 58; // ICMPv6
+    buf[21] = 64; // Hop Limit
+    buf[22 .. 38] = PEER_IP6;
+    buf[38 .. 54] = STACK_IP6;
+    buf[54] = 128; // Echo Request
+    buf[55] = 0;
+    putU16(buf[56 .. 58], 0);
+    putU16(buf[58 .. 60], 0x1234);
+    putU16(buf[60 .. 62], 1);
+    buf[62 .. 62 + payload.length] = payload;
+    putU16(buf[56 .. 58], icmpv6Checksum(PEER_IP6, STACK_IP6, buf[54 .. 54 + icmpLen]));
+    return 54 + icmpLen;
+}
+
+private size_t buildTcpV6(uint seq, uint ack, ubyte flags, ushort window,
+        const(ubyte)[] payload, ubyte[] buf) pure @nogc nothrow
+{
+    buf[0 .. 6] = STACK_MAC;
+    buf[6 .. 12] = PEER_MAC;
+    putU16(buf[12 .. 14], 0x86DD);
+    immutable size_t l4Len = 20 + payload.length;
+    buf[14] = 0x60;
+    buf[15] = 0;
+    buf[16] = 0;
+    buf[17] = 0;
+    putU16(buf[18 .. 20], cast(ushort) l4Len);
+    buf[20] = 6; // TCP
+    buf[21] = 64; // Hop Limit
+    buf[22 .. 38] = PEER_IP6;
+    buf[38 .. 54] = STACK_IP6;
+    putU16(buf[54 .. 56], PEER_PORT);
+    putU16(buf[56 .. 58], TCP_ECHO_PORT);
+    putU32(buf[58 .. 62], seq);
+    putU32(buf[62 .. 66], ack);
+    buf[66] = cast(ubyte)(5 << 4);
+    buf[67] = flags;
+    putU16(buf[68 .. 70], window);
+    putU16(buf[70 .. 72], 0);
+    putU16(buf[72 .. 74], 0);
+    buf[74 .. 74 + payload.length] = payload;
+    putU16(buf[72 .. 74], tcpv6Checksum(PEER_IP6, STACK_IP6, buf[54 .. 54 + l4Len]));
+    return 54 + l4Len;
+}
+
+private size_t buildUdpV6(const(ubyte)[] payload, ubyte[] buf) pure @nogc nothrow
+{
+    buf[0 .. 6] = STACK_MAC;
+    buf[6 .. 12] = PEER_MAC;
+    putU16(buf[12 .. 14], 0x86DD);
+    immutable size_t l4Len = 8 + payload.length;
+    buf[14] = 0x60;
+    buf[15] = 0;
+    buf[16] = 0;
+    buf[17] = 0;
+    putU16(buf[18 .. 20], cast(ushort) l4Len);
+    buf[20] = 17; // UDP
+    buf[21] = 64;
+    buf[22 .. 38] = PEER_IP6;
+    buf[38 .. 54] = STACK_IP6;
+    putU16(buf[54 .. 56], PEER_PORT);
+    putU16(buf[56 .. 58], UDP_ECHO_PORT);
+    putU16(buf[58 .. 60], cast(ushort) l4Len);
+    putU16(buf[60 .. 62], 0);
+    buf[62 .. 62 + payload.length] = payload;
+    putU16(buf[60 .. 62], udpv6Checksum(PEER_IP6, STACK_IP6, buf[54 .. 54 + l4Len]));
+    return 54 + l4Len;
+}
+
+/// Performs a real RFC 4861 NS->NA exchange so the stack learns PEER_MAC.
+private void resolvePeerNdp(ref Fixture f)
+{
+    ubyte[128] ns;
+    size_t nsLen = buildNdpNsFrame(PEER_MAC, PEER_IP6, STACK_IP6,
+            false, true, PEER_MAC, ns[]);
+    assert(nsLen > 0 && f.peerSend(ns[0 .. nsLen]));
+    f.advance(2);
+    size_t got;
+    assert(f.peerRecv(ns[], got) && isIpv6(ns[0 .. got]) && ns[54] == 136,
+            "stack must reply with NDP Neighbor Advertisement");
+}
+
+private bool isIpv6(const(ubyte)[] frame) pure @nogc nothrow
+{
+    return frame.length >= 54 && be16(frame[12 .. 14]) == 0x86DD;
+}
+
+@("dual-stack selftest: ICMPv6, TCPv6, UDPv6, ARP, and TCPv4 on one fixture")
+unittest
+{
+    static Fixture f;
+    assert(f.bringUpDual(`{ "rules": [] }`));
+    ubyte[1518] buf;
+    size_t got;
+
+    // 1. ICMPv6 Echo Reply.
+    immutable size_t en = buildIcmpv6Echo(cast(const(ubyte)[]) "v6", buf[]);
+    assert(f.peerSend(buf[0 .. en]));
+    f.advance(2);
+    assert(f.peerRecv(buf[], got) && isIpv6(buf[0 .. got]) && buf[54] == 129);
+
+    // 2. TCPv6 handshake + echo (after real RFC 4861 NS->NA resolution).
+    resolvePeerNdp(f);
+    immutable size_t sn = buildTcpV6(2000, 0, TCP_SYN, 65535, null, buf[]);
+    assert(f.peerSend(buf[0 .. sn]));
+    f.advance(2);
+    assert(f.peerRecv(buf[], got) && isIpv6(buf[0 .. got])
+            && (buf[67] & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK));
+    immutable uint ack6 = (cast(uint) buf[58] << 24 | cast(uint) buf[59] << 16
+            | cast(uint) buf[60] << 8 | buf[61]) + 1;
+    immutable size_t an = buildTcpV6(2001, ack6, TCP_ACK | TCP_PSH, 65535,
+            cast(const(ubyte)[]) "hi6", buf[]);
+    assert(f.peerSend(buf[0 .. an]));
+    bool tcp6Echoed;
+    foreach (_; 0 .. 8)
+    {
+        f.advance(3);
+        while (f.peerRecv(buf[], got))
+        {
+            if (isIpv6(buf[0 .. got]) && buf[20] == 6)
+            {
+                immutable size_t total = 54 + be16(buf[18 .. 20]);
+                immutable size_t doff = 54 + cast(size_t)(buf[66] >> 4) * 4;
+                if (total > doff && buf[doff .. total] == cast(const(ubyte)[]) "hi6")
+                    tcp6Echoed = true;
+            }
+        }
+        if (tcp6Echoed)
+            break;
+    }
+    assert(tcp6Echoed, "TCPv6 echo must return");
+
+    // 3. UDPv6 echo.
+    immutable size_t un = buildUdpV6(cast(const(ubyte)[]) "u6", buf[]);
+    assert(f.peerSend(buf[0 .. un]));
+    bool udp6Echoed;
+    foreach (_; 0 .. 5)
+    {
+        f.advance(3);
+        while (f.peerRecv(buf[], got))
+            if (isIpv6(buf[0 .. got]) && buf[20] == 17
+                    && got >= 64 && buf[62 .. 64] == cast(const(ubyte)[]) "u6")
+                udp6Echoed = true;
+        if (udp6Echoed)
+            break;
+    }
+    assert(udp6Echoed, "UDPv6 echo must return");
+
+    // 4. IPv4 ARP + TCPv4 echo on the same dual-stack fixture.
+    immutable size_t arpN = buildArpRequest(STACK_IP, buf[]);
+    assert(f.peerSend(buf[0 .. arpN]));
+    f.advance(2);
+    assert(f.peerRecv(buf[], got) && be16(buf[12 .. 14]) == 0x0806);
+    uint peerAck;
+    assert(handshake(f, peerAck) == 1, "IPv4 handshake on dual-stack fixture");
+    f.dispose();
+}
+
+@("mediator IPv6 drop, mutate with checksum repair, and corrupt discard")
+unittest
+{
+    // Drop by IPv6 src + icmpv6.
+    static Fixture fDrop;
+    assert(fDrop.bringUpDual(`{ "rules": [
+        { "dir": "in", "match": { "src": "fd00::1", "proto": "icmpv6" }, "action": "drop" },
+        { "dir": "in", "match": { "proto": "ipv6", "dport": 7 }, "action": "drop" }
+    ] }`));
+    ubyte[1518] buf;
+    immutable size_t en = buildIcmpv6Echo(cast(const(ubyte)[]) "v6", buf[]);
+    assert(fDrop.peerSend(buf[0 .. en]));
+    fDrop.advance(3);
+    assert(fDrop.peerEmpty(), "dropped ICMPv6 echo must not answer");
+    immutable size_t sn = buildTcpV6(2000, 0, TCP_SYN, 65535, null, buf[]);
+    assert(fDrop.peerSend(buf[0 .. sn]));
+    fDrop.advance(3);
+    assert(fDrop.peerEmpty(), "dropped TCPv6 SYN must not answer");
+    fDrop.dispose();
+
+    // Mutate ipv6.hlim, ipv6.tc, ipv6.nh, ipv6.ext_nh, icmpv6.type, tcp.window (with csum repair).
+    Frame fr;
+    Meta m;
+    fr.len = buildIcmpv6Echo(cast(const(ubyte)[]) "ab", fr.data[]);
+    assert(frameMeta(fr.bytes(), m) && m.ipv6 && m.icmpv6);
+    assert(Mediator.editField(fr, m, RuleField.ipv6HopLimit, 254));
+    assert(fr.data[21] == 254);
+    assert(Mediator.editField(fr, m, RuleField.ipv6TrafficClass, 0xAB));
+    assert((fr.data[14] & 0xF0) == 0x60 && (fr.data[14] & 0x0F) == 0x0A
+            && (fr.data[15] & 0xF0) == 0xB0);
+    assert(Mediator.editField(fr, m, RuleField.icmpv6Type, 128));
+    Mediator.refixChecksums(fr, m, RuleField.icmpv6Type);
+    assert(icmpv6Checksum(m.src6, m.dst6, fr.data[m.l4Off .. m.l4Off + m.l4Len]) == 0);
+    assert(Mediator.corruptChecksum(fr, m, RuleField.icmpv6Checksum));
+    assert(icmpv6Checksum(m.src6, m.dst6, fr.data[m.l4Off .. m.l4Off + m.l4Len]) != 0);
+
+    // Mutate ext_nh on a DestOpts-wrapped IPv6 TCP frame.
+    Frame fe;
+    fe.len = 54 + 8 + 20;
+    fe.data[0 .. fe.len] = 0;
+    fe.data[12] = 0x86;
+    fe.data[13] = 0xDD;
+    fe.data[14] = 0x60;
+    putU16(fe.data[18 .. 20], 28);
+    fe.data[20] = 60; // DestOpts
+    fe.data[21] = 64;
+    fe.data[22 .. 38] = PEER_IP6;
+    fe.data[38 .. 54] = STACK_IP6;
+    fe.data[54] = 6; // TCP next header inside DestOpts
+    fe.data[55] = 0; // 8-byte extension header
+    fe.data[56] = 1; // PadN
+    fe.data[57] = 4;
+    putU16(fe.data[62 .. 64], PEER_PORT);
+    putU16(fe.data[64 .. 66], TCP_ECHO_PORT);
+    assert(frameMeta(fe.bytes(), m) && m.ipv6 && m.extHdrLen == 8 && m.proto == 6 && m.l4);
+    assert(Mediator.editField(fe, m, RuleField.ipv6ExtNextHeader, 17));
+    assert(fe.data[54] == 17);
+    assert(Mediator.editField(fe, m, RuleField.tcpWindow, 4096));
+    Mediator.refixChecksums(fe, m, RuleField.tcpWindow);
+    assert(tcpv6Checksum(m.src6, m.dst6, fe.data[m.l4Off .. m.l4Off + m.l4Len]) == 0);
+    assert(Mediator.corruptChecksum(fe, m, RuleField.tcpChecksum));
+    assert(tcpv6Checksum(m.src6, m.dst6, fe.data[m.l4Off .. m.l4Off + m.l4Len]) != 0);
+
+    // Corrupt ICMPv6/TCPv6/UDPv6 checksums on live dual-stack fixture -> silent discard.
+    static Fixture fCor;
+    assert(fCor.bringUpDual(`{ "rules": [
+        { "dir": "in", "match": { "proto": "icmpv6" }, "action": "corrupt", "field": "icmpv6.checksum" },
+        { "dir": "in", "match": { "proto": "tcp" }, "action": "corrupt", "field": "tcp.checksum" },
+        { "dir": "in", "match": { "proto": "udp" }, "action": "corrupt", "field": "udp.checksum" }
+    ] }`));
+    assert(fCor.peerSend(buf[0 .. buildIcmpv6Echo(cast(const(ubyte)[]) "x", buf[])]));
+    assert(fCor.peerSend(buf[0 .. buildTcpV6(2000, 0, TCP_SYN, 65535, null, buf[])]));
+    assert(fCor.peerSend(buf[0 .. buildUdpV6(cast(const(ubyte)[]) "x", buf[])]));
+    fCor.advance(5);
+    assert(fCor.peerEmpty(), "corrupted IPv6 frames must be discarded");
+    assert(fCor.traceHas(`"act":"corrupt"`));
+    fCor.dispose();
 }

@@ -16,7 +16,8 @@
 module netkraft.conformance.tapnet.mediator;
 
 import netkraft.conformance.tapnet.scenario;
-import netkraft.net.wire.checksum : internetChecksum, tcpChecksum, udpChecksum;
+import netkraft.net.wire.checksum : icmpv6Checksum, internetChecksum,
+    tcpChecksum, tcpv6Checksum, udpChecksum, udpv6Checksum;
 import netkraft.plat.host.tuntap : readFrame, writeFrame;
 
 @safe @nogc nothrow:
@@ -46,14 +47,20 @@ struct Meta
 {
 @safe @nogc nothrow:
     ushort ethType;
-    ubyte proto; // IPv4 protocol, or 0 for non-IP
+    ubyte proto; // IPv4 protocol / IPv6 final next header, or 0 for non-IP
+    ubyte firstNextHdr; // IPv6 initial Next Header field
     ubyte[4] src;
     ubyte[4] dst;
+    ubyte[16] src6;
+    ubyte[16] dst6;
     ushort sport, dport;
     bool ip;
+    bool ipv6;
+    bool icmpv6;
     bool l4;
     size_t ipOff; // fixed ETH_HLEN
     size_t ihl;
+    size_t extHdrLen;
     size_t l4Off;
     size_t l4Len;
 }
@@ -280,18 +287,36 @@ private:
     {
         if (r.hasProto)
         {
-            immutable ushort got = m.ip ? m.proto : m.ethType;
-            if (r.proto == 4) // ip-any
+            if (r.proto == 4) // ip-any (IPv4)
             {
                 if (!m.ip)
                     return false;
             }
-            else if (r.proto != got)
+            else if (r.proto == 0x86DD) // ipv6-any
+            {
+                if (!m.ipv6)
+                    return false;
+            }
+            else if (m.ip)
+            {
+                if (m.proto != r.proto)
+                    return false;
+            }
+            else if (m.ipv6)
+            {
+                if (m.proto != r.proto && m.firstNextHdr != r.proto)
+                    return false;
+            }
+            else if (m.ethType != r.proto)
                 return false;
         }
-        if (r.hasSrc && m.src != r.srcIp)
+        if (r.hasSrc && (!(m.ip || m.ethType == 0x0806) || m.src != r.srcIp))
             return false;
-        if (r.hasDst && m.dst != r.dstIp)
+        if (r.hasDst && (!(m.ip || m.ethType == 0x0806) || m.dst != r.dstIp))
+            return false;
+        if (r.hasSrc6 && (!m.ipv6 || m.src6 != r.srcIp6))
+            return false;
+        if (r.hasDst6 && (!m.ipv6 || m.dst6 != r.dstIp6))
             return false;
         if (r.hasSport && (!m.l4 || m.sport != r.sport))
             return false;
@@ -305,7 +330,7 @@ private:
     /// Writes value into one named header field. Returns false when
     /// the frame carries no such field. Checksum repair is the
     /// caller's job (refixChecksums).
-    static bool editField(ref Frame f, const ref Meta m, RuleField field, uint value) pure
+    package static bool editField(ref Frame f, const ref Meta m, RuleField field, uint value) pure
     {
         final switch (field)
         {
@@ -313,6 +338,7 @@ private:
         case RuleField.ipChecksum:
         case RuleField.tcpChecksum:
         case RuleField.udpChecksum:
+        case RuleField.icmpv6Checksum:
             return false; // checksums move only through corruptChecksum
         case RuleField.ipTtl:
             if (!m.ip)
@@ -375,21 +401,76 @@ private:
                 return false;
             putBe16(f.data[m.l4Off + 4 .. m.l4Off + 6], cast(ushort) value);
             return true;
+        case RuleField.ipv6HopLimit:
+            if (!m.ipv6)
+                return false;
+            f.data[m.ipOff + 7] = cast(ubyte) value;
+            return true;
+        case RuleField.ipv6NextHeader:
+            if (!m.ipv6)
+                return false;
+            f.data[m.ipOff + 6] = cast(ubyte) value;
+            return true;
+        case RuleField.ipv6TrafficClass:
+            if (!m.ipv6)
+                return false;
+            f.data[m.ipOff] = cast(ubyte)((f.data[m.ipOff] & 0xF0) | ((value >> 4) & 0x0F));
+            f.data[m.ipOff + 1] = cast(ubyte)((f.data[m.ipOff + 1] & 0x0F) | ((value & 0x0F) << 4));
+            return true;
+        case RuleField.ipv6ExtNextHeader:
+            if (!m.ipv6 || m.extHdrLen < 8)
+                return false;
+            f.data[m.ipOff + 40] = cast(ubyte) value;
+            return true;
+        case RuleField.icmpv6Type:
+            if (!m.ipv6 || !m.icmpv6 || m.l4Len < 8)
+                return false;
+            f.data[m.l4Off] = cast(ubyte) value;
+            return true;
+        case RuleField.icmpv6Code:
+            if (!m.ipv6 || !m.icmpv6 || m.l4Len < 8)
+                return false;
+            f.data[m.l4Off + 1] = cast(ubyte) value;
+            return true;
         }
     }
 
     /// Restores header and transport checksums after a field edit so
     /// the mutation stays the only observable change.
-    static void refixChecksums(ref Frame f, const ref Meta m, RuleField field)
+    package static void refixChecksums(ref Frame f, const ref Meta m, RuleField field)
     {
-        if (!m.ip)
-            return;
-        immutable bool ipDirty = field == RuleField.ipTtl
-            || field == RuleField.ipId || field == RuleField.ipFlags;
         immutable bool l4Dirty = m.l4 && (field == RuleField.tcpSeq || field == RuleField.tcpAck
                 || field == RuleField.tcpFlags || field == RuleField.tcpWindow || field == RuleField.tcpSport
                 || field == RuleField.tcpDport || field == RuleField.udpSport
                 || field == RuleField.udpDport || field == RuleField.udpLen);
+        if (m.ipv6)
+        {
+            immutable size_t end6 = m.l4Off + m.l4Len;
+            if (l4Dirty && m.proto == 6 && m.l4Len >= 20 && end6 <= f.len)
+            {
+                ubyte[] seg = f.data[m.l4Off .. end6];
+                putBe16(seg[16 .. 18], 0);
+                putBe16(seg[16 .. 18], tcpv6Checksum(m.src6, m.dst6, seg));
+            }
+            else if (l4Dirty && m.proto == 17 && m.l4Len >= 8 && end6 <= f.len)
+            {
+                ubyte[] seg = f.data[m.l4Off .. end6];
+                putBe16(seg[6 .. 8], 0);
+                putBe16(seg[6 .. 8], udpv6Checksum(m.src6, m.dst6, seg));
+            }
+            else if ((field == RuleField.icmpv6Type || field == RuleField.icmpv6Code)
+                    && m.icmpv6 && m.l4Len >= 8 && end6 <= f.len)
+            {
+                ubyte[] seg = f.data[m.l4Off .. end6];
+                putBe16(seg[2 .. 4], 0);
+                putBe16(seg[2 .. 4], icmpv6Checksum(m.src6, m.dst6, seg));
+            }
+            return;
+        }
+        if (!m.ip)
+            return;
+        immutable bool ipDirty = field == RuleField.ipTtl
+            || field == RuleField.ipId || field == RuleField.ipFlags;
         ubyte[] ip = f.data[m.ipOff .. f.len];
         immutable ushort totalLen = be16(ip[2 .. 4]);
         if (ipDirty)
@@ -415,13 +496,11 @@ private:
 
     /// Writes a checksum value that is never correct and never the
     /// TCP/UDP "checksum absent" zero.
-    static bool corruptChecksum(ref Frame f, const ref Meta m, RuleField field)
+    package static bool corruptChecksum(ref Frame f, const ref Meta m, RuleField field)
     {
-        if (!m.ip)
+        if (!m.ip && !m.ipv6)
             return false;
-        ubyte[] ip = f.data[m.ipOff .. f.len];
-        immutable ushort totalLen = be16(ip[2 .. 4]);
-        immutable size_t end = m.ipOff + totalLen;
+        immutable size_t end = m.l4Off + m.l4Len;
         final switch (field)
         {
         case RuleField.none:
@@ -437,27 +516,48 @@ private:
         case RuleField.udpSport:
         case RuleField.udpDport:
         case RuleField.udpLen:
+        case RuleField.ipv6HopLimit:
+        case RuleField.ipv6NextHeader:
+        case RuleField.ipv6TrafficClass:
+        case RuleField.ipv6ExtNextHeader:
+        case RuleField.icmpv6Type:
+        case RuleField.icmpv6Code:
             return false; // corrupt only selects checksum fields
         case RuleField.ipChecksum:
+            if (!m.ip)
+                return false;
+            ubyte[] ip = f.data[m.ipOff .. f.len];
             putBe16(ip[10 .. 12], 0);
             immutable ushort want = internetChecksum(ip[0 .. m.ihl]);
             putBe16(ip[10 .. 12], wrongChecksum(want));
             return true;
         case RuleField.tcpChecksum:
-            if (!m.l4 || m.proto != 6 || end < m.l4Off + 20)
+            if (!m.l4 || m.proto != 6 || m.l4Len < 20 || end > f.len)
                 return false;
             ubyte[] tseg = f.data[m.l4Off .. end];
             putBe16(tseg[16 .. 18], 0);
-            immutable ushort twant = tcpChecksum(m.src, m.dst, tseg);
+            immutable ushort twant = m.ipv6
+                ? tcpv6Checksum(m.src6, m.dst6, tseg)
+                : tcpChecksum(m.src, m.dst, tseg);
             putBe16(tseg[16 .. 18], wrongChecksum(twant));
             return true;
         case RuleField.udpChecksum:
-            if (!m.l4 || m.proto != 17 || end < m.l4Off + 8)
+            if (!m.l4 || m.proto != 17 || m.l4Len < 8 || end > f.len)
                 return false;
             ubyte[] useg = f.data[m.l4Off .. end];
             putBe16(useg[6 .. 8], 0);
-            immutable ushort uwant = udpChecksum(m.src, m.dst, useg);
+            immutable ushort uwant = m.ipv6
+                ? udpv6Checksum(m.src6, m.dst6, useg)
+                : udpChecksum(m.src, m.dst, useg);
             putBe16(useg[6 .. 8], wrongChecksum(uwant));
+            return true;
+        case RuleField.icmpv6Checksum:
+            if (!m.ipv6 || !m.icmpv6 || m.l4Len < 8 || end > f.len)
+                return false;
+            ubyte[] iseg = f.data[m.l4Off .. end];
+            putBe16(iseg[2 .. 4], 0);
+            immutable ushort iwant = icmpv6Checksum(m.src6, m.dst6, iseg);
+            putBe16(iseg[2 .. 4], wrongChecksum(iwant));
             return true;
         }
     }
@@ -516,6 +616,69 @@ bool frameMeta(const(ubyte)[] f, out Meta m) pure @nogc nothrow
             return false;
         m.src = [f[28], f[29], f[30], f[31]];
         m.dst = [f[38], f[39], f[40], f[41]];
+        return true;
+    }
+    if (m.ethType == 0x86DD)
+    {
+        if (f.length < 54)
+            return false;
+        if ((f[14] >> 4) != 6)
+            return false;
+        immutable size_t payloadLen = be16(f[18 .. 20]);
+        if (54 + payloadLen > f.length)
+            return false;
+        m.ipv6 = true;
+        m.ipOff = 14;
+        m.firstNextHdr = f[14 + 6];
+        m.src6 = f[22 .. 38];
+        m.dst6 = f[38 .. 54];
+        ubyte nh = m.firstNextHdr;
+        size_t off = 54;
+        size_t remaining = payloadLen;
+        size_t extCount;
+        while (extCount < 8 && (nh == 0 || nh == 43 || nh == 44 || nh == 60))
+        {
+            if (nh == 44)
+            {
+                if (remaining < 8)
+                    break;
+                nh = f[off];
+                off += 8;
+                remaining -= 8;
+            }
+            else
+            {
+                if (remaining < 8)
+                    break;
+                immutable size_t hdrLen = (cast(size_t) f[off + 1] + 1) * 8;
+                if (hdrLen > remaining)
+                    break;
+                nh = f[off];
+                off += hdrLen;
+                remaining -= hdrLen;
+            }
+            extCount += 1;
+        }
+        m.extHdrLen = off - 54;
+        m.proto = nh;
+        m.l4Off = off;
+        m.l4Len = remaining;
+        if (m.proto == 6 && m.l4Len >= 20)
+        {
+            m.l4 = true;
+            m.sport = be16(f[m.l4Off .. m.l4Off + 2]);
+            m.dport = be16(f[m.l4Off + 2 .. m.l4Off + 4]);
+        }
+        else if (m.proto == 17 && m.l4Len >= 8)
+        {
+            m.l4 = true;
+            m.sport = be16(f[m.l4Off .. m.l4Off + 2]);
+            m.dport = be16(f[m.l4Off + 2 .. m.l4Off + 4]);
+        }
+        else if (m.proto == 58 && m.l4Len >= 8)
+        {
+            m.icmpv6 = true;
+        }
         return true;
     }
     if (m.ethType != 0x0800)

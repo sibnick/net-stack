@@ -26,6 +26,7 @@ import netkraft.conformance.tapnet.mediator;
 import netkraft.conformance.tapnet.scenario;
 import netkraft.meta.config : TestLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.plat.host.apps;
@@ -40,6 +41,8 @@ private enum SCENARIO_CAP = 65536;
 private struct Runner
 {
     Ipv4Stack stack;
+    Ipv6Stack stack6;
+    bool hasIpv6;
     UdpEndpoint udp;
     TcpEndpoint tcp;
     SocketTable tbl;
@@ -92,6 +95,10 @@ private struct COption
     ubyte[4] ip = [10, 88, 0, 2];
     ubyte[4] netmask = [255, 255, 255, 0];
     ubyte[4] gateway = [0, 0, 0, 0];
+    ubyte[16] ip6 = (ubyte[16]).init;
+    ubyte[16] gw6 = (ubyte[16]).init;
+    ubyte prefix6 = 64;
+    bool wantIpv6;
     ubyte[6] mac = [0x02, 0, 0, 0, 0, 2];
     uint speed = 1;
     COption scenarioPath, tracePath, readyPath;
@@ -110,6 +117,25 @@ private struct COption
             enforce(parseIpStr(val, netmask), "bad --netmask");
         else if (opt == "--gw")
             enforce(parseIpStr(val, gateway), "bad --gw");
+        else if (opt == "--ipv6")
+        {
+            enforce(parseIpv6(val, ip6), "bad --ipv6");
+            wantIpv6 = true;
+        }
+        else if (opt == "--gw6")
+            enforce(parseIpv6(val, gw6), "bad --gw6");
+        else if (opt == "--prefix6")
+        {
+            enforce(val.length > 0 && val.length <= 3, "bad --prefix6");
+            uint p = 0;
+            foreach (c; val)
+            {
+                enforce(c >= '0' && c <= '9', "bad --prefix6");
+                p = p * 10 + (c - '0');
+            }
+            enforce(p >= 1 && p <= 128, "bad --prefix6");
+            prefix6 = cast(ubyte) p;
+        }
         else if (opt == "--mac")
             enforce(parseMacStr(val, mac), "bad --mac");
         else if (opt == "--speed")
@@ -166,6 +192,19 @@ private struct COption
     cfg.localMac = mac;
     if (!r.stack.init(cfg) || !r.tbl.link(&r.stack, &r.udp, &r.tcp))
         die("stack init failed");
+    if (wantIpv6)
+    {
+        Ipv6Config cfg6;
+        cfg6.localIp = ip6;
+        cfg6.prefixLen = prefix6;
+        cfg6.gateway = gw6;
+        cfg6.localMac = mac;
+        cfg6.skipDad = true;
+        if (!r.stack6.init(cfg6, 0) || !r.tbl.linkV6(&r.stack6))
+            die("ipv6 stack init failed");
+        r.hasIpv6 = true;
+        log("ipv6 enabled");
+    }
     if (!r.svc.setup(&r.tbl))
         die("service listeners failed");
 
