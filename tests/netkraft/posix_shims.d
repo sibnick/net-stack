@@ -1506,42 +1506,43 @@ unittest
 
     afterCloseSinkCalls = 0;
     afterCloseSinkLastFlags = 0;
-    afterCloseSinkBusy = true;
+    afterCloseSinkBusy = false;
     e.tbl.setEmitSink(&afterCloseSink);
 
-    // Keep FIN unacknowledged and advance through shifts 0..12. The next
+    // Keep FIN unacknowledged and advance through shifts 0..11. The next
     // RTO expiry would drop the slot if it ran before the pending RST.
     ulong now = 2000;
-    foreach (i; 0 .. 13)
+    foreach (i; 0 .. 12)
     {
         now += 64_000;
         reseed(e, now);
         assert(e.tbl.tickTimers(now, txBuf[], txLen) == 1);
         assert(e.tbl.activeRingsCount() == 1);
     }
-    assert(afterCloseSinkCalls == 13);
+    assert(afterCloseSinkCalls == 12);
 
+    afterCloseSinkBusy = true;
     ubyte[1514] frame;
     size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
             8099, port, 40001, iss + 2, TCP_ACK | TCP_PSH, 16384,
             cast(const(ubyte)[]) "x", frame[]);
     assert(flen > 0);
     assert(e.tbl.ingest(frame[0 .. flen], now, txBuf[]) == 0);
-    assert(afterCloseSinkCalls == 14);
+    assert(afterCloseSinkCalls == 13);
     assert(afterCloseSinkLastFlags == TCP_RST);
     assert(e.tbl.activeRingsCount() == 1);
 
-    now += 64_000;
+    now += 1;
     reseed(e, now);
     assert(e.tbl.tickTimers(now, txBuf[], txLen) == 1);
-    assert(afterCloseSinkCalls == 15);
+    assert(afterCloseSinkCalls == 14);
     assert(afterCloseSinkLastFlags == TCP_RST);
     assert(e.tbl.activeRingsCount() == 1);
 
     afterCloseSinkBusy = false;
     now += 1;
     assert(e.tbl.tickTimers(now, txBuf[], txLen) == 1);
-    assert(afterCloseSinkCalls == 16);
+    assert(afterCloseSinkCalls == 15);
     assert(e.tbl.activeRingsCount() == 0);
     assert(e.tbl.activeTimersCount() == 0);
     e.tbl.setEmitSink(null);
@@ -4376,4 +4377,115 @@ unittest
     assert((afterCloseSinkLastFlags & TCP_PSH) != 0);
     assert(afterCloseSinkLastSeq == iss + 1);
     assert(afterCloseSinkLastAck == 40003);
+}
+
+@("TCP: unbroken sinkBusy retries time out at POSIX_TX_BUSY_MAX_MS")
+@trusted unittest
+{
+    import netkraft.posix.socket : POSIX_TX_BUSY_MAX_MS;
+
+    // 1. Closing slot stuck on flushSegment sinkBusy times out after 30 s.
+    static ShimEnv e1;
+    assert(e1.setup());
+    int cli = e1.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e1, cli, 1000, 16384, iss);
+
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = true;
+    e1.tbl.setEmitSink(&afterCloseSink);
+    scope (exit)
+        e1.tbl.setEmitSink(null);
+
+    ubyte[1514] txBuf;
+    size_t wrote, txLen;
+    assert(e1.tbl.send(cli, cast(const(ubyte)[]) "wedged", 1010, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(e1.tbl.close(cli, 1010, txBuf[], txLen) == SocketError.ok);
+    assert(e1.tbl.activeRingsCount() == 1);
+
+    // Just before 30 s: slot still retries without dropping.
+    assert(e1.tbl.tickTimers(1010 + POSIX_TX_BUSY_MAX_MS - 1, txBuf[], txLen) == 1);
+    assert(e1.tbl.activeRingsCount() == 1);
+
+    // At 30 s of unbroken busy: slot drops and releases its rings and timers.
+    assert(e1.tbl.tickTimers(1010 + POSIX_TX_BUSY_MAX_MS, txBuf[], txLen) == 1);
+    assert(e1.tbl.activeRingsCount() == 0);
+    assert(e1.tbl.activeTimersCount() == 0);
+
+    // 2. RTO retransmit stuck on sinkBusy times out after 30 s.
+    static ShimEnv e2;
+    assert(e2.setup());
+    e2.tbl.setEmitSink(null);
+    int srv = e2.tbl.socket(SocketType.stream);
+    assert(e2.tbl.bind(srv, e2.localIp, 80) == SocketError.ok);
+    assert(e2.tbl.listen(srv, 4) == SocketError.ok);
+    ubyte[1514] frame;
+    size_t synLen = makeTcpFrame(e2.localMac, e2.localMac, e2.peerIp, e2.localIp,
+            47010, 80, 90000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e2.tbl.ingest(frame[0 .. synLen], 1000, txBuf[]) > 0);
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = true;
+    e2.tbl.setEmitSink(&afterCloseSink);
+    assert(e2.tbl.tickTimers(2000, txBuf[], txLen) == 1);
+    assert(e2.tbl.tickTimers(2000 + POSIX_TX_BUSY_MAX_MS - 1, txBuf[], txLen) == 1);
+    assert(e2.tbl.activeRingsCount() == 1);
+    assert(e2.tbl.tickTimers(2000 + POSIX_TX_BUSY_MAX_MS, txBuf[], txLen) == 1);
+    assert(e2.tbl.activeTimersCount() == 0);
+
+    // 3. Close-time synBusyRetry stuck on sinkBusy times out after 30 s.
+    static ShimEnv e3;
+    assert(e3.setup());
+    int srv3 = e3.tbl.socket(SocketType.stream);
+    assert(e3.tbl.bind(srv3, e3.localIp, 80) == SocketError.ok);
+    assert(e3.tbl.listen(srv3, 4) == SocketError.ok);
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = true;
+    e3.tbl.setEmitSink(&afterCloseSink);
+    synLen = makeTcpFrame(e3.localMac, e3.localMac, e3.peerIp, e3.localIp,
+            47011, 80, 91000, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e3.tbl.ingest(frame[0 .. synLen], 1000, txBuf[]) == 0);
+    assert(e3.tbl.tickTimers(1001, txBuf[], txLen) == 1);
+    assert(e3.tbl.activeRingsCount() == 1);
+    assert(e3.tbl.tickTimers(1001 + POSIX_TX_BUSY_MAX_MS, txBuf[], txLen) == 1);
+    assert(e3.tbl.activeTimersCount() == 0);
+}
+
+@("TCP: close-time abort RST defers via rstPending when emitSink is busy")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t dlen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 1, TCP_PSH | TCP_ACK, 16384,
+            cast(const(ubyte)[]) "unread", frame[]);
+    e.tbl.ingest(frame[0 .. dlen], 1010, txBuf[]);
+
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = true;
+    afterCloseSinkLastFlags = 0;
+    e.tbl.setEmitSink(&afterCloseSink);
+    scope (exit)
+        e.tbl.setEmitSink(null);
+
+    size_t txLen;
+    assert(e.tbl.close(cli, 1020, txBuf[], txLen) == SocketError.ok);
+    assert(afterCloseSinkCalls == 1);
+    assert(e.tbl.activeRingsCount() == 1); // retained for pending RST retry
+
+    // Sink opens at +1 ms: emits deferred RST+ACK and releases slot.
+    afterCloseSinkBusy = false;
+    assert(e.tbl.tickTimers(1021, txBuf[], txLen) == 1);
+    assert(afterCloseSinkCalls == 2);
+    assert(afterCloseSinkLastFlags == (TCP_RST | TCP_ACK));
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
 }

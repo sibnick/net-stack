@@ -16,9 +16,13 @@ MAX_SHARDS = 16
 
 HEADER_FMT = "<QIIQQQIIIIII"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
-SHARD_FMT = "<QQQQQIIIIIIIII"
+SHARD_FMT = "<QQQQQIIIIIIIIII"
 SHARD_SIZE = struct.calcsize(SHARD_FMT)
 TOTAL_SIZE = HEADER_SIZE + MAX_SHARDS * SHARD_SIZE
+
+assert HEADER_SIZE == 64
+assert SHARD_SIZE == 80
+assert TOTAL_SIZE == 1344
 
 BACKEND_NAMES = {0: "loopback", 1: "tap", 2: "raw", 3: "af_xdp"}
 CC_NAMES = {0: "newreno", 1: "cubic", 2: "bbr"}
@@ -58,6 +62,8 @@ def decode_stats(raw: bytes) -> dict[str, Any]:
                 "free_umem_frames": vals[10],
                 "zero_copy": vals[11],
                 "tx_csum_offload": vals[12],
+                "xdp_tx_invalid_descs": vals[13],
+                "xdp_rx_ring_full": vals[14],
             }
         )
     return {
@@ -139,6 +145,8 @@ def format_prom(snap: dict[str, Any]) -> str:
         "# TYPE netkraft_shard_rx_pending gauge",
         "# TYPE netkraft_shard_tx_pending gauge",
         "# TYPE netkraft_shard_free_umem_frames gauge",
+        "# TYPE netkraft_shard_xdp_tx_invalid_descs_total counter",
+        "# TYPE netkraft_shard_xdp_rx_ring_full_total counter",
     ]
     for s in snap["shards"]:
         lbl = f'shard="{s["shard"]}"'
@@ -153,6 +161,8 @@ def format_prom(snap: dict[str, Any]) -> str:
         lines.append(f"netkraft_shard_rx_pending{{{lbl}}} {s['rx_pending']}")
         lines.append(f"netkraft_shard_tx_pending{{{lbl}}} {s['tx_pending']}")
         lines.append(f"netkraft_shard_free_umem_frames{{{lbl}}} {s['free_umem_frames']}")
+        lines.append(f"netkraft_shard_xdp_tx_invalid_descs_total{{{lbl}}} {s['xdp_tx_invalid_descs']}")
+        lines.append(f"netkraft_shard_xdp_rx_ring_full_total{{{lbl}}} {s['xdp_rx_ring_full']}")
     return "\n".join(lines) + "\n"
 
 

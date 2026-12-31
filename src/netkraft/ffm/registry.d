@@ -5,7 +5,7 @@
 /// netkraft_ffm_set_activate_hook().
 module netkraft.ffm.registry;
 
-import core.atomic : MemoryOrder, atomicLoad, atomicStore;
+import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
 import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V1_SIZE,
     NK_FFM_V2_SIZE, NK_FFM_V3_SIZE, NK_FFM_V4_SIZE, NK_FFM_VERSION_1,
     NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4;
@@ -19,7 +19,8 @@ enum string NK_FFM_ENV_VAR = "NETKRAFT_FFM_TABLE";
 alias FfmActivateHook = extern (C) void function() @nogc nothrow;
 
 private __gshared FfmAbiTable g_nk_ffm_abi;
-private shared int g_nk_ffm_registered = 0;
+// 0 = empty, 1 = registering, 2 = registered.
+private shared int g_nk_ffm_state = 0;
 private shared int g_nk_ffm_active = 0;
 private shared size_t g_nk_ffm_activate_hook = 0;
 
@@ -53,7 +54,7 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
 {
     if (ops is null)
         return -1;
-    if (atomicLoad!(MemoryOrder.acq)(g_nk_ffm_registered) != 0)
+    if (!cas(&g_nk_ffm_state, 0, 1))
         return -1;
 
     size_t copySize;
@@ -83,13 +84,17 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
         }
         else
         {
+            atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
             return -1;
         }
     }
     else
     {
         if (ops.structSize > FfmAbiTable.sizeof)
+        {
+            atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
             return -1;
+        }
         if (ops.structSize == NK_FFM_V1_SIZE)
             effVersion = NK_FFM_VERSION_1;
         else if (ops.structSize == NK_FFM_V2_SIZE)
@@ -99,9 +104,15 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
         else if (ops.structSize == NK_FFM_V4_SIZE)
             effVersion = NK_FFM_VERSION_4;
         else
+        {
+            atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
             return -1;
+        }
         if (ops.version_ != 0 && ops.version_ != effVersion)
+        {
+            atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
             return -1;
+        }
         copySize = ops.structSize;
     }
 
@@ -121,25 +132,22 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
     if (g_nk_ffm_abi.activate is null)
         g_nk_ffm_abi.activate = &netkraft_ffm_activate_impl;
 
-    atomicStore!(MemoryOrder.rel)(g_nk_ffm_registered, 1);
+    atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 2);
     return 0;
 }
 
-/// Clears the registered table and active flag so a host runtime can re-init.
-/// Preserves the platform activate hook.
+/// Clears the registered state and active flag so a host runtime can re-init.
+/// Preserves the platform activate hook and leaves storage intact for readers.
 export extern (C) void netkraft_ffm_unregister() @trusted @nogc nothrow
 {
-    atomicStore!(MemoryOrder.rel)(g_nk_ffm_registered, 0);
     atomicStore!(MemoryOrder.rel)(g_nk_ffm_active, 0);
-    ubyte* dst = cast(ubyte*) &g_nk_ffm_abi;
-    foreach (i; 0 .. FfmAbiTable.sizeof)
-        dst[i] = 0;
+    atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
 }
 
 /// Returns the registered static FFM ABI table pointer, or null.
 export extern (C) const(FfmAbiTable)* netkraft_ffm_get_abi() @trusted @nogc nothrow
 {
-    if (atomicLoad!(MemoryOrder.acq)(g_nk_ffm_registered) == 0)
+    if (atomicLoad!(MemoryOrder.acq)(g_nk_ffm_state) != 2)
         return null;
     return &g_nk_ffm_abi;
 }
@@ -148,7 +156,7 @@ export extern (C) const(FfmAbiTable)* netkraft_ffm_get_abi() @trusted @nogc noth
 /// Returns the written length without the trailing NUL, or -1 on error.
 export extern (C) int netkraft_ffm_format_addr(char* buf, size_t bufLen) @trusted @nogc nothrow
 {
-    if (atomicLoad!(MemoryOrder.acq)(g_nk_ffm_registered) == 0)
+    if (atomicLoad!(MemoryOrder.acq)(g_nk_ffm_state) != 2)
         return -1;
     if (buf is null || bufLen < 4)
         return -1;
@@ -205,7 +213,7 @@ version (unittest)
 {
     package void resetFfmRegistryForTest() @trusted @nogc nothrow
     {
-        atomicStore!(MemoryOrder.rel)(g_nk_ffm_registered, 0);
+        atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
         atomicStore!(MemoryOrder.rel)(g_nk_ffm_active, 0);
         atomicStore!(MemoryOrder.rel)(g_nk_ffm_activate_hook, 0);
         g_nk_ffm_abi = FfmAbiTable.init;

@@ -9,6 +9,7 @@
 module netkraft.plat.host.xdp_steer;
 
 import core.stdc.config : c_ulong;
+import core.stdc.stdio : fprintf, stderr;
 import core.sys.posix.fcntl : O_RDONLY, open;
 import core.sys.posix.unistd : close, read;
 import netkraft.plat.host.tuntap : AF_INET, IFNAMSIZ_MAX, SOCK_DGRAM, hwAddress;
@@ -444,6 +445,7 @@ private extern (C) @nogc nothrow
     alias FnProgFd = int function(const(void)* prog);
     alias FnProgAttachXdp = void* function(const(void)* prog, int ifindex);
     alias FnMapFd = int function(const(void)* map);
+    alias FnMapLookup = int function(int fd, const(void)* key, void* value);
     alias FnMapUpdate = int function(int fd, const(void)* key, const(void)* value, ulong flags);
     alias FnMapDelete = int function(int fd, const(void)* key);
     alias FnLinkDestroy = int function(void* link);
@@ -467,6 +469,7 @@ private struct LibBpfSyms
     FnProgFd progFd;
     FnProgAttachXdp attachXdp;
     FnMapFd mapFd;
+    FnMapLookup mapLookup;
     FnMapUpdate mapUpdate;
     FnMapDelete mapDelete;
     FnLinkDestroy linkDestroy;
@@ -490,6 +493,7 @@ private struct LibBpfSyms
         progFd = cast(FnProgFd) dlsym(handle, "bpf_program__fd");
         attachXdp = cast(FnProgAttachXdp) dlsym(handle, "bpf_program__attach_xdp");
         mapFd = cast(FnMapFd) dlsym(handle, "bpf_map__fd");
+        mapLookup = cast(FnMapLookup) dlsym(handle, "bpf_map_lookup_elem");
         mapUpdate = cast(FnMapUpdate) dlsym(handle, "bpf_map_update_elem");
         mapDelete = cast(FnMapDelete) dlsym(handle, "bpf_map_delete_elem");
         linkDestroy = cast(FnLinkDestroy) dlsym(handle, "bpf_link__destroy");
@@ -556,6 +560,18 @@ private struct LibXdpSyms
 // XdpSteer controller
 // ---------------------------------------------------------------------------
 
+/// Merges protocol bits into an existing XDP port-map mask.
+ubyte mergePortMask(ubyte current, ubyte addBits) pure
+{
+    return cast(ubyte)(current | addBits);
+}
+
+/// Clears protocol bits from an existing XDP port-map mask.
+ubyte clearPortMask(ubyte current, ubyte remBits) pure
+{
+    return cast(ubyte)(current & ~remBits);
+}
+
 /// Manages the lifecycle and maps of xdp_port_steer.bpf.o on one interface.
 struct XdpSteer
 {
@@ -572,6 +588,8 @@ struct XdpSteer
     private int xdpMode_;
     private uint netlinkFlags_;
     private XdpAttachBackend backend_;
+    private bool nativeMode_;
+    private ulong portArmFailures_;
 
     /// Returns true while the XDP steering program is attached.
     bool isAttached() const pure
@@ -583,6 +601,41 @@ struct XdpSteer
     XdpAttachBackend backend() const pure
     {
         return backend_;
+    }
+
+    /// Returns a short name for the active attach backend.
+    const(char)[] backendName() const pure
+    {
+        final switch (backend_)
+        {
+            case XdpAttachBackend.none:
+                return "none";
+            case XdpAttachBackend.libxdp:
+                return "libxdp";
+            case XdpAttachBackend.libbpfLink:
+                return "libbpf-link";
+            case XdpAttachBackend.libbpfNetlink:
+                return "libbpf-netlink";
+        }
+    }
+
+    /// Returns true when the active attach mode uses native driver XDP.
+    bool isNativeMode() const pure
+    {
+        return backend_ != XdpAttachBackend.none && nativeMode_;
+    }
+
+    /// Returns true when the kernel detaches the program on process exit.
+    bool autoDetachesOnExit() const pure
+    {
+        return backend_ == XdpAttachBackend.libxdp
+            || backend_ == XdpAttachBackend.libbpfLink;
+    }
+
+    /// Returns the number of failed port-map steering updates.
+    ulong portArmFailures() const pure
+    {
+        return portArmFailures_;
     }
 
     /// Returns the attached interface index, or 0 when detached.
@@ -676,12 +729,14 @@ struct XdpSteer
                 {
                     xdpProg_ = xp;
                     xdpMode_ = XDP_MODE_NATIVE;
+                    nativeMode_ = true;
                     backend_ = XdpAttachBackend.libxdp;
                 }
                 else if (xdp_.attach(xp, cast(int) idx, XDP_MODE_SKB, 0) == 0)
                 {
                     xdpProg_ = xp;
                     xdpMode_ = XDP_MODE_SKB;
+                    nativeMode_ = false;
                     backend_ = XdpAttachBackend.libxdp;
                 }
                 else
@@ -711,6 +766,7 @@ struct XdpSteer
                 if (!isPtrErr(link))
                 {
                     bpfLink_ = link;
+                    nativeMode_ = true;
                     backend_ = XdpAttachBackend.libbpfLink;
                 }
             }
@@ -721,11 +777,13 @@ struct XdpSteer
                 if (pfd >= 0 && bpf_.xdpAttach(cast(int) idx, pfd, XDP_FLAGS_DRV_MODE, null) == 0)
                 {
                     netlinkFlags_ = XDP_FLAGS_DRV_MODE;
+                    nativeMode_ = true;
                     backend_ = XdpAttachBackend.libbpfNetlink;
                 }
                 else if (pfd >= 0 && bpf_.xdpAttach(cast(int) idx, pfd, XDP_FLAGS_SKB_MODE, null) == 0)
                 {
                     netlinkFlags_ = XDP_FLAGS_SKB_MODE;
+                    nativeMode_ = false;
                     backend_ = XdpAttachBackend.libbpfNetlink;
                 }
             }
@@ -735,6 +793,13 @@ struct XdpSteer
         {
             detach();
             return false;
+        }
+        if (backend_ == XdpAttachBackend.libbpfNetlink)
+        {
+            fprintf(stderr,
+                    "netkraft: xdp_steer attached via netlink fallback (ifindex=%u). "
+                    ~ "Program will not auto-detach on SIGKILL.\n",
+                    idx);
         }
 
         void* xskMap = bpf_.findMap(bpfObj_, "xsks_map");
@@ -796,22 +861,45 @@ struct XdpSteer
     bool setPort(ushort port, ubyte protoMask) @trusted
     {
         if (portsMapFd_ < 0 || bpf_.mapUpdate is null)
+        {
+            portArmFailures_ += 1;
             return false;
+        }
         uint key = port;
         ubyte val = protoMask;
-        return bpf_.mapUpdate(portsMapFd_, &key, &val, 0) == 0;
+        if (bpf_.mapUpdate(portsMapFd_, &key, &val, 0) != 0)
+        {
+            portArmFailures_ += 1;
+            return false;
+        }
+        return true;
     }
 
-    /// Steers TCP traffic destined to port into XSKMAP.
+    /// ORs protoMask into the existing steering bitmask for port.
+    bool addPortBits(ushort port, ubyte protoMask) @trusted
+    {
+        if (portsMapFd_ < 0 || bpf_.mapUpdate is null)
+        {
+            portArmFailures_ += 1;
+            return false;
+        }
+        uint key = port;
+        ubyte cur = 0;
+        if (bpf_.mapLookup !is null)
+            bpf_.mapLookup(portsMapFd_, &key, &cur);
+        return setPort(port, mergePortMask(cur, protoMask));
+    }
+
+    /// Steers TCP traffic destined to port into XSKMAP without clearing UDP.
     bool addTcpPort(ushort port)
     {
-        return setPort(port, NK_XDP_PORT_TCP);
+        return addPortBits(port, NK_XDP_PORT_TCP);
     }
 
-    /// Steers UDP traffic destined to port into XSKMAP.
+    /// Steers UDP traffic destined to port into XSKMAP without clearing TCP.
     bool addUdpPort(ushort port)
     {
-        return setPort(port, NK_XDP_PORT_UDP);
+        return addPortBits(port, NK_XDP_PORT_UDP);
     }
 
     /// Removes steering for port so traffic returns to the Linux kernel.
@@ -878,6 +966,7 @@ struct XdpSteer
         cfgMapFd_ = -1;
         xdpMode_ = 0;
         netlinkFlags_ = 0;
+        nativeMode_ = false;
         backend_ = XdpAttachBackend.none;
     }
 }
@@ -950,5 +1039,27 @@ version (unittest)
             assert(!steer.inspectObject("/nonexistent/missing.bpf.o"));
             steer.detach(); // idempotent
         }
+    }
+
+    @("xdp_steer: port mask merge, backend visibility, and arm failure count")
+    unittest
+    {
+        ubyte mask = 0;
+        mask = mergePortMask(mask, NK_XDP_PORT_TCP);
+        assert(mask == NK_XDP_PORT_TCP);
+        mask = mergePortMask(mask, NK_XDP_PORT_UDP);
+        assert(mask == (NK_XDP_PORT_TCP | NK_XDP_PORT_UDP));
+        mask = clearPortMask(mask, NK_XDP_PORT_TCP);
+        assert(mask == NK_XDP_PORT_UDP);
+
+        XdpSteer steer;
+        assert(steer.backendName() == "none");
+        assert(!steer.isNativeMode());
+        assert(!steer.autoDetachesOnExit());
+        assert(steer.portArmFailures() == 0);
+        assert(!steer.addTcpPort(8080));
+        assert(steer.portArmFailures() == 1);
+        assert(!steer.addUdpPort(8080));
+        assert(steer.portArmFailures() == 2);
     }
 }

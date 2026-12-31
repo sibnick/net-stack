@@ -10,6 +10,7 @@ module netkraft.plat.host.af_xdp;
 import core.atomic : MemoryOrder, atomicLoad, atomicStore;
 import core.stdc.errno : errno, EAGAIN, EBUSY, EINTR, EINVAL, ENOBUFS, ENODEV,
     EOPNOTSUPP, EPROTONOSUPPORT, EWOULDBLOCK;
+import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.unistd : close;
 import netkraft.plat.host.fd_queue : ClockNsFn, RxDirectSink;
 import netkraft.plat.host.time : monotonicNs;
@@ -24,8 +25,24 @@ import netkraft.plat.host.tuntap : IFNAMSIZ_MAX;
 enum int AF_XDP = 44;
 enum int SOL_XDP = 283;
 enum int SOCK_RAW = 3;
+enum int SOCK_NONBLOCK = 0x800;
 enum int SOCK_CLOEXEC = 0x80000;
 enum int MSG_DONTWAIT = 0x40;
+
+// Linux Generic Netlink and netdev family constants (<linux/netlink.h>,
+// <linux/genetlink.h>, <linux/netdev.h>) for XSK TX checksum capability probe.
+private enum int AF_NETLINK = 16;
+private enum int NETLINK_GENERIC = 16;
+private enum ushort NLM_F_REQUEST = 0x0001;
+private enum ushort NLMSG_ERROR = 0x0002;
+private enum ushort GENL_ID_CTRL = 16;
+private enum ubyte CTRL_CMD_GETFAMILY = 3;
+private enum ushort CTRL_ATTR_FAMILY_ID = 1;
+private enum ushort CTRL_ATTR_FAMILY_NAME = 2;
+private enum ushort NETDEV_CMD_DEV_GET = 1;
+private enum ushort NETDEV_A_DEV_IFINDEX = 1;
+private enum ushort NETDEV_A_DEV_XSK_FEATURES = 6;
+enum ulong NETDEV_XSK_FLAGS_TX_CHECKSUM = 2UL;
 
 enum ushort XDP_SHARED_UMEM = 1 << 0;
 enum ushort XDP_COPY = 1 << 1;
@@ -180,6 +197,204 @@ private bool isTransientKickErrno(int err) pure
 }
 
 // ---------------------------------------------------------------------------
+// Generic Netlink netdev XSK feature probe
+// ---------------------------------------------------------------------------
+
+private extern (C) struct SockAddrNl
+{
+    ushort nl_family;
+    ushort nl_pad;
+    uint nl_pid;
+    uint nl_groups;
+}
+
+static assert(SockAddrNl.sizeof == 12);
+
+private size_t nlAlign4(size_t n) pure
+{
+    return (n + 3) & ~cast(size_t) 3;
+}
+
+private ushort readU16LE(const(ubyte)[] b, size_t off) pure
+{
+    return cast(ushort)(cast(ushort) b[off] | (cast(ushort) b[off + 1] << 8));
+}
+
+private uint readU32LE(const(ubyte)[] b, size_t off) pure
+{
+    return cast(uint) b[off]
+        | (cast(uint) b[off + 1] << 8)
+        | (cast(uint) b[off + 2] << 16)
+        | (cast(uint) b[off + 3] << 24);
+}
+
+private ulong readU64LE(const(ubyte)[] b, size_t off) pure
+{
+    return cast(ulong) readU32LE(b, off) | (cast(ulong) readU32LE(b, off + 4) << 32);
+}
+
+private void writeU16LE(ubyte[] b, size_t off, ushort v) pure
+{
+    b[off] = cast(ubyte)(v & 0xFF);
+    b[off + 1] = cast(ubyte)((v >> 8) & 0xFF);
+}
+
+private void writeU32LE(ubyte[] b, size_t off, uint v) pure
+{
+    b[off] = cast(ubyte)(v & 0xFF);
+    b[off + 1] = cast(ubyte)((v >> 8) & 0xFF);
+    b[off + 2] = cast(ubyte)((v >> 16) & 0xFF);
+    b[off + 3] = cast(ubyte)((v >> 24) & 0xFF);
+}
+
+/// Parses a GENL CTRL_CMD_NEWFAMILY reply and extracts CTRL_ATTR_FAMILY_ID.
+bool parseGenlFamilyId(const(ubyte)[] msg, out ushort famId) pure
+{
+    famId = 0;
+    if (msg.length < 20)
+        return false;
+    immutable uint nlLen = readU32LE(msg, 0);
+    immutable ushort nlType = readU16LE(msg, 4);
+    if (nlLen < 20 || nlLen > msg.length || nlType == NLMSG_ERROR)
+        return false;
+    size_t off = 20; // nlmsghdr (16) + genlmsghdr (4)
+    while (off + 4 <= nlLen)
+    {
+        immutable ushort aLen = readU16LE(msg, off);
+        immutable ushort aType = cast(ushort)(readU16LE(msg, off + 2) & 0x3FFF);
+        if (aLen < 4 || off + aLen > nlLen)
+            break;
+        if (aType == CTRL_ATTR_FAMILY_ID && aLen >= 6)
+        {
+            famId = readU16LE(msg, off + 4);
+            return famId != 0;
+        }
+        immutable size_t step = nlAlign4(aLen);
+        if (step == 0)
+            break;
+        off += step;
+    }
+    return false;
+}
+
+/// Parses a NETDEV_CMD_DEV_GET reply and extracts NETDEV_A_DEV_XSK_FEATURES.
+bool parseNetdevXskFeaturesReply(const(ubyte)[] msg, out ulong features) pure
+{
+    features = 0;
+    if (msg.length < 20)
+        return false;
+    immutable uint nlLen = readU32LE(msg, 0);
+    immutable ushort nlType = readU16LE(msg, 4);
+    if (nlLen < 20 || nlLen > msg.length || nlType == NLMSG_ERROR)
+        return false;
+    size_t off = 20; // nlmsghdr (16) + genlmsghdr (4)
+    while (off + 4 <= nlLen)
+    {
+        immutable ushort aLen = readU16LE(msg, off);
+        immutable ushort aType = cast(ushort)(readU16LE(msg, off + 2) & 0x3FFF);
+        if (aLen < 4 || off + aLen > nlLen)
+            break;
+        if (aType == NETDEV_A_DEV_XSK_FEATURES)
+        {
+            if (aLen >= 12)
+            {
+                features = readU64LE(msg, off + 4);
+                return true;
+            }
+            if (aLen >= 8)
+            {
+                features = cast(ulong) readU32LE(msg, off + 4);
+                return true;
+            }
+            return false;
+        }
+        immutable size_t step = nlAlign4(aLen);
+        if (step == 0)
+            break;
+        off += step;
+    }
+    return false;
+}
+
+private bool sendAndRecvGenl(int fd, const(ubyte)[] req, ubyte[] resp, out size_t respLen) @trusted
+{
+    respLen = 0;
+    SockAddrNl kernel;
+    kernel.nl_family = AF_NETLINK;
+    if (sendto(fd, req.ptr, req.length, 0, &kernel, cast(uint) kernel.sizeof)
+            != cast(ptrdiff_t) req.length)
+        return false;
+    pollfd pfd = {fd, POLLIN, 0};
+    if (poll(&pfd, 1, 200) <= 0 || (pfd.revents & POLLIN) == 0)
+        return false;
+    immutable ptrdiff_t n = recvfrom(fd, resp.ptr, resp.length, 0, null, null);
+    if (n <= 0)
+        return false;
+    respLen = cast(size_t) n;
+    return true;
+}
+
+/// Queries Linux Generic Netlink "netdev" for NETDEV_A_DEV_XSK_FEATURES on ifindex.
+/// Returns false on any error or unsupported kernel (fail-safe to software checksum).
+bool queryNetdevXskFeatures(uint ifindex, out ulong features) @trusted
+{
+    features = 0;
+    if (ifindex == 0)
+        return false;
+    immutable int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_GENERIC);
+    if (fd < 0)
+        return false;
+    scope (exit)
+        close(fd);
+
+    SockAddrNl local;
+    local.nl_family = AF_NETLINK;
+    if (bind(fd, &local, cast(uint) local.sizeof) != 0)
+        return false;
+
+    // 1. Resolve "netdev" generic netlink family ID.
+    static immutable string FAM_NAME = "netdev";
+    enum size_t NAME_ATTR_LEN = 4 + FAM_NAME.length + 1;
+    enum size_t CTRL_REQ_LEN = 20 + ((NAME_ATTR_LEN + 3) & ~cast(size_t) 3);
+    ubyte[CTRL_REQ_LEN] creq;
+    writeU32LE(creq[], 0, cast(uint) CTRL_REQ_LEN);
+    writeU16LE(creq[], 4, GENL_ID_CTRL);
+    writeU16LE(creq[], 6, NLM_F_REQUEST);
+    writeU32LE(creq[], 8, 1);
+    creq[16] = CTRL_CMD_GETFAMILY;
+    creq[17] = 1;
+    writeU16LE(creq[], 20, cast(ushort) NAME_ATTR_LEN);
+    writeU16LE(creq[], 22, CTRL_ATTR_FAMILY_NAME);
+    foreach (i; 0 .. FAM_NAME.length)
+        creq[24 + i] = cast(ubyte) FAM_NAME[i];
+    creq[24 + FAM_NAME.length] = 0;
+
+    ubyte[4096] resp;
+    size_t respLen = 0;
+    if (!sendAndRecvGenl(fd, creq[], resp[], respLen))
+        return false;
+    ushort famId = 0;
+    if (!parseGenlFamilyId(resp[0 .. respLen], famId))
+        return false;
+
+    // 2. Query NETDEV_CMD_DEV_GET for ifindex.
+    ubyte[28] dreq;
+    writeU32LE(dreq[], 0, 28);
+    writeU16LE(dreq[], 4, famId);
+    writeU16LE(dreq[], 6, NLM_F_REQUEST);
+    writeU32LE(dreq[], 8, 2);
+    dreq[16] = NETDEV_CMD_DEV_GET;
+    dreq[17] = 1;
+    writeU16LE(dreq[], 20, 8);
+    writeU16LE(dreq[], 22, NETDEV_A_DEV_IFINDEX);
+    writeU32LE(dreq[], 24, ifindex);
+
+    if (!sendAndRecvGenl(fd, dreq[], resp[], respLen))
+        return false;
+    return parseNetdevXskFeaturesReply(resp[0 .. respLen], features);
+}
+
+// ---------------------------------------------------------------------------
 // Configuration and ring wrappers
 // ---------------------------------------------------------------------------
 
@@ -221,6 +436,8 @@ struct AfXdpConfig
 }
 
 /// Single-producer ring wrapper (Fill ring and TX ring).
+/// Callers must invoke producer methods from the single shard-owner thread.
+/// cachedProd is non-atomic and is unsafe for concurrent multi-thread access.
 struct XdpProdRing(T)
 {
 @safe @nogc nothrow:
@@ -333,6 +550,7 @@ struct AfXdpQueue
     private bool zeroCopy_;
     private bool useNeedWakeup_;
     private bool txMetadataActive_;
+    private bool txCsumCapable_;
     private bool sgActive_;
     private uint headroom_;
     private bool synthetic_;
@@ -542,6 +760,25 @@ struct AfXdpQueue
         else
             zeroCopy_ = false;
 
+        // Verify TX checksum offload capability: in COPY mode the kernel
+        // executes XDP_TXMD_FLAGS_CHECKSUM in software xsk_generic_xmit.
+        // In ZEROCOPY mode the NIC driver must advertise
+        // NETDEV_XSK_FLAGS_TX_CHECKSUM via generic netlink "netdev".
+        txCsumCapable_ = false;
+        if (txMetadataActive_)
+        {
+            if (zeroCopy_)
+            {
+                ulong xskFeats = 0;
+                txCsumCapable_ = queryNetdevXskFeatures(idx, xskFeats)
+                    && (xskFeats & NETDEV_XSK_FLAGS_TX_CHECKSUM) != 0;
+            }
+            else
+            {
+                txCsumCapable_ = true;
+            }
+        }
+
         resetFramePool();
         refillFillRing();
         return true;
@@ -561,6 +798,7 @@ struct AfXdpQueue
         synthetic_ = true;
         useNeedWakeup_ = cfg.useNeedWakeup;
         txMetadataActive_ = cfg.enableTxMetadata;
+        txCsumCapable_ = cfg.enableTxMetadata;
         sgActive_ = cfg.enableSg;
         headroom_ = (cfg.enableTxMetadata && cfg.headroom < XskTxMetadata.sizeof)
             ? cast(uint) XskTxMetadata.sizeof : cfg.headroom;
@@ -608,6 +846,7 @@ struct AfXdpQueue
         ioErr_ = false;
         zeroCopy_ = false;
         txMetadataActive_ = false;
+        txCsumCapable_ = false;
         sgActive_ = false;
         headroom_ = 0;
         synthetic_ = false;
@@ -658,10 +897,24 @@ struct AfXdpQueue
         return sgActive_;
     }
 
-    /// Returns true when hardware TX checksum metadata offload is active.
+    /// Returns true when hardware TX checksum metadata offload is active
+    /// and supported by the active datapath (verified via netdev genl in
+    /// zero-copy mode, or kernel generic transmit in copy mode).
     bool supportsChecksumOffload() const pure
     {
-        return txMetadataActive_;
+        return txMetadataActive_ && txCsumCapable_;
+    }
+
+    /// Reads kernel AF_XDP drop and invalid-descriptor counters via XDP_STATISTICS.
+    /// Returns false when the queue is closed, synthetic, or getsockopt fails.
+    bool readStatistics(out XdpStatistics stats) const @trusted
+    {
+        stats = XdpStatistics.init;
+        if (synthetic_ || fd_ < 0)
+            return false;
+        uint optLen = cast(uint) stats.sizeof;
+        return getsockopt(fd_, SOL_XDP, XDP_STATISTICS, &stats, &optLen) == 0
+            && optLen >= XdpStatistics.sizeof;
     }
 
     /// P0 AF_XDP uses single-MSS frames; GSO offload is Stage P1.
@@ -942,6 +1195,8 @@ struct AfXdpQueue
     /// Copies frame into free UMEM chunk(s), writes XskTxMetadata when active
     /// and csumSeed is set, and queues TX descriptor(s). Supports multi-chunk
     /// scatter-gather frames via XDP_PKT_CONTD when sgActive() is true.
+    /// Thread affinity: callers must run on the single shard-owner thread.
+    /// txRing_.cachedProd, txStaged_, and frameStackTop_ are non-atomic.
     bool stageTxMarked(const(ubyte)[] frame, const bool csumSeed,
             const ushort csumStart, const ushort csumOffset) @trusted
     {
@@ -964,7 +1219,8 @@ struct AfXdpQueue
             umem_[cast(size_t) pktAddr .. cast(size_t) pktAddr + frame.length] = frame[];
 
             uint opts = 0;
-            if (txMetadataActive_ && csumSeed && csumStart > 0 && headroom_ >= XskTxMetadata.sizeof)
+            if (txMetadataActive_ && txCsumCapable_ && csumSeed && csumStart > 0
+                    && headroom_ >= XskTxMetadata.sizeof)
             {
                 auto md = cast(XskTxMetadata*)(umem_ + cast(size_t)(pktAddr - XskTxMetadata.sizeof));
                 md.flags = XDP_TXMD_FLAGS_CHECKSUM;
@@ -1003,7 +1259,7 @@ struct AfXdpQueue
             umem_[cast(size_t) pktAddr .. cast(size_t) pktAddr + take] = frame[off .. off + take];
 
             uint opts = (i + 1 < numChunks) ? XDP_PKT_CONTD : 0;
-            if (i == 0 && txMetadataActive_ && csumSeed && csumStart > 0
+            if (i == 0 && txMetadataActive_ && txCsumCapable_ && csumSeed && csumStart > 0
                     && headroom_ >= XskTxMetadata.sizeof)
             {
                 auto md = cast(XskTxMetadata*)(umem_ + cast(size_t)(pktAddr - XskTxMetadata.sizeof));
@@ -1025,6 +1281,7 @@ struct AfXdpQueue
 
     /// Copies frame into a free UMEM chunk and queues a TX descriptor.
     /// Returns false when the TX ring or free-frame stack is exhausted.
+    /// Thread affinity: callers must run on the single shard-owner thread.
     bool stageTxBatched(const(ubyte)[] frame, const bool csumSeed = false) @trusted
     {
         return stageTxMarked(frame, csumSeed, 0, 0);
@@ -1032,6 +1289,7 @@ struct AfXdpQueue
 
     /// Publishes staged TX descriptors, kicks the kernel when required, and
     /// reclaims completed frames.
+    /// Thread affinity: callers must run on the single shard-owner thread.
     size_t flushAllTx() @trusted
     {
         if (txRing_.ring is null)
@@ -1589,5 +1847,54 @@ version (unittest)
         assert(q.flushAllTx() == 1);
         immutable uint tslot2 = (atomicLoad!(MemoryOrder.acq)(sr.txProd) - 1) & (SynthRings.RING_SZ - 1);
         assert(sr.txDesc[tslot2].options == 0);
+
+        // Synthetic and closed queues return false from readStatistics.
+        XdpStatistics xst;
+        assert(!q.readStatistics(xst));
+        q.close();
+        assert(!q.readStatistics(xst));
+    }
+
+    @("af_xdp: Generic Netlink family ID and XSK feature reply parsers")
+    unittest
+    {
+        // CTRL_CMD_NEWFAMILY with CTRL_ATTR_FAMILY_ID = 0x0023.
+        ubyte[28] famMsg;
+        writeU32LE(famMsg[], 0, 28);
+        writeU16LE(famMsg[], 4, GENL_ID_CTRL);
+        famMsg[16] = 1; // CTRL_CMD_NEWFAMILY
+        writeU16LE(famMsg[], 20, 6);
+        writeU16LE(famMsg[], 22, CTRL_ATTR_FAMILY_ID);
+        writeU16LE(famMsg[], 24, 0x0023);
+        ushort famId = 0;
+        assert(parseGenlFamilyId(famMsg[], famId) && famId == 0x0023);
+
+        // NLMSG_ERROR must be rejected.
+        writeU16LE(famMsg[], 4, NLMSG_ERROR);
+        assert(!parseGenlFamilyId(famMsg[], famId));
+
+        // NETDEV_CMD_DEV_GET with 64-bit NETDEV_A_DEV_XSK_FEATURES = TX_CHECKSUM.
+        ubyte[32] featMsg;
+        writeU32LE(featMsg[], 0, 32);
+        writeU16LE(featMsg[], 4, 0x0023);
+        featMsg[16] = NETDEV_CMD_DEV_GET;
+        writeU16LE(featMsg[], 20, 12);
+        writeU16LE(featMsg[], 22, NETDEV_A_DEV_XSK_FEATURES);
+        writeU32LE(featMsg[], 24, cast(uint) NETDEV_XSK_FLAGS_TX_CHECKSUM);
+        writeU32LE(featMsg[], 28, 0);
+        ulong feats = 0;
+        assert(parseNetdevXskFeaturesReply(featMsg[], feats));
+        assert((feats & NETDEV_XSK_FLAGS_TX_CHECKSUM) != 0);
+
+        // 32-bit attribute form also decodes cleanly.
+        ubyte[28] feat32;
+        writeU32LE(feat32[], 0, 28);
+        writeU16LE(feat32[], 4, 0x0023);
+        feat32[16] = NETDEV_CMD_DEV_GET;
+        writeU16LE(feat32[], 20, 8);
+        writeU16LE(feat32[], 22, NETDEV_A_DEV_XSK_FEATURES);
+        writeU32LE(feat32[], 24, 1u);
+        assert(parseNetdevXskFeaturesReply(feat32[], feats) && feats == 1UL);
+        assert((feats & NETDEV_XSK_FLAGS_TX_CHECKSUM) == 0);
     }
 }

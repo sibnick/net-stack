@@ -275,3 +275,151 @@ unittest
     assert(rtB.initDual(c4b, c6b, devB));
     assert(rtA.hasIpv6 && rtB.hasIpv6 && rtA.tbl.hasIpv6() && rtB.tbl.hasIpv6());
 }
+
+@("IPv6 TCP 2MSL TIME_WAIT: dup FIN ACK, RFC 1337 RST ignore, SYN reuse, and expiry")
+@trusted unittest
+{
+    import netkraft.net.tcp.tcb : TCPTV_2MSL_TICKS;
+    import netkraft.net.wire.checksum : ipv6TransportChecksum;
+    import netkraft.net.wire.endian : readU32BE, writeU16BE;
+    import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_RST,
+        TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
+    import netkraft.net.wire.slice : PacketSlice;
+
+    static immutable ubyte[6] LOCAL_MAC = [0x02, 0, 0, 0, 0, 0x02];
+    static immutable ubyte[6] PEER_MAC = [0x02, 0, 0, 0, 0, 0x01];
+    static immutable ubyte[16] LOCAL_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+    ];
+    static immutable ubyte[16] PEER_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    ];
+
+    size_t makeTcp6Frame(ushort srcPort, ushort dstPort, uint seq, uint ack,
+            ubyte flags, ushort win, ubyte[] frame)
+    {
+        EthHeader eth;
+        eth.dstMac = LOCAL_MAC;
+        eth.srcMac = PEER_MAC;
+        eth.etherType = ETH_P_IPV6;
+        Ipv6Header ip6;
+        ip6.setVerTcFlow(6, 0, 0);
+        ip6.payloadLength = TCP_HLEN_MIN;
+        ip6.nextHeader = IPPROTO_TCP;
+        ip6.hopLimit = 64;
+        ip6.srcAddr = PEER_IP6;
+        ip6.dstAddr = LOCAL_IP6;
+        TcpHeader th;
+        th.srcPort = srcPort;
+        th.dstPort = dstPort;
+        th.seqNum = seq;
+        th.ackNum = ack;
+        th.setDataOffset(5);
+        th.flags = flags;
+        th.window = win;
+        th.checksum = 0;
+        th.urgentPtr = 0;
+        auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN]);
+        assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+        immutable size_t off = ETH_HLEN + IPV6_HLEN;
+        auto ts = MutPacketSlice(frame[off .. off + TCP_HLEN_MIN]);
+        assert(writeTcpHeader(ts, th));
+        writeU16BE(frame[off + 16 .. off + 18],
+                ipv6TransportChecksum(PEER_IP6, LOCAL_IP6, IPPROTO_TCP,
+                    frame[off .. off + TCP_HLEN_MIN]));
+        return off + TCP_HLEN_MIN;
+    }
+
+    TcpHeader parseTxTcp6(const(ubyte)[] frame)
+    {
+        assert(frame.length >= ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN);
+        auto ps = PacketSlice(frame[ETH_HLEN + IPV6_HLEN .. $]);
+        TcpHeader th;
+        assert(parseTcpHeader(ps, th));
+        return th;
+    }
+
+    static Ipv4Stack st4;
+    static Ipv6Stack st6;
+    static UdpEndpoint udp;
+    static TcpEndpoint tcp;
+    static SocketTable tbl;
+
+    Ipv4Config c4;
+    c4.localIp = [10, 88, 0, 2];
+    c4.netmask = [255, 255, 255, 0];
+    c4.localMac = LOCAL_MAC;
+    assert(st4.init(c4));
+
+    Ipv6Config c6;
+    c6.localIp = LOCAL_IP6;
+    c6.localMac = LOCAL_MAC;
+    assert(st6.init(c6));
+    st6.ndp.insertStatic(PEER_IP6, PEER_MAC, 100);
+    assert(tbl.link(&st4, &udp, &tcp));
+    assert(tbl.linkV6(&st6));
+
+    ubyte[16] anyIp6;
+    int srv = tbl.socketV6(SocketType.stream);
+    assert(srv >= 0);
+    assert(tbl.bindV6(srv, anyIp6, 443) == SocketError.ok);
+    assert(tbl.listen(srv, 4) == SocketError.ok);
+
+    ubyte[256] rx, tx;
+    // 1. Handshake IPv6 connection.
+    size_t n = makeTcp6Frame(52001, 443, 1000, 0, TCP_SYN, 16384, rx[]);
+    size_t txLen = tbl.ingest(rx[0 .. n], 1000, tx[]);
+    TcpHeader sa = parseTxTcp6(tx[0 .. txLen]);
+    assert(sa.isSyn() && sa.isAck());
+    immutable uint srvIss = sa.seqNum();
+    n = makeTcp6Frame(52001, 443, 1001, srvIss + 1, TCP_ACK, 16384, rx[]);
+    tbl.ingest(rx[0 .. n], 1010, tx[]);
+    int cfd;
+    ubyte[16] peerOut;
+    ushort peerPort;
+    assert(tbl.acceptV6(srv, cfd, peerOut, peerPort) == SocketError.ok);
+    assert(peerPort == 52001);
+
+    // 2. Active close -> FIN_WAIT_1 -> peer FIN+ACK -> TIME_WAIT (slot released).
+    size_t closeTx;
+    assert(tbl.close(cfd, 1020, tx[], closeTx) == SocketError.ok);
+    assert(closeTx > 0 && parseTxTcp6(tx[0 .. closeTx]).isFin());
+    n = makeTcp6Frame(52001, 443, 1001, srvIss + 2, TCP_FIN | TCP_ACK, 16384, rx[]);
+    txLen = tbl.ingest(rx[0 .. n], 1030, tx[]);
+    assert(txLen > 0 && parseTxTcp6(tx[0 .. txLen]).isAck());
+    assert(tbl.timeWaitCount() == 1);
+    assert(tbl.activeRingsCount() == 0);
+
+    // 3. Duplicate FIN+ACK in TIME_WAIT returns ACK, never RST.
+    n = makeTcp6Frame(52001, 443, 1001, srvIss + 2, TCP_FIN | TCP_ACK, 16384, rx[]);
+    txLen = tbl.ingest(rx[0 .. n], 1040, tx[]);
+    assert(txLen > 0);
+    TcpHeader dupAck = parseTxTcp6(tx[0 .. txLen]);
+    assert(dupAck.isAck() && !dupAck.isRst());
+
+    // 4. RFC 1337: RST in TIME_WAIT is ignored.
+    n = makeTcp6Frame(52001, 443, 1002, srvIss + 2, TCP_RST, 0, rx[]);
+    assert(tbl.ingest(rx[0 .. n], 1050, tx[]) == 0);
+    assert(tbl.timeWaitCount() == 1);
+
+    // 5. RFC 1122 SYN reuse opens a fresh child connection.
+    n = makeTcp6Frame(52001, 443, 50000, 0, TCP_SYN, 16384, rx[]);
+    txLen = tbl.ingest(rx[0 .. n], 1060, tx[]);
+    assert(txLen > 0);
+    TcpHeader sa2 = parseTxTcp6(tx[0 .. txLen]);
+    assert(sa2.isSyn() && sa2.isAck());
+    assert(tbl.timeWaitCount() == 0);
+
+    // Complete second handshake, close into TIME_WAIT, then verify 2MSL sweep.
+    immutable uint srvIss2 = sa2.seqNum();
+    n = makeTcp6Frame(52001, 443, 50001, srvIss2 + 1, TCP_ACK, 16384, rx[]);
+    tbl.ingest(rx[0 .. n], 1070, tx[]);
+    int cfd2;
+    assert(tbl.acceptV6(srv, cfd2, peerOut, peerPort) == SocketError.ok);
+    assert(tbl.close(cfd2, 1080, tx[], closeTx) == SocketError.ok);
+    n = makeTcp6Frame(52001, 443, 50001, srvIss2 + 2, TCP_FIN | TCP_ACK, 16384, rx[]);
+    tbl.ingest(rx[0 .. n], 1090, tx[]);
+    assert(tbl.timeWaitCount() == 1);
+    tbl.tickTimers(1090 + TCPTV_2MSL_TICKS, tx[], closeTx);
+    assert(tbl.timeWaitCount() == 0);
+}

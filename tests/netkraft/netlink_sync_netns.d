@@ -27,9 +27,14 @@ private void drainNl(ref NetlinkSync nl, ref NetlinkSyncBus bus,
         ref SocketShardT!TestLimits[2] shards, ulong nowMs) @trusted @nogc nothrow
 {
     NetlinkEvent[32] evs;
-    immutable size_t n = nl.poll(evs[]);
-    foreach (i; 0 .. n)
-        bus.broadcast(evs[i]);
+    foreach (_; 0 .. 16)
+    {
+        immutable size_t n = nl.poll(evs[]);
+        if (n == 0)
+            break;
+        foreach (i; 0 .. n)
+            bus.broadcast(evs[i]);
+    }
     foreach (ushort s; 0 .. 2)
         bus.drainTo(s, shards[s], nowMs);
 }
@@ -77,11 +82,50 @@ extern (C) int main(int argc, char** argv) @trusted @nogc nothrow
     NetlinkSyncBus bus;
     bus.init(2);
 
+    if (!nl.requestDump())
+    {
+        fprintf(stderr, "netlink_sync_netns: failed to start initial dump\n");
+        return 1;
+    }
+
+    // Verify 4-stage dump learns pre-existing IPv4 route and IPv6 neighbor.
+    static immutable ubyte[4] preDst4 = [10, 211, 0, 42];
+    static immutable ubyte[4] gw4 = [10, 94, 0, 1];
+    static immutable ubyte[16] preNeigh6 = [0xFD, 0x00, 0x00, 0x94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88];
+    static immutable ubyte[6] preMac6 = [0x02, 0x88, 0x77, 0x66, 0x55, 0x44];
+    immutable ulong td = monotonicNs();
+    bool dumpOk = false;
+    while ((monotonicNs() - td) < 5_000_000_000UL)
+    {
+        immutable ulong nowMs = (monotonicNs() - td) / 1_000_000UL + 50;
+        drainNl(nl, bus, shards, nowMs);
+        bool ok = true;
+        foreach (s; 0 .. 2)
+        {
+            auto r4 = shards[s].stack.routes.lookup(preDst4);
+            if (!r4.found || r4.nextHop != gw4)
+                ok = false;
+            immutable ptrdiff_t n6 = shards[s].stack6.ndp.findSlot(preNeigh6);
+            if (n6 < 0 || shards[s].stack6.ndp.entries[n6].mac != preMac6)
+                ok = false;
+        }
+        if (ok)
+        {
+            dumpOk = true;
+            break;
+        }
+        sleepMs(10);
+    }
+    if (!dumpOk)
+    {
+        fprintf(stderr, "netlink_sync_netns: timeout waiting for 4-stage dump\n");
+        return 1;
+    }
+
     printf("READY\n");
     fflush(stdout);
 
     static immutable ubyte[4] dst4 = [10, 210, 0, 42];
-    static immutable ubyte[4] gw4 = [10, 94, 0, 1];
     static immutable ubyte[4] neigh4 = [10, 94, 0, 99];
     static immutable ubyte[6] mac4 = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
     static immutable ubyte[16] dst6 = [0x20, 0x01, 0x0D, 0xB8, 0x00, 0x94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];

@@ -38,15 +38,22 @@ struct netkraft_host_config {
 	uint8_t reserved;
 	uint16_t queues;           /* shard/queue count (1..16), 0 = default 1 */
 	uint32_t spin_us;          /* adaptive wait_shard busy-spin budget in us */
-	const uint16_t *ports;     /* target TCP/UDP ports for XDP steer */
+	const uint16_t *ports;     /* target TCP ports for XDP steer; UDP uses XdpSteer.addUdpPort */
 	uint32_t port_count;
 	uint32_t ring_bytes;       /* per-socket TX/RX ring bytes (0 = 64 KiB, pow2 4 KiB..4 MiB) */
 	uint32_t max_tcp_per_shard;/* informational cap, 0 = default (16384) */
 	uint64_t flags;            /* reserved for P1 feature flags, 0 = default */
 };
 
+/* Returns the compiled NK_HOST_ABI_VERSION value for runtime negotiation. */
+uint32_t netkraft_host_abi_version(void);
+
 /* Starts the Linux host runtime, registers FFM v4, and returns the ABI table.
- * Returns NULL on error. */
+ * Returns NULL on error.
+ *
+ * Thread affinity: call send, shutdown_wr, close, flush_tx_shard, and
+ * poll_events_shard for a given shard only from that shard's owner thread.
+ * Underlying AF_XDP TX producer state is non-atomic. */
 const struct netkraft_ffm_abi *netkraft_host_init(const struct netkraft_host_config *cfg);
 
 /* Reads configuration from environment variables and calls netkraft_host_init.
@@ -62,6 +69,11 @@ int netkraft_host_shutdown(void);
 #define NK_HOST_STATS_VERSION    1u
 #define NK_HOST_STATS_MAX_SHARDS 16u
 
+#define NK_HOST_STATS_FLAG_IPV6              (1u << 0)
+#define NK_HOST_STATS_FLAG_XDP_STEER_ATTACHED (1u << 1)
+#define NK_HOST_STATS_FLAG_XDP_STEER_NETLINK  (1u << 2)
+#define NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED (1u << 3)
+
 struct netkraft_shard_stats {
 	uint64_t rx_frames;
 	uint64_t tx_frames;
@@ -76,7 +88,8 @@ struct netkraft_shard_stats {
 	uint32_t free_umem_frames;
 	uint32_t zero_copy;
 	uint32_t tx_csum_offload;
-	uint32_t reserved;
+	uint32_t xdp_tx_invalid_descs;
+	uint32_t xdp_rx_ring_full;
 };
 
 struct netkraft_host_stats {

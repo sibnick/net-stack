@@ -66,12 +66,80 @@ def _build_snapshot(
             4000 - i,
             1,
             0,
-            0,
+            7 + i,
+            11 + i,
         )
     return bytes(buf)
 
 
 class NkstatTests(unittest.TestCase):
+    def test_abi_sizes_and_multishard_offsets(self) -> None:
+        self.assertEqual(nkstat.HEADER_SIZE, 64)
+        self.assertEqual(nkstat.SHARD_SIZE, 80)
+        self.assertEqual(nkstat.TOTAL_SIZE, 1344)
+
+        raw = bytearray(1344)
+        struct.pack_into(
+            "<QIIQQQIIIIII",
+            raw,
+            0,
+            0x4E4B535441543031,
+            1,
+            1344,
+            12,
+            4321,
+            9900,
+            3,
+            3,
+            262144,
+            1500,
+            2,
+            1,
+        )
+        for i in range(3):
+            base = 64 + i * 80
+            struct.pack_into(
+                "<QQQQQIIIIIIIIII",
+                raw,
+                base,
+                10000 + i * 100 + 1,
+                20000 + i * 100 + 2,
+                30000 + i * 100 + 3,
+                40000 + i * 100 + 4,
+                50000 + i * 100 + 5,
+                10 + i,
+                20 + i,
+                30 + i,
+                40 + i,
+                50 + i,
+                600 + i,
+                i & 1,
+                (i + 1) & 1,
+                70 + i,
+                80 + i,
+            )
+
+        snap = nkstat.decode_stats(bytes(raw))
+        self.assertEqual(snap["active_shards"], 3)
+        for i in range(3):
+            s = snap["shards"][i]
+            self.assertEqual(s["shard"], i)
+            self.assertEqual(s["rx_frames"], 10000 + i * 100 + 1)
+            self.assertEqual(s["tx_frames"], 20000 + i * 100 + 2)
+            self.assertEqual(s["rx_missteered"], 30000 + i * 100 + 3)
+            self.assertEqual(s["timer_firings"], 40000 + i * 100 + 4)
+            self.assertEqual(s["wake_events"], 50000 + i * 100 + 5)
+            self.assertEqual(s["active_tcp"], 10 + i)
+            self.assertEqual(s["active_udp"], 20 + i)
+            self.assertEqual(s["time_wait"], 30 + i)
+            self.assertEqual(s["rx_pending"], 40 + i)
+            self.assertEqual(s["tx_pending"], 50 + i)
+            self.assertEqual(s["free_umem_frames"], 600 + i)
+            self.assertEqual(s["zero_copy"], i & 1)
+            self.assertEqual(s["tx_csum_offload"], (i + 1) & 1)
+            self.assertEqual(s["xdp_tx_invalid_descs"], 70 + i)
+            self.assertEqual(s["xdp_rx_ring_full"], 80 + i)
+
     def test_decode_and_format_show_and_prom(self) -> None:
         raw = _build_snapshot()
         snap = nkstat.decode_stats(raw)
@@ -89,6 +157,8 @@ class NkstatTests(unittest.TestCase):
         prom = nkstat.format_prom(snap)
         self.assertIn('netkraft_shard_rx_frames_total{shard="0"} 1000', prom)
         self.assertIn('netkraft_shard_tx_frames_total{shard="1"} 2001', prom)
+        self.assertIn('netkraft_shard_xdp_tx_invalid_descs_total{shard="0"} 7', prom)
+        self.assertIn('netkraft_shard_xdp_rx_ring_full_total{shard="1"} 12', prom)
         self.assertIn("netkraft_mtu_bytes 1500", prom)
         self.assertIn("netkraft_ring_bytes 524288", prom)
 
