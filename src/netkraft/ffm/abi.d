@@ -159,6 +159,14 @@ struct FfmShardOpsT(SocketLimits L)
         return mapFfmSocketError(shard.table.bind(fd, ip, cast(ushort) port));
     }
 
+    /// Binds a dual-stack AF_INET6 socket to exact address ip6 and port.
+    static int bindV6(ref SocketShardT!L shard, int fd, const ref ubyte[16] ip6, int port)
+    {
+        if (port < 0 || port > 65535)
+            return -22;
+        return mapFfmSocketError(shard.table.bindV6(fd, ip6, cast(ushort) port));
+    }
+
     /// Binds a dual-stack AF_INET6 socket to wildcard :: and port.
     static int bindV6Any(ref SocketShardT!L shard, int fd, int port)
     {

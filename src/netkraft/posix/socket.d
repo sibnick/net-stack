@@ -4545,14 +4545,21 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (chosen >= 0)
             {
                 TimeWaitEntry* dst = &timeWaits[chosen];
+                *dst = TimeWaitEntry.init;
                 dst.active = true;
                 dst.isIpv6 = s.peerIsIpv6;
-                dst.localIp = lip;
+                if (s.peerIsIpv6)
+                {
+                    dst.localIp6 = lip6;
+                    dst.peerIp6 = s.peerIp6;
+                }
+                else
+                {
+                    dst.localIp = lip;
+                    dst.peerIp = s.peerIp;
+                }
                 dst.localPort = s.localPort;
-                dst.peerIp = s.peerIp;
                 dst.peerPort = s.peerPort;
-                dst.localIp6 = lip6;
-                dst.peerIp6 = s.peerIp6;
                 dst.sndNxt = s.sndNxt.raw;
                 dst.rcvNxt = s.rcvNxt.raw;
                 dst.tsRecent = s.tsRecent;

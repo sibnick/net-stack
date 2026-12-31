@@ -414,32 +414,46 @@ private extern (C) @trusted @nogc nothrow
     {
         if (!g_rt.running)
             return -22;
-        if (atomicLoad!(MemoryOrder.acq)(g_rt.shardsReady) != 0u)
-            return -16; // -EBUSY
         immutable int s0 = shardOfFd(fd);
         if (s0 != 0)
             return -22;
+        if (atomicLoad!(MemoryOrder.acq)(g_rt.shardsReady) != 0u)
+        {
+            if (g_rt.activeShards > 1)
+                return -16; // -EBUSY: multi-shard fan-out supports one listener
+            immutable int rcExtra = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
+            if (rcExtra != 0)
+                return rcExtra;
+            if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.steer.isAttached())
+            {
+                ubyte[4] elip;
+                ushort elport = 0;
+                if (g_rt.shards[0].table.localOf(fd, elip, elport) && elport != 0)
+                {
+                    if (!g_rt.steer.addTcpPort(elport))
+                    {
+                        g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
+                        fprintf(stderr, "netkraft: failed to arm XDP steer for TCP port %u\n",
+                                cast(uint) elport);
+                    }
+                }
+            }
+            return 0;
+        }
         immutable int rc0 = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
         if (rc0 != 0)
             return rc0;
         g_rt.listenFds[0] = fd;
 
         ubyte[4] lip;
+        ubyte[16] lip6;
         ushort lport = 0;
+        bool hasV6Local = false;
         bool useV6Any = false;
-        if (g_rt.ipv6Active)
+        if (g_rt.ipv6Active && g_rt.shards[0].table.localOfV6(fd, lip6, lport))
         {
-            ubyte[16] lip6;
-            if (g_rt.shards[0].table.localOfV6(fd, lip6, lport))
-            {
-                useV6Any = isZeroIp6(lip6);
-                if (!useV6Any)
-                    g_rt.shards[0].table.localOf(fd, lip, lport);
-            }
-            else
-            {
-                g_rt.shards[0].table.localOf(fd, lip, lport);
-            }
+            hasV6Local = true;
+            useV6Any = isZeroIp6(lip6);
         }
         else
         {
@@ -457,8 +471,10 @@ private extern (C) @trusted @nogc nothrow
                 closeSecondaryListeners(s);
                 return lfd;
             }
-            immutable int brc = (g_rt.ipv6Active && ipBe == 0)
-                ? HostFfmOps.bindV6Any(g_rt.shards[s], lfd, port)
+            immutable int brc = hasV6Local
+                ? (useV6Any
+                    ? HostFfmOps.bindV6Any(g_rt.shards[s], lfd, port)
+                    : HostFfmOps.bindV6(g_rt.shards[s], lfd, lip6, port))
                 : HostFfmOps.bind(g_rt.shards[s], lfd, ipBe, port);
             if (brc != 0)
             {
@@ -1485,6 +1501,7 @@ private void fillStatsInto(NetkraftHostStats* dst) @trusted @nogc nothrow
             ds.free_umem_frames = g_rt.xdpQueues[s].freeFrameCount();
             ds.zero_copy = g_rt.xdpQueues[s].isZeroCopy() ? 1u : 0u;
             XdpStatistics xst;
+            // v1 80 B shard stats ABI saturates u64 kernel XDP counters at uint.max (no wrap).
             if (g_rt.xdpQueues[s].readStatistics(xst))
             {
                 ds.xdp_tx_invalid_descs = xst.tx_invalid_descs > uint.max
@@ -1808,4 +1825,35 @@ private bool parseEnvPorts(const(char)[] s, ushort[] outPorts, out uint count) p
         count += 1;
     }
     return true;
+}
+
+@("HostShardRuntime: host_ffm_listen replicates exact IPv6 local address to secondary shards")
+@trusted unittest
+{
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 2;
+    cfg.flags = NK_HOST_FLAG_ENABLE_IPV6;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    scope (exit)
+        netkraft_host_shutdown();
+
+    immutable int lfd = abi.socketTcp();
+    assert(lfd >= 0);
+    static immutable ubyte[16] exactIp6 = [
+        0xFD, 0x00, 0x00, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02
+    ];
+    assert(HostFfmOps.bindV6(g_rt.shards[0], lfd, exactIp6, 4000) == 0);
+    assert(host_ffm_listen(lfd, 16) == 0);
+
+    immutable int s1Fd = g_rt.listenFds[1];
+    assert(s1Fd >= HostFfmOps.FD_STRIDE);
+    ubyte[16] gotIp6;
+    ushort gotPort = 0;
+    assert(g_rt.shards[1].table.localOfV6(s1Fd, gotIp6, gotPort));
+    assert(gotIp6 == exactIp6);
+    assert(gotPort == 4000);
 }

@@ -12,7 +12,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +31,53 @@ static void sig_handler(int sig)
 {
 	(void)sig;
 	g_got_sig = 1;
+}
+
+static atomic_int g_peek_fd = -1;
+static atomic_int g_peek_stop = 0;
+
+static void *peek_race_worker(void *arg)
+{
+	(void)arg;
+	char buf[16];
+	while (!atomic_load_explicit(&g_peek_stop, memory_order_acquire)) {
+		int fd = atomic_load_explicit(&g_peek_fd, memory_order_acquire);
+		if (fd >= 0) {
+			(void)recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+		} else {
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000L };
+			nanosleep(&ts, NULL);
+		}
+	}
+	return NULL;
+}
+
+static void test_peek_close_race(void)
+{
+	pthread_t th;
+	atomic_store_explicit(&g_peek_fd, -1, memory_order_release);
+	atomic_store_explicit(&g_peek_stop, 0, memory_order_release);
+	assert(pthread_create(&th, NULL, peek_race_worker, NULL) == 0);
+
+	for (int i = 0; i < 200; i++) {
+		int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		assert(s >= 0);
+		int yes = 1;
+		assert(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+		struct sockaddr_in sa = {0};
+		sa.sin_family = AF_INET;
+		sa.sin_addr.s_addr = htonl(INADDR_ANY);
+		sa.sin_port = htons(3000);
+		assert(bind(s, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+		atomic_store_explicit(&g_peek_fd, s, memory_order_release);
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000L };
+		nanosleep(&ts, NULL);
+		assert(close(s) == 0);
+		atomic_store_explicit(&g_peek_fd, -1, memory_order_release);
+	}
+
+	atomic_store_explicit(&g_peek_stop, 1, memory_order_release);
+	assert(pthread_join(th, NULL) == 0);
 }
 
 int main(void)
@@ -169,6 +218,15 @@ int main(void)
 	assert(close(dfd) == 0);
 	assert(close(fdfd) == 0);
 
+	/* Verify dup3 with invalid flags fails with EINVAL and leaves lfd intact. */
+	errno = 0;
+	assert(dup3(pfd[0], lfd, 0x1234) == -1 && errno == EINVAL);
+	blen = sizeof(bound);
+	memset(&bound, 0, sizeof(bound));
+	assert(getsockname(lfd, (struct sockaddr *)&bound, &blen) == 0);
+	assert(ntohs(bound.sin_port) == 3000);
+	assert(accept(lfd, NULL, NULL) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
 	/* Verify ioctl(FIONREAD) initializes output and unknown ioctl returns ENOTTY. */
 	int avail = -1;
 	if (getenv("NETKRAFT_BACKEND"))
@@ -215,18 +273,164 @@ int main(void)
 	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
 	assert(sn2 == -1 && sn2_err == EINTR && g_got_sig == 1);
 
-	/* Verify shutdown(SHUT_RD) causes subsequent read to return EOF in preload mode. */
+	/* Verify shutdown(SHUT_RD) shares across dup clones in preload mode (ticket 47c00158a2). */
 	if (getenv("NETKRAFT_BACKEND")) {
+		int sdup = dup(lfd);
+		assert(sdup >= 0);
 		assert(shutdown(lfd, SHUT_RD) == 0);
 		char eof_buf[4];
 		assert(recv(lfd, eof_buf, sizeof(eof_buf), MSG_DONTWAIT) == 0);
+		assert(recv(sdup, eof_buf, sizeof(eof_buf), MSG_DONTWAIT) == 0);
+		assert(close_range((unsigned int)sdup, (unsigned int)sdup, 0) == 0);
+		errno = 0;
+		assert(fcntl(sdup, F_GETFD) == -1 && errno == EBADF);
 	}
+
+	/* Verify select clamps nfds > FD_SETSIZE and ioctl NULL args return EFAULT. */
+	fd_set big_rfds;
+	FD_ZERO(&big_rfds);
+	FD_SET(lfd, &big_rfds);
+	struct timeval ztv = { .tv_sec = 0, .tv_usec = 0 };
+	assert(select(FD_SETSIZE + 10, &big_rfds, NULL, NULL, &ztv) == 0);
+	if (getenv("NETKRAFT_BACKEND")) {
+		errno = 0;
+		assert(ioctl(lfd, FIONREAD, NULL) == -1 && errno == EFAULT);
+		errno = 0;
+		assert(ioctl(lfd, FIONBIO, NULL) == -1 && errno == EFAULT);
+	}
+
+	/* Verify second promoted listener on port 3001 succeeds (ticket 411e0894f6). */
+	int lfd2 = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(lfd2 >= 0);
+	assert(setsockopt(lfd2, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	struct sockaddr_in sa2 = {0};
+	sa2.sin_family = AF_INET;
+	sa2.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa2.sin_port = htons(3001);
+	assert(bind(lfd2, (struct sockaddr *)&sa2, sizeof(sa2)) == 0);
+	assert(listen(lfd2, 64) == 0);
+
+	/* Verify accept4 rejects invalid flags with EINVAL. */
+	errno = 0;
+	assert(accept4(lfd2, NULL, NULL, 0x123456) == -1 && errno == EINVAL);
+
+	/* Verify getsockopt SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN. */
+#ifdef SO_DOMAIN
+	opt = -1;
+	olen = sizeof(opt);
+	assert(getsockopt(lfd2, SOL_SOCKET, SO_DOMAIN, &opt, &olen) == 0 && opt == AF_INET);
+#endif
+#ifdef SO_PROTOCOL
+	opt = -1;
+	olen = sizeof(opt);
+	assert(getsockopt(lfd2, SOL_SOCKET, SO_PROTOCOL, &opt, &olen) == 0 && opt == IPPROTO_TCP);
+#endif
+#ifdef SO_ACCEPTCONN
+	opt = -1;
+	olen = sizeof(opt);
+	assert(getsockopt(lfd2, SOL_SOCKET, SO_ACCEPTCONN, &opt, &olen) == 0 && opt == 1);
+#endif
+
+	/* Verify recvmsg edge cases: NULL iov, MSG_OOB, listener iovlen=0. */
+	struct msghdr emsg = {0};
+	emsg.msg_iov = NULL;
+	emsg.msg_iovlen = 1;
+	errno = 0;
+	assert(recvmsg(lfd2, &emsg, MSG_DONTWAIT) == -1 && errno == EFAULT);
+	char oob_buf[4];
+	struct iovec oob_iov = { .iov_base = oob_buf, .iov_len = sizeof(oob_buf) };
+	emsg.msg_iov = &oob_iov;
+	emsg.msg_iovlen = 1;
+	errno = 0;
+	assert(recvmsg(lfd2, &emsg, MSG_OOB | MSG_DONTWAIT) == -1 && errno == ENOTCONN);
+	struct sockaddr_in name_buf = {0};
+	emsg.msg_name = &name_buf;
+	emsg.msg_namelen = sizeof(name_buf);
+	emsg.msg_iov = NULL;
+	emsg.msg_iovlen = 0;
+	errno = 0;
+	assert(recvmsg(lfd2, &emsg, MSG_DONTWAIT) == -1 && errno == ENOTCONN);
+
+	/* Verify ep_drop_epfd cleans up refs when an epfd closes. */
+	int ep2 = epoll_create1(EPOLL_CLOEXEC);
+	assert(ep2 >= 0);
+	ev.events = EPOLLIN;
+	ev.data.fd = lfd2;
+	assert(epoll_ctl(ep2, EPOLL_CTL_ADD, lfd2, &ev) == 0);
+	assert(close(ep2) == 0);
+
+	/* Verify SA_RESTART handlers interrupt NK-only epoll_pwait/poll/ppoll/select/pselect. */
+	struct sigaction sa_restart = { .sa_handler = sig_handler, .sa_flags = SA_RESTART };
+	sigemptyset(&sa_restart.sa_mask);
+	assert(sigaction(SIGALRM, &sa_restart, NULL) == 0);
+
+	int ep_nk = epoll_create1(EPOLL_CLOEXEC);
+	assert(ep_nk >= 0);
+	ev.events = EPOLLIN;
+	ev.data.fd = lfd2;
+	assert(epoll_ctl(ep_nk, EPOLL_CTL_ADD, lfd2, &ev) == 0);
+
+	assert(sigprocmask(SIG_BLOCK, &blk, &orig) == 0);
+	g_got_sig = 0;
+	assert(setitimer(ITIMER_REAL, &it_one, NULL) == 0);
+	sn = epoll_pwait(ep_nk, sig_ev, 2, 2000, &unblk);
+	sn_err = errno;
+	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
+	assert(sigprocmask(SIG_SETMASK, &orig, NULL) == 0);
+	assert(sn == -1 && sn_err == EINTR && g_got_sig == 1);
+
+	struct pollfd nk_pfd = { .fd = lfd2, .events = POLLIN };
+	struct timespec wait_ts = { .tv_sec = 2, .tv_nsec = 0 };
+	assert(sigprocmask(SIG_BLOCK, &blk, &orig) == 0);
+	g_got_sig = 0;
+	assert(setitimer(ITIMER_REAL, &it_one, NULL) == 0);
+	int pp_rc = ppoll(&nk_pfd, 1, &wait_ts, &unblk);
+	int pp_err = errno;
+	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
+	assert(sigprocmask(SIG_SETMASK, &orig, NULL) == 0);
+	assert(pp_rc == -1 && pp_err == EINTR && g_got_sig == 1);
+
+	g_got_sig = 0;
+	assert(setitimer(ITIMER_REAL, &it_rep, NULL) == 0);
+	int po_rc = poll(&nk_pfd, 1, 2000);
+	int po_err = errno;
+	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
+	assert(po_rc == -1 && po_err == EINTR && g_got_sig == 1);
+
+	fd_set nk_rfds;
+	FD_ZERO(&nk_rfds);
+	FD_SET(lfd2, &nk_rfds);
+	assert(sigprocmask(SIG_BLOCK, &blk, &orig) == 0);
+	g_got_sig = 0;
+	assert(setitimer(ITIMER_REAL, &it_one, NULL) == 0);
+	int ps_rc = pselect(lfd2 + 1, &nk_rfds, NULL, NULL, &wait_ts, &unblk);
+	int ps_err = errno;
+	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
+	assert(sigprocmask(SIG_SETMASK, &orig, NULL) == 0);
+	assert(ps_rc == -1 && ps_err == EINTR && g_got_sig == 1);
+
+	FD_ZERO(&nk_rfds);
+	FD_SET(lfd2, &nk_rfds);
+	struct timeval wait_tv = { .tv_sec = 2, .tv_usec = 0 };
+	g_got_sig = 0;
+	assert(setitimer(ITIMER_REAL, &it_rep, NULL) == 0);
+	int sl_rc = select(lfd2 + 1, &nk_rfds, NULL, NULL, &wait_tv);
+	int sl_err = errno;
+	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
+	assert(sl_rc == -1 && sl_err == EINTR && g_got_sig == 1);
+
+	assert(close(ep_nk) == 0);
+	assert(close(lfd2) == 0);
 
 	assert(epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL) == 0);
 	assert(close(lfd) == 0);
 	assert(close(ep) == 0);
 	assert(close(pfd[0]) == 0);
 	assert(close(pfd[1]) == 0);
+
+	/* Threaded MSG_PEEK vs close() stress test (ticket 21e2cf9e6e). */
+	test_peek_close_race();
+
 	printf("preload_test: PASS (mode=%s)\n",
 	       getenv("NETKRAFT_BACKEND") ? getenv("NETKRAFT_BACKEND") : "passthrough");
 	return 0;

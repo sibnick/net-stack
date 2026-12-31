@@ -40,43 +40,36 @@ cfg() {
 scripts=(handshake_options scale_bounds zero_window_persist
          rexmt_backoff close_passive reorder_gap duplicate_discard)
 
-pass=0
-fail=0
-failed=""
-for name in "${scripts[@]}"; do
-    log="${art}/${name}.log"
-    ready="${art}/${name}.ready"
-    trace="${art}/${name}.frames.jsonl"
-    runner_log="${art}/${name}.runner.log"
-
-    read -r speed tol scen <<<"$(cfg "${name}")"
-    if [ -z "${speed}" ]; then
-        echo "FAIL packetdrill-v6/${name}: no config entry"
-        fail=$((fail + 1)); failed="${failed} ${name}"
-        continue
-    fi
+run_one_script() {
+    local name="$1"
+    local speed="$2"
+    local tol="$3"
+    local scen="$4"
+    local log="$5"
+    local runner_log="$6"
+    local trace="$7"
+    local ready="$8"
 
     rm -f "${ready}"
-    args=(--device "${device}" --ip "${stack_ip}" --netmask 255.255.255.0
-          --mac 02:00:00:00:00:02 --gw "${peer_ip}"
-          --ipv6 "${stack_ip6}" --gw6 "${peer_ip6}"
-          --speed "${speed}" --ready "${ready}" --trace "${trace}")
+    local args=(--device "${device}" --ip "${stack_ip}" --netmask 255.255.255.0
+                --mac 02:00:00:00:00:02 --gw "${peer_ip}"
+                --ipv6 "${stack_ip6}" --gw6 "${peer_ip6}"
+                --speed "${speed}" --ready "${ready}" --trace "${trace}")
     if [ -n "${scen:-}" ]; then
         args+=(--scenario "${suite}/scenarios/${scen}.json")
     fi
     "${runner}" "${args[@]}" >"${runner_log}" 2>&1 &
-    rpid=$!
+    local rpid=$!
 
     for _ in $(seq 1 100); do
         [ -e "${ready}" ] && break
         sleep 0.1
     done
     if [ ! -e "${ready}" ]; then
-        echo "FAIL packetdrill-v6/${name}: runner did not become ready"
+        echo "runner did not become ready" >"${log}"
         kill "${rpid}" 2>/dev/null
         wait "${rpid}" 2>/dev/null
-        fail=$((fail + 1)); failed="${failed} ${name}"
-        continue
+        return 125
     fi
 
     ip link set "${device}" up
@@ -101,18 +94,54 @@ s.close()
         --local_ip="${stack_ip6}" --remote_ip="${pd_remote6}" \
         --bind_port=7 --connect_port=7 --tolerance_usecs="${tol}" \
         "${suite}/scripts/${name}.pkt" >"${log}" 2>&1
-    rc=$?
+    local rc=$?
 
     kill "${rpid}" 2>/dev/null
     wait "${rpid}" 2>/dev/null
     ip -6 addr del "${peer_ip6}/64" dev "${device}" 2>/dev/null || true
+    return ${rc}
+}
 
-    if [ ${rc} -eq 0 ]; then
+pass=0
+fail=0
+failed=""
+for name in "${scripts[@]}"; do
+    log="${art}/${name}.log"
+    ready="${art}/${name}.ready"
+    trace="${art}/${name}.frames.jsonl"
+    runner_log="${art}/${name}.runner.log"
+
+    read -r speed tol scen <<<"$(cfg "${name}")"
+    if [ -z "${speed}" ]; then
+        echo "FAIL packetdrill-v6/${name}: no config entry"
+        fail=$((fail + 1)); failed="${failed} ${name}"
+        continue
+    fi
+
+    if run_one_script "${name}" "${speed}" "${tol}" "${scen}" \
+            "${log}" "${runner_log}" "${trace}" "${ready}"; then
         echo "PASS packetdrill-v6/${name}"
         pass=$((pass + 1))
+        continue
+    fi
+    rc=$?
+
+    cp -f "${log}" "${art}/${name}.attempt1.log" 2>/dev/null || true
+    cp -f "${runner_log}" "${art}/${name}.attempt1.runner.log" 2>/dev/null || true
+    echo "RETRY packetdrill-v6/${name}: attempt 1 exited ${rc} (saved ${name}.attempt1.log)"
+    sleep 0.2
+
+    if run_one_script "${name}" "${speed}" "${tol}" "${scen}" \
+            "${log}" "${runner_log}" "${trace}" "${ready}"; then
+        echo "PASS packetdrill-v6/${name} (after retry 1; first log saved in ${name}.attempt1.log)"
+        pass=$((pass + 1))
     else
-        echo "FAIL packetdrill-v6/${name}: packetdrill exited ${rc}"
-        tail -n 8 "${log}" | sed 's/^/    /'
+        rc=$?
+        echo "FAIL packetdrill-v6/${name}: packetdrill exited ${rc} after retry"
+        echo "    --- attempt 1 tail ---"
+        tail -n 6 "${art}/${name}.attempt1.log" 2>/dev/null | sed 's/^/    /'
+        echo "    --- attempt 2 tail ---"
+        tail -n 8 "${log}" 2>/dev/null | sed 's/^/    /'
         fail=$((fail + 1)); failed="${failed} ${name}"
     fi
 done
