@@ -7,7 +7,7 @@
 module netkraft.plat.host.netlink_sync;
 
 import core.atomic : MemoryOrder, atomicLoad, atomicStore;
-import core.stdc.errno : errno, EAGAIN, EINTR, EWOULDBLOCK;
+import core.stdc.errno : errno, EAGAIN, EINTR, ENOBUFS, EWOULDBLOCK;
 import core.sys.posix.unistd : posixClose = close;
 import netkraft.meta.config : SocketLimits;
 import netkraft.net.flow_steer : MAX_FLOW_SHARDS;
@@ -23,6 +23,10 @@ private enum int NETLINK_ROUTE = 0;
 private enum int SOCK_RAW = 3;
 private enum int SOCK_NONBLOCK = 0x800;
 private enum int SOCK_CLOEXEC = 0x80000;
+private enum int SOL_SOCKET = 1;
+private enum int SO_RCVBUF = 8;
+private enum int MSG_TRUNC = 0x20;
+private enum int NETLINK_DEFAULT_RCVBUF = 262_144;
 private enum int AF_INET = 2;
 private enum int AF_INET6 = 10;
 
@@ -131,6 +135,8 @@ private extern (C) @nogc nothrow
 {
     int socket(int domain, int type, int protocol);
     int bind(int sockfd, const(void)* addr, uint addrlen);
+    int getsockname(int sockfd, void* addr, uint* addrlen);
+    int setsockopt(int sockfd, int level, int optname, const(void)* optval, uint optlen);
     ptrdiff_t recv(int sockfd, void* buf, size_t len, int flags);
     ptrdiff_t send(int sockfd, const(void)* buf, size_t len, int flags);
     uint if_nametoindex(const(char)* ifname);
@@ -399,15 +405,37 @@ size_t parseNetlinkMessages(const(ubyte)[] buf, uint filterIfIndex,
 size_t parseNetlinkMessagesEx(const(ubyte)[] buf, uint filterIfIndex,
         NetlinkEvent[] outEvents, out bool sawDone) pure
 {
+    size_t consumedBytes;
+    bool sawError;
+    int errorCode;
+    return parseNetlinkMessagesEx(buf, filterIfIndex, outEvents, sawDone,
+            consumedBytes, sawError, errorCode, 0, 0);
+}
+
+/// Parses raw NETLINK_ROUTE messages, reports consumed byte offset for partial
+/// draining, decodes NLMSG_ERROR, and validates NLMSG_DONE by seq and portid.
+size_t parseNetlinkMessagesEx(const(ubyte)[] buf, uint filterIfIndex,
+        NetlinkEvent[] outEvents, out bool sawDone, out size_t consumedBytes,
+        out bool sawError, out int errorCode, uint expectedSeq = 0,
+        uint expectedPid = 0) pure
+{
     sawDone = false;
+    consumedBytes = 0;
+    sawError = false;
+    errorCode = 0;
     size_t count = 0;
     size_t off = 0;
     while (off + NLMSG_HDRLEN <= buf.length && count < outEvents.length)
     {
         immutable uint msgLen = readU32Host(buf[off .. off + 4]);
         immutable ushort msgType = readU16Host(buf[off + 4 .. off + 6]);
+        immutable uint msgSeq = readU32Host(buf[off + 8 .. off + 12]);
+        immutable uint msgPid = readU32Host(buf[off + 12 .. off + 16]);
         if (msgLen < NLMSG_HDRLEN || off + msgLen > buf.length)
+        {
+            consumedBytes = buf.length;
             break;
+        }
 
         const(ubyte)[] body_ = buf[off + NLMSG_HDRLEN .. off + msgLen];
         NetlinkEvent ev;
@@ -416,6 +444,15 @@ size_t parseNetlinkMessagesEx(const(ubyte)[] buf, uint filterIfIndex,
             emit = parseRouteMsg(msgType, body_, filterIfIndex, ev);
         else if (msgType == RTM_NEWNEIGH || msgType == RTM_DELNEIGH)
             emit = parseNeighMsg(msgType, body_, filterIfIndex, ev);
+        else if (msgType == NLMSG_ERROR && body_.length >= 4)
+        {
+            immutable int code = readI32Host(body_[0 .. 4]);
+            if (code != 0)
+            {
+                sawError = true;
+                errorCode = code;
+            }
+        }
 
         if (emit)
         {
@@ -423,16 +460,25 @@ size_t parseNetlinkMessagesEx(const(ubyte)[] buf, uint filterIfIndex,
             count += 1;
         }
 
-        if (msgType == NLMSG_DONE)
-        {
-            sawDone = true;
-            break;
-        }
-
         immutable size_t step = nlAlign(msgLen);
         if (step == 0)
+        {
+            consumedBytes = buf.length;
             break;
+        }
         off += step;
+        consumedBytes = off;
+
+        if (msgType == NLMSG_DONE)
+        {
+            immutable bool seqOk = (expectedSeq == 0 || msgSeq == expectedSeq);
+            immutable bool pidOk = (expectedPid == 0 || msgPid == expectedPid);
+            if (seqOk && pidOk)
+            {
+                sawDone = true;
+                break;
+            }
+        }
     }
     return count;
 }
@@ -532,13 +578,15 @@ struct NetlinkSyncBusT(ushort MaxShards = MAX_FLOW_SHARDS)
     static assert(MaxShards >= 1 && MaxShards <= MAX_FLOW_SHARDS);
 
 @safe @nogc nothrow:
-    private NetlinkSpscRing!64[MaxShards] rings;
+    private NetlinkSpscRing!256[MaxShards] rings;
     private ushort shardCount;
+    private ulong droppedPushes_;
 
     /// Initializes rings for count active shards.
     void init(ushort count) @trusted
     {
         shardCount = count <= MaxShards ? count : MaxShards;
+        droppedPushes_ = 0;
         foreach (s; 0 .. shardCount)
             rings[s].reset();
     }
@@ -547,7 +595,16 @@ struct NetlinkSyncBusT(ushort MaxShards = MAX_FLOW_SHARDS)
     void broadcast(const ref NetlinkEvent ev) @trusted
     {
         foreach (ushort s; 0 .. shardCount)
-            rings[s].push(ev);
+        {
+            if (!rings[s].push(ev))
+                droppedPushes_ += 1;
+        }
+    }
+
+    /// Returns total events dropped because a shard ring was full.
+    ulong droppedPushes() const pure
+    {
+        return droppedPushes_;
     }
 
     /// Drains all queued netlink events into targetShard.
@@ -576,8 +633,18 @@ struct NetlinkSync
 @safe @nogc nothrow:
     private int fd_ = -1;
     private uint ifindex_;
+    private uint portId_;
     private uint seq_ = 1;
+    private uint activeDumpSeq_;
     private ubyte dumpStep_;
+    private bool dumpRetryPending_;
+    private bool resyncNeeded_;
+    private ulong overflowCount_;
+    private ulong truncatedCount_;
+    private ulong errorCount_;
+    private ubyte[16384] rxBuf_;
+    private size_t rxOff_;
+    private size_t rxLen_;
 
     /// Opens a non-blocking NETLINK_ROUTE socket filtered to ifname.
     bool open(const(char)[] ifname) @trusted
@@ -607,6 +674,9 @@ struct NetlinkSync
         if (fd < 0)
             return false;
 
+        int rcvBuf = NETLINK_DEFAULT_RCVBUF;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, cast(uint) rcvBuf.sizeof);
+
         SockAddrNl sa;
         sa.nl_family = AF_NETLINK;
         sa.nl_pid = 0;
@@ -617,10 +687,25 @@ struct NetlinkSync
             return false;
         }
 
+        SockAddrNl bound;
+        uint boundLen = cast(uint) bound.sizeof;
+        if (getsockname(fd, &bound, &boundLen) == 0 && boundLen >= bound.sizeof)
+            portId_ = bound.nl_pid;
+        else
+            portId_ = 0;
+
         fd_ = fd;
         ifindex_ = ifindex;
         seq_ = 1;
+        activeDumpSeq_ = 0;
         dumpStep_ = 0;
+        dumpRetryPending_ = false;
+        resyncNeeded_ = false;
+        overflowCount_ = 0;
+        truncatedCount_ = 0;
+        errorCount_ = 0;
+        rxOff_ = 0;
+        rxLen_ = 0;
         return true;
     }
 
@@ -639,6 +724,8 @@ struct NetlinkSync
         req[6] = cast(ubyte)(flags & 0xFF);
         req[7] = cast(ubyte)((flags >> 8) & 0xFF);
         immutable uint s = seq_++;
+        if (seq_ == 0)
+            seq_ = 1;
         req[8] = cast(ubyte)(s & 0xFF);
         req[9] = cast(ubyte)((s >> 8) & 0xFF);
         req[10] = cast(ubyte)((s >> 16) & 0xFF);
@@ -646,18 +733,35 @@ struct NetlinkSync
         req[NLMSG_HDRLEN] = family;
 
         immutable ptrdiff_t n = send(fd_, req.ptr, total, 0);
-        return n == cast(ptrdiff_t) total;
+        if (n != cast(ptrdiff_t) total)
+            return false;
+        activeDumpSeq_ = s;
+        return true;
+    }
+
+    private bool issueDumpStage(ubyte step) @trusted
+    {
+        if (step == 1)
+            return sendDumpReq(RTM_GETROUTE, AF_INET);
+        if (step == 2)
+            return sendDumpReq(RTM_GETROUTE, AF_INET6);
+        if (step == 3)
+            return sendDumpReq(RTM_GETNEIGH, AF_INET);
+        if (step == 4)
+            return sendDumpReq(RTM_GETNEIGH, AF_INET6);
+        return true;
     }
 
     /// Starts a non-blocking dump sequence (routes then neighbors, v4 then v6).
     bool requestDump() @trusted
     {
         dumpStep_ = 1;
-        if (!sendDumpReq(RTM_GETROUTE, AF_INET))
+        if (!issueDumpStage(1))
         {
-            dumpStep_ = 0;
+            dumpRetryPending_ = true;
             return false;
         }
+        dumpRetryPending_ = false;
         return true;
     }
 
@@ -666,43 +770,92 @@ struct NetlinkSync
         if (dumpStep_ == 0)
             return;
         dumpStep_ += 1;
-        if (dumpStep_ == 2)
-            sendDumpReq(RTM_GETROUTE, AF_INET6);
-        else if (dumpStep_ == 3)
-            sendDumpReq(RTM_GETNEIGH, AF_INET);
-        else if (dumpStep_ == 4)
-            sendDumpReq(RTM_GETNEIGH, AF_INET6);
-        else
+        if (dumpStep_ > 4)
+        {
             dumpStep_ = 0;
+            dumpRetryPending_ = false;
+            return;
+        }
+        dumpRetryPending_ = !issueDumpStage(dumpStep_);
     }
 
     /// Reads and parses queued netlink messages without blocking.
-    /// Returns the number of events written to outEvents.
+    /// Preserves unparsed datagram tails so bursts larger than outEvents
+    /// are drained across repeated calls without dropping messages.
     size_t poll(NetlinkEvent[] outEvents) @trusted
     {
         if (fd_ < 0 || outEvents.length == 0)
             return 0;
 
-        ubyte[8192] buf;
+        if (dumpRetryPending_)
+            dumpRetryPending_ = !issueDumpStage(dumpStep_);
+        else if (resyncNeeded_ && dumpStep_ == 0)
+        {
+            resyncNeeded_ = false;
+            requestDump();
+        }
+
         size_t total = 0;
         while (total < outEvents.length)
         {
-            immutable ptrdiff_t n = recv(fd_, buf.ptr, buf.length, 0);
-            if (n < 0)
+            if (rxOff_ >= rxLen_)
             {
-                if (errno == EINTR)
-                    continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                rxOff_ = 0;
+                rxLen_ = 0;
+                immutable ptrdiff_t n = recv(fd_, rxBuf_.ptr, rxBuf_.length, MSG_TRUNC);
+                if (n < 0)
+                {
+                    if (errno == EINTR)
+                        continue;
+                    if (errno == ENOBUFS)
+                    {
+                        overflowCount_ += 1;
+                        resyncNeeded_ = true;
+                        continue;
+                    }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK)
+                        break;
                     break;
-                break;
+                }
+                if (n == 0)
+                    break;
+                if (cast(size_t) n > rxBuf_.length)
+                {
+                    truncatedCount_ += 1;
+                    resyncNeeded_ = true;
+                    rxLen_ = rxBuf_.length;
+                }
+                else
+                {
+                    rxLen_ = cast(size_t) n;
+                }
             }
-            if (n == 0)
-                break;
+
             bool sawDone = false;
-            total += parseNetlinkMessagesEx(buf[0 .. cast(size_t) n], ifindex_,
-                    outEvents[total .. $], sawDone);
+            size_t consumed = 0;
+            bool sawError = false;
+            int errorCode = 0;
+            immutable uint expSeq = dumpStep_ != 0 ? activeDumpSeq_ : 0;
+            immutable uint expPid = dumpStep_ != 0 ? portId_ : 0;
+            total += parseNetlinkMessagesEx(rxBuf_[rxOff_ .. rxLen_], ifindex_,
+                    outEvents[total .. $], sawDone, consumed, sawError, errorCode,
+                    expSeq, expPid);
+            if (sawError)
+            {
+                errorCount_ += 1;
+                if (errorCode == -ENOBUFS)
+                    resyncNeeded_ = true;
+            }
+            rxOff_ += consumed;
+            if (rxOff_ >= rxLen_)
+            {
+                rxOff_ = 0;
+                rxLen_ = 0;
+            }
             if (sawDone)
                 advanceDump();
+            if (rxOff_ < rxLen_)
+                break;
         }
         return total;
     }
@@ -716,7 +869,31 @@ struct NetlinkSync
             fd_ = -1;
         }
         ifindex_ = 0;
+        portId_ = 0;
+        activeDumpSeq_ = 0;
         dumpStep_ = 0;
+        dumpRetryPending_ = false;
+        resyncNeeded_ = false;
+        rxOff_ = 0;
+        rxLen_ = 0;
+    }
+
+    /// Returns count of ENOBUFS receive overflows observed on this socket.
+    ulong overflowCount() const pure
+    {
+        return overflowCount_;
+    }
+
+    /// Returns count of truncated netlink datagrams observed with MSG_TRUNC.
+    ulong truncatedCount() const pure
+    {
+        return truncatedCount_;
+    }
+
+    /// Returns count of non-zero NLMSG_ERROR frames parsed on this socket.
+    ulong errorCount() const pure
+    {
+        return errorCount_;
     }
 
     /// Returns the underlying socket descriptor, or -1 if closed.
@@ -962,4 +1139,73 @@ unittest
         ubyte[6] mac;
         assert(!shards[s].stack.arp.lookup(nev.ip4, 200, mac));
     }
+}
+
+@("netlink_sync: NLMSG_ERROR, seq/pid DONE match, and partial datagram drain")
+unittest
+{
+    // 1. NLMSG_ERROR with -ENOBUFS sets sawError, ACK (0) does not.
+    ubyte[64] errBuf;
+    ubyte[] eb = errBuf[];
+    writeU32H(eb, 0, 20);
+    writeU16H(eb, 4, NLMSG_ERROR);
+    writeU32H(eb, 16, cast(uint)(-ENOBUFS));
+    NetlinkEvent[4] evs;
+    bool sawDone = false;
+    bool sawErr = false;
+    size_t consumed = 0;
+    int errCode = 0;
+    assert(parseNetlinkMessagesEx(eb[0 .. 20], 7, evs[], sawDone, consumed, sawErr, errCode) == 0);
+    assert(sawErr && errCode == -ENOBUFS && consumed == 20 && !sawDone);
+
+    writeU32H(eb, 16, 0);
+    assert(parseNetlinkMessagesEx(eb[0 .. 20], 7, evs[], sawDone, consumed, sawErr, errCode) == 0);
+    assert(!sawErr && errCode == 0 && consumed == 20);
+
+    // 2. NLMSG_DONE matches expectedSeq and expectedPid.
+    writeU32H(eb, 0, 20);
+    writeU16H(eb, 4, NLMSG_DONE);
+    writeU32H(eb, 8, 42);
+    writeU32H(eb, 12, 999);
+    assert(parseNetlinkMessagesEx(eb[0 .. 20], 7, evs[], sawDone, consumed, sawErr, errCode, 41, 999) == 0);
+    assert(!sawDone);
+    assert(parseNetlinkMessagesEx(eb[0 .. 20], 7, evs[], sawDone, consumed, sawErr, errCode, 42, 1000) == 0);
+    assert(!sawDone);
+    assert(parseNetlinkMessagesEx(eb[0 .. 20], 7, evs[], sawDone, consumed, sawErr, errCode, 42, 999) == 0);
+    assert(sawDone);
+
+    // 3. Partial datagram continuation recovers all 40 route events across 8-slot batches.
+    ubyte[4096] bigBuf;
+    ubyte[] bb = bigBuf[];
+    size_t pos = 0;
+    foreach (i; 0 .. 40)
+    {
+        size_t start = pos;
+        pos += NLMSG_HDRLEN;
+        bb[pos] = AF_INET;
+        bb[pos + 1] = 32;
+        bb[pos + 4] = RT_TABLE_MAIN;
+        bb[pos + 7] = RTN_UNICAST;
+        pos += RTMSG_LEN;
+        ubyte[4] dst = [10, 1, 0, cast(ubyte)(i + 1)];
+        ubyte[4] oif = [7, 0, 0, 0];
+        pos = appendAttr(bb, pos, RTA_DST, dst[]);
+        pos = appendAttr(bb, pos, RTA_OIF, oif[]);
+        writeU32H(bb, start, cast(uint)(pos - start));
+        writeU16H(bb, start + 4, RTM_NEWROUTE);
+    }
+    size_t off = 0;
+    size_t gotTotal = 0;
+    NetlinkEvent[8] batch;
+    while (off < pos)
+    {
+        immutable size_t n = parseNetlinkMessagesEx(bb[off .. pos], 7, batch[],
+                sawDone, consumed, sawErr, errCode);
+        assert(n > 0 && consumed > 0);
+        foreach (k; 0 .. n)
+            assert(batch[k].ip4[3] == cast(ubyte)(gotTotal + k + 1));
+        gotTotal += n;
+        off += consumed;
+    }
+    assert(gotTotal == 40);
 }

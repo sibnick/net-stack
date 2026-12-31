@@ -603,9 +603,14 @@ private extern (C) @trusted @nogc nothrow
                 if (nlNowNs >= atomicLoad!(MemoryOrder.acq)(g_rt.nextNetlinkPollNs))
                 {
                     NetlinkEvent[32] nlEvents;
-                    immutable size_t nlCount = g_rt.netlinkSync.poll(nlEvents[]);
-                    foreach (i; 0 .. nlCount)
-                        g_rt.netlinkBus.broadcast(nlEvents[i]);
+                    foreach (_; 0 .. 32)
+                    {
+                        immutable size_t nlCount = g_rt.netlinkSync.poll(nlEvents[]);
+                        if (nlCount == 0)
+                            break;
+                        foreach (i; 0 .. nlCount)
+                            g_rt.netlinkBus.broadcast(nlEvents[i]);
+                    }
                     atomicStore!(MemoryOrder.rel)(g_rt.nextNetlinkPollNs, nlNowNs + 5_000_000UL);
                 }
             }
