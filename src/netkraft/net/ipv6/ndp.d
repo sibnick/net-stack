@@ -139,6 +139,16 @@ struct NdpCache
         entries[idx].lastUsedMs = nowMs;
     }
 
+    /// Removes an entry for ip. Returns true if removed.
+    bool remove(const ref ubyte[16] ip)
+    {
+        ptrdiff_t idx = findSlot(ip);
+        if (idx < 0)
+            return false;
+        entries[idx] = NdpEntry.init;
+        return true;
+    }
+
     /// Resolves `nextHopIp` for transmission.
     /// Returns true when a link-layer address is immediately available in `outMac`.
     /// When false, `needMcastNs` indicates whether the caller should emit a multicast NS.

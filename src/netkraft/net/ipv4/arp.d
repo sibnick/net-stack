@@ -238,6 +238,21 @@ struct ArpCache
         return false;
     }
 
+    /// Removes an entry for the given IPv4 address. Returns true if removed.
+    bool remove(const ref ubyte[4] ip)
+    {
+        foreach (ref entry; entries)
+        {
+            if (entry.state != ArpState.empty && entry.ipAddr == ip)
+            {
+                entry = ArpEntry.init;
+                epoch += 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
     private size_t findOrAllocSlot(const ref ubyte[4] ip)
     {
         size_t emptyIdx = ARP_CACHE_SIZE;

@@ -1,0 +1,965 @@
+/// Dependency-free -betterC Linux AF_NETLINK (NETLINK_ROUTE) client.
+///
+/// Subscribes to IPv4/IPv6 route and ARP/NDP neighbor multicast groups on a
+/// single non-blocking socket, parses netlink messages without heap
+/// allocation, and fans updates out to all active SocketShardT shards through
+/// lock-free SPSC rings.
+module netkraft.plat.host.netlink_sync;
+
+import core.atomic : MemoryOrder, atomicLoad, atomicStore;
+import core.stdc.errno : errno, EAGAIN, EINTR, EWOULDBLOCK;
+import core.sys.posix.unistd : posixClose = close;
+import netkraft.meta.config : SocketLimits;
+import netkraft.net.flow_steer : MAX_FLOW_SHARDS;
+import netkraft.net.ipv4.route : DEFAULT_ROUTE_MTU;
+import netkraft.net.ipv6.route : IPV6_DEFAULT_ROUTE_MTU;
+import netkraft.posix.shard : SocketShardT;
+
+@safe @nogc nothrow:
+
+// Linux socket and rtnetlink UAPI constants (<linux/netlink.h>, <linux/rtnetlink.h>).
+private enum int AF_NETLINK = 16;
+private enum int NETLINK_ROUTE = 0;
+private enum int SOCK_RAW = 3;
+private enum int SOCK_NONBLOCK = 0x800;
+private enum int SOCK_CLOEXEC = 0x80000;
+private enum int AF_INET = 2;
+private enum int AF_INET6 = 10;
+
+private enum uint RTMGRP_NEIGH = 4u;
+private enum uint RTMGRP_IPV4_ROUTE = 0x40u;
+private enum uint RTMGRP_IPV6_ROUTE = 0x400u;
+
+private enum ushort NLMSG_NOOP = 1;
+private enum ushort NLMSG_ERROR = 2;
+private enum ushort NLMSG_DONE = 3;
+
+private enum ushort NLM_F_REQUEST = 0x0001;
+private enum ushort NLM_F_ROOT = 0x0100;
+private enum ushort NLM_F_MATCH = 0x0200;
+private enum ushort NLM_F_DUMP = NLM_F_ROOT | NLM_F_MATCH;
+
+private enum ushort RTM_NEWROUTE = 24;
+private enum ushort RTM_DELROUTE = 25;
+private enum ushort RTM_GETROUTE = 26;
+private enum ushort RTM_NEWNEIGH = 28;
+private enum ushort RTM_DELNEIGH = 29;
+private enum ushort RTM_GETNEIGH = 30;
+
+private enum ubyte RT_TABLE_UNSPEC = 0;
+private enum ubyte RT_TABLE_MAIN = 254;
+private enum ubyte RTN_UNICAST = 1;
+
+private enum ushort RTA_DST = 1;
+private enum ushort RTA_OIF = 4;
+private enum ushort RTA_GATEWAY = 5;
+private enum ushort RTA_PRIORITY = 6;
+private enum ushort RTA_METRICS = 8;
+private enum ushort RTAX_MTU = 2;
+
+private enum ushort NDA_DST = 1;
+private enum ushort NDA_LLADDR = 2;
+
+private enum ushort NUD_REACHABLE = 0x02;
+private enum ushort NUD_STALE = 0x04;
+private enum ushort NUD_DELAY = 0x08;
+private enum ushort NUD_PROBE = 0x10;
+private enum ushort NUD_FAILED = 0x20;
+private enum ushort NUD_PERMANENT = 0x80;
+private enum ushort NUD_VALID_MASK = NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT;
+
+private enum size_t NLMSG_HDRLEN = 16;
+private enum size_t RTMSG_LEN = 12;
+private enum size_t NDMSG_LEN = 12;
+private enum size_t RTA_HDRLEN = 4;
+private enum size_t IFNAME_MAX = 16;
+
+extern (C) private struct SockAddrNl
+{
+    ushort nl_family;
+    ushort nl_pad;
+    uint nl_pid;
+    uint nl_groups;
+}
+
+extern (C) private struct NlMsgHdr
+{
+    uint nlmsg_len;
+    ushort nlmsg_type;
+    ushort nlmsg_flags;
+    uint nlmsg_seq;
+    uint nlmsg_pid;
+}
+
+extern (C) private struct RtMsg
+{
+    ubyte rtm_family;
+    ubyte rtm_dst_len;
+    ubyte rtm_src_len;
+    ubyte rtm_tos;
+    ubyte rtm_table;
+    ubyte rtm_protocol;
+    ubyte rtm_scope;
+    ubyte rtm_type;
+    uint rtm_flags;
+}
+
+extern (C) private struct NdMsg
+{
+    ubyte ndm_family;
+    ubyte ndm_pad1;
+    ushort ndm_pad2;
+    int ndm_ifindex;
+    ushort ndm_state;
+    ubyte ndm_flags;
+    ubyte ndm_type;
+}
+
+extern (C) private struct RtAttr
+{
+    ushort rta_len;
+    ushort rta_type;
+}
+
+static assert(SockAddrNl.sizeof == 12);
+static assert(NlMsgHdr.sizeof == 16);
+static assert(RtMsg.sizeof == 12);
+static assert(NdMsg.sizeof == 12);
+static assert(RtAttr.sizeof == 4);
+
+private extern (C) @nogc nothrow
+{
+    int socket(int domain, int type, int protocol);
+    int bind(int sockfd, const(void)* addr, uint addrlen);
+    ptrdiff_t recv(int sockfd, void* buf, size_t len, int flags);
+    ptrdiff_t send(int sockfd, const(void)* buf, size_t len, int flags);
+    uint if_nametoindex(const(char)* ifname);
+}
+
+private size_t nlAlign(size_t len) pure
+{
+    return (len + 3) & ~cast(size_t) 3;
+}
+
+private uint readU32Host(const(ubyte)[] b) pure
+{
+    return cast(uint) b[0]
+        | (cast(uint) b[1] << 8)
+        | (cast(uint) b[2] << 16)
+        | (cast(uint) b[3] << 24);
+}
+
+private ushort readU16Host(const(ubyte)[] b) pure
+{
+    return cast(ushort)(cast(ushort) b[0] | (cast(ushort) b[1] << 8));
+}
+
+private int readI32Host(const(ubyte)[] b) pure
+{
+    return cast(int) readU32Host(b);
+}
+
+/// Converts an IPv4 CIDR prefix length (0..32) to a big-endian netmask.
+ubyte[4] prefixLenToNetmask4(ubyte prefixLen) pure
+{
+    if (prefixLen == 0)
+        return [0, 0, 0, 0];
+    if (prefixLen >= 32)
+        return [255, 255, 255, 255];
+    immutable uint mask = 0xFFFFFFFFu << (32 - prefixLen);
+    return [
+        cast(ubyte)(mask >> 24),
+        cast(ubyte)(mask >> 16),
+        cast(ubyte)(mask >> 8),
+        cast(ubyte)(mask & 0xFF),
+    ];
+}
+
+/// Parsed route or neighbor update kind.
+enum NetlinkEventKind : ubyte
+{
+    none = 0,
+    routeAdd4 = 1,
+    routeDel4 = 2,
+    routeAdd6 = 3,
+    routeDel6 = 4,
+    neighAdd4 = 5,
+    neighDel4 = 6,
+    neighAdd6 = 7,
+    neighDel6 = 8,
+}
+
+/// Normalized route or neighbor event extracted from a netlink message.
+struct NetlinkEvent
+{
+    NetlinkEventKind kind;
+    ubyte prefixLen;
+    bool hasMac;
+    ubyte[6] mac;
+    uint ifindex;
+    uint metric;
+    ushort mtu;
+    ubyte[4] ip4;
+    ubyte[4] gw4;
+    ubyte[16] ip6;
+    ubyte[16] gw6;
+}
+
+private ushort parseMetricsMtu(const(ubyte)[] attrs) pure
+{
+    size_t off = 0;
+    while (off + RTA_HDRLEN <= attrs.length)
+    {
+        immutable ushort rtaLen = readU16Host(attrs[off .. off + 2]);
+        immutable ushort rtaType = readU16Host(attrs[off + 2 .. off + 4]);
+        if (rtaLen < RTA_HDRLEN || off + rtaLen > attrs.length)
+            break;
+        const(ubyte)[] payload = attrs[off + RTA_HDRLEN .. off + rtaLen];
+        if ((rtaType & 0x3FFF) == RTAX_MTU && payload.length >= 4)
+        {
+            immutable uint m = readU32Host(payload[0 .. 4]);
+            return m > ushort.max ? ushort.max : cast(ushort) m;
+        }
+        immutable size_t step = nlAlign(rtaLen);
+        if (step == 0)
+            break;
+        off += step;
+    }
+    return 0;
+}
+
+private bool parseRouteMsg(ushort nlType, const(ubyte)[] body_, uint filterIfIndex,
+        out NetlinkEvent ev) pure
+{
+    ev = NetlinkEvent.init;
+    if (body_.length < RTMSG_LEN)
+        return false;
+
+    immutable ubyte family = body_[0];
+    immutable ubyte dstLen = body_[1];
+    immutable ubyte table = body_[4];
+    immutable ubyte rtmType = body_[7];
+    if (family != AF_INET && family != AF_INET6)
+        return false;
+    if (table != RT_TABLE_MAIN && table != RT_TABLE_UNSPEC)
+        return false;
+    if (nlType == RTM_NEWROUTE && rtmType != RTN_UNICAST)
+        return false;
+
+    ev.prefixLen = dstLen;
+    uint oif = 0;
+    bool hasOif = false;
+
+    const(ubyte)[] attrs = body_[RTMSG_LEN .. $];
+    size_t off = 0;
+    while (off + RTA_HDRLEN <= attrs.length)
+    {
+        immutable ushort rtaLen = readU16Host(attrs[off .. off + 2]);
+        immutable ushort rtaType = cast(ushort)(readU16Host(attrs[off + 2 .. off + 4]) & 0x3FFF);
+        if (rtaLen < RTA_HDRLEN || off + rtaLen > attrs.length)
+            break;
+        const(ubyte)[] payload = attrs[off + RTA_HDRLEN .. off + rtaLen];
+
+        if (rtaType == RTA_OIF && payload.length >= 4)
+        {
+            oif = readU32Host(payload[0 .. 4]);
+            hasOif = true;
+        }
+        else if (rtaType == RTA_DST)
+        {
+            if (family == AF_INET && payload.length >= 4)
+                ev.ip4[0 .. 4] = payload[0 .. 4];
+            else if (family == AF_INET6 && payload.length >= 16)
+                ev.ip6[0 .. 16] = payload[0 .. 16];
+        }
+        else if (rtaType == RTA_GATEWAY)
+        {
+            if (family == AF_INET && payload.length >= 4)
+                ev.gw4[0 .. 4] = payload[0 .. 4];
+            else if (family == AF_INET6 && payload.length >= 16)
+                ev.gw6[0 .. 16] = payload[0 .. 16];
+        }
+        else if (rtaType == RTA_PRIORITY && payload.length >= 4)
+        {
+            ev.metric = readU32Host(payload[0 .. 4]);
+        }
+        else if (rtaType == RTA_METRICS)
+        {
+            immutable ushort mtu = parseMetricsMtu(payload);
+            if (mtu > 0)
+                ev.mtu = mtu;
+        }
+
+        immutable size_t step = nlAlign(rtaLen);
+        if (step == 0)
+            break;
+        off += step;
+    }
+
+    if (filterIfIndex != 0 && (!hasOif || oif != filterIfIndex))
+        return false;
+    ev.ifindex = oif;
+
+    if (family == AF_INET)
+    {
+        if (dstLen > 32)
+            return false;
+        ev.kind = nlType == RTM_NEWROUTE ? NetlinkEventKind.routeAdd4 : NetlinkEventKind.routeDel4;
+    }
+    else
+    {
+        if (dstLen > 128)
+            return false;
+        ev.kind = nlType == RTM_NEWROUTE ? NetlinkEventKind.routeAdd6 : NetlinkEventKind.routeDel6;
+    }
+    return true;
+}
+
+private bool parseNeighMsg(ushort nlType, const(ubyte)[] body_, uint filterIfIndex,
+        out NetlinkEvent ev) pure
+{
+    ev = NetlinkEvent.init;
+    if (body_.length < NDMSG_LEN)
+        return false;
+
+    immutable ubyte family = body_[0];
+    immutable int ifindex = readI32Host(body_[4 .. 8]);
+    immutable ushort state = readU16Host(body_[8 .. 10]);
+    if (family != AF_INET && family != AF_INET6)
+        return false;
+    if (ifindex <= 0)
+        return false;
+    if (filterIfIndex != 0 && cast(uint) ifindex != filterIfIndex)
+        return false;
+
+    ev.ifindex = cast(uint) ifindex;
+    bool hasDst = false;
+
+    const(ubyte)[] attrs = body_[NDMSG_LEN .. $];
+    size_t off = 0;
+    while (off + RTA_HDRLEN <= attrs.length)
+    {
+        immutable ushort rtaLen = readU16Host(attrs[off .. off + 2]);
+        immutable ushort rtaType = cast(ushort)(readU16Host(attrs[off + 2 .. off + 4]) & 0x3FFF);
+        if (rtaLen < RTA_HDRLEN || off + rtaLen > attrs.length)
+            break;
+        const(ubyte)[] payload = attrs[off + RTA_HDRLEN .. off + rtaLen];
+
+        if (rtaType == NDA_DST)
+        {
+            if (family == AF_INET && payload.length >= 4)
+            {
+                ev.ip4[0 .. 4] = payload[0 .. 4];
+                hasDst = true;
+            }
+            else if (family == AF_INET6 && payload.length >= 16)
+            {
+                ev.ip6[0 .. 16] = payload[0 .. 16];
+                hasDst = true;
+            }
+        }
+        else if (rtaType == NDA_LLADDR && payload.length >= 6)
+        {
+            ev.mac[0 .. 6] = payload[0 .. 6];
+            ev.hasMac = true;
+        }
+
+        immutable size_t step = nlAlign(rtaLen);
+        if (step == 0)
+            break;
+        off += step;
+    }
+
+    if (!hasDst)
+        return false;
+
+    if (nlType == RTM_DELNEIGH || (state & NUD_FAILED) != 0)
+    {
+        ev.kind = family == AF_INET ? NetlinkEventKind.neighDel4 : NetlinkEventKind.neighDel6;
+        return true;
+    }
+
+    if ((state & NUD_VALID_MASK) == 0 || !ev.hasMac)
+        return false;
+
+    ev.kind = family == AF_INET ? NetlinkEventKind.neighAdd4 : NetlinkEventKind.neighAdd6;
+    return true;
+}
+
+/// Parses a buffer of raw NETLINK_ROUTE messages into outEvents.
+/// Returns the number of matching events written.
+size_t parseNetlinkMessages(const(ubyte)[] buf, uint filterIfIndex,
+        NetlinkEvent[] outEvents) pure
+{
+    bool sawDone;
+    return parseNetlinkMessagesEx(buf, filterIfIndex, outEvents, sawDone);
+}
+
+/// Parses a buffer of raw NETLINK_ROUTE messages and reports NLMSG_DONE.
+size_t parseNetlinkMessagesEx(const(ubyte)[] buf, uint filterIfIndex,
+        NetlinkEvent[] outEvents, out bool sawDone) pure
+{
+    sawDone = false;
+    size_t count = 0;
+    size_t off = 0;
+    while (off + NLMSG_HDRLEN <= buf.length && count < outEvents.length)
+    {
+        immutable uint msgLen = readU32Host(buf[off .. off + 4]);
+        immutable ushort msgType = readU16Host(buf[off + 4 .. off + 6]);
+        if (msgLen < NLMSG_HDRLEN || off + msgLen > buf.length)
+            break;
+
+        const(ubyte)[] body_ = buf[off + NLMSG_HDRLEN .. off + msgLen];
+        NetlinkEvent ev;
+        bool emit = false;
+        if (msgType == RTM_NEWROUTE || msgType == RTM_DELROUTE)
+            emit = parseRouteMsg(msgType, body_, filterIfIndex, ev);
+        else if (msgType == RTM_NEWNEIGH || msgType == RTM_DELNEIGH)
+            emit = parseNeighMsg(msgType, body_, filterIfIndex, ev);
+
+        if (emit)
+        {
+            outEvents[count] = ev;
+            count += 1;
+        }
+
+        if (msgType == NLMSG_DONE)
+        {
+            sawDone = true;
+            break;
+        }
+
+        immutable size_t step = nlAlign(msgLen);
+        if (step == 0)
+            break;
+        off += step;
+    }
+    return count;
+}
+
+/// Applies one parsed netlink event to a single SocketShardT instance.
+bool applyNetlinkEvent(SocketLimits L)(ref SocketShardT!L shard,
+        const ref NetlinkEvent ev, ulong nowMs)
+{
+    if (!shard.initialized)
+        return false;
+
+    final switch (ev.kind)
+    {
+    case NetlinkEventKind.none:
+        return false;
+    case NetlinkEventKind.routeAdd4:
+        immutable ubyte[4] mask = prefixLenToNetmask4(ev.prefixLen);
+        immutable ushort mtu = ev.mtu > 0 ? ev.mtu : DEFAULT_ROUTE_MTU;
+        return shard.stack.routes.addRoute(ev.ip4, mask, ev.gw4, ev.metric, mtu);
+    case NetlinkEventKind.routeDel4:
+        immutable ubyte[4] mask = prefixLenToNetmask4(ev.prefixLen);
+        return shard.stack.routes.removeRoute(ev.ip4, mask);
+    case NetlinkEventKind.routeAdd6:
+        if (!shard.ipv6Enabled)
+            return false;
+        immutable ushort mtu6 = ev.mtu > 0 ? ev.mtu : IPV6_DEFAULT_ROUTE_MTU;
+        return shard.stack6.routes.addRoute(ev.ip6, ev.prefixLen, ev.gw6, ev.metric, mtu6);
+    case NetlinkEventKind.routeDel6:
+        if (!shard.ipv6Enabled)
+            return false;
+        return shard.stack6.routes.removeRoute(ev.ip6, ev.prefixLen);
+    case NetlinkEventKind.neighAdd4:
+        if (!ev.hasMac)
+            return false;
+        shard.stack.arp.update(ev.ip4, ev.mac, nowMs);
+        return true;
+    case NetlinkEventKind.neighDel4:
+        return shard.stack.arp.remove(ev.ip4);
+    case NetlinkEventKind.neighAdd6:
+        if (!shard.ipv6Enabled || !ev.hasMac)
+            return false;
+        shard.stack6.ndp.insertStatic(ev.ip6, ev.mac, nowMs);
+        return true;
+    case NetlinkEventKind.neighDel6:
+        if (!shard.ipv6Enabled)
+            return false;
+        return shard.stack6.ndp.remove(ev.ip6);
+    }
+}
+
+/// Lock-free single-producer single-consumer ring for netlink events.
+struct NetlinkSpscRing(size_t Capacity = 64)
+{
+    static assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0,
+            "NetlinkSpscRing Capacity must be a power of two >= 2.");
+
+    private enum size_t MASK = Capacity - 1;
+    private NetlinkEvent[Capacity] slots;
+    align(64) private shared size_t head;
+    align(64) private shared size_t tail;
+
+    /// Resets head and tail cursors during single-thread initialization.
+    void reset() @trusted @nogc nothrow
+    {
+        atomicStore!(MemoryOrder.raw)(head, 0);
+        atomicStore!(MemoryOrder.raw)(tail, 0);
+    }
+
+    /// Pushes one netlink event from the poller. Returns false if full.
+    bool push(const ref NetlinkEvent ev) @trusted @nogc nothrow
+    {
+        immutable size_t t = atomicLoad!(MemoryOrder.raw)(tail);
+        immutable size_t h = atomicLoad!(MemoryOrder.acq)(head);
+        if ((t - h) >= Capacity)
+            return false;
+        slots[t & MASK] = ev;
+        atomicStore!(MemoryOrder.rel)(tail, t + 1);
+        return true;
+    }
+
+    /// Pops one netlink event for the consumer shard. Returns false if empty.
+    bool pop(out NetlinkEvent ev) @trusted @nogc nothrow
+    {
+        immutable size_t h = atomicLoad!(MemoryOrder.raw)(head);
+        immutable size_t t = atomicLoad!(MemoryOrder.acq)(tail);
+        if (h == t)
+            return false;
+        ev = slots[h & MASK];
+        atomicStore!(MemoryOrder.rel)(head, h + 1);
+        return true;
+    }
+}
+
+/// Single-poller to multi-shard fan-out bus for rtnetlink events.
+struct NetlinkSyncBusT(ushort MaxShards = MAX_FLOW_SHARDS)
+{
+    static assert(MaxShards >= 1 && MaxShards <= MAX_FLOW_SHARDS);
+
+@safe @nogc nothrow:
+    private NetlinkSpscRing!64[MaxShards] rings;
+    private ushort shardCount;
+
+    /// Initializes rings for count active shards.
+    void init(ushort count) @trusted
+    {
+        shardCount = count <= MaxShards ? count : MaxShards;
+        foreach (s; 0 .. shardCount)
+            rings[s].reset();
+    }
+
+    /// Publishes one event from shard 0 (poller) to all active shards.
+    void broadcast(const ref NetlinkEvent ev) @trusted
+    {
+        foreach (ushort s; 0 .. shardCount)
+            rings[s].push(ev);
+    }
+
+    /// Drains all queued netlink events into targetShard.
+    size_t drainTo(SocketLimits L)(ushort targetShard, ref SocketShardT!L shard,
+            ulong nowMs) @trusted
+    {
+        if (targetShard >= shardCount)
+            return 0;
+        size_t applied = 0;
+        NetlinkEvent ev;
+        while (rings[targetShard].pop(ev))
+        {
+            if (applyNetlinkEvent(shard, ev, nowMs))
+                applied += 1;
+        }
+        return applied;
+    }
+}
+
+/// Default rtnetlink sync bus sizing up to MAX_FLOW_SHARDS shards.
+alias NetlinkSyncBus = NetlinkSyncBusT!MAX_FLOW_SHARDS;
+
+/// Non-blocking Linux AF_NETLINK (NETLINK_ROUTE) monitor bound to one interface.
+struct NetlinkSync
+{
+@safe @nogc nothrow:
+    private int fd_ = -1;
+    private uint ifindex_;
+    private uint seq_ = 1;
+    private ubyte dumpStep_;
+
+    /// Opens a non-blocking NETLINK_ROUTE socket filtered to ifname.
+    bool open(const(char)[] ifname) @trusted
+    {
+        if (ifname.length == 0 || ifname.length >= IFNAME_MAX)
+            return false;
+        char[IFNAME_MAX] cName;
+        foreach (i; 0 .. ifname.length)
+            cName[i] = ifname[i];
+        cName[ifname.length] = '\0';
+
+        immutable uint idx = if_nametoindex(cName.ptr);
+        if (idx == 0)
+            return false;
+        return openByIndex(idx);
+    }
+
+    /// Opens a non-blocking NETLINK_ROUTE socket filtered to ifindex.
+    bool openByIndex(uint ifindex) @trusted
+    {
+        close();
+        if (ifindex == 0)
+            return false;
+
+        immutable int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                NETLINK_ROUTE);
+        if (fd < 0)
+            return false;
+
+        SockAddrNl sa;
+        sa.nl_family = AF_NETLINK;
+        sa.nl_pid = 0;
+        sa.nl_groups = RTMGRP_NEIGH | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+        if (bind(fd, &sa, cast(uint) sa.sizeof) != 0)
+        {
+            posixClose(fd);
+            return false;
+        }
+
+        fd_ = fd;
+        ifindex_ = ifindex;
+        seq_ = 1;
+        dumpStep_ = 0;
+        return true;
+    }
+
+    /// Sends one RTM_GETROUTE or RTM_GETNEIGH dump request for family.
+    private bool sendDumpReq(ushort msgType, ubyte family) @trusted
+    {
+        if (fd_ < 0)
+            return false;
+        ubyte[NLMSG_HDRLEN + RTMSG_LEN] req;
+        immutable uint total = cast(uint)(NLMSG_HDRLEN + RTMSG_LEN);
+        req[0] = cast(ubyte)(total & 0xFF);
+        req[1] = cast(ubyte)((total >> 8) & 0xFF);
+        req[4] = cast(ubyte)(msgType & 0xFF);
+        req[5] = cast(ubyte)((msgType >> 8) & 0xFF);
+        immutable ushort flags = NLM_F_REQUEST | NLM_F_DUMP;
+        req[6] = cast(ubyte)(flags & 0xFF);
+        req[7] = cast(ubyte)((flags >> 8) & 0xFF);
+        immutable uint s = seq_++;
+        req[8] = cast(ubyte)(s & 0xFF);
+        req[9] = cast(ubyte)((s >> 8) & 0xFF);
+        req[10] = cast(ubyte)((s >> 16) & 0xFF);
+        req[11] = cast(ubyte)((s >> 24) & 0xFF);
+        req[NLMSG_HDRLEN] = family;
+
+        immutable ptrdiff_t n = send(fd_, req.ptr, total, 0);
+        return n == cast(ptrdiff_t) total;
+    }
+
+    /// Starts a non-blocking dump sequence (routes then neighbors, v4 then v6).
+    bool requestDump() @trusted
+    {
+        dumpStep_ = 1;
+        if (!sendDumpReq(RTM_GETROUTE, AF_INET))
+        {
+            dumpStep_ = 0;
+            return false;
+        }
+        return true;
+    }
+
+    private void advanceDump() @trusted
+    {
+        if (dumpStep_ == 0)
+            return;
+        dumpStep_ += 1;
+        if (dumpStep_ == 2)
+            sendDumpReq(RTM_GETROUTE, AF_INET6);
+        else if (dumpStep_ == 3)
+            sendDumpReq(RTM_GETNEIGH, AF_INET);
+        else if (dumpStep_ == 4)
+            sendDumpReq(RTM_GETNEIGH, AF_INET6);
+        else
+            dumpStep_ = 0;
+    }
+
+    /// Reads and parses queued netlink messages without blocking.
+    /// Returns the number of events written to outEvents.
+    size_t poll(NetlinkEvent[] outEvents) @trusted
+    {
+        if (fd_ < 0 || outEvents.length == 0)
+            return 0;
+
+        ubyte[8192] buf;
+        size_t total = 0;
+        while (total < outEvents.length)
+        {
+            immutable ptrdiff_t n = recv(fd_, buf.ptr, buf.length, 0);
+            if (n < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+                break;
+            }
+            if (n == 0)
+                break;
+            bool sawDone = false;
+            total += parseNetlinkMessagesEx(buf[0 .. cast(size_t) n], ifindex_,
+                    outEvents[total .. $], sawDone);
+            if (sawDone)
+                advanceDump();
+        }
+        return total;
+    }
+
+    /// Closes the netlink socket. Safe to call when already closed.
+    void close() @trusted
+    {
+        if (fd_ >= 0)
+        {
+            posixClose(fd_);
+            fd_ = -1;
+        }
+        ifindex_ = 0;
+        dumpStep_ = 0;
+    }
+
+    /// Returns the underlying socket descriptor, or -1 if closed.
+    int fd() const pure
+    {
+        return fd_;
+    }
+
+    /// Returns the monitored Linux interface index.
+    uint ifindex() const pure
+    {
+        return ifindex_;
+    }
+
+    /// Returns true when the netlink socket is open.
+    bool isOpen() const pure
+    {
+        return fd_ >= 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+private void writeU16H(ref ubyte[] b, size_t off, ushort v) pure
+{
+    b[off] = cast(ubyte)(v & 0xFF);
+    b[off + 1] = cast(ubyte)((v >> 8) & 0xFF);
+}
+
+private void writeU32H(ref ubyte[] b, size_t off, uint v) pure
+{
+    b[off] = cast(ubyte)(v & 0xFF);
+    b[off + 1] = cast(ubyte)((v >> 8) & 0xFF);
+    b[off + 2] = cast(ubyte)((v >> 16) & 0xFF);
+    b[off + 3] = cast(ubyte)((v >> 24) & 0xFF);
+}
+
+private size_t appendAttr(ref ubyte[] buf, size_t off, ushort type, const(ubyte)[] val) pure
+{
+    immutable ushort rtaLen = cast(ushort)(RTA_HDRLEN + val.length);
+    writeU16H(buf, off, rtaLen);
+    writeU16H(buf, off + 2, type);
+    buf[off + 4 .. off + 4 + val.length] = val[];
+    return off + nlAlign(rtaLen);
+}
+
+@("netlink_sync: parse IPv4/IPv6 routes and neighbors with ifindex filter")
+unittest
+{
+    ubyte[512] raw;
+    ubyte[] b = raw[];
+    size_t pos = 0;
+
+    // 1. RTM_NEWROUTE IPv4 10.200.0.0/24 via 10.93.0.1 oif 7 metric 50 mtu 1400
+    {
+        size_t start = pos;
+        pos += NLMSG_HDRLEN;
+        b[pos] = AF_INET;
+        b[pos + 1] = 24;
+        b[pos + 4] = RT_TABLE_MAIN;
+        b[pos + 7] = RTN_UNICAST;
+        pos += RTMSG_LEN;
+        static immutable ubyte[4] dst = [10, 200, 0, 0];
+        static immutable ubyte[4] gw = [10, 93, 0, 1];
+        ubyte[4] oif = [7, 0, 0, 0];
+        ubyte[4] prio = [50, 0, 0, 0];
+        pos = appendAttr(b, pos, RTA_DST, dst[]);
+        pos = appendAttr(b, pos, RTA_GATEWAY, gw[]);
+        pos = appendAttr(b, pos, RTA_OIF, oif[]);
+        pos = appendAttr(b, pos, RTA_PRIORITY, prio[]);
+        ubyte[8] metricAttr;
+        ubyte[] ma = metricAttr[];
+        ubyte[4] mtuVal;
+        ubyte[] mv = mtuVal[];
+        writeU32H(mv, 0, 1400);
+        appendAttr(ma, 0, RTAX_MTU, mv);
+        pos = appendAttr(b, pos, RTA_METRICS, ma);
+        writeU32H(b, start, cast(uint)(pos - start));
+        writeU16H(b, start + 4, RTM_NEWROUTE);
+    }
+
+    // 2. RTM_NEWROUTE IPv4 on wrong interface (oif 9) -> filtered out
+    {
+        size_t start = pos;
+        pos += NLMSG_HDRLEN;
+        b[pos] = AF_INET;
+        b[pos + 1] = 24;
+        b[pos + 4] = RT_TABLE_MAIN;
+        b[pos + 7] = RTN_UNICAST;
+        pos += RTMSG_LEN;
+        ubyte[4] oif = [9, 0, 0, 0];
+        pos = appendAttr(b, pos, RTA_OIF, oif[]);
+        writeU32H(b, start, cast(uint)(pos - start));
+        writeU16H(b, start + 4, RTM_NEWROUTE);
+    }
+
+    // 3. RTM_NEWNEIGH IPv4 10.93.0.99 lladdr aa:bb:cc:dd:ee:ff REACHABLE oif 7
+    {
+        size_t start = pos;
+        pos += NLMSG_HDRLEN;
+        b[pos] = AF_INET;
+        writeU32H(b, pos + 4, 7);
+        writeU16H(b, pos + 8, NUD_REACHABLE);
+        pos += NDMSG_LEN;
+        static immutable ubyte[4] ip = [10, 93, 0, 99];
+        static immutable ubyte[6] mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        pos = appendAttr(b, pos, NDA_DST, ip[]);
+        pos = appendAttr(b, pos, NDA_LLADDR, mac[]);
+        writeU32H(b, start, cast(uint)(pos - start));
+        writeU16H(b, start + 4, RTM_NEWNEIGH);
+    }
+
+    // 4. RTM_NEWNEIGH IPv6 fd00:93::9 lladdr 02:11:22:33:44:55 STALE oif 7
+    {
+        size_t start = pos;
+        pos += NLMSG_HDRLEN;
+        b[pos] = AF_INET6;
+        writeU32H(b, pos + 4, 7);
+        writeU16H(b, pos + 8, NUD_STALE);
+        pos += NDMSG_LEN;
+        static immutable ubyte[16] ip6 = [0xFD, 0x00, 0x00, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        static immutable ubyte[6] mac6 = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        pos = appendAttr(b, pos, NDA_DST, ip6[]);
+        pos = appendAttr(b, pos, NDA_LLADDR, mac6[]);
+        writeU32H(b, start, cast(uint)(pos - start));
+        writeU16H(b, start + 4, RTM_NEWNEIGH);
+    }
+
+    // 5. RTM_NEWNEIGH IPv4 NUD_FAILED -> neighDel4
+    {
+        size_t start = pos;
+        pos += NLMSG_HDRLEN;
+        b[pos] = AF_INET;
+        writeU32H(b, pos + 4, 7);
+        writeU16H(b, pos + 8, NUD_FAILED);
+        pos += NDMSG_LEN;
+        static immutable ubyte[4] ip = [10, 93, 0, 99];
+        pos = appendAttr(b, pos, NDA_DST, ip[]);
+        writeU32H(b, start, cast(uint)(pos - start));
+        writeU16H(b, start + 4, RTM_NEWNEIGH);
+    }
+
+    NetlinkEvent[8] evs;
+    immutable size_t n = parseNetlinkMessages(b[0 .. pos], 7, evs[]);
+    assert(n == 4);
+
+    assert(evs[0].kind == NetlinkEventKind.routeAdd4);
+    assert(evs[0].prefixLen == 24);
+    assert(evs[0].ip4 == [10, 200, 0, 0]);
+    assert(evs[0].gw4 == [10, 93, 0, 1]);
+    assert(evs[0].metric == 50);
+    assert(evs[0].mtu == 1400);
+
+    assert(evs[1].kind == NetlinkEventKind.neighAdd4);
+    assert(evs[1].ip4 == [10, 93, 0, 99]);
+    assert(evs[1].mac == [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+
+    assert(evs[2].kind == NetlinkEventKind.neighAdd6);
+    assert(evs[2].ip6[15] == 9);
+    assert(evs[2].mac == [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+
+    assert(evs[3].kind == NetlinkEventKind.neighDel4);
+    assert(evs[3].ip4 == [10, 93, 0, 99]);
+
+    assert(prefixLenToNetmask4(0) == [0, 0, 0, 0]);
+    assert(prefixLenToNetmask4(24) == [255, 255, 255, 0]);
+    assert(prefixLenToNetmask4(32) == [255, 255, 255, 255]);
+}
+
+@("netlink_sync: NetlinkSyncBus propagates IPv4 and IPv6 routes and neighbors")
+@trusted unittest
+{
+    import netkraft.meta.config : TestLimits;
+    import netkraft.net.ipv4.dispatch : Ipv4Config;
+    import netkraft.net.ipv6.dispatch : Ipv6Config;
+
+    Ipv4Config cfg4;
+    cfg4.localIp = [10, 93, 0, 2];
+    cfg4.netmask = [255, 255, 255, 0];
+    cfg4.localMac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+    Ipv6Config cfg6;
+    cfg6.localIp = [0xFD, 0x00, 0x00, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    cfg6.prefixLen = 64;
+    cfg6.localMac = cfg4.localMac;
+
+    SocketShardT!TestLimits[2] shards;
+    assert(shards[0].init(0, 2, cfg4) && shards[1].init(1, 2, cfg4));
+    assert(shards[0].initV6(cfg6) && shards[1].initV6(cfg6));
+
+    NetlinkSyncBus bus;
+    bus.init(2);
+
+    NetlinkEvent ev;
+    ev.kind = NetlinkEventKind.routeAdd4;
+    ev.prefixLen = 24;
+    ev.ip4 = [10, 200, 0, 0];
+    ev.gw4 = [10, 93, 0, 1];
+    ev.metric = 10;
+    ev.mtu = 1450;
+    bus.broadcast(ev);
+
+    NetlinkEvent ev6;
+    ev6.kind = NetlinkEventKind.routeAdd6;
+    ev6.prefixLen = 64;
+    ev6.ip6 = [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    ev6.gw6 = [0xFD, 0x00, 0x00, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    bus.broadcast(ev6);
+
+    NetlinkEvent nev;
+    nev.kind = NetlinkEventKind.neighAdd4;
+    nev.ip4 = [10, 93, 0, 55];
+    nev.mac = [0x02, 0x55, 0x55, 0x55, 0x55, 0x55];
+    nev.hasMac = true;
+    bus.broadcast(nev);
+
+    foreach (ushort s; 0 .. 2)
+    {
+        assert(bus.drainTo(s, shards[s], 100) == 3);
+        immutable ubyte[4] dst4 = [10, 200, 0, 42];
+        auto r4 = shards[s].stack.routes.lookup(dst4);
+        assert(r4.found && !r4.onLink && r4.nextHop == [10, 93, 0, 1] && r4.mtu == 1450);
+
+        immutable ubyte[16] dst6 = [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7];
+        auto r6 = shards[s].stack6.routes.lookup(dst6);
+        assert(r6.found && !r6.onLink && r6.nextHop[15] == 1);
+
+        ubyte[6] mac;
+        assert(shards[s].stack.arp.lookup(nev.ip4, 100, mac) && mac == nev.mac);
+    }
+
+    // Delete route and neighbor and confirm removal on both shards.
+    ev.kind = NetlinkEventKind.routeDel4;
+    nev.kind = NetlinkEventKind.neighDel4;
+    bus.broadcast(ev);
+    bus.broadcast(nev);
+    foreach (ushort s; 0 .. 2)
+    {
+        assert(bus.drainTo(s, shards[s], 200) == 2);
+        immutable ubyte[4] dst4 = [10, 200, 0, 42];
+        assert(!shards[s].stack.routes.lookup(dst4).found);
+        ubyte[6] mac;
+        assert(!shards[s].stack.arp.lookup(nev.ip4, 200, mac));
+    }
+}

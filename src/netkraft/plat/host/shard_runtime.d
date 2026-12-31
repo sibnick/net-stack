@@ -30,6 +30,7 @@ import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, MAP_ANONYMOUS,
 import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice,
     openTapDevice;
 import netkraft.plat.host.fd_queue : FdQueue;
+import netkraft.plat.host.netlink_sync : NetlinkEvent, NetlinkSync, NetlinkSyncBus;
 import netkraft.plat.host.time : monotonicNs;
 import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo, XdpSteer,
     discoverHostIf;
@@ -168,6 +169,10 @@ private struct HostShardState
     XdpSteer steer;
     ArpPropagationBus arpBus;
     NdpPropagationBus ndpBus;
+    NetlinkSync netlinkSync;
+    NetlinkSyncBus netlinkBus;
+    bool netlinkActive;
+    shared ulong nextNetlinkPollNs;
     bool ipv6Active;
     ubyte[16] localIp6;
     ubyte prefixLen6;
@@ -491,6 +496,22 @@ private extern (C) @trusted @nogc nothrow
             if (g_rt.ipv6Active)
                 g_rt.shards[shard].syncNdpUpdates();
         }
+        if (g_rt.netlinkActive)
+        {
+            if (shard == 0)
+            {
+                immutable ulong nlNowNs = monotonicNs();
+                if (nlNowNs >= atomicLoad!(MemoryOrder.acq)(g_rt.nextNetlinkPollNs))
+                {
+                    NetlinkEvent[32] nlEvents;
+                    immutable size_t nlCount = g_rt.netlinkSync.poll(nlEvents[]);
+                    foreach (i; 0 .. nlCount)
+                        g_rt.netlinkBus.broadcast(nlEvents[i]);
+                    atomicStore!(MemoryOrder.rel)(g_rt.nextNetlinkPollNs, nlNowNs + 5_000_000UL);
+                }
+            }
+            g_rt.netlinkBus.drainTo(cast(ushort) shard, g_rt.shards[shard], rtClockMs());
+        }
 
         RxCtx rxCtx;
         rxCtx.shard = shard;
@@ -667,8 +688,9 @@ private extern (C) @trusted @nogc nothrow
         if (remMs > cast(ulong) int.max)
             remMs = cast(ulong) int.max;
 
-        pollfd[2] pfds;
+        pollfd[3] pfds;
         uint nfds = 0;
+        int nlIdx = -1;
         if (rxFd >= 0)
         {
             pfds[nfds] = pollfd(rxFd, POLLIN, 0);
@@ -678,6 +700,16 @@ private extern (C) @trusted @nogc nothrow
         {
             pfds[nfds] = pollfd(wfd, POLLIN, 0);
             nfds += 1;
+        }
+        if (shard == 0 && g_rt.netlinkActive)
+        {
+            immutable int nlFd = g_rt.netlinkSync.fd();
+            if (nlFd >= 0)
+            {
+                nlIdx = cast(int) nfds;
+                pfds[nfds] = pollfd(nlFd, POLLIN, 0);
+                nfds += 1;
+            }
         }
 
         int pr = 0;
@@ -689,6 +721,8 @@ private extern (C) @trusted @nogc nothrow
         }
 
         atomicStore!(MemoryOrder.rel)(g_rt.sleepingFlags[shard], 0u);
+        if (nlIdx >= 0 && pr > 0 && (pfds[nlIdx].revents & POLLIN) != 0)
+            atomicStore!(MemoryOrder.rel)(g_rt.nextNetlinkPollNs, 0UL);
         drainEventFd(wfd);
         if (atomicExchangeU32(g_rt.wakeFlags[shard], 0u) != 0u)
             return 1;
@@ -855,6 +889,16 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     g_rt.arpBus.init(nq);
     if (enableIpv6)
         g_rt.ndpBus.init(nq);
+    g_rt.netlinkBus.init(nq);
+    if (cfg.backend != NK_HOST_BACKEND_LOOPBACK && devName.length > 0)
+    {
+        if (g_rt.netlinkSync.open(devName))
+        {
+            g_rt.netlinkSync.requestDump();
+            atomicStore!(MemoryOrder.rel)(g_rt.nextNetlinkPollNs, 0UL);
+            g_rt.netlinkActive = true;
+        }
+    }
     immutable FlowSteerConfig steerCfg = (cfg.backend == NK_HOST_BACKEND_AF_XDP && nq > 1)
         ? FlowSteerConfig.hardwareTrust()
         : FlowSteerConfig.defaultSoftware();
@@ -1113,6 +1157,8 @@ export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
     netkraft_ffm_unregister();
 
     g_rt.steer.detach();
+    g_rt.netlinkSync.close();
+    g_rt.netlinkActive = false;
 
     if (g_rt.xdpQueues !is null)
     {
