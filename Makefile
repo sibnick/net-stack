@@ -391,6 +391,9 @@ $(BUILD_DIR)/pic/%.o: src/%.d $(AST_SPECS) $(IPV6_AST_SPECS)
 	@mkdir -p $(dir $@)
 	$(LDC2) $(DFLAGS) -relocation-model=pic -c $< -of=$@
 
+# shard_runtime.d instantiates SocketShardT and FfmShardOpsT templates across modules.
+$(BUILD_DIR)/pic/netkraft/plat/host/shard_runtime.o $(BUILD_DIR)/obj/netkraft/plat/host/shard_runtime.o: $(SHARED_SRCS)
+
 $(BUILD_DIR)/pic/ldc_runtime.o: src/netkraft/plat/unikraft/ldc_runtime.c
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -fPIC -c $< -o $@

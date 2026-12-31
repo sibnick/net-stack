@@ -88,7 +88,43 @@ Post-shutdown checks after `SIGTERM`:
 - BPF check (`sudo bpftool prog show`): `PASS: no netkraft XDP prog attached`.
 - PCAP check: `PASS: pcap valid (magic=0xa1b2c3d4, v2.4, snaplen=2048, linktype=1, packets=473917, captured_bytes=59526141, file_bytes=67108837)`.
 
+## Fast-Path Optimization Results (Ticket `7c16740bfe`)
+
+The first `preload.c` version reached 85.3% of native Linux throughput because of per-request syscalls and active PCAP capture.
+Four changes in `src/netkraft/plat/host/preload.c` kept target binaries unmodified and removed that overhead:
+
+1. Added `epoll_refs` per socket so non-blocking `epoll`-driven `send()` passes `flush_now=0` and batches TX frames until `epoll_wait` entry (or 16 queued frames).
+2. Skipped per-`EAGAIN` `pump_nk_locked()` calls on non-blocking `epoll` `accept()` and `recv()` descriptors.
+3. Removed redundant `flush_tx_shard(0)` calls inside `pump_nk_locked()` and `close()`.
+4. Fast-pathed `do_epoll_wait()` to check NetKraft events first, omit `clock_gettime()` on busy batches, skip kernel `epoll_wait` inside the spin loop, and poll kernel descriptors once every 32 busy batches.
+
+We also added a `Makefile` dependency so `shard_runtime.o` rebuilds whenever `SHARED_SRCS` changes.
+This fixed a stale template object file from before ticket `357e000931` and enabled accurate `tx_frames` counts in `libnetkraft.so`.
+
+### Same-Host `msi` Results (1-queue SKB `veth`, Unmodified `epoll_httpd`)
+
+| Concurrency | Metric | Arm A (Native Linux) | Arm B (`LD_PRELOAD`, PCAP off) | Arm C (`LD_PRELOAD`, PCAP on, 2 s) |
+| :--- | :--- | ---: | ---: | ---: |
+| `c32` (`-t2`) | Requests/sec | 114,525.45 | **221,071.71** (1.93x) | **197,417.66** (1.72x) |
+| `c32` (`-t2`) | Latency p50 / p99 | 256 us / 526 us | 136 us / 313 us | avg 151.87 us |
+| `c32` (`-t2`) | Errors / non-2xx | 0 | 0 | 0 |
+| `c64` (`-t4`) | Requests/sec | 107,153.66 | **185,132.59** (1.73x) | n/a |
+| `c64` (`-t4`) | Latency p50 / p99 | 524 us / 1.29 ms | 322 us / 0.91 ms | n/a |
+| `c64` (`-t4`) | Errors / non-2xx | 0 | 0 | n/a |
+
+Both arms passed `/user/health` (`ok`), `/blob/64` (exact 65,536 bytes), and port 2222 echo (`KERNEL-OK`) before and after `wrk`.
+Arm C captured a valid 474,333-packet PCAP file (`magic=0xa1b2c3d4`, v2.4, snaplen 2048, linktype 1, 67,108,810 bytes).
+After `SIGTERM`, both Arm B and Arm C unlinked `stats.bin` and detached the XDP program cleanly.
+
+Live `nkstat.py show /tmp/nktest-p2-gate/stats.bin` after Arm B (`c32` + `c64`):
+
+```
+pid=431491 backend=af_xdp shards=1 ring_bytes=65536 mtu=1500 cc=newreno uptime_ms=16533 seq=136
+SHARD           RX           TX     MISS     TIMERS       WAKE    TCP   UDP     TW FREE_UMEM ZC CSUM
+    0      3290821      3290517        0          0          0      1     0      0      2048  0    0
+```
+
 ## Observation
 
-`netkraft_shard_tx_frames_total` recorded only frames counted on the `txFrames` path (86) rather than all transmitted HTTP responses, while `rx_frames` matched total requests (780,344).
-Tracking all AF_XDP TX frames in `stats.txFrames` is a good follow-on improvement outside P2.4 scope.
+Ticket `357e000931` moved `stats.txFrames` into `SocketShardT.stageTxOrHold()`.
+After adding the `Makefile` template dependency and rebuilding `shard_runtime.o`, `TX` (`3,290,517`) matched `RX` (`3,290,821`) across the 3,290,244 completed HTTP requests.
