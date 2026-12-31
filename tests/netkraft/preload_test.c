@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -181,16 +182,38 @@ int main(void)
 	errno = 0;
 	assert(getsockopt(lfd, SOL_SOCKET, 9999, &opt, &olen) == -1 && errno == ENOPROTOOPT);
 
-	/* Verify mixed-FD epoll_wait propagates EINTR when a signal arrives. */
+	/* Verify mixed-FD epoll_pwait propagates EINTR deterministically when SIGALRM is masked. */
 	struct sigaction sa_sig = { .sa_handler = sig_handler };
 	sigemptyset(&sa_sig.sa_mask);
 	assert(sigaction(SIGALRM, &sa_sig, NULL) == 0);
-	g_got_sig = 0;
-	alarm(1);
+	sigset_t blk, orig, unblk;
+	sigemptyset(&blk);
+	sigaddset(&blk, SIGALRM);
+	assert(sigprocmask(SIG_BLOCK, &blk, &orig) == 0);
+	unblk = orig;
+	sigdelset(&unblk, SIGALRM);
+	struct itimerval it_zero = {0};
+	struct itimerval it_one = { .it_value = { .tv_sec = 0, .tv_usec = 50000 } };
 	struct epoll_event sig_ev[2];
-	int sn = epoll_wait(ep, sig_ev, 2, 2000);
-	alarm(0);
-	assert(sn == -1 && errno == EINTR && g_got_sig == 1);
+	g_got_sig = 0;
+	assert(setitimer(ITIMER_REAL, &it_one, NULL) == 0);
+	int sn = epoll_pwait(ep, sig_ev, 2, 2000, &unblk);
+	int sn_err = errno;
+	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
+	assert(sigprocmask(SIG_SETMASK, &orig, NULL) == 0);
+	assert(sn == -1 && sn_err == EINTR && g_got_sig == 1);
+
+	/* Verify mixed-FD epoll_wait also propagates EINTR using a repeating timer. */
+	struct itimerval it_rep = {
+		.it_value = { .tv_sec = 0, .tv_usec = 50000 },
+		.it_interval = { .tv_sec = 0, .tv_usec = 20000 },
+	};
+	g_got_sig = 0;
+	assert(setitimer(ITIMER_REAL, &it_rep, NULL) == 0);
+	int sn2 = epoll_wait(ep, sig_ev, 2, 2000);
+	int sn2_err = errno;
+	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
+	assert(sn2 == -1 && sn2_err == EINTR && g_got_sig == 1);
 
 	/* Verify shutdown(SHUT_RD) causes subsequent read to return EOF in preload mode. */
 	if (getenv("NETKRAFT_BACKEND")) {
