@@ -143,6 +143,13 @@ struct FfmShardOpsT(SocketLimits L)
         return fd >= 0 ? fd : -24;
     }
 
+    /// Creates a dual-stack AF_INET6 TCP socket (IPV6_V6ONLY = false).
+    static int socketTcpV6(ref SocketShardT!L shard)
+    {
+        immutable int fd = shard.table.socketV6(SocketType.stream);
+        return fd >= 0 ? fd : -24;
+    }
+
     /// Binds fd to big-endian ipBe and host-order port.
     static int bind(ref SocketShardT!L shard, int fd, uint ipBe, int port)
     {
@@ -150,6 +157,15 @@ struct FfmShardOpsT(SocketLimits L)
             return -22;
         immutable ubyte[4] ip = beToIpv4(ipBe);
         return mapFfmSocketError(shard.table.bind(fd, ip, cast(ushort) port));
+    }
+
+    /// Binds a dual-stack AF_INET6 socket to wildcard :: and port.
+    static int bindV6Any(ref SocketShardT!L shard, int fd, int port)
+    {
+        if (port < 0 || port > 65535)
+            return -22;
+        ubyte[16] zero6;
+        return mapFfmSocketError(shard.table.bindV6(fd, zero6, cast(ushort) port));
     }
 
     /// Marks fd as a passive listener with backlog.

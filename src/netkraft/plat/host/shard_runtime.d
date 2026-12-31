@@ -23,6 +23,8 @@ import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
 import netkraft.meta.config : ScaleLimits, ServeLimits, SocketLimits;
 import netkraft.net.flow_steer : FlowSteerConfig, MAX_FLOW_SHARDS;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
+import netkraft.net.ipv6.dispatch : Ipv6Config;
+import netkraft.net.ipv6.route : isZeroIp6;
 import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, MAP_ANONYMOUS,
     MAP_PRIVATE, PROT_READ, PROT_WRITE;
 import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice,
@@ -31,7 +33,7 @@ import netkraft.plat.host.fd_queue : FdQueue;
 import netkraft.plat.host.time : monotonicNs;
 import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo, XdpSteer,
     discoverHostIf;
-import netkraft.posix.shard : ArpPropagationBus, SocketShardT;
+import netkraft.posix.shard : ArpPropagationBus, NdpPropagationBus, SocketShardT;
 
 @safe @nogc nothrow:
 
@@ -41,6 +43,7 @@ enum size_t NK_HOST_CONFIG_V1_SIZE = 64;
 enum uint NK_HOST_DEFAULT_RING_BYTES = 64u * 1024u;
 enum uint NK_HOST_MIN_RING_BYTES = 4u * 1024u;
 enum uint NK_HOST_MAX_RING_BYTES = 4u * 1024u * 1024u;
+enum ulong NK_HOST_FLAG_ENABLE_IPV6 = 1UL << 0;
 
 /// Backend selector matching enum netkraft_host_backend in host_abi.h.
 enum uint NK_HOST_BACKEND_LOOPBACK = 0u;
@@ -164,6 +167,11 @@ private struct HostShardState
     NetDevice[HOST_MAX_SHARDS] fdDevs;
     XdpSteer steer;
     ArpPropagationBus arpBus;
+    NdpPropagationBus ndpBus;
+    bool ipv6Active;
+    ubyte[16] localIp6;
+    ubyte prefixLen6;
+    ubyte[16] gw6;
 
     int[HOST_MAX_SHARDS] wakeFds = -1;
     shared uint[HOST_MAX_SHARDS] wakeFlags;
@@ -301,6 +309,8 @@ private extern (C) @trusted @nogc nothrow
     {
         if (!g_rt.running || g_rt.shards is null)
             return -22;
+        if (g_rt.ipv6Active)
+            return HostFfmOps.socketTcpV6(g_rt.shards[0]);
         return HostFfmOps.socketTcp(g_rt.shards[0]);
     }
 
@@ -313,6 +323,8 @@ private extern (C) @trusted @nogc nothrow
             return -22;
         g_rt.listenIp = beToIpv4(ipBe);
         g_rt.listenPort = cast(ushort) port;
+        if (g_rt.ipv6Active && ipBe == 0)
+            return HostFfmOps.bindV6Any(g_rt.shards[s], fd, port);
         return HostFfmOps.bind(g_rt.shards[s], fd, ipBe, port);
     }
 
@@ -334,13 +346,17 @@ private extern (C) @trusted @nogc nothrow
         immutable int port = cast(int) g_rt.listenPort;
         for (int s = 1; s < cast(int) g_rt.activeShards; s++)
         {
-            immutable int lfd = HostFfmOps.socketTcp(g_rt.shards[s]);
+            immutable int lfd = g_rt.ipv6Active
+                ? HostFfmOps.socketTcpV6(g_rt.shards[s])
+                : HostFfmOps.socketTcp(g_rt.shards[s]);
             if (lfd < 0)
             {
                 closeSecondaryListeners(s);
                 return lfd;
             }
-            immutable int brc = HostFfmOps.bind(g_rt.shards[s], lfd, ipBe, port);
+            immutable int brc = (g_rt.ipv6Active && ipBe == 0)
+                ? HostFfmOps.bindV6Any(g_rt.shards[s], lfd, port)
+                : HostFfmOps.bind(g_rt.shards[s], lfd, ipBe, port);
             if (brc != 0)
             {
                 closeFdOnShard(s, lfd);
@@ -470,7 +486,11 @@ private extern (C) @trusted @nogc nothrow
             return 0;
 
         if (g_rt.activeShards > 1)
+        {
             g_rt.shards[shard].syncArpUpdates();
+            if (g_rt.ipv6Active)
+                g_rt.shards[shard].syncNdpUpdates();
+        }
 
         RxCtx rxCtx;
         rxCtx.shard = shard;
@@ -756,6 +776,23 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     ubyte[4] netmask = cfg.netmask_be != 0 ? beToIpv4(cfg.netmask_be) : cast(ubyte[4])[255, 255, 255, 0];
     ubyte[4] gw = cfg.gw_be != 0 ? beToIpv4(cfg.gw_be) : cast(ubyte[4])[10, 88, 0, 1];
     ubyte[6] mac = cfg.has_mac != 0 ? cfg.mac : cast(ubyte[6])[0x02, 0, 0, 0, 0, 2];
+    ubyte[16] ip6;
+    ubyte prefixLen6 = 64;
+    ubyte[16] gw6;
+    bool enableIpv6 = false;
+    immutable ulong cfgFlags = cfg.struct_size >= NetkraftHostConfig.sizeof ? cfg.flags : 0UL;
+    if ((cfgFlags & NK_HOST_FLAG_ENABLE_IPV6) != 0)
+        enableIpv6 = true;
+
+    if (const(char)* ip6Env = getenv("NETKRAFT_IP6"))
+    {
+        ubyte[16] parsed6;
+        if (parseEnvIpv6(ip6Env[0 .. strlen(ip6Env)], parsed6))
+        {
+            ip6 = parsed6;
+            enableIpv6 = true;
+        }
+    }
 
     if (devName.length > 0)
     {
@@ -770,6 +807,14 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
                 gw = info.gateway;
             if (cfg.has_mac == 0 && info.hasMac)
                 mac = info.mac;
+            if (isZeroIp6(ip6) && info.hasIp6)
+            {
+                ip6 = info.ip6;
+                prefixLen6 = info.prefixLen6 > 0 ? info.prefixLen6 : 64;
+                enableIpv6 = true;
+            }
+            if (info.hasGateway6)
+                gw6 = info.gateway6;
         }
     }
 
@@ -780,6 +825,10 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     g_rt.spinUs = cfg.spin_us;
     g_rt.localIpBe = ipv4ToBe(ip);
     g_rt.startNs = monotonicNs();
+    g_rt.ipv6Active = enableIpv6;
+    g_rt.localIp6 = ip6;
+    g_rt.prefixLen6 = prefixLen6;
+    g_rt.gw6 = gw6;
 
     // Allocate shards via mmap (+ MADV_HUGEPAGE hint) to avoid static BSS bloat.
     g_rt.shards = cast(HostShard*) allocArena(cast(size_t) nq * HostShard.sizeof,
@@ -796,7 +845,16 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     icfg.gateway = gw;
     icfg.localMac = mac;
 
+    Ipv6Config icfg6;
+    icfg6.localIp = ip6;
+    icfg6.prefixLen = prefixLen6;
+    icfg6.gateway = gw6;
+    icfg6.localMac = mac;
+    icfg6.skipDad = true;
+
     g_rt.arpBus.init(nq);
+    if (enableIpv6)
+        g_rt.ndpBus.init(nq);
     immutable FlowSteerConfig steerCfg = (cfg.backend == NK_HOST_BACKEND_AF_XDP && nq > 1)
         ? FlowSteerConfig.hardwareTrust()
         : FlowSteerConfig.defaultSoftware();
@@ -821,6 +879,15 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             return null;
         }
         g_rt.shards[s].attachArpBus(&g_rt.arpBus);
+        if (enableIpv6)
+        {
+            if (!g_rt.shards[s].initV6(icfg6))
+            {
+                netkraft_host_shutdown();
+                return null;
+            }
+            g_rt.shards[s].attachNdpBus(&g_rt.ndpBus);
+        }
         g_rt.listenFds[s] = -1;
         g_rt.wakeFds[s] = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (g_rt.wakeFds[s] < 0)
@@ -1173,6 +1240,89 @@ private int hexDigit(char c) pure
     if (c >= 'A' && c <= 'F')
         return cast(int)(c - 'A' + 10);
     return -1;
+}
+
+private bool parseEnvIpv6(const(char)[] s, out ubyte[16] ip) pure
+{
+    ip = (ubyte[16]).init;
+    if (s.length < 2 || s.length > 45)
+        return false;
+    ushort[8] head;
+    ushort[8] tail;
+    size_t nh = 0;
+    size_t nt = 0;
+    bool seenDouble = false;
+    size_t i = 0;
+    while (i < s.length)
+    {
+        if (s[i] == ':')
+        {
+            if (i + 1 < s.length && s[i + 1] == ':')
+            {
+                if (seenDouble)
+                    return false;
+                seenDouble = true;
+                i += 2;
+                continue;
+            }
+            if (i == 0)
+                return false;
+            i += 1;
+            continue;
+        }
+        uint val = 0;
+        size_t digits = 0;
+        while (i < s.length && s[i] != ':')
+        {
+            int d = hexDigit(s[i]);
+            if (d < 0 || digits >= 4)
+                return false;
+            val = (val << 4) | cast(uint) d;
+            digits += 1;
+            i += 1;
+        }
+        if (digits == 0)
+            return false;
+        if (!seenDouble)
+        {
+            if (nh >= 8)
+                return false;
+            head[nh++] = cast(ushort) val;
+        }
+        else
+        {
+            if (nt >= 8)
+                return false;
+            tail[nt++] = cast(ushort) val;
+        }
+    }
+    if (seenDouble)
+    {
+        if (nh + nt > 7)
+            return false;
+        foreach (k; 0 .. nh)
+        {
+            ip[k * 2] = cast(ubyte)(head[k] >> 8);
+            ip[k * 2 + 1] = cast(ubyte)(head[k] & 0xFF);
+        }
+        immutable size_t tailStart = 8 - nt;
+        foreach (k; 0 .. nt)
+        {
+            ip[(tailStart + k) * 2] = cast(ubyte)(tail[k] >> 8);
+            ip[(tailStart + k) * 2 + 1] = cast(ubyte)(tail[k] & 0xFF);
+        }
+    }
+    else
+    {
+        if (nh != 8)
+            return false;
+        foreach (k; 0 .. 8)
+        {
+            ip[k * 2] = cast(ubyte)(head[k] >> 8);
+            ip[k * 2 + 1] = cast(ubyte)(head[k] & 0xFF);
+        }
+    }
+    return true;
 }
 
 private bool parseEnvPorts(const(char)[] s, ushort[] outPorts, out uint count) pure

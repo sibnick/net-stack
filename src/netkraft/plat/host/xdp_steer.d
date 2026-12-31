@@ -18,6 +18,7 @@ import netkraft.plat.host.tuntap : AF_INET, IFNAMSIZ_MAX, SOCK_DGRAM, hwAddress;
 /// Config flags shared with xdp_port_steer.bpf.c.
 enum uint NK_XDP_CFG_ENABLED = 1u << 0;
 enum uint NK_XDP_CFG_STEER_ARP = 1u << 1;
+enum uint NK_XDP_CFG_HAS_VIP6 = 1u << 2;
 
 /// Per-port protocol bitmask shared with xdp_port_steer.bpf.c.
 enum ubyte NK_XDP_PORT_TCP = 1u << 0;
@@ -31,9 +32,10 @@ extern (C) struct NkXdpSteerCfg
 {
     uint vip4Be;
     uint flags;
+    ubyte[16] vip6Be;
 }
 
-static assert(NkXdpSteerCfg.sizeof == 8);
+static assert(NkXdpSteerCfg.sizeof == 24);
 
 /// Active XDP attach mechanism.
 enum XdpAttachBackend : ubyte
@@ -94,10 +96,136 @@ struct HostIfInfo
     ubyte[4] ip;
     ubyte[4] netmask;
     ubyte[4] gateway;
+    ubyte[16] ip6;
+    ubyte prefixLen6;
+    ubyte[16] gateway6;
     bool hasMac;
     bool hasIp;
     bool hasNetmask;
     bool hasGateway;
+    bool hasIp6;
+    bool hasGateway6;
+}
+
+private bool parseHexBytes(const(char)[] hex, ubyte[] dst) pure
+{
+    if (hex.length != dst.length * 2)
+        return false;
+    foreach (i; 0 .. dst.length)
+    {
+        int hi = hexNibble(hex[i * 2]);
+        int lo = hexNibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0)
+            return false;
+        dst[i] = cast(ubyte)((hi << 4) | lo);
+    }
+    return true;
+}
+
+private int hexNibble(char c) pure
+{
+    if (c >= '0' && c <= '9')
+        return cast(int)(c - '0');
+    if (c >= 'a' && c <= 'f')
+        return cast(int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F')
+        return cast(int)(c - 'A' + 10);
+    return -1;
+}
+
+/// Parses Linux /proc/net/if_inet6 for ifname, preferring global/ULA over link-local.
+bool parseProcNetIfInet6(const(char)[] content, const(char)[] ifname,
+        out ubyte[16] ip6, out ubyte prefixLen6) pure
+{
+    ip6 = (ubyte[16]).init;
+    prefixLen6 = 0;
+    if (ifname.length == 0)
+        return false;
+
+    bool haveFallback = false;
+    ubyte[16] fbIp6;
+    ubyte fbPrefix = 0;
+
+    size_t pos = 0;
+    while (pos < content.length)
+    {
+        size_t end = pos;
+        while (end < content.length && content[end] != '\n')
+            end += 1;
+        const(char)[] line = content[pos .. end];
+        pos = end < content.length ? end + 1 : content.length;
+
+        size_t i = 0;
+        const(char)[] fAddr, fIdx, fPlen, fScope, fFlags, fIface;
+        if (!nextField(line, i, fAddr) || !nextField(line, i, fIdx)
+                || !nextField(line, i, fPlen) || !nextField(line, i, fScope)
+                || !nextField(line, i, fFlags) || !nextField(line, i, fIface))
+            continue;
+        if (fIface != ifname)
+            continue;
+        ubyte[16] cand;
+        uint plen = 0;
+        if (!parseHexBytes(fAddr, cand[]) || !parseHexU32(fPlen, plen) || plen > 128)
+            continue;
+        // Prefer global/ULA non-link-local unicast (not fe80::/10).
+        immutable bool isLinkLocal = cand[0] == 0xFE && (cand[1] & 0xC0) == 0x80;
+        if (!isLinkLocal)
+        {
+            ip6 = cand;
+            prefixLen6 = cast(ubyte) plen;
+            return true;
+        }
+        if (!haveFallback)
+        {
+            fbIp6 = cand;
+            fbPrefix = cast(ubyte) plen;
+            haveFallback = true;
+        }
+    }
+    if (haveFallback)
+    {
+        ip6 = fbIp6;
+        prefixLen6 = fbPrefix;
+        return true;
+    }
+    return false;
+}
+
+/// Parses Linux /proc/net/ipv6_route for the default gateway on ifname.
+bool parseProcNetIpv6Route(const(char)[] content, const(char)[] ifname,
+        out ubyte[16] gw6) pure
+{
+    gw6 = (ubyte[16]).init;
+    if (ifname.length == 0)
+        return false;
+
+    static immutable string ZERO_DST = "00000000000000000000000000000000";
+    size_t pos = 0;
+    while (pos < content.length)
+    {
+        size_t end = pos;
+        while (end < content.length && content[end] != '\n')
+            end += 1;
+        const(char)[] line = content[pos .. end];
+        pos = end < content.length ? end + 1 : content.length;
+
+        size_t i = 0;
+        const(char)[] fDst, fDstP, fSrc, fSrcP, fNextHop, fMetric, fRef, fUse, fFlags, fIface;
+        if (!nextField(line, i, fDst) || !nextField(line, i, fDstP)
+                || !nextField(line, i, fSrc) || !nextField(line, i, fSrcP)
+                || !nextField(line, i, fNextHop) || !nextField(line, i, fMetric)
+                || !nextField(line, i, fRef) || !nextField(line, i, fUse)
+                || !nextField(line, i, fFlags) || !nextField(line, i, fIface))
+            continue;
+        if (fIface != ifname || fDst != ZERO_DST || fDstP != "00")
+            continue;
+        uint flags = 0;
+        if (!parseHexU32(fFlags, flags) || (flags & RTF_GATEWAY) == 0)
+            continue;
+        if (parseHexBytes(fNextHop, gw6[]))
+            return true;
+    }
+    return false;
 }
 
 /// Parses Linux /proc/net/route text to find the default IPv4 gateway for ifname.
@@ -244,7 +372,43 @@ bool discoverHostIf(const(char)[] ifname, out HostIfInfo info) @trusted
             info.hasGateway = parseProcNetRoute(buf[0 .. used], ifname, info.gateway);
     }
 
-    return info.hasMac || info.hasIp || info.hasNetmask || info.hasGateway;
+    static immutable string INET6_PATH = "/proc/net/if_inet6";
+    immutable int fd6 = open(INET6_PATH.ptr, O_RDONLY);
+    if (fd6 >= 0)
+    {
+        char[8192] buf;
+        size_t used = 0;
+        while (used < buf.length)
+        {
+            immutable ptrdiff_t n = read(fd6, buf.ptr + used, buf.length - used);
+            if (n <= 0)
+                break;
+            used += cast(size_t) n;
+        }
+        close(fd6);
+        if (used > 0)
+            info.hasIp6 = parseProcNetIfInet6(buf[0 .. used], ifname, info.ip6, info.prefixLen6);
+    }
+
+    static immutable string ROUTE6_PATH = "/proc/net/ipv6_route";
+    immutable int r6fd = open(ROUTE6_PATH.ptr, O_RDONLY);
+    if (r6fd >= 0)
+    {
+        char[8192] buf;
+        size_t used = 0;
+        while (used < buf.length)
+        {
+            immutable ptrdiff_t n = read(r6fd, buf.ptr + used, buf.length - used);
+            if (n <= 0)
+                break;
+            used += cast(size_t) n;
+        }
+        close(r6fd);
+        if (used > 0)
+            info.hasGateway6 = parseProcNetIpv6Route(buf[0 .. used], ifname, info.gateway6);
+    }
+
+    return info.hasMac || info.hasIp || info.hasNetmask || info.hasGateway || info.hasIp6;
 }
 
 // ---------------------------------------------------------------------------
@@ -581,8 +745,8 @@ struct XdpSteer
         return true;
     }
 
-    /// Updates cfg_map[0] with VIP (from ipv4ToBe(), 0 = any) and flags.
-    bool setConfig(uint vip4Be, uint flags) @trusted
+    /// Updates cfg_map[0] with VIP (from ipv4ToBe(), 0 = any), flags, and optional IPv6 VIP.
+    bool setConfig(uint vip4Be, uint flags, const(ubyte[16])* vip6 = null) @trusted
     {
         if (cfgMapFd_ < 0 || bpf_.mapUpdate is null)
             return false;
@@ -598,7 +762,14 @@ struct XdpSteer
         {
             immutable uint vip4Net = vip4Be;
         }
-        NkXdpSteerCfg val = NkXdpSteerCfg(vip4Net, flags);
+        NkXdpSteerCfg val;
+        val.vip4Be = vip4Net;
+        val.flags = flags;
+        if (vip6 !is null)
+        {
+            val.flags |= NK_XDP_CFG_HAS_VIP6;
+            val.vip6Be = *vip6;
+        }
         return bpf_.mapUpdate(cfgMapFd_, &key, &val, 0) == 0;
     }
 
@@ -711,6 +882,30 @@ version (unittest)
         assert(!parseProcNetRoute(SAMPLE, "lo", gw));
         assert(!parseProcNetRoute("", "eth0", gw));
         assert(!parseProcNetRoute(SAMPLE, "", gw));
+    }
+
+    @("xdp_steer: parseProcNetIfInet6 and parseProcNetIpv6Route")
+    unittest
+    {
+        static immutable string INET6_SAMPLE =
+            "fe800000000000000000000000000002 02 40 20 80 eth0\n"
+            ~ "fd000093000000000000000000000002 02 40 00 80 eth0\n"
+            ~ "fe800000000000000000000000000009 03 40 20 80 wlan0\n";
+        ubyte[16] ip6;
+        ubyte plen;
+        assert(parseProcNetIfInet6(INET6_SAMPLE, "eth0", ip6, plen));
+        assert(ip6[0] == 0xFD && ip6[1] == 0x00 && ip6[3] == 0x93 && ip6[15] == 0x02 && plen == 64);
+        assert(parseProcNetIfInet6(INET6_SAMPLE, "wlan0", ip6, plen));
+        assert(ip6[0] == 0xFE && ip6[1] == 0x80 && ip6[15] == 0x09 && plen == 64);
+        assert(!parseProcNetIfInet6(INET6_SAMPLE, "lo", ip6, plen));
+
+        static immutable string ROUTE6_SAMPLE =
+            "00000000000000000000000000000000 00 00000000000000000000000000000000 00 "
+            ~ "fd000093000000000000000000000001 00000064 00000001 00000000 00000003 eth0\n";
+        ubyte[16] gw6;
+        assert(parseProcNetIpv6Route(ROUTE6_SAMPLE, "eth0", gw6));
+        assert(gw6[0] == 0xFD && gw6[3] == 0x93 && gw6[15] == 0x01);
+        assert(!parseProcNetIpv6Route(ROUTE6_SAMPLE, "lo", gw6));
     }
 
     @("xdp_steer: discoverHostIf reads loopback IPv4 and netmask")

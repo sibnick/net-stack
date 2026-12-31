@@ -121,6 +121,12 @@ struct NdpCache
     ulong reachableTimeMs = NDP_REACHABLE_TIME_MS;
     ulong delayFirstProbeMs = NDP_DELAY_FIRST_PROBE_MS;
 
+    /// Returns true when an entry exists for ip.
+    bool hasEntry(const ref ubyte[16] ip) const
+    {
+        return findSlot(ip) >= 0;
+    }
+
     /// Inserts or updates a static reachable entry (useful for tests and static peers).
     void insertStatic(const ref ubyte[16] ip, const ref ubyte[6] mac, ulong nowMs)
     {

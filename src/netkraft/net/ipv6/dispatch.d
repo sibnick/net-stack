@@ -89,6 +89,22 @@ struct Ipv6Stack
         return true;
     }
 
+    /// Passively learns an on-link neighbor MAC from an inbound unicast packet
+    /// when absent. Safe for Linux AF_XDP coexistence where NDP stays XDP_PASS.
+    private void learnOnLinkNeighbor(const ref EthHeader ethHdr, const ref Ipv6Header ipHdr, ulong nowMs) pure
+    {
+        static immutable ubyte[6] zeroMac = [0, 0, 0, 0, 0, 0];
+        if (isZeroIp6(ipHdr.srcAddr) || isMulticastIp6(ipHdr.srcAddr))
+            return;
+        if (ethHdr.srcMac == zeroMac || (ethHdr.srcMac[0] & 0x01) != 0)
+            return;
+        if (ndp.hasEntry(ipHdr.srcAddr))
+            return;
+        auto rt = routes.lookup(ipHdr.srcAddr);
+        if (rt.found && rt.nextHop == ipHdr.srcAddr)
+            ndp.insertStatic(ipHdr.srcAddr, ethHdr.srcMac, nowMs);
+    }
+
     /// Initializes the IPv6 stack, assigns link-local and configured addresses,
     /// and installs connected and default routes.
     bool init(const ref Ipv6Config cfg, ulong nowMs = 0) pure
@@ -171,12 +187,14 @@ struct Ipv6Stack
 
         if (walk.verdict == ExtHdrVerdict.deliverTcp)
         {
+            learnOnLinkNeighbor(ethHdr, ipHdr, nowMs);
             res.event = Ipv6RxEvent.deliverTcp;
             res.payload = walk.upperPayload;
             return res;
         }
         if (walk.verdict == ExtHdrVerdict.deliverUdp)
         {
+            learnOnLinkNeighbor(ethHdr, ipHdr, nowMs);
             res.event = Ipv6RxEvent.deliverUdp;
             res.payload = walk.upperPayload;
             return res;

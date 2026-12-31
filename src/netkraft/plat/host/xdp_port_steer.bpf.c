@@ -17,6 +17,7 @@
 
 #define NK_XDP_CFG_ENABLED   (1u << 0)
 #define NK_XDP_CFG_STEER_ARP (1u << 1)
+#define NK_XDP_CFG_HAS_VIP6  (1u << 2)
 
 #define NK_XDP_PORT_TCP (1u << 0)
 #define NK_XDP_PORT_UDP (1u << 1)
@@ -27,6 +28,7 @@
 struct nk_xdp_steer_cfg {
 	__u32 vip4_be;
 	__u32 flags;
+	__u32 vip6_be[4];
 };
 
 struct nk_vlan_hdr {
@@ -118,6 +120,13 @@ int netkraft_xdp_port_steer(struct xdp_md *ctx)
 		struct ipv6hdr *ip6 = l3;
 		if ((void *)(ip6 + 1) > data_end)
 			return XDP_PASS;
+		if ((cfg->flags & NK_XDP_CFG_HAS_VIP6) != 0) {
+			if (ip6->daddr.in6_u.u6_addr32[0] != cfg->vip6_be[0]
+					|| ip6->daddr.in6_u.u6_addr32[1] != cfg->vip6_be[1]
+					|| ip6->daddr.in6_u.u6_addr32[2] != cfg->vip6_be[2]
+					|| ip6->daddr.in6_u.u6_addr32[3] != cfg->vip6_be[3])
+				return XDP_PASS;
+		}
 		l4_proto = ip6->nexthdr;
 		l4 = (void *)(ip6 + 1);
 	} else {

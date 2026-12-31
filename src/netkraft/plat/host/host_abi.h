@@ -17,6 +17,7 @@ extern "C" {
 
 #define NK_HOST_ABI_VERSION 2u
 #define NK_HOST_CONFIG_V1_SIZE 64u
+#define NK_HOST_FLAG_ENABLE_IPV6 (1ULL << 0)
 
 enum netkraft_host_backend {
 	NK_HOST_BACKEND_LOOPBACK = 0,
