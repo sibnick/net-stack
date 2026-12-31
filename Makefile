@@ -94,7 +94,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared preload test-preload test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared preload test-preload test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -355,6 +355,15 @@ test-qemu-tap: test-unikraft $(TAPNET_BIN)
 			env NK_KERNEL=$(NK_KERNEL) \
 			bash /netkraft/tests/conformance/qemu/run-tap.sh; \
 	else exit 0; fi
+
+# nginx Test::Nginx suite (ticket 6bca1e55cab0): the curated upstream
+# nginx test list runs twice in the derived image, native and with
+# nginx under LD_PRELOAD on a TAP device. The gate fails only on delta
+# failures. libnetkraft.so is the host-built prerequisite; the preload
+# shim compiles inside the image so it matches the image glibc. gate.sh
+# reports SKIP without podman, the TUN node, or the image.
+test-nginx-suite: $(PRELOAD_TARGET)
+	@bash tests/conformance/suites/nginx-testnginx/gate.sh
 
 # ---------------------------------------------------------------------------
 # Host platform (ticket 890759119f)

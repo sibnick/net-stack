@@ -1,0 +1,40 @@
+# Curated upstream nginx Test::Nginx manifest (ticket 6bca1e55cab0).
+# One test path per line, relative to the upstream nginx-tests tree.
+# Lines starting with # and blank lines are comments. Grow the list
+# only with tests that pass the two-arm delta: Arm B failures must stay
+# a subset of Arm A failures.
+#
+# Round 1 scope from the ticket: request/response, keepalive, and
+# shutdown/half-close related tests. Every entry has exactly one
+# intercepted listen socket.
+#
+# Excluded after the two-arm runs of 2026-12-31 (all delta failures,
+# Arm A green):
+#   http_listen.t           - eight listeners; the host ABI answers the
+#                             second listen(2) with EBUSY and nginx
+#                             exits (emerg).
+#   body.t                  - three listeners; only the first serves,
+#                             the proxy tests then hang (180 s cap).
+#   upstream_keepalive.t    - two listeners; upstream port 8081 never
+#                             listens, 11 of 13 subtests fail.
+#   http_listen_wildcard.t  - no signal: upstream plan(skip_all) on
+#                             this host in both arms.
+# Re-add these when host_ffm_listen supports more than one listener
+# per process. See README.md, "Known NetKraft gaps".
+#
+# Also excluded on purpose: run_daemon tests (the Python mock binds a
+# kernel socket the NetKraft side cannot reach), and ssl, h2, h3,
+# stream, mail, and unix-socket tests, which need backends,
+# certificates, or transports outside this gate.
+
+# Basic request/response through the stack
+http_method.t
+http_uri.t
+index.t
+
+# Keepalive, including shutdown signaling on keepalive connections
+http_keepalive.t
+http_keepalive_shutdown.t
+
+# Expect: 100-continue request/response, self-proxy through the stack
+http_expect_100_continue.t

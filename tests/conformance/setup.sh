@@ -81,4 +81,10 @@ podman run --rm "${qemu_image_name}" sh -c \
     'qemu-system-x86_64 --version | head -1 && command -v bridge >/dev/null'
 podman run --rm "${qemu_image_name}" python3 -c \
     'import scapy; print("scapy", scapy.__version__, "ok")'
-echo "SETUP OK: ${image_name}, ${qemu_image_name}"
+
+# The nginx Test::Nginx variant (ticket 6bca1e55cab0) builds on the
+# harness image the same way QEMU does. Its own script builds and
+# verifies it so make test-nginx-suite can reuse the same steps.
+bash "${here}/nginx/build-image.sh"
+
+echo "SETUP OK: ${image_name}, ${qemu_image_name}, $(lock nginx_image_name)"

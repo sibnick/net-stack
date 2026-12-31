@@ -1,0 +1,70 @@
+# nginx Test::Nginx suite image (ticket 6bca1e55cab0). Derived from the
+# Phase 7 harness image, the same pattern as qemu/Containerfile. The
+# NetKraft preload and libnetkraft are NOT baked in; the host build is
+# bind-mounted from build/ by run.sh.
+#
+# The nginx binary builds from the pinned release tag so its version
+# matches the pinned upstream test snapshot exactly. Debian's nginx
+# package (1.22.1 on bookworm) is older than the test tree, and many
+# tests then fail on the native baseline arm for version reasons.
+#
+# The upstream tests come from the nginx-tests repository (the hg
+# mirror of the tests/ tree of the nginx source). It carries no
+# per-release tags, so the pin is one commit dated just before the
+# pinned nginx release.
+
+ARG HARNESS_IMAGE
+
+FROM ${HARNESS_IMAGE} AS nginxbuild
+
+ARG NGINX_VERSION
+ARG NGINX_TARBALL_URL
+ARG NGINX_TARBALL_SHA256
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl \
+        libpcre3-dev zlib1g-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# The tarball for the pinned tag carries the configure script that the
+# GitHub git mirror omits. Verify the sha256 pin before building.
+RUN curl -fsSL "${NGINX_TARBALL_URL}" -o /tmp/nginx.tar.gz \
+    && echo "${NGINX_TARBALL_SHA256}  /tmp/nginx.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/nginx.tar.gz -C /opt \
+    && rm /tmp/nginx.tar.gz
+
+# Default modules plus SSL. The curated manifest needs http, proxy,
+# rewrite, and limit_req; SSL stays in the build so future https tests
+# need no image change.
+RUN cd "/opt/nginx-${NGINX_VERSION}" \
+    && ./configure --with-http_ssl_module --with-pcre-jit \
+    && make -j2 \
+    && make install
+
+FROM ${HARNESS_IMAGE}
+
+ARG NGINX_TESTS_REPO
+ARG NGINX_TESTS_REVISION
+
+# perl carries Test::More, IO::Socket, Time::HiRes, MIME::Base64, and
+# Digest::MD5, which is what the curated upstream tests import. patch
+# applies the suite adaptation at run time. libpcre3 and zlib1g are the
+# runtime half of the PCRE and zlib headers the build stage linked
+# against; ldd in the built image confirms nothing else is missing.
+# gcc and libc6-dev compile the preload shim from the mounted repo at
+# run time: libnetkraft.so is host-built and glibc-clean, but the shim
+# must link against the image glibc, not the host's newer one.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates git perl patch libpcre3 zlib1g gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone "${NGINX_TESTS_REPO}" /opt/nginx-tests \
+    && git -C /opt/nginx-tests checkout --detach "${NGINX_TESTS_REVISION}"
+
+COPY --from=nginxbuild /usr/local/nginx /usr/local/nginx
+ENV PATH=/usr/local/nginx/sbin:$PATH
+
+# The upstream tree stays pristine. suites/nginx-testnginx/run.sh
+# copies it to a work directory and applies the adaptation patch there.

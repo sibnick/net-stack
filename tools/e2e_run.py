@@ -141,6 +141,14 @@ SUITES: tuple[SuiteSpec, ...] = (
         timeout_s=300,
     ),
     SuiteSpec(
+        name="nginx-testnginx",
+        category="conformance",
+        tiers=("full", "release"),
+        make_target="test-nginx-suite",
+        probe_mode="nginx",
+        timeout_s=2700,
+    ),
+    SuiteSpec(
         name="transport",
         category="conformance",
         tiers=("full", "release"),
@@ -373,6 +381,8 @@ def _run_probe(spec: SuiteSpec, repo_root: Path) -> str:
     env = os.environ.copy()
     if spec.probe_mode == "qemu_tap":
         env["IMAGE_KEY"] = "qemu_image_name"
+    if spec.probe_mode == "nginx":
+        env["IMAGE_KEY"] = "nginx_image_name"
     proc = subprocess.run(
         ["bash", str(probe_script), spec.name],
         cwd=repo_root,
