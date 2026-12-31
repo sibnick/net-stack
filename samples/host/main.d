@@ -89,6 +89,7 @@ __gshared Sample g_sample;
     ushort queues = 1;
     uint spinUs = 50;
     uint ringKb = 64;
+    uint mtuOverride = 0;
     ushort[64] xdpPorts;
     uint xdpPortCount;
 
@@ -150,6 +151,12 @@ __gshared Sample g_sample;
                     && (ringKb & (ringKb - 1)) == 0, "bad --ring-kb");
             i += 1;
         }
+        else if (opt == "--mtu")
+        {
+            enforce(parseUintStr(val, mtuOverride) && mtuOverride >= 576 && mtuOverride <= 9000,
+                    "bad --mtu");
+            i += 1;
+        }
         else if (opt == "--ports")
         {
             enforce(parsePortsStr(val, xdpPorts[], xdpPortCount), "bad --ports");
@@ -203,6 +210,13 @@ __gshared Sample g_sample;
         {
             bpfPath[bpfLen] = '\0';
             setenv("NETKRAFT_BPF_OBJ", bpfPath.ptr, 1);
+        }
+        if (mtuOverride > 0)
+        {
+            char[16] mtuBuf;
+            immutable size_t mlen = writeUintStr(mtuBuf[], mtuOverride);
+            mtuBuf[mlen] = '\0';
+            setenv("NETKRAFT_MTU", mtuBuf.ptr, 1);
         }
         devName[devLen] = '\0';
         NetkraftHostConfig hcfg;
@@ -395,9 +409,28 @@ int xdigit(dchar c) pure @nogc nothrow
 void usage()
 {
     log("usage: netkraft_host [--tap <name> | --dev <ifname> | --xdp <ifname>]");
-    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--ring-kb kb] [--bpf path]");
+    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--ring-kb kb] [--mtu bytes] [--bpf path]");
     log("                     [--ip a.b.c.d] [--netmask a.b.c.d] [--gw a.b.c.d]");
     log("                     [--mac xx:xx:xx:xx:xx:xx] [--stats]");
+}
+
+private size_t writeUintStr(char[] dst, uint v) pure @nogc nothrow
+{
+    char[12] rev;
+    size_t n = 0;
+    if (v == 0)
+        rev[n++] = '0';
+    else
+    {
+        while (v != 0)
+        {
+            rev[n++] = cast(char)('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    foreach (j; 0 .. n)
+        dst[j] = rev[n - 1 - j];
+    return n;
 }
 
 private bool parseUintStr(const string s, out uint val) pure @nogc nothrow
@@ -443,7 +476,7 @@ private bool parsePortsStr(const string s, ushort[] outPorts, out uint count) pu
 // Multi-shard AF_XDP FFM v4 worker loop
 // ---------------------------------------------------------------------------
 
-private enum size_t XDP_RX_CAP = 1600;
+private enum size_t XDP_RX_CAP = 4096;
 private enum size_t XDP_REPLY_CAP = 256;
 
 private shared uint g_xdpStop;
