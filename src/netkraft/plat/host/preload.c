@@ -1067,6 +1067,10 @@ int dup3(int oldfd, int newfd, int flags)
 		errno = EINVAL;
 		return -1;
 	}
+	if ((flags & ~O_CLOEXEC) != 0) {
+		errno = EINVAL;
+		return -1;
+	}
 	if (real_fcntl(oldfd, F_GETFD) < 0)
 		return -1;
 	if (newfd >= 0 && newfd < NK_MAX_FDS) {

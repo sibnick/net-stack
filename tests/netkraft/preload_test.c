@@ -169,6 +169,15 @@ int main(void)
 	assert(close(dfd) == 0);
 	assert(close(fdfd) == 0);
 
+	/* Verify dup3 with invalid flags fails with EINVAL and leaves lfd intact. */
+	errno = 0;
+	assert(dup3(pfd[0], lfd, 0x1234) == -1 && errno == EINVAL);
+	blen = sizeof(bound);
+	memset(&bound, 0, sizeof(bound));
+	assert(getsockname(lfd, (struct sockaddr *)&bound, &blen) == 0);
+	assert(ntohs(bound.sin_port) == 3000);
+	assert(accept(lfd, NULL, NULL) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
 	/* Verify ioctl(FIONREAD) initializes output and unknown ioctl returns ENOTTY. */
 	int avail = -1;
 	if (getenv("NETKRAFT_BACKEND"))
