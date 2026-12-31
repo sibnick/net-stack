@@ -13,6 +13,7 @@ import netkraft.meta.config : SocketLimits;
 import netkraft.net.flow_steer : MAX_FLOW_SHARDS;
 import netkraft.net.ipv4.route : DEFAULT_ROUTE_MTU;
 import netkraft.net.ipv6.route : IPV6_DEFAULT_ROUTE_MTU;
+import netkraft.plat.host.time : monotonicNs;
 import netkraft.posix.shard : SocketShardT;
 
 @safe @nogc nothrow:
@@ -27,6 +28,9 @@ private enum int SOL_SOCKET = 1;
 private enum int SO_RCVBUF = 8;
 private enum int MSG_TRUNC = 0x20;
 private enum int NETLINK_DEFAULT_RCVBUF = 262_144;
+private enum ulong NETLINK_DUMP_STAGE_TIMEOUT_NS = 2_000_000_000UL;
+private enum ulong NETLINK_RESYNC_MIN_BACKOFF_NS = 100_000_000UL;
+private enum ulong NETLINK_RESYNC_MAX_BACKOFF_NS = 5_000_000_000UL;
 private enum int AF_INET = 2;
 private enum int AF_INET6 = 10;
 
@@ -639,6 +643,10 @@ struct NetlinkSync
     private ubyte dumpStep_;
     private bool dumpRetryPending_;
     private bool resyncNeeded_;
+    private ulong dumpStageStartNs_;
+    private ulong nextResyncAllowedNs_;
+    private ulong resyncBackoffNs_;
+    private ulong dumpTimeoutCount_;
     private ulong overflowCount_;
     private ulong truncatedCount_;
     private ulong errorCount_;
@@ -701,6 +709,10 @@ struct NetlinkSync
         dumpStep_ = 0;
         dumpRetryPending_ = false;
         resyncNeeded_ = false;
+        dumpStageStartNs_ = 0;
+        nextResyncAllowedNs_ = 0;
+        resyncBackoffNs_ = 0;
+        dumpTimeoutCount_ = 0;
         overflowCount_ = 0;
         truncatedCount_ = 0;
         errorCount_ = 0;
@@ -752,20 +764,46 @@ struct NetlinkSync
         return true;
     }
 
-    /// Starts a non-blocking dump sequence (routes then neighbors, v4 then v6).
-    bool requestDump() @trusted
+    private void noteResyncNeeded(ulong nowNs) pure
+    {
+        resyncNeeded_ = true;
+        if (dumpStep_ != 0)
+        {
+            dumpStep_ = 0;
+            activeDumpSeq_ = 0;
+            dumpRetryPending_ = false;
+            dumpStageStartNs_ = 0;
+        }
+        if (resyncBackoffNs_ == 0)
+            resyncBackoffNs_ = NETLINK_RESYNC_MIN_BACKOFF_NS;
+        else if (resyncBackoffNs_ >= NETLINK_RESYNC_MAX_BACKOFF_NS / 2)
+            resyncBackoffNs_ = NETLINK_RESYNC_MAX_BACKOFF_NS;
+        else
+            resyncBackoffNs_ *= 2;
+        nextResyncAllowedNs_ = nowNs + resyncBackoffNs_;
+    }
+
+    private bool requestDumpAt(ulong nowNs) @trusted
     {
         dumpStep_ = 1;
         if (!issueDumpStage(1))
         {
             dumpRetryPending_ = true;
+            dumpStageStartNs_ = 0;
             return false;
         }
         dumpRetryPending_ = false;
+        dumpStageStartNs_ = nowNs;
         return true;
     }
 
-    private void advanceDump() @trusted
+    /// Starts a non-blocking dump sequence (routes then neighbors, v4 then v6).
+    bool requestDump() @trusted
+    {
+        return requestDumpAt(monotonicNs());
+    }
+
+    private void advanceDumpAt(ulong nowNs) @trusted
     {
         if (dumpStep_ == 0)
             return;
@@ -773,10 +811,33 @@ struct NetlinkSync
         if (dumpStep_ > 4)
         {
             dumpStep_ = 0;
+            activeDumpSeq_ = 0;
             dumpRetryPending_ = false;
+            dumpStageStartNs_ = 0;
+            resyncBackoffNs_ = 0;
+            nextResyncAllowedNs_ = 0;
             return;
         }
-        dumpRetryPending_ = !issueDumpStage(dumpStep_);
+        if (issueDumpStage(dumpStep_))
+        {
+            dumpRetryPending_ = false;
+            dumpStageStartNs_ = nowNs;
+        }
+        else
+        {
+            dumpRetryPending_ = true;
+            dumpStageStartNs_ = 0;
+        }
+    }
+
+    private void checkDumpTimeoutAt(ulong nowNs) pure
+    {
+        if (dumpStep_ != 0 && !dumpRetryPending_ && dumpStageStartNs_ != 0
+                && nowNs >= dumpStageStartNs_ + NETLINK_DUMP_STAGE_TIMEOUT_NS)
+        {
+            dumpTimeoutCount_ += 1;
+            noteResyncNeeded(nowNs);
+        }
     }
 
     /// Reads and parses queued netlink messages without blocking.
@@ -784,15 +845,34 @@ struct NetlinkSync
     /// are drained across repeated calls without dropping messages.
     size_t poll(NetlinkEvent[] outEvents) @trusted
     {
+        return pollAt(outEvents, monotonicNs());
+    }
+
+    private size_t pollAt(NetlinkEvent[] outEvents, ulong nowNs) @trusted
+    {
         if (fd_ < 0 || outEvents.length == 0)
             return 0;
 
-        if (dumpRetryPending_)
-            dumpRetryPending_ = !issueDumpStage(dumpStep_);
-        else if (resyncNeeded_ && dumpStep_ == 0)
+        checkDumpTimeoutAt(nowNs);
+        if (nowNs >= nextResyncAllowedNs_)
         {
-            resyncNeeded_ = false;
-            requestDump();
+            if (dumpRetryPending_)
+            {
+                if (issueDumpStage(dumpStep_))
+                {
+                    dumpRetryPending_ = false;
+                    dumpStageStartNs_ = nowNs;
+                }
+                else
+                {
+                    dumpStageStartNs_ = 0;
+                }
+            }
+            else if (resyncNeeded_ && dumpStep_ == 0)
+            {
+                resyncNeeded_ = false;
+                requestDumpAt(nowNs);
+            }
         }
 
         size_t total = 0;
@@ -810,7 +890,7 @@ struct NetlinkSync
                     if (errno == ENOBUFS)
                     {
                         overflowCount_ += 1;
-                        resyncNeeded_ = true;
+                        noteResyncNeeded(nowNs);
                         continue;
                     }
                     if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -822,7 +902,7 @@ struct NetlinkSync
                 if (cast(size_t) n > rxBuf_.length)
                 {
                     truncatedCount_ += 1;
-                    resyncNeeded_ = true;
+                    noteResyncNeeded(nowNs);
                     rxLen_ = rxBuf_.length;
                 }
                 else
@@ -844,7 +924,7 @@ struct NetlinkSync
             {
                 errorCount_ += 1;
                 if (errorCode == -ENOBUFS)
-                    resyncNeeded_ = true;
+                    noteResyncNeeded(nowNs);
             }
             rxOff_ += consumed;
             if (rxOff_ >= rxLen_)
@@ -853,7 +933,7 @@ struct NetlinkSync
                 rxLen_ = 0;
             }
             if (sawDone)
-                advanceDump();
+                advanceDumpAt(nowNs);
             if (rxOff_ < rxLen_)
                 break;
         }
@@ -874,8 +954,18 @@ struct NetlinkSync
         dumpStep_ = 0;
         dumpRetryPending_ = false;
         resyncNeeded_ = false;
+        dumpStageStartNs_ = 0;
+        nextResyncAllowedNs_ = 0;
+        resyncBackoffNs_ = 0;
+        dumpTimeoutCount_ = 0;
         rxOff_ = 0;
         rxLen_ = 0;
+    }
+
+    /// Returns count of dump-stage timeouts that forced a resync reset.
+    ulong dumpTimeoutCount() const pure
+    {
+        return dumpTimeoutCount_;
     }
 
     /// Returns count of ENOBUFS receive overflows observed on this socket.
@@ -1208,4 +1298,48 @@ unittest
         off += consumed;
     }
     assert(gotTotal == 40);
+}
+
+@("NetlinkSync: stuck dump timeout and ENOBUFS backoff recovery")
+unittest
+{
+    NetlinkSync nl;
+
+    // 1. Stuck dump stage resets after timeout, increments counter, and arms resync.
+    nl.dumpStep_ = 2;
+    nl.activeDumpSeq_ = 77;
+    nl.dumpStageStartNs_ = 1_000_000_000UL;
+    nl.checkDumpTimeoutAt(1_000_000_000UL + NETLINK_DUMP_STAGE_TIMEOUT_NS - 1);
+    assert(nl.dumpStep_ == 2);
+    assert(nl.dumpTimeoutCount() == 0);
+    nl.checkDumpTimeoutAt(1_000_000_000UL + NETLINK_DUMP_STAGE_TIMEOUT_NS);
+    assert(nl.dumpStep_ == 0);
+    assert(nl.activeDumpSeq_ == 0);
+    assert(nl.resyncNeeded_);
+    assert(nl.dumpTimeoutCount() == 1);
+    assert(nl.resyncBackoffNs_ == NETLINK_RESYNC_MIN_BACKOFF_NS);
+    assert(nl.nextResyncAllowedNs_ == 1_000_000_000UL + NETLINK_DUMP_STAGE_TIMEOUT_NS
+            + NETLINK_RESYNC_MIN_BACKOFF_NS);
+
+    // 2. Repeated ENOBUFS aborts in-flight dump and doubles backoff up to max cap.
+    nl.dumpStep_ = 3;
+    nl.activeDumpSeq_ = 88;
+    nl.dumpStageStartNs_ = 5_000_000_000UL;
+    nl.noteResyncNeeded(5_000_000_000UL);
+    assert(nl.dumpStep_ == 0);
+    assert(nl.resyncNeeded_);
+    assert(nl.resyncBackoffNs_ == NETLINK_RESYNC_MIN_BACKOFF_NS * 2);
+    assert(nl.nextResyncAllowedNs_ == 5_000_000_000UL + NETLINK_RESYNC_MIN_BACKOFF_NS * 2);
+
+    foreach (_; 0 .. 10)
+        nl.noteResyncNeeded(10_000_000_000UL);
+    assert(nl.resyncBackoffNs_ == NETLINK_RESYNC_MAX_BACKOFF_NS);
+    assert(nl.nextResyncAllowedNs_ == 10_000_000_000UL + NETLINK_RESYNC_MAX_BACKOFF_NS);
+
+    // 3. Completing stage 4 resets backoff state.
+    nl.dumpStep_ = 4;
+    nl.advanceDumpAt(20_000_000_000UL);
+    assert(nl.dumpStep_ == 0);
+    assert(nl.resyncBackoffNs_ == 0);
+    assert(nl.nextResyncAllowedNs_ == 0);
 }
