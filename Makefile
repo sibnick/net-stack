@@ -31,7 +31,7 @@ SRCS := $(shell find src -name '*.d' | sort)
 OBJS := $(patsubst src/%.d,$(BUILD_DIR)/obj/%.o,$(SRCS))
 # runner.d carries the real main() of the tapnet runner; make test
 # builds it through its own target instead (ticket 729b145583).
-TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d tests/netkraft/af_xdp_veth.d tests/netkraft/xdp_steer_veth.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
+TESTS := $(filter-out tests/netkraft/conformance/tapnet/runner.d tests/netkraft/checkedint_bench.d tests/netkraft/af_xdp_veth.d tests/netkraft/xdp_steer_veth.d tests/netkraft/netlink_sync_netns.d,$(shell find tests -path '*/.unikraft' -prune -o -name '*.d' -print | sort))
 
 LIB_TARGET  := $(BUILD_DIR)/libnetkraft.a
 SHARED_SRCS := $(filter-out src/netkraft/plat/unikraft/%,$(SRCS)) src/netkraft/plat/unikraft/clock.d
@@ -41,6 +41,7 @@ SHARED_TEST_BIN := $(BUILD_DIR)/netkraft_shared_test
 AF_XDP_VETH_BIN := $(BUILD_DIR)/netkraft_af_xdp_veth
 XDP_BPF_SRC := src/netkraft/plat/host/xdp_port_steer.bpf.c
 XDP_BPF_OBJ := $(BUILD_DIR)/xdp_port_steer.bpf.o
+NETLINK_NETNS_BIN := $(BUILD_DIR)/netkraft_netlink_sync_netns
 XDP_STEER_VETH_BIN := $(BUILD_DIR)/netkraft_xdp_steer_veth
 CLANG ?= clang
 TEST_BIN    := $(BUILD_DIR)/netkraft_tests
@@ -90,7 +91,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -438,6 +439,17 @@ test-xdp-steer: $(XDP_BPF_OBJ) $(XDP_STEER_VETH_BIN)
 		unshare -n bash -c 'set -euo pipefail; ip link add nkxs0 type veth peer name nkxs1; ip addr add 10.91.0.2/24 dev nkxs0; ip addr add 10.91.0.1/24 dev nkxs1; ip link set nkxs0 up; ip link set nkxs1 up; ip route add default via 10.91.0.1 dev nkxs0; python3 -c "import socket,threading; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"10.91.0.2\",2222)); s.listen(4); c,_=s.accept(); d=c.recv(64); c.sendall(d); c.close(); s.close()" & PY_PID=$$!; $(CURDIR)/$(XDP_STEER_VETH_BIN) --if nkxs0 --bpf $(CURDIR)/$(XDP_BPF_OBJ) --live-port 3000 > /tmp/nk_xdp_ready.log & NK_PID=$$!; for i in $$(seq 1 50); do grep -q READY /tmp/nk_xdp_ready.log && break; sleep 0.1; done; grep -q READY /tmp/nk_xdp_ready.log; python3 -c "import socket; s1=socket.create_connection((\"10.91.0.2\",2222),2); s1.sendall(b\"K\"); assert s1.recv(1)==b\"K\"; s1.close(); s2=socket.create_connection((\"10.91.0.2\",3000),2); s2.sendall(b\"X\"); assert s2.recv(1)==b\"X\"; s2.close()"; kill -9 $$NK_PID; wait $$NK_PID 2>/dev/null || true; wait $$PY_PID 2>/dev/null || true; ! ip link show nkxs0 | grep -q xdp; rm -f /tmp/nk_xdp_ready.log; echo "xdp_steer_live: PASS"'; \
 	else \
 		echo "SKIP test-xdp-steer live attach (requires root/CAP_BPF)"; \
+	fi
+
+$(NETLINK_NETNS_BIN): tests/netkraft/netlink_sync_netns.d $(SRCS)
+	@mkdir -p $(BUILD_DIR)
+	$(LDC2) $(TAPNET_DFLAGS) $(SRCS) $< -of=$@
+
+test-netlink-netns: $(NETLINK_NETNS_BIN)
+	@if unshare -Urn true 2>/dev/null; then \
+		unshare -Urn bash -c 'set -euo pipefail; ip link add nknl0 type veth peer name nknl1; ip addr add 10.94.0.2/24 dev nknl0; ip addr add fd00:94::2/64 dev nknl0 nodad; ip link set nknl0 up; ip link set nknl1 up; $(CURDIR)/$(NETLINK_NETNS_BIN) --if nknl0 > /tmp/nk_nl_test.log & PID=$$!; for i in $$(seq 1 50); do grep -q READY /tmp/nk_nl_test.log 2>/dev/null && break; sleep 0.05; done; grep -q READY /tmp/nk_nl_test.log; ip route add 10.210.0.0/24 via 10.94.0.1 dev nknl0 mtu 1420; ip neigh replace 10.94.0.99 lladdr 02:99:88:77:66:55 dev nknl0 nud permanent; ip -6 route add 2001:db8:94::/64 via fd00:94::1 dev nknl0; ip -6 neigh replace fd00:94::99 lladdr 02:66:55:44:33:22 dev nknl0 nud permanent; for i in $$(seq 1 50); do grep -q PHASE1_OK /tmp/nk_nl_test.log 2>/dev/null && break; sleep 0.05; done; grep -q PHASE1_OK /tmp/nk_nl_test.log; ip route del 10.210.0.0/24 via 10.94.0.1 dev nknl0; ip neigh del 10.94.0.99 dev nknl0; ip -6 route del 2001:db8:94::/64 via fd00:94::1 dev nknl0; ip -6 neigh del fd00:94::99 dev nknl0; wait $$PID; cat /tmp/nk_nl_test.log; rm -f /tmp/nk_nl_test.log'; \
+	else \
+		echo "SKIP test-netlink-netns (unshare -Urn unavailable)"; \
 	fi
 
 # TFB sample host checks use the same HTTP and response-queue headers as

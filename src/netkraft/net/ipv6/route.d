@@ -115,6 +115,23 @@ struct Ipv6RoutingTable
         return false;
     }
 
+    /// Removes the matching route entry. Returns true if a route was removed.
+    bool removeRoute(const ref ubyte[16] prefix, ubyte prefixLen)
+    {
+        if (prefixLen > 128)
+            return false;
+        immutable ubyte[16] masked = maskPrefix6(prefix, prefixLen);
+        foreach (ref e; entries)
+        {
+            if (e.active && e.prefixLen == prefixLen && e.prefix == masked)
+            {
+                e.active = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Performs 128-bit longest-prefix-match lookup (tie-break by lowest metric).
     Ipv6RouteLookup lookup(const ref ubyte[16] dstIp) const
     {
