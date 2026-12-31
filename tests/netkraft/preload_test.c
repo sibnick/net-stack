@@ -1,0 +1,126 @@
+/* Unmodified standard Linux POSIX C test for libnetkraft_preload.so.
+ *
+ * Uses zero NetKraft headers. Verifies mixed-FD epoll (kernel pipe + TCP
+ * listener on port 3000), socket options, getsockname, fcntl, poll, and
+ * clean close in both native pass-through and LD_PRELOAD modes.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(void)
+{
+	int pfd[2];
+	assert(pipe(pfd) == 0);
+
+	int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(lfd >= 0);
+
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	assert(setsockopt(lfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes)) == 0);
+
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa.sin_port = htons(3000);
+	assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	assert(listen(lfd, 64) == 0);
+
+	/* Verify getsockname and fcntl work on both native and preloaded FDs. */
+	struct sockaddr_in bound = {0};
+	socklen_t blen = sizeof(bound);
+	assert(getsockname(lfd, (struct sockaddr *)&bound, &blen) == 0);
+	assert(ntohs(bound.sin_port) == 3000);
+
+	int fl = fcntl(lfd, F_GETFL, 0);
+	assert(fl >= 0 && (fl & O_NONBLOCK) != 0);
+
+	int opt = 0;
+	socklen_t olen = sizeof(opt);
+	assert(getsockopt(lfd, IPPROTO_TCP, TCP_NODELAY, &opt, &olen) == 0);
+	assert(opt == 1);
+
+	/* Register both the kernel pipe and TCP listener in one epoll instance. */
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	assert(ep >= 0);
+
+	struct epoll_event ev = {0};
+	ev.events = EPOLLIN;
+	ev.data.fd = pfd[0];
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, pfd[0], &ev) == 0);
+
+	ev.events = EPOLLIN;
+	ev.data.fd = lfd;
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &ev) == 0);
+
+	/* No connection yet: accept must return EAGAIN cleanly. */
+	assert(accept(lfd, NULL, NULL) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+	/* Kernel pipe write must wake the mixed-FD epoll_wait. */
+	const char msg = 'P';
+	assert(write(pfd[1], &msg, 1) == 1);
+	struct epoll_event out[4];
+	int n = epoll_wait(ep, out, 4, 200);
+	assert(n >= 1);
+	int saw_pipe = 0;
+	for (int i = 0; i < n; i++) {
+		if (out[i].data.fd == pfd[0])
+			saw_pipe = 1;
+	}
+	assert(saw_pipe == 1);
+
+	/* Mixed-FD poll() must also report the pipe readable cleanly. */
+	struct pollfd pfds[2] = {
+		{ .fd = lfd, .events = POLLIN },
+		{ .fd = pfd[0], .events = POLLIN },
+	};
+	int pn = poll(pfds, 2, 100);
+	assert(pn >= 1 && (pfds[1].revents & POLLIN) != 0);
+
+	char got = 0;
+	assert(read(pfd[0], &got, 1) == 1 && got == 'P');
+
+	/* In native pass-through mode, verify loopback TCP connect+echo works. */
+	if (!getenv("NETKRAFT_BACKEND")) {
+		int cfd = socket(AF_INET, SOCK_STREAM, 0);
+		assert(cfd >= 0);
+		struct sockaddr_in dst = {0};
+		dst.sin_family = AF_INET;
+		dst.sin_port = htons(3000);
+		inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+		assert(connect(cfd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
+		int afd = -1;
+		for (int i = 0; i < 20 && afd < 0; i++) {
+			afd = accept(lfd, NULL, NULL);
+			if (afd < 0)
+				usleep(1000);
+		}
+		assert(afd >= 0);
+		assert(send(cfd, "OK", 2, 0) == 2);
+		char buf[4] = {0};
+		assert(recv(afd, buf, 2, 0) == 2 && strcmp(buf, "OK") == 0);
+		close(afd);
+		close(cfd);
+	}
+
+	assert(epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL) == 0);
+	assert(close(lfd) == 0);
+	assert(close(ep) == 0);
+	assert(close(pfd[0]) == 0);
+	assert(close(pfd[1]) == 0);
+	printf("preload_test: PASS (mode=%s)\n",
+	       getenv("NETKRAFT_BACKEND") ? getenv("NETKRAFT_BACKEND") : "passthrough");
+	return 0;
+}
