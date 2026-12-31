@@ -53,6 +53,7 @@ static int (*real_close)(int);
 static int (*real_dup)(int);
 static int (*real_dup2)(int, int);
 static int (*real_dup3)(int, int, int);
+static int (*real_close_range)(unsigned int, unsigned int, int);
 static int (*real_shutdown)(int, int);
 static ssize_t (*real_read)(int, void *, size_t);
 static ssize_t (*real___read_chk)(int, void *, size_t, size_t);
@@ -153,6 +154,8 @@ static int g_null_fd = -1;
 static struct nk_fd_info g_fds[NK_MAX_FDS];
 static int g_nk_to_pfd[NK_MAX_NK_FDS];
 static int g_nk_refcnt[NK_MAX_NK_FDS];
+static uint8_t g_nk_rd_shutdown[NK_MAX_NK_FDS];
+static int g_max_nk_pfd = -1;
 static struct nk_ep_table g_epolls[NK_MAX_EPOLLS];
 static int g_max_ep_idx = -1;
 
@@ -202,6 +205,7 @@ static void resolve_syms(void)
 	LOAD_SYM(dup);
 	LOAD_SYM(dup2);
 	LOAD_SYM(dup3);
+	LOAD_SYM(close_range);
 	LOAD_SYM(shutdown);
 	LOAD_SYM(read);
 	LOAD_SYM(__read_chk);
@@ -288,6 +292,8 @@ static void preload_cleanup(void)
 	}
 	memset(g_nk_to_pfd, 0, sizeof(g_nk_to_pfd));
 	memset(g_nk_refcnt, 0, sizeof(g_nk_refcnt));
+	memset(g_nk_rd_shutdown, 0, sizeof(g_nk_rd_shutdown));
+	g_max_nk_pfd = -1;
 	pthread_mutex_unlock(&g_nk_mu);
 	pthread_mutex_lock(&g_ep_mu);
 	for (int i = 0; i < NK_MAX_EPOLLS; i++) {
@@ -348,9 +354,9 @@ static short nk_ready_to_poll(int r)
 {
 	short ev = 0;
 	if (r & NK_FFM_READY_READABLE)
-		ev |= POLLIN;
+		ev |= POLLIN | POLLRDNORM;
 	if (r & NK_FFM_READY_WRITABLE)
-		ev |= POLLOUT;
+		ev |= POLLOUT | POLLWRNORM;
 	if (r & NK_FFM_READY_ERROR)
 		ev |= POLLERR | POLLHUP;
 	return ev;
@@ -852,7 +858,10 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS) {
 		g_nk_to_pfd[nk_fd] = fd + 1;
 		g_nk_refcnt[nk_fd] = 1;
+		__atomic_store_n(&g_nk_rd_shutdown[nk_fd], 0, __ATOMIC_RELEASE);
 	}
+	if (fd > g_max_nk_pfd)
+		g_max_nk_pfd = fd;
 	pthread_mutex_unlock(&g_nk_mu);
 	g_in_preload = 0;
 	return 0;
@@ -917,7 +926,10 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 			if (nk_cfd >= 0 && nk_cfd < NK_MAX_NK_FDS) {
 				g_nk_to_pfd[nk_cfd] = pfd + 1;
 				g_nk_refcnt[nk_cfd] = 1;
+				__atomic_store_n(&g_nk_rd_shutdown[nk_cfd], 0, __ATOMIC_RELEASE);
 			}
+			if (pfd > g_max_nk_pfd)
+				g_max_nk_pfd = pfd;
 			pthread_mutex_unlock(&g_nk_mu);
 
 			if (addr && addrlen) {
@@ -999,11 +1011,15 @@ static void nk_close_fd_slot(int fd)
 			g_nk_refcnt[old_nk]--;
 		if (g_nk_refcnt[old_nk] == 0) {
 			g_nk_to_pfd[old_nk] = 0;
+			__atomic_store_n(&g_nk_rd_shutdown[old_nk], 0, __ATOMIC_RELEASE);
 			if (g_abi != NULL)
 				g_abi->close(old_nk);
 		} else if (g_nk_to_pfd[old_nk] == fd + 1) {
 			g_nk_to_pfd[old_nk] = 0;
-			for (int k = 0; k < NK_MAX_FDS; k++) {
+			int hi = g_max_nk_pfd;
+			if (hi >= NK_MAX_FDS)
+				hi = NK_MAX_FDS - 1;
+			for (int k = 0; k <= hi; k++) {
 				if (g_fds[k].is_nk && g_fds[k].nk_fd == old_nk) {
 					g_nk_to_pfd[old_nk] = k + 1;
 					break;
@@ -1011,6 +1027,8 @@ static void nk_close_fd_slot(int fd)
 			}
 		}
 	}
+	while (g_max_nk_pfd >= 0 && !g_fds[g_max_nk_pfd].is_nk)
+		g_max_nk_pfd--;
 	pthread_mutex_unlock(&g_nk_mu);
 }
 
@@ -1036,6 +1054,8 @@ static void nk_register_dup(int oldfd, int newfd)
 	int nk_fd = g_fds[newfd].nk_fd;
 	if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS)
 		g_nk_refcnt[nk_fd]++;
+	if (newfd > g_max_nk_pfd)
+		g_max_nk_pfd = newfd;
 	pthread_mutex_unlock(&g_nk_mu);
 }
 
@@ -1120,6 +1140,56 @@ int close(int fd)
 	return real_close(fd);
 }
 
+#ifndef CLOSE_RANGE_UNSHARE
+#define CLOSE_RANGE_UNSHARE (1U << 1)
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+
+int close_range(unsigned int first, unsigned int last, int flags)
+{
+	ensure_init();
+	if (!real_close_range) {
+		errno = ENOSYS;
+		return -1;
+	}
+	if (g_in_preload || !g_enabled || first > last
+	    || (flags & (int)CLOSE_RANGE_CLOEXEC)
+	    || (flags & ~(int)(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)) != 0)
+		return real_close_range(first, last, flags);
+
+	g_in_preload = 1;
+	int ep_list[NK_MAX_EPOLLS];
+	int ep_cnt = 0;
+	pthread_mutex_lock(&g_ep_mu);
+	for (int i = 0; i <= g_max_ep_idx; i++) {
+		if (g_epolls[i].used && g_epolls[i].epfd >= 0
+		    && (unsigned int)g_epolls[i].epfd >= first
+		    && (unsigned int)g_epolls[i].epfd <= last)
+			ep_list[ep_cnt++] = g_epolls[i].epfd;
+	}
+	pthread_mutex_unlock(&g_ep_mu);
+	for (int i = 0; i < ep_cnt; i++)
+		ep_drop_epfd(ep_list[i]);
+
+	pthread_mutex_lock(&g_nk_mu);
+	int hi = g_max_nk_pfd;
+	pthread_mutex_unlock(&g_nk_mu);
+	if (hi >= 0) {
+		unsigned int ulim = (last < (unsigned int)hi) ? last : (unsigned int)hi;
+		if (ulim >= NK_MAX_FDS)
+			ulim = NK_MAX_FDS - 1;
+		for (unsigned int fd = first; fd <= ulim; fd++) {
+			if (is_nk_fd((int)fd))
+				nk_close_fd_slot((int)fd);
+		}
+	}
+	int rc = real_close_range(first, last, flags);
+	g_in_preload = 0;
+	return rc;
+}
+
 int shutdown(int fd, int how)
 {
 	ensure_init();
@@ -1127,14 +1197,24 @@ int shutdown(int fd, int how)
 		return real_shutdown(fd, how);
 	g_in_preload = 1;
 	int rc = 0;
-	if (how == SHUT_RD || how == SHUT_RDWR)
-		__atomic_store_n(&g_fds[fd].rd_shutdown, 1, __ATOMIC_RELEASE);
-	if (how == SHUT_WR || how == SHUT_RDWR) {
-		pthread_mutex_lock(&g_nk_mu);
-		rc = g_abi->shutdown_wr(g_fds[fd].nk_fd);
-		g_abi->flush_tx_shard(0);
+	pthread_mutex_lock(&g_nk_mu);
+	if (!g_fds[fd].is_nk) {
 		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = EBADF;
+		return -1;
 	}
+	int nk_fd = g_fds[fd].nk_fd;
+	if (how == SHUT_RD || how == SHUT_RDWR) {
+		__atomic_store_n(&g_fds[fd].rd_shutdown, 1, __ATOMIC_RELEASE);
+		if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS)
+			__atomic_store_n(&g_nk_rd_shutdown[nk_fd], 1, __ATOMIC_RELEASE);
+	}
+	if (how == SHUT_WR || how == SHUT_RDWR) {
+		rc = g_abi->shutdown_wr(nk_fd);
+		g_abi->flush_tx_shard(0);
+	}
+	pthread_mutex_unlock(&g_nk_mu);
 	g_in_preload = 0;
 	if (rc != 0) {
 		errno = -rc;
@@ -1174,7 +1254,11 @@ static ssize_t do_recv(int fd, void *buf, size_t len, int flags)
 		pthread_mutex_unlock(&g_nk_mu);
 		return (ssize_t)take;
 	}
-	if (__atomic_load_n(&g_fds[fd].rd_shutdown, __ATOMIC_ACQUIRE)) {
+	int rd_shut = __atomic_load_n(&g_fds[fd].rd_shutdown, __ATOMIC_ACQUIRE);
+	int nk_id = g_fds[fd].nk_fd;
+	if (!rd_shut && nk_id >= 0 && nk_id < NK_MAX_NK_FDS)
+		rd_shut = __atomic_load_n(&g_nk_rd_shutdown[nk_id], __ATOMIC_ACQUIRE);
+	if (rd_shut) {
 		pthread_mutex_unlock(&g_nk_mu);
 		return 0;
 	}
@@ -1494,6 +1578,26 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 
 	int waitall = ((flags & MSG_WAITALL) && !nonblock && !(flags & MSG_PEEK)) ? 1 : 0;
 	ssize_t total = 0;
+	if ((flags & MSG_PEEK) != 0 && msg->msg_iovlen > 1) {
+		uint8_t peek_tmp[NK_PEEK_CAP];
+		size_t cap = (total_req < NK_PEEK_CAP) ? total_req : NK_PEEK_CAP;
+		ssize_t n = do_recv(fd, peek_tmp, cap, flags);
+		if (n < 0)
+			return -1;
+		size_t left = (size_t)n;
+		size_t off = 0;
+		for (size_t i = 0; i < msg->msg_iovlen && left > 0; i++) {
+			size_t ilen = msg->msg_iov[i].iov_len;
+			if (ilen == 0)
+				continue;
+			size_t take = (left < ilen) ? left : ilen;
+			memcpy(msg->msg_iov[i].iov_base, peek_tmp + off, take);
+			off += take;
+			left -= take;
+		}
+		total = n;
+		goto done;
+	}
 	for (size_t i = 0; i < msg->msg_iovlen; i++) {
 		if (msg->msg_iov[i].iov_len == 0)
 			continue;
@@ -1761,7 +1865,11 @@ int ioctl(int fd, unsigned long request, ...)
 		return real_ioctl(fd, request, argp);
 	}
 
-	if (request == FIONBIO && argp != NULL) {
+	if (request == FIONBIO) {
+		if (!argp) {
+			errno = EFAULT;
+			return -1;
+		}
 		g_fds[fd].is_nonblock = (*(int *)argp != 0) ? 1 : 0;
 		return 0;
 	}
@@ -2171,6 +2279,20 @@ int __poll_chk(struct pollfd *fds, nfds_t nfds, int timeout, size_t fdslen)
 	return poll(fds, nfds, timeout);
 }
 
+static int64_t timespec_to_ns(time_t sec, long nsec)
+{
+	if (sec >= INT64_MAX / 1000000000LL)
+		return INT64_MAX;
+	return (int64_t)sec * 1000000000LL + (int64_t)nsec;
+}
+
+static int64_t timeval_to_ns(time_t sec, suseconds_t usec)
+{
+	if (sec >= INT64_MAX / 1000000000LL)
+		return INT64_MAX;
+	return (int64_t)sec * 1000000000LL + (int64_t)usec * 1000LL;
+}
+
 int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const sigset_t *sigmask)
 {
 	ensure_init();
@@ -2182,7 +2304,7 @@ int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const s
 			errno = EINVAL;
 			return -1;
 		}
-		tns = (int64_t)tmo_p->tv_sec * 1000000000LL + (int64_t)tmo_p->tv_nsec;
+		tns = timespec_to_ns(tmo_p->tv_sec, tmo_p->tv_nsec);
 	}
 	return do_poll_ns(fds, nfds, tns, sigmask);
 }
@@ -2206,13 +2328,14 @@ int __ppoll_chk(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p,
 static int do_select_ns(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
                         int64_t timeout_ns, const sigset_t *sigmask)
 {
-	if (nfds < 0 || nfds > FD_SETSIZE) {
+	if (nfds < 0) {
 		errno = EINVAL;
 		return -1;
 	}
+	int lim = (nfds > FD_SETSIZE) ? FD_SETSIZE : nfds;
 	struct pollfd stack_p[64];
 	nfds_t count = 0;
-	for (int fd = 0; fd < nfds; fd++) {
+	for (int fd = 0; fd < lim; fd++) {
 		int want = (rfds && FD_ISSET(fd, rfds))
 			|| (wfds && FD_ISSET(fd, wfds))
 			|| (efds && FD_ISSET(fd, efds));
@@ -2225,7 +2348,7 @@ static int do_select_ns(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
 		return -1;
 	}
 	nfds_t idx = 0;
-	for (int fd = 0; fd < nfds; fd++) {
+	for (int fd = 0; fd < lim; fd++) {
 		short ev = 0;
 		if (rfds && FD_ISSET(fd, rfds))
 			ev |= POLLIN;
@@ -2298,7 +2421,7 @@ int select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *t
 			errno = EINVAL;
 			return -1;
 		}
-		tns = (int64_t)tv->tv_sec * 1000000000LL + (int64_t)tv->tv_usec * 1000LL;
+		tns = timeval_to_ns(tv->tv_sec, tv->tv_usec);
 	}
 	return do_select_ns(nfds, rfds, wfds, efds, tns, NULL);
 }
@@ -2315,7 +2438,7 @@ int pselect(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
 			errno = EINVAL;
 			return -1;
 		}
-		tns = (int64_t)ts->tv_sec * 1000000000LL + (int64_t)ts->tv_nsec;
+		tns = timespec_to_ns(ts->tv_sec, ts->tv_nsec);
 	}
 	return do_select_ns(nfds, rfds, wfds, efds, tns, sigmask);
 }

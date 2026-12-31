@@ -273,11 +273,30 @@ int main(void)
 	assert(setitimer(ITIMER_REAL, &it_zero, NULL) == 0);
 	assert(sn2 == -1 && sn2_err == EINTR && g_got_sig == 1);
 
-	/* Verify shutdown(SHUT_RD) causes subsequent read to return EOF in preload mode. */
+	/* Verify shutdown(SHUT_RD) shares across dup clones in preload mode (ticket 47c00158a2). */
 	if (getenv("NETKRAFT_BACKEND")) {
+		int sdup = dup(lfd);
+		assert(sdup >= 0);
 		assert(shutdown(lfd, SHUT_RD) == 0);
 		char eof_buf[4];
 		assert(recv(lfd, eof_buf, sizeof(eof_buf), MSG_DONTWAIT) == 0);
+		assert(recv(sdup, eof_buf, sizeof(eof_buf), MSG_DONTWAIT) == 0);
+		assert(close_range((unsigned int)sdup, (unsigned int)sdup, 0) == 0);
+		errno = 0;
+		assert(fcntl(sdup, F_GETFD) == -1 && errno == EBADF);
+	}
+
+	/* Verify select clamps nfds > FD_SETSIZE and ioctl NULL args return EFAULT. */
+	fd_set big_rfds;
+	FD_ZERO(&big_rfds);
+	FD_SET(lfd, &big_rfds);
+	struct timeval ztv = { .tv_sec = 0, .tv_usec = 0 };
+	assert(select(FD_SETSIZE + 10, &big_rfds, NULL, NULL, &ztv) == 0);
+	if (getenv("NETKRAFT_BACKEND")) {
+		errno = 0;
+		assert(ioctl(lfd, FIONREAD, NULL) == -1 && errno == EFAULT);
+		errno = 0;
+		assert(ioctl(lfd, FIONBIO, NULL) == -1 && errno == EFAULT);
 	}
 
 	/* Verify second promoted listener on port 3001 succeeds (ticket 411e0894f6). */
