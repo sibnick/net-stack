@@ -14,9 +14,10 @@ import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
 import core.stdc.errno : errno, EAGAIN, EINTR, EWOULDBLOCK;
 import core.stdc.stdlib : getenv;
 import core.stdc.string : strlen;
+import core.sys.posix.fcntl : O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC, open;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.time : nanosleep, timespec;
-import core.sys.posix.unistd : close, read, write;
+import core.sys.posix.unistd : close, ftruncate, getpid, read, unlink, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC,
     NK_FFM_V4_SIZE, NK_FFM_VERSION_4, beToIpv4, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
@@ -27,7 +28,7 @@ import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.net.ipv6.dispatch : Ipv6Config;
 import netkraft.net.ipv6.route : isZeroIp6;
 import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, MAP_ANONYMOUS,
-    MAP_PRIVATE, PROT_READ, PROT_WRITE;
+    MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE;
 import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice,
     openTapDevice;
 import netkraft.plat.host.fd_queue : FdQueue;
@@ -81,6 +82,49 @@ extern (C) struct NetkraftHostConfig
     uint max_tcp_per_shard;
     ulong flags;
 }
+
+/// Runtime telemetry ABI constants matching host_abi.h.
+enum ulong NK_HOST_STATS_MAGIC = 0x4E4B535441543031UL;
+enum uint NK_HOST_STATS_VERSION = 1u;
+enum size_t NK_HOST_STATS_MAX_SHARDS = 16;
+
+extern (C) struct NetkraftShardStats
+{
+    ulong rx_frames;
+    ulong tx_frames;
+    ulong rx_missteered;
+    ulong timer_firings;
+    ulong wake_events;
+    uint active_tcp;
+    uint active_udp;
+    uint time_wait;
+    uint rx_pending;
+    uint tx_pending;
+    uint free_umem_frames;
+    uint zero_copy;
+    uint tx_csum_offload;
+    uint reserved;
+}
+
+extern (C) struct NetkraftHostStats
+{
+    ulong magic;
+    uint version_;
+    uint struct_size;
+    ulong seq;
+    ulong pid;
+    ulong uptime_ms;
+    uint backend;
+    uint active_shards;
+    uint ring_bytes;
+    uint mtu;
+    uint cc_algo;
+    uint flags;
+    NetkraftShardStats[NK_HOST_STATS_MAX_SHARDS] shards;
+}
+
+static assert(NetkraftShardStats.sizeof == 80);
+static assert(NetkraftHostStats.sizeof == 64 + 16 * 80);
 
 static assert(NetkraftHostConfig.sizeof == 80);
 static assert(NetkraftHostConfig.dev_name.offsetof == 8);
@@ -178,6 +222,16 @@ private struct HostShardState
     ubyte[16] localIp6;
     ubyte prefixLen6;
     ubyte[16] gw6;
+    uint activeMtu;
+    uint activeCcAlgo;
+    uint activeFlags;
+    int statsFd = -1;
+    NetkraftHostStats* statsMap;
+    size_t statsMapBytes;
+    char[256] statsPath;
+    size_t statsPathLen;
+    shared ulong nextStatsPubNs;
+    ulong statsSeq;
 
     int[HOST_MAX_SHARDS] wakeFds = -1;
     shared uint[HOST_MAX_SHARDS] wakeFlags;
@@ -524,6 +578,15 @@ private extern (C) @trusted @nogc nothrow
                 }
             }
             g_rt.netlinkBus.drainTo(cast(ushort) shard, g_rt.shards[shard], rtClockMs());
+        }
+        if (shard == 0 && g_rt.statsMap !is null)
+        {
+            immutable ulong stNowNs = monotonicNs();
+            if (stNowNs >= atomicLoad!(MemoryOrder.acq)(g_rt.nextStatsPubNs))
+            {
+                publishStatsSnapshot();
+                atomicStore!(MemoryOrder.rel)(g_rt.nextStatsPubNs, stNowNs + 250_000_000UL);
+            }
         }
 
         RxCtx rxCtx;
@@ -952,6 +1015,10 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     g_rt.localIp6 = ip6;
     g_rt.prefixLen6 = prefixLen6;
     g_rt.gw6 = gw6;
+    g_rt.activeMtu = mtu;
+    g_rt.activeCcAlgo = cast(uint) ccAlgo;
+    g_rt.activeFlags = enableIpv6 ? cast(uint) NK_HOST_FLAG_ENABLE_IPV6 : 0u;
+    g_rt.statsFd = -1;
 
     // Allocate shards via mmap (+ MADV_HUGEPAGE hint) to avoid static BSS bloat.
     g_rt.shards = cast(HostShard*) allocArena(cast(size_t) nq * HostShard.sizeof,
@@ -1166,6 +1233,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     }
     netkraft_ffm_publish_env();
     g_rt.running = true;
+    openStatsShmFromEnv();
     return netkraft_ffm_get_abi();
 }
 
@@ -1258,7 +1326,10 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @no
 /// Safe to call more than once.
 export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
 {
+    if (g_rt.statsMap !is null)
+        publishStatsSnapshot();
     g_rt.running = false;
+    closeStatsShm();
     atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 0u);
     netkraft_ffm_unregister();
 
@@ -1316,6 +1387,139 @@ export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
     g_rt.localIpBe = 0;
     g_rt.spinUs = 0;
     g_rt.backend = 0;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry ABI and seqlock-guarded shared-memory stats snapshot
+// ---------------------------------------------------------------------------
+
+private void fillStatsInto(NetkraftHostStats* dst, ulong seqVal) @trusted @nogc nothrow
+{
+    dst.magic = NK_HOST_STATS_MAGIC;
+    dst.version_ = NK_HOST_STATS_VERSION;
+    dst.struct_size = cast(uint) NetkraftHostStats.sizeof;
+    dst.pid = cast(ulong) getpid();
+    dst.uptime_ms = g_rt.running ? rtClockMs() : 0;
+    dst.backend = g_rt.backend;
+    dst.active_shards = g_rt.activeShards;
+    dst.ring_bytes = cast(uint) g_rt.activeRingBytes;
+    dst.mtu = g_rt.activeMtu;
+    dst.cc_algo = g_rt.activeCcAlgo;
+    dst.flags = g_rt.activeFlags;
+    immutable size_t n = g_rt.activeShards <= NK_HOST_STATS_MAX_SHARDS
+        ? g_rt.activeShards : NK_HOST_STATS_MAX_SHARDS;
+    foreach (s; 0 .. n)
+    {
+        auto ds = &dst.shards[s];
+        if (g_rt.shards !is null)
+        {
+            ds.rx_frames = g_rt.shards[s].stats.rxFrames;
+            ds.tx_frames = g_rt.shards[s].stats.txFrames;
+            ds.rx_missteered = g_rt.shards[s].stats.rxMissteered;
+            ds.timer_firings = g_rt.shards[s].stats.timerFirings;
+            ds.wake_events = g_rt.shards[s].stats.wakeEvents;
+            ds.active_tcp = cast(uint) g_rt.shards[s].activeTcpCount();
+            ds.active_udp = cast(uint) g_rt.shards[s].activeUdpCount();
+            ds.time_wait = cast(uint) g_rt.shards[s].timeWaitCount();
+            ds.tx_csum_offload = g_rt.shards[s].stack.config.txChecksumOffload ? 1u : 0u;
+        }
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.xdpQueues !is null)
+        {
+            ds.rx_pending = cast(uint) g_rt.xdpQueues[s].rxPending();
+            ds.tx_pending = cast(uint) g_rt.xdpQueues[s].txPending();
+            ds.free_umem_frames = g_rt.xdpQueues[s].freeFrameCount();
+            ds.zero_copy = g_rt.xdpQueues[s].isZeroCopy() ? 1u : 0u;
+        }
+        else if (g_rt.fdQueues !is null)
+        {
+            ds.rx_pending = cast(uint) g_rt.fdQueues[s].rxPending();
+            ds.tx_pending = cast(uint) g_rt.fdQueues[s].txPending();
+            ds.free_umem_frames = 0;
+            ds.zero_copy = 0;
+        }
+        ds.reserved = 0;
+    }
+    foreach (s; n .. NK_HOST_STATS_MAX_SHARDS)
+        dst.shards[s] = NetkraftShardStats.init;
+    dst.seq = seqVal;
+}
+
+private void publishStatsSnapshot() @trusted @nogc nothrow
+{
+    if (g_rt.statsMap is null)
+        return;
+    immutable ulong oddSeq = g_rt.statsSeq + 1;
+    atomicStore!(MemoryOrder.rel)(*cast(shared ulong*)&g_rt.statsMap.seq, oddSeq);
+    fillStatsInto(g_rt.statsMap, oddSeq);
+    immutable ulong evenSeq = oddSeq + 1;
+    g_rt.statsSeq = evenSeq;
+    atomicStore!(MemoryOrder.rel)(*cast(shared ulong*)&g_rt.statsMap.seq, evenSeq);
+}
+
+private void openStatsShmFromEnv() @trusted @nogc nothrow
+{
+    const(char)* p = getenv("NETKRAFT_STATS_PATH");
+    if (p is null || p[0] == '\0')
+        return;
+    immutable size_t plen = strlen(p);
+    if (plen >= g_rt.statsPath.length)
+        return;
+    immutable int fd = open(p, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0x1A4); // 0644
+    if (fd < 0)
+        return;
+    immutable size_t mapLen = PAGE_SIZE;
+    if (ftruncate(fd, cast(long) mapLen) != 0)
+    {
+        close(fd);
+        unlink(p);
+        return;
+    }
+    void* m = mmap(null, mapLen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED)
+    {
+        close(fd);
+        unlink(p);
+        return;
+    }
+    g_rt.statsFd = fd;
+    g_rt.statsMap = cast(NetkraftHostStats*) m;
+    g_rt.statsMapBytes = mapLen;
+    g_rt.statsPath[0 .. plen] = p[0 .. plen];
+    g_rt.statsPath[plen] = '\0';
+    g_rt.statsPathLen = plen;
+    g_rt.statsSeq = 0;
+    atomicStore!(MemoryOrder.rel)(g_rt.nextStatsPubNs, 0UL);
+    publishStatsSnapshot();
+}
+
+private void closeStatsShm() @trusted @nogc nothrow
+{
+    if (g_rt.statsMap !is null && g_rt.statsMapBytes > 0)
+    {
+        munmap(g_rt.statsMap, g_rt.statsMapBytes);
+        g_rt.statsMap = null;
+        g_rt.statsMapBytes = 0;
+    }
+    if (g_rt.statsFd >= 0)
+    {
+        close(g_rt.statsFd);
+        g_rt.statsFd = -1;
+    }
+    if (g_rt.statsPathLen > 0)
+    {
+        unlink(g_rt.statsPath.ptr);
+        g_rt.statsPathLen = 0;
+        g_rt.statsPath[0] = '\0';
+    }
+}
+
+/// Copies a consistent snapshot of runtime and per-shard counters into *outStats.
+export extern (C) int netkraft_host_get_stats(NetkraftHostStats* outStats) @trusted @nogc nothrow
+{
+    if (!g_rt.running || outStats is null)
+        return -1;
+    fillStatsInto(outStats, g_rt.statsSeq);
     return 0;
 }
 

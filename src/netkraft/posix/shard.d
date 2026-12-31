@@ -426,6 +426,24 @@ struct SocketShardT(SocketLimits L = TestLimits)
         return table.descriptorEnd();
     }
 
+    /// Returns the number of active TCP descriptors on this shard.
+    size_t activeTcpCount() const pure
+    {
+        return initialized ? table.activeTcpCount() : 0;
+    }
+
+    /// Returns the number of active UDP descriptors on this shard.
+    size_t activeUdpCount() const pure
+    {
+        return initialized ? table.activeUdpCount() : 0;
+    }
+
+    /// Returns the number of TIME_WAIT records on this shard.
+    size_t timeWaitCount() const pure
+    {
+        return initialized ? table.timeWaitCount() : 0;
+    }
+
     /// Returns the earliest armed timer deadline on this shard in ms, or ulong.max.
     ulong nextTimerDeadlineMs() const pure
     {
