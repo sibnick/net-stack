@@ -12,7 +12,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +31,53 @@ static void sig_handler(int sig)
 {
 	(void)sig;
 	g_got_sig = 1;
+}
+
+static atomic_int g_peek_fd = -1;
+static atomic_int g_peek_stop = 0;
+
+static void *peek_race_worker(void *arg)
+{
+	(void)arg;
+	char buf[16];
+	while (!atomic_load_explicit(&g_peek_stop, memory_order_acquire)) {
+		int fd = atomic_load_explicit(&g_peek_fd, memory_order_acquire);
+		if (fd >= 0) {
+			(void)recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+		} else {
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000L };
+			nanosleep(&ts, NULL);
+		}
+	}
+	return NULL;
+}
+
+static void test_peek_close_race(void)
+{
+	pthread_t th;
+	atomic_store_explicit(&g_peek_fd, -1, memory_order_release);
+	atomic_store_explicit(&g_peek_stop, 0, memory_order_release);
+	assert(pthread_create(&th, NULL, peek_race_worker, NULL) == 0);
+
+	for (int i = 0; i < 200; i++) {
+		int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		assert(s >= 0);
+		int yes = 1;
+		assert(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+		struct sockaddr_in sa = {0};
+		sa.sin_family = AF_INET;
+		sa.sin_addr.s_addr = htonl(INADDR_ANY);
+		sa.sin_port = htons(3000);
+		assert(bind(s, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+		atomic_store_explicit(&g_peek_fd, s, memory_order_release);
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000L };
+		nanosleep(&ts, NULL);
+		assert(close(s) == 0);
+		atomic_store_explicit(&g_peek_fd, -1, memory_order_release);
+	}
+
+	atomic_store_explicit(&g_peek_stop, 1, memory_order_release);
+	assert(pthread_join(th, NULL) == 0);
 }
 
 int main(void)
@@ -236,6 +285,10 @@ int main(void)
 	assert(close(ep) == 0);
 	assert(close(pfd[0]) == 0);
 	assert(close(pfd[1]) == 0);
+
+	/* Threaded MSG_PEEK vs close() stress test (ticket 21e2cf9e6e). */
+	test_peek_close_race();
+
 	printf("preload_test: PASS (mode=%s)\n",
 	       getenv("NETKRAFT_BACKEND") ? getenv("NETKRAFT_BACKEND") : "passthrough");
 	return 0;

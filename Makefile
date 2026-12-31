@@ -420,7 +420,7 @@ $(PRELOAD_TARGET): $(SHARED_TARGET) $(PRELOAD_SRC) src/netkraft/plat/host/host_a
 
 test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	@mkdir -p $(BUILD_DIR)
-	$(CC) -std=c17 -O2 -Wall -Wextra -Werror tests/netkraft/preload_test.c -o $(PRELOAD_TEST_BIN)
+	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(PRELOAD_TEST_BIN)
 	$(PRELOAD_TEST_BIN)
 	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000 $(PRELOAD_TEST_BIN)
 

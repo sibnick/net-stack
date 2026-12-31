@@ -978,7 +978,7 @@ static void nk_close_fd_slot(int fd)
 		return;
 	ep_remove_fd_all(fd);
 	pthread_mutex_lock(&g_nk_mu);
-	uint8_t *pbuf = g_fds[fd].peek_buf;
+	free(g_fds[fd].peek_buf);
 	int old_nk = g_fds[fd].nk_fd;
 	memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
 	if (old_nk >= 0 && old_nk < NK_MAX_NK_FDS) {
@@ -999,7 +999,6 @@ static void nk_close_fd_slot(int fd)
 		}
 	}
 	pthread_mutex_unlock(&g_nk_mu);
-	free(pbuf);
 }
 
 static void nk_register_dup(int oldfd, int newfd)
@@ -1140,10 +1139,17 @@ static ssize_t do_recv(int fd, void *buf, size_t len, int flags)
 	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
 	int ep_nb = nonblock && (__atomic_load_n(&g_fds[fd].epoll_refs, __ATOMIC_ACQUIRE) > 0);
 	int peek = (flags & MSG_PEEK) != 0;
-	if (g_fds[fd].peek_off < g_fds[fd].peek_len) {
+
+	pthread_mutex_lock(&g_nk_mu);
+	if (!g_fds[fd].is_nk) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EBADF;
+		return -1;
+	}
+	if (g_fds[fd].peek_buf && g_fds[fd].peek_off < g_fds[fd].peek_len) {
 		size_t avail = g_fds[fd].peek_len - g_fds[fd].peek_off;
 		size_t take = (len < avail) ? len : avail;
-		if (take > 0)
+		if (take > 0 && buf)
 			memcpy(buf, g_fds[fd].peek_buf + g_fds[fd].peek_off, take);
 		if (!peek) {
 			g_fds[fd].peek_off += take;
@@ -1152,14 +1158,40 @@ static ssize_t do_recv(int fd, void *buf, size_t len, int flags)
 				g_fds[fd].peek_len = 0;
 			}
 		}
+		pthread_mutex_unlock(&g_nk_mu);
 		return (ssize_t)take;
 	}
-	if (__atomic_load_n(&g_fds[fd].rd_shutdown, __ATOMIC_ACQUIRE))
+	if (__atomic_load_n(&g_fds[fd].rd_shutdown, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_unlock(&g_nk_mu);
 		return 0;
+	}
+	pthread_mutex_unlock(&g_nk_mu);
 
 	g_in_preload = 1;
 	for (;;) {
 		pthread_mutex_lock(&g_nk_mu);
+		if (!g_fds[fd].is_nk) {
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = EBADF;
+			return -1;
+		}
+		if (g_fds[fd].peek_buf && g_fds[fd].peek_off < g_fds[fd].peek_len) {
+			size_t avail = g_fds[fd].peek_len - g_fds[fd].peek_off;
+			size_t take = (len < avail) ? len : avail;
+			if (take > 0 && buf)
+				memcpy(buf, g_fds[fd].peek_buf + g_fds[fd].peek_off, take);
+			if (!peek) {
+				g_fds[fd].peek_off += take;
+				if (g_fds[fd].peek_off >= g_fds[fd].peek_len) {
+					g_fds[fd].peek_off = 0;
+					g_fds[fd].peek_len = 0;
+				}
+			}
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			return (ssize_t)take;
+		}
 		void *dst = buf;
 		size_t want = len;
 		if (peek) {
@@ -1180,17 +1212,18 @@ static ssize_t do_recv(int fd, void *buf, size_t len, int flags)
 			pump_nk_locked();
 			n = g_abi->recv(g_fds[fd].nk_fd, (uint8_t *)dst, want);
 		}
-		pthread_mutex_unlock(&g_nk_mu);
 		if (n >= 0) {
 			if (peek) {
 				g_fds[fd].peek_off = 0;
 				g_fds[fd].peek_len = (size_t)n;
-				if (n > 0)
+				if (n > 0 && buf)
 					memcpy(buf, g_fds[fd].peek_buf, (size_t)n);
 			}
+			pthread_mutex_unlock(&g_nk_mu);
 			g_in_preload = 0;
 			return (ssize_t)n;
 		}
+		pthread_mutex_unlock(&g_nk_mu);
 		if (n != -EAGAIN) {
 			ep_latch_so_error(fd, (int)(-n));
 			g_in_preload = 0;
@@ -1656,12 +1689,18 @@ int ioctl(int fd, unsigned long request, ...)
 			errno = EFAULT;
 			return -1;
 		}
-		if (g_fds[fd].peek_off < g_fds[fd].peek_len) {
+		pthread_mutex_lock(&g_nk_mu);
+		if (!g_fds[fd].is_nk) {
+			pthread_mutex_unlock(&g_nk_mu);
+			errno = EBADF;
+			return -1;
+		}
+		if (g_fds[fd].peek_buf && g_fds[fd].peek_off < g_fds[fd].peek_len) {
 			size_t avail = g_fds[fd].peek_len - g_fds[fd].peek_off;
+			pthread_mutex_unlock(&g_nk_mu);
 			*(int *)argp = (avail > 0x7FFFFFFFU) ? 0x7FFFFFFF : (int)avail;
 			return 0;
 		}
-		pthread_mutex_lock(&g_nk_mu);
 		int r = (g_abi != NULL) ? g_abi->ready(g_fds[fd].nk_fd) : 0;
 		pthread_mutex_unlock(&g_nk_mu);
 		*(int *)argp = (r & NK_FFM_READY_READABLE) ? 1 : 0;
