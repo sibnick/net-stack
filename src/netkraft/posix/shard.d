@@ -319,6 +319,9 @@ struct SocketShardT(SocketLimits L = TestLimits)
     TxOffloadMark txHoldMark; // held frame's offload marks (tickets f68a61f8b4, 81e97e63fb)
     PosixWakeFn wakeFn;
     void* wakeCtx;
+    alias FrameTapFn = void function(void* ctx, const(ubyte)[] frame) @trusted @nogc nothrow;
+    FrameTapFn txTapFn;
+    void* txTapCtx;
     private ArpPropagationBus* arpBus_;
     private NdpPropagationBus* ndpBus_;
 
@@ -705,6 +708,8 @@ struct SocketShardT(SocketLimits L = TestLimits)
     {
         if (txLen == 0)
             return true;
+        if (txTapFn !is null)
+            txTapFn(txTapCtx, txBuf[0 .. txLen]);
         immutable TxOffloadMark mark = table.takeTxOffload();
         if (stageMarked(queue, mark, txLen))
             return true;

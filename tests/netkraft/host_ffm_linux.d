@@ -505,3 +505,37 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
         assert(abi.shardListenFd(s) >= 0);
     assert(netkraft_host_shutdown() == 0);
 }
+
+@("HostShardRuntime: NETKRAFT_PCAP writes valid libpcap header and closes cleanly")
+@trusted unittest
+{
+    import core.sys.posix.fcntl : O_RDONLY, open;
+    import core.sys.posix.unistd : close, read, unlink;
+
+    static immutable string P = "/tmp/nk_host_rt_pcap_test.pcap";
+    netkraft_host_shutdown();
+    setenv("NETKRAFT_PCAP", P.ptr, 1);
+    scope (exit)
+    {
+        netkraft_host_shutdown();
+        unsetenv("NETKRAFT_PCAP");
+        unlink(P.ptr);
+    }
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 1;
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(netkraft_host_shutdown() == 0);
+
+    immutable int fd = open(P.ptr, O_RDONLY);
+    assert(fd >= 0);
+    scope (exit)
+        close(fd);
+    ubyte[24] hdr;
+    assert(read(fd, hdr.ptr, 24) == 24);
+    assert(hdr[0] == 0xD4 && hdr[1] == 0xC3 && hdr[2] == 0xB2 && hdr[3] == 0xA1);
+    assert(hdr[20] == 1 && hdr[21] == 0 && hdr[22] == 0 && hdr[23] == 0);
+}
