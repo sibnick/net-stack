@@ -33,6 +33,7 @@ import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice,
     openTapDevice;
 import netkraft.plat.host.fd_queue : FdQueue;
 import netkraft.plat.host.netlink_sync : NetlinkEvent, NetlinkSync, NetlinkSyncBus;
+import netkraft.plat.host.pcap_tap : PCAP_DEFAULT_MAX_BYTES, PCAP_DEFAULT_SNAPLEN, PcapTap;
 import netkraft.plat.host.time : monotonicNs;
 import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo, XdpSteer,
     discoverHostIf;
@@ -232,6 +233,8 @@ private struct HostShardState
     size_t statsPathLen;
     shared ulong nextStatsPubNs;
     ulong statsSeq;
+    PcapTap pcap;
+    bool pcapActive;
 
     int[HOST_MAX_SHARDS] wakeFds = -1;
     shared uint[HOST_MAX_SHARDS] wakeFlags;
@@ -280,6 +283,8 @@ private bool rxDirectXdpSink(void* ctx, const(ubyte)[] frame, ulong tsNs, bool h
 {
     auto rx = cast(RxCtx*) ctx;
     immutable int s = rx.shard;
+    if (g_rt.pcapActive)
+        g_rt.pcap.capture(frame, tsNs);
     immutable ulong pktMs = tsNs >= g_rt.startNs ? (tsNs - g_rt.startNs) / 1_000_000UL : rx.nowMs;
     if (pktMs > rx.nowMs)
         rx.nowMs = pktMs;
@@ -290,10 +295,18 @@ private bool rxDirectXdpSink(void* ctx, const(ubyte)[] frame, ulong tsNs, bool h
     return true;
 }
 
+private void txPcapTap(void* ctx, const(ubyte)[] frame) @trusted @nogc nothrow
+{
+    if (g_rt.pcapActive)
+        g_rt.pcap.capture(frame, monotonicNs());
+}
+
 private bool rxDirectFdSink(void* ctx, const(ubyte)[] frame, ulong tsNs, bool hwCsumValid) @trusted @nogc nothrow
 {
     auto rx = cast(RxCtx*) ctx;
     immutable int s = rx.shard;
+    if (g_rt.pcapActive)
+        g_rt.pcap.capture(frame, tsNs);
     immutable ulong pktMs = tsNs >= g_rt.startNs ? (tsNs - g_rt.startNs) / 1_000_000UL : rx.nowMs;
     if (pktMs > rx.nowMs)
         rx.nowMs = pktMs;
@@ -610,6 +623,8 @@ private extern (C) @trusted @nogc nothrow
                 while (g_rt.shards[shard].txHoldLen == 0
                         && q.recvPacketChecked(g_rt.shards[shard].rxBuf[], len, tsNs, hwCsum))
                 {
+                    if (g_rt.pcapActive)
+                        g_rt.pcap.capture(g_rt.shards[shard].rxBuf[0 .. len], tsNs);
                     immutable ulong pktMs = tsNs >= g_rt.startNs
                         ? (tsNs - g_rt.startNs) / 1_000_000UL : rxCtx.nowMs;
                     if (pktMs > rxCtx.nowMs)
@@ -645,6 +660,8 @@ private extern (C) @trusted @nogc nothrow
                 while (g_rt.shards[shard].txHoldLen == 0
                         && q.recvPacketChecked(g_rt.shards[shard].rxBuf[], len, tsNs, hwCsum))
                 {
+                    if (g_rt.pcapActive)
+                        g_rt.pcap.capture(g_rt.shards[shard].rxBuf[0 .. len], tsNs);
                     immutable ulong pktMs = tsNs >= g_rt.startNs
                         ? (tsNs - g_rt.startNs) / 1_000_000UL : rxCtx.nowMs;
                     if (pktMs > rxCtx.nowMs)
@@ -1233,6 +1250,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     }
     netkraft_ffm_publish_env();
     g_rt.running = true;
+    openPcapFromEnv();
     openStatsShmFromEnv();
     return netkraft_ffm_get_abi();
 }
@@ -1329,6 +1347,8 @@ export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
     if (g_rt.statsMap !is null)
         publishStatsSnapshot();
     g_rt.running = false;
+    g_rt.pcapActive = false;
+    g_rt.pcap.close();
     closeStatsShm();
     atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 0u);
     netkraft_ffm_unregister();
@@ -1455,6 +1475,36 @@ private void publishStatsSnapshot() @trusted @nogc nothrow
     immutable ulong evenSeq = oddSeq + 1;
     g_rt.statsSeq = evenSeq;
     atomicStore!(MemoryOrder.rel)(*cast(shared ulong*)&g_rt.statsMap.seq, evenSeq);
+}
+
+private void openPcapFromEnv() @trusted @nogc nothrow
+{
+    const(char)* p = getenv("NETKRAFT_PCAP");
+    if (p is null || p[0] == '\0')
+        return;
+    uint snap = PCAP_DEFAULT_SNAPLEN;
+    if (const(char)* s = getenv("NETKRAFT_PCAP_SNAPLEN"))
+    {
+        uint v;
+        if (parseEnvUint(s[0 .. strlen(s)], v) && v >= 64)
+            snap = v;
+    }
+    ulong maxBytes = PCAP_DEFAULT_MAX_BYTES;
+    if (const(char)* m = getenv("NETKRAFT_PCAP_MAX_MB"))
+    {
+        uint v;
+        if (parseEnvUint(m[0 .. strlen(m)], v) && v > 0)
+            maxBytes = cast(ulong) v * 1024UL * 1024UL;
+    }
+    if (g_rt.pcap.open(p[0 .. strlen(p)], snap, maxBytes))
+    {
+        g_rt.pcapActive = true;
+        foreach (s; 0 .. g_rt.activeShards)
+        {
+            g_rt.shards[s].txTapFn = &txPcapTap;
+            g_rt.shards[s].txTapCtx = null;
+        }
+    }
 }
 
 private void openStatsShmFromEnv() @trusted @nogc nothrow

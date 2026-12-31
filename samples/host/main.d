@@ -79,6 +79,8 @@ __gshared Sample g_sample;
     size_t bpfLen;
     char[256] statsPath;
     size_t statsLen;
+    char[256] pcapPath;
+    size_t pcapLen;
     ubyte[4] ip = [10, 88, 0, 2];
     ubyte[4] netmask = [255, 255, 255, 0];
     ubyte[4] gateway = [0, 0, 0, 0];
@@ -188,6 +190,13 @@ __gshared Sample g_sample;
             statsLen = val.length;
             i += 1;
         }
+        else if (opt == "--pcap")
+        {
+            enforce(val.length > 0 && val.length < pcapPath.length, "bad --pcap path");
+            pcapPath[0 .. val.length] = cast(char[]) val;
+            pcapLen = val.length;
+            i += 1;
+        }
         else if (opt == "--ip")
         {
             enforce(parseIpStr(val, ip), "bad --ip");
@@ -234,6 +243,11 @@ __gshared Sample g_sample;
         {
             statsPath[statsLen] = '\0';
             setenv("NETKRAFT_STATS_PATH", statsPath.ptr, 1);
+        }
+        if (pcapLen > 0)
+        {
+            pcapPath[pcapLen] = '\0';
+            setenv("NETKRAFT_PCAP", pcapPath.ptr, 1);
         }
         if (mtuOverride > 0)
         {
@@ -438,7 +452,7 @@ int xdigit(dchar c) pure @nogc nothrow
 void usage()
 {
     log("usage: netkraft_host [--tap <name> | --dev <ifname> | --xdp <ifname>]");
-    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--ring-kb kb] [--mtu bytes] [--cc reno|cubic|bbr] [--bpf path] [--stats-file path]");
+    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--ring-kb kb] [--mtu bytes] [--cc reno|cubic|bbr] [--bpf path] [--stats-file path] [--pcap path]");
     log("                     [--ip a.b.c.d] [--netmask a.b.c.d] [--gw a.b.c.d]");
     log("                     [--mac xx:xx:xx:xx:xx:xx] [--stats]");
 }
