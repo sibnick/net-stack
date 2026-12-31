@@ -581,13 +581,24 @@ struct XdpSteer
         return true;
     }
 
-    /// Updates cfg_map[0] with VIP (big-endian IPv4, 0 = any) and flags.
+    /// Updates cfg_map[0] with VIP (from ipv4ToBe(), 0 = any) and flags.
     bool setConfig(uint vip4Be, uint flags) @trusted
     {
         if (cfgMapFd_ < 0 || bpf_.mapUpdate is null)
             return false;
         uint key = 0;
-        NkXdpSteerCfg val = NkXdpSteerCfg(vip4Be, flags);
+        version (LittleEndian)
+        {
+            immutable uint vip4Net = ((vip4Be & 0x0000_00FFu) << 24)
+                | ((vip4Be & 0x0000_FF00u) << 8)
+                | ((vip4Be & 0x00FF_0000u) >> 8)
+                | ((vip4Be & 0xFF00_0000u) >> 24);
+        }
+        else
+        {
+            immutable uint vip4Net = vip4Be;
+        }
+        NkXdpSteerCfg val = NkXdpSteerCfg(vip4Net, flags);
         return bpf_.mapUpdate(cfgMapFd_, &key, &val, 0) == 0;
     }
 

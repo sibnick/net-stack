@@ -90,7 +90,7 @@ import netkraft.posix.shard : SocketShardT;
         const ref HostIfInfo info, ushort port)
 {
     XdpSteer steer;
-    if (!steer.attach(ifname, bpfPath, ipv4ToBe(info.ip), true))
+    if (!steer.attach(ifname, bpfPath, ipv4ToBe(info.ip), false))
     {
         printf("xdp_steer_veth: FAIL steer.attach(%.*s)\n",
                 cast(int) ifname.length, ifname.ptr);

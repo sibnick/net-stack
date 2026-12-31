@@ -28,6 +28,7 @@ from nktest.drivers import Driver, RunOptions
 from nktest.drivers.ec2 import Ec2Driver
 from nktest.drivers.gcp import GcpDriver
 from nktest.drivers.host import HostDriver
+from nktest.drivers.host_xdp import HostXdpDriver
 from nktest.drivers.linux import LinuxDriver
 from nktest.drivers.linux_qemu import LinuxQemuDriver
 from nktest.drivers.qemu import QemuDriver
@@ -42,6 +43,7 @@ from nktest.reporter import (
 
 DRIVERS: dict[str, Driver] = {
     "host": HostDriver(),
+    "host-xdp": HostXdpDriver(),
     "qemu": QemuDriver(),
     "ec2": Ec2Driver(),
     "gcp": GcpDriver(),

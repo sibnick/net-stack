@@ -26,7 +26,9 @@
 /// monotonic clock, mirroring how tests drive a virtual clock.
 module netkraft.sample.host;
 
+import core.atomic : MemoryOrder, atomicLoad, atomicStore;
 import core.stdc.errno : errno, EINTR;
+import core.stdc.signal : SIGINT, SIGTERM, signal;
 import core.stdc.stdio : printf, fflush, stdout;
 import core.stdc.stdlib : calloc, exit, free;
 import core.sys.posix.stdlib : setenv;
@@ -433,9 +435,16 @@ private bool parsePortsStr(const string s, ushort[] outPorts, out uint count) pu
 // Multi-shard AF_XDP FFM v4 worker loop
 // ---------------------------------------------------------------------------
 
-private enum size_t XDP_MAX_CONNS = 1024;
+private enum size_t XDP_MAX_CONNS = 2048;
 private enum size_t XDP_RX_CAP = 1600;
 private enum size_t XDP_REPLY_CAP = 256;
+
+private shared uint g_xdpStop;
+
+private extern (C) @trusted @nogc nothrow void xdpSignalHandler(int)
+{
+    atomicStore!(MemoryOrder.rel)(g_xdpStop, 1u);
+}
 
 private struct XdpHttpConn
 {
@@ -452,6 +461,7 @@ private struct XdpWorkerCtx
 {
     const(FfmAbiTable)* abi;
     int shard;
+    int fdBase;
     int listenFd;
     XdpHttpConn[XDP_MAX_CONNS] conns;
 }
@@ -464,11 +474,16 @@ private struct XdpWorkerCtx
     scope (exit)
         netkraft_host_shutdown();
 
+    atomicStore!(MemoryOrder.rel)(g_xdpStop, 0u);
+    signal(SIGINT, &xdpSignalHandler);
+    signal(SIGTERM, &xdpSignalHandler);
+
     immutable int lfd = abi.socketTcp();
     if (lfd < 0 || abi.bind(lfd, 0, MICRO_PORT) != 0 || abi.listen(lfd, 512) != 0)
         die("AF_XDP listener setup failed");
 
     immutable int sc = abi.shardCount();
+    immutable int stride = abi.fdStride();
     log("up");
     printf("netkraft-host: backend=af_xdp device=%.*s shards=%d port=%u\n",
             cast(int) devName.length, devName.ptr, sc, cast(uint) MICRO_PORT);
@@ -484,6 +499,7 @@ private struct XdpWorkerCtx
             die("calloc failed");
         ctx.abi = abi;
         ctx.shard = s;
+        ctx.fdBase = s * stride;
         ctx.listenFd = abi.shardListenFd(s);
         foreach (ref c; ctx.conns)
             c.fd = -1;
@@ -508,57 +524,65 @@ private struct XdpWorkerCtx
 {
     auto w = cast(XdpWorkerCtx*) arg;
     const(FfmAbiTable)* abi = w.abi;
-    int[128] evPairs;
+    int[256] evPairs;
 
-    while (true)
+    while (atomicLoad!(MemoryOrder.acq)(g_xdpStop) == 0u)
     {
-        abi.pollEventsShard(w.shard, evPairs.ptr, 64);
+        immutable int nEv = abi.pollEventsShard(w.shard, evPairs.ptr, 128);
+        bool didWork = false;
 
-        // Accept pending connections on this shard's listener.
-        foreach (_; 0 .. 16)
+        foreach (i; 0 .. nEv)
         {
-            uint pip;
-            int pport;
-            immutable int cfd = abi.accept(w.listenFd, &pip, &pport);
-            if (cfd < 0)
-                break;
-            bool stored = false;
-            foreach (ref c; w.conns)
+            immutable int fd = evPairs[i * 2];
+            if (fd == w.listenFd)
             {
-                if (c.fd < 0)
+                foreach (_; 0 .. 64)
                 {
-                    c.fd = cfd;
-                    c.rxLen = 0;
-                    c.pend = null;
-                    c.pendOff = 0;
-                    c.closeAfter = false;
-                    stored = true;
-                    break;
+                    uint pip;
+                    int pport;
+                    immutable int cfd = abi.accept(w.listenFd, &pip, &pport);
+                    if (cfd < 0)
+                        break;
+                    didWork = true;
+                    immutable int slot = cfd - w.fdBase;
+                    if (slot >= 0 && slot < cast(int) XDP_MAX_CONNS)
+                    {
+                        w.conns[slot].fd = cfd;
+                        w.conns[slot].rxLen = 0;
+                        w.conns[slot].pend = null;
+                        w.conns[slot].pendOff = 0;
+                        w.conns[slot].closeAfter = false;
+                    }
+                    else
+                    {
+                        abi.close(cfd);
+                    }
                 }
             }
-            if (!stored)
-                abi.close(cfd);
-        }
-
-        // Drive open HTTP keep-alive connections on this shard.
-        foreach (ref c; w.conns)
-        {
-            if (c.fd < 0)
-                continue;
-            if (!stepXdpConn(abi, c))
+            else
             {
-                abi.close(c.fd);
-                c.fd = -1;
-                c.rxLen = 0;
-                c.pend = null;
-                c.pendOff = 0;
-                c.closeAfter = false;
+                immutable int slot = fd - w.fdBase;
+                if (slot >= 0 && slot < cast(int) XDP_MAX_CONNS && w.conns[slot].fd == fd)
+                {
+                    didWork = true;
+                    if (!stepXdpConn(abi, w.conns[slot]))
+                    {
+                        abi.close(fd);
+                        w.conns[slot].fd = -1;
+                        w.conns[slot].rxLen = 0;
+                        w.conns[slot].pend = null;
+                        w.conns[slot].pendOff = 0;
+                        w.conns[slot].closeAfter = false;
+                    }
+                }
             }
         }
 
         abi.flushTxShard(w.shard);
-        abi.waitShard(w.shard, 5_000_000L);
+        if (!didWork)
+            abi.waitShard(w.shard, 5_000_000L);
     }
+    return null;
 }
 
 @trusted private bool stepXdpConn(const(FfmAbiTable)* abi, ref XdpHttpConn c) @nogc nothrow

@@ -593,6 +593,12 @@ struct AfXdpQueue
         return rxPendingAvail_;
     }
 
+    /// Returns true when at least one RX descriptor is ready in userspace.
+    bool hasRxPending() @trusted
+    {
+        return rxPendingAvail_ > 0 || (rxRing_.ring !is null && rxRing_.peek(1) > 0);
+    }
+
     /// Returns frames currently waiting in the Fill ring.
     uint fillCount() const pure
     {
