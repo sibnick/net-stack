@@ -309,6 +309,12 @@ struct SlotFreeList(size_t Capacity)
         if (freeTop < Capacity)
             freeStack[freeTop++] = idx;
     }
+
+    /// Returns the number of currently allocated slots.
+    size_t activeCount() const pure
+    {
+        return highWater >= freeTop ? highWater - freeTop : 0;
+    }
 }
 
 unittest

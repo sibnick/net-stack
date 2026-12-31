@@ -1,8 +1,10 @@
 /* Smoke test for build/libnetkraft.so C headers and FFM v4 registry ABI. */
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include "netkraft/ffm/ffm_abi.h"
 #include "netkraft/plat/host/host_abi.h"
@@ -27,6 +29,8 @@ int main(void)
 	/* Verify binary layout invariants across both C headers. */
 	assert(sizeof(struct netkraft_ffm_abi) == 208u);
 	assert(sizeof(struct netkraft_host_config) == 80u);
+	assert(sizeof(struct netkraft_shard_stats) == 80u);
+	assert(sizeof(struct netkraft_host_stats) == 1344u);
 	assert(NK_HOST_ABI_VERSION == 2u);
 	assert(NK_HOST_CONFIG_V1_SIZE == 64u);
 	hcfg.struct_size = (uint32_t)sizeof(hcfg);
@@ -72,6 +76,8 @@ int main(void)
 	hcfg.queues = 2u;
 	hcfg.spin_us = 10u;
 	hcfg.ring_bytes = 262144u;
+	const char *stats_path = "/tmp/nk_shared_abi_stats.bin";
+	assert(setenv("NETKRAFT_STATS_PATH", stats_path, 1) == 0);
 	abi = netkraft_host_init(&hcfg);
 	assert(abi != NULL);
 	assert(abi->version == NK_FFM_VERSION_4);
@@ -85,6 +91,26 @@ int main(void)
 	assert(abi->shard_listen_fd(0) == lfd);
 	assert(abi->shard_listen_fd(1) >= abi->fd_stride());
 
+	struct netkraft_host_stats st = {0};
+	assert(netkraft_host_get_stats(&st) == 0);
+	assert(st.magic == NK_HOST_STATS_MAGIC);
+	assert(st.version == NK_HOST_STATS_VERSION);
+	assert(st.struct_size == sizeof(st));
+	assert(st.active_shards == 2u);
+	assert(st.ring_bytes == 262144u);
+	assert(st.shards[0].active_tcp >= 1u);
+	assert(st.shards[1].active_tcp >= 1u);
+
+	FILE *sf = fopen(stats_path, "rb");
+	assert(sf != NULL);
+	struct netkraft_host_stats shm_st = {0};
+	assert(fread(&shm_st, sizeof(shm_st), 1, sf) == 1);
+	fclose(sf);
+	assert(shm_st.magic == NK_HOST_STATS_MAGIC);
+	assert(shm_st.version == NK_HOST_STATS_VERSION);
+	assert((shm_st.seq & 1ULL) == 0ULL);
+	assert(shm_st.active_shards == 2u);
+
 	int ev[16];
 	assert(abi->poll_events_shard(0, ev, 8) >= 0);
 	assert(abi->poll_events_shard(1, ev, 8) >= 0);
@@ -93,6 +119,8 @@ int main(void)
 	assert(abi->wakeup_shard(1) == 0);
 	assert(abi->wait_shard(1, 5000000LL) == 1);
 	assert(netkraft_host_shutdown() == 0);
+	assert(access(stats_path, F_OK) != 0);
+	unsetenv("NETKRAFT_STATS_PATH");
 
 	/* Verify v1 config struct_size (64 B) stays backward compatible. */
 	hcfg.struct_size = NK_HOST_CONFIG_V1_SIZE;

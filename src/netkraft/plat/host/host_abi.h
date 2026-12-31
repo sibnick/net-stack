@@ -57,6 +57,48 @@ const struct netkraft_ffm_abi *netkraft_host_init_from_env(void);
  * Returns 0 on success. */
 int netkraft_host_shutdown(void);
 
+/* Runtime telemetry ABI (seqlock-guarded shared-memory compatible). */
+#define NK_HOST_STATS_MAGIC      0x4E4B535441543031ULL /* "NKSTAT01" */
+#define NK_HOST_STATS_VERSION    1u
+#define NK_HOST_STATS_MAX_SHARDS 16u
+
+struct netkraft_shard_stats {
+	uint64_t rx_frames;
+	uint64_t tx_frames;
+	uint64_t rx_missteered;
+	uint64_t timer_firings;
+	uint64_t wake_events;
+	uint32_t active_tcp;
+	uint32_t active_udp;
+	uint32_t time_wait;
+	uint32_t rx_pending;
+	uint32_t tx_pending;
+	uint32_t free_umem_frames;
+	uint32_t zero_copy;
+	uint32_t tx_csum_offload;
+	uint32_t reserved;
+};
+
+struct netkraft_host_stats {
+	uint64_t magic;
+	uint32_t version;
+	uint32_t struct_size;
+	uint64_t seq;              /* even = stable, odd = writer in progress */
+	uint64_t pid;
+	uint64_t uptime_ms;
+	uint32_t backend;
+	uint32_t active_shards;
+	uint32_t ring_bytes;
+	uint32_t mtu;
+	uint32_t cc_algo;
+	uint32_t flags;
+	struct netkraft_shard_stats shards[NK_HOST_STATS_MAX_SHARDS];
+};
+
+/* Copies a consistent snapshot of runtime and per-shard counters into *out.
+ * Returns 0 on success, -1 when *out is NULL or runtime is not active. */
+int netkraft_host_get_stats(struct netkraft_host_stats *out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2433,6 +2433,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return twActiveCount;
     }
 
+    /// Returns the number of currently allocated TCP descriptors.
+    size_t activeTcpCount() const pure
+    {
+        return tcpFree.activeCount();
+    }
+
+    /// Returns the number of currently allocated UDP descriptors.
+    size_t activeUdpCount() const pure
+    {
+        return udpFree.activeCount();
+    }
+
     /// Number of TCP slots with at least one armed timer.
     size_t activeTimersCount() const
     {
