@@ -1777,6 +1777,7 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 				return 0;
 			}
 		}
+		spin_until = 0;
 		if (timeout > 0 && now >= deadline) {
 			g_in_preload = 0;
 			return 0;
@@ -1810,7 +1811,6 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 			g_in_preload = 0;
 			return 0;
 		}
-		spin_until = (g_spin_us > 0) ? now + (uint64_t)g_spin_us * 1000ULL : 0;
 	}
 }
 
