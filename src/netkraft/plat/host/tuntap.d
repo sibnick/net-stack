@@ -82,10 +82,12 @@ extern (C) private int ioctl(int fd, c_ulong request, void* arg);
 /// write, matching the TAP binding.
 ///
 /// A packet socket reads frames before the kernel completes any
-/// checksum offload, so the raw path requires interfaces that put
-/// full checksums on the wire. The rig, not the platform layer,
-/// provides that: local rigs use ethtool -K, and the QEMU guest arm
-/// negotiates the offloads away through virtio-net device properties.
+/// checksum offload, so inbound frames can carry a deferred transport
+/// checksum. The raw path repairs those frames on receive through
+/// netkraft.plat.host.raw_rx [Ticket 5e6d6ed0e7]. Interfaces that put
+/// full checksums on the wire (ethtool -K rigs, QEMU virtio-net with
+/// the offloads negotiated away) need no repair, and valid frames pass
+/// through untouched.
 
 /// Socket constants (numeric values from <bits/socket.h>; declared
 /// here because the TAP path keeps this module dependency-free).

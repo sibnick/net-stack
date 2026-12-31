@@ -15,6 +15,7 @@ import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6Stack;
 import netkraft.net.tcp.endpoint : TcpEndpointT;
 import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.plat.host.device;
+import netkraft.plat.host.raw_rx : repairDeferredChecksum;
 import netkraft.plat.host.tuntap : readFrame, writeFrame;
 import netkraft.posix.socket;
 
@@ -99,6 +100,8 @@ struct HostRuntime
             if (n <= 0) // 0: nothing readable; -1: hard error
                 break;
             rxCount += 1;
+            if (dev.kind == DeviceKind.raw)
+                repairDeferredChecksum(rx[0 .. n]); // [Ticket 5e6d6ed0e7]
             const size_t txLen = tbl.ingest(rx[0 .. n], nowMs, tx[]);
             if (txLen > 0)
             {
