@@ -91,6 +91,7 @@ struct nk_fd_info {
 	int so_keepalive;
 	int so_rcvbuf;
 	int so_sndbuf;
+	int epoll_refs;
 };
 
 struct nk_ep_entry {
@@ -108,6 +109,7 @@ struct nk_ep_table {
 	int kernel_fds;
 	int nk_fds;
 	int max_slot;
+	uint32_t kern_poll_skip;
 	struct nk_ep_entry *entries;
 };
 
@@ -305,7 +307,6 @@ static void pump_nk_locked(void)
 		return;
 	int pairs[256];
 	g_abi->poll_events_shard(0, pairs, 128);
-	g_abi->flush_tx_shard(0);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -329,6 +330,7 @@ static struct nk_ep_table *ep_find_locked(int epfd, int create)
 	t->kernel_fds = 0;
 	t->nk_fds = 0;
 	t->max_slot = -1;
+	t->kern_poll_skip = 0;
 	t->entries = NULL;
 	return t;
 }
@@ -350,6 +352,8 @@ static void ep_remove_fd_all(int fd)
 		while (t->max_slot >= 0 && !t->entries[t->max_slot].used)
 			t->max_slot--;
 	}
+	if (fd >= 0 && fd < NK_MAX_FDS)
+		g_fds[fd].epoll_refs = 0;
 	pthread_mutex_unlock(&g_ep_mu);
 }
 
@@ -365,6 +369,7 @@ static void ep_drop_epfd(int epfd)
 			g_epolls[i].kernel_fds = 0;
 			g_epolls[i].nk_fds = 0;
 			g_epolls[i].max_slot = -1;
+			g_epolls[i].kern_poll_skip = 0;
 		}
 	}
 	pthread_mutex_unlock(&g_ep_mu);
@@ -429,6 +434,7 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		if (free_slot > t->max_slot)
 			t->max_slot = free_slot;
 		t->nk_fds++;
+		g_fds[fd].epoll_refs++;
 		pthread_mutex_unlock(&g_ep_mu);
 		return 0;
 	}
@@ -459,6 +465,8 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		t->entries[match].used = 0;
 		if (t->nk_fds > 0)
 			t->nk_fds--;
+		if (g_fds[fd].epoll_refs > 0)
+			g_fds[fd].epoll_refs--;
 		while (t->max_slot >= 0 && !t->entries[t->max_slot].used)
 			t->max_slot--;
 		pthread_mutex_unlock(&g_ep_mu);
@@ -610,14 +618,14 @@ int listen(int fd, int backlog)
 
 static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 {
-	uint64_t start = now_ns();
-	(void)start;
+	int ep_nb = g_fds[fd].is_nonblock && (g_fds[fd].epoll_refs > 0);
 	g_in_preload = 1;
 	for (;;) {
 		uint32_t pip = 0;
 		int pport = 0;
 		pthread_mutex_lock(&g_nk_mu);
-		pump_nk_locked();
+		if (!ep_nb)
+			pump_nk_locked();
 		int nk_cfd = g_abi->accept(g_fds[fd].nk_fd, &pip, &pport);
 		pthread_mutex_unlock(&g_nk_mu);
 
@@ -713,7 +721,6 @@ int close(int fd)
 			ep_remove_fd_all(fd);
 			pthread_mutex_lock(&g_nk_mu);
 			g_abi->close(g_fds[fd].nk_fd);
-			g_abi->flush_tx_shard(0);
 			pthread_mutex_unlock(&g_nk_mu);
 			memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
 			int rc = real_close(fd);
@@ -758,11 +765,12 @@ static ssize_t do_recv(int fd, void *buf, size_t len, int flags)
 		return -1;
 	}
 	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
+	int ep_nb = nonblock && (g_fds[fd].epoll_refs > 0);
 	g_in_preload = 1;
 	for (;;) {
 		pthread_mutex_lock(&g_nk_mu);
 		int64_t n = g_abi->recv(g_fds[fd].nk_fd, (uint8_t *)buf, len);
-		if (n == -EAGAIN) {
+		if (n == -EAGAIN && !ep_nb) {
 			pump_nk_locked();
 			n = g_abi->recv(g_fds[fd].nk_fd, (uint8_t *)buf, len);
 		}
@@ -788,13 +796,14 @@ static ssize_t do_recv(int fd, void *buf, size_t len, int flags)
 static ssize_t do_send(int fd, const void *buf, size_t len, int flags)
 {
 	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
+	int flush_now = (nonblock && g_fds[fd].epoll_refs > 0) ? 0 : 1;
 	g_in_preload = 1;
 	for (;;) {
 		pthread_mutex_lock(&g_nk_mu);
-		int64_t n = g_abi->send(g_fds[fd].nk_fd, (const uint8_t *)buf, len, 1);
+		int64_t n = g_abi->send(g_fds[fd].nk_fd, (const uint8_t *)buf, len, flush_now);
 		if (n == -EAGAIN) {
 			pump_nk_locked();
-			n = g_abi->send(g_fds[fd].nk_fd, (const uint8_t *)buf, len, 1);
+			n = g_abi->send(g_fds[fd].nk_fd, (const uint8_t *)buf, len, flush_now);
 		}
 		pthread_mutex_unlock(&g_nk_mu);
 		if (n >= 0) {
@@ -1173,33 +1182,54 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 	}
 
 	g_in_preload = 1;
-	uint64_t now = now_ns();
-	uint64_t deadline = (timeout > 0) ? now + (uint64_t)timeout * 1000000ULL : 0;
-	uint64_t spin_until = (g_spin_us > 0) ? now + (uint64_t)g_spin_us * 1000ULL : 0;
-	for (;;) {
-		int total = collect_nk_epoll_events(t, events, maxevents);
-		if (total < maxevents && kern_cnt > 0) {
+	int total = collect_nk_epoll_events(t, events, maxevents);
+	if (total > 0) {
+		if (kern_cnt > 0 && total < maxevents && (timeout == 0 || ++t->kern_poll_skip >= 32)) {
+			t->kern_poll_skip = 0;
 			int kn = use_pwait
 				? real_epoll_pwait(epfd, events + total, maxevents - total, 0, sigmask)
 				: real_epoll_wait(epfd, events + total, maxevents - total, 0);
 			if (kn > 0)
 				total += kn;
-			else if (kn < 0 && total == 0) {
+		}
+		g_in_preload = 0;
+		return total;
+	}
+	if (kern_cnt > 0) {
+		t->kern_poll_skip = 0;
+		int kn = use_pwait
+			? real_epoll_pwait(epfd, events, maxevents, 0, sigmask)
+			: real_epoll_wait(epfd, events, maxevents, 0);
+		if (kn != 0) {
+			g_in_preload = 0;
+			return kn;
+		}
+	}
+	if (timeout == 0) {
+		g_in_preload = 0;
+		return 0;
+	}
+
+	uint64_t now = now_ns();
+	uint64_t deadline = (timeout > 0) ? now + (uint64_t)timeout * 1000000ULL : 0;
+	uint64_t spin_until = (g_spin_us > 0) ? now + (uint64_t)g_spin_us * 1000ULL : 0;
+	for (;;) {
+		while (spin_until != 0 && now < spin_until) {
+			total = collect_nk_epoll_events(t, events, maxevents);
+			if (total > 0) {
 				g_in_preload = 0;
-				return -1;
+				return total;
+			}
+			now = now_ns();
+			if (timeout > 0 && now >= deadline) {
+				g_in_preload = 0;
+				return 0;
 			}
 		}
-		if (total > 0 || timeout == 0) {
-			g_in_preload = 0;
-			return total;
-		}
-		now = now_ns();
 		if (timeout > 0 && now >= deadline) {
 			g_in_preload = 0;
 			return 0;
 		}
-		if (spin_until != 0 && now < spin_until)
-			continue;
 		if (kern_cnt > 0) {
 			int kn = use_pwait
 				? real_epoll_pwait(epfd, events, maxevents, 1, sigmask)
@@ -1215,8 +1245,17 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 		} else {
 			sleep_us(200);
 		}
-		if (g_spin_us > 0)
-			spin_until = now_ns() + (uint64_t)g_spin_us * 1000ULL;
+		total = collect_nk_epoll_events(t, events, maxevents);
+		if (total > 0) {
+			g_in_preload = 0;
+			return total;
+		}
+		now = now_ns();
+		if (timeout > 0 && now >= deadline) {
+			g_in_preload = 0;
+			return 0;
+		}
+		spin_until = (g_spin_us > 0) ? now + (uint64_t)g_spin_us * 1000ULL : 0;
 	}
 }
 
