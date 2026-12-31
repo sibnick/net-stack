@@ -34,6 +34,7 @@
 #include "netkraft/plat/host/host_abi.h"
 
 #define NK_MAX_FDS     65536
+#define NK_MAX_NK_FDS  65536
 #define NK_MAX_PORTS   64
 #define NK_MAX_EPOLLS  128
 #define NK_MAX_EP_FDS  4096
@@ -101,6 +102,7 @@ struct nk_ep_entry {
 	epoll_data_t data;
 	uint32_t last_ready;
 	int oneshot_armed;
+	uint8_t in_ready;
 };
 
 struct nk_ep_table {
@@ -111,6 +113,11 @@ struct nk_ep_table {
 	int max_slot;
 	uint32_t kern_poll_skip;
 	struct nk_ep_entry *entries;
+	int *fd_slot;
+	int *ready_q;
+	int ready_head;
+	int ready_tail;
+	int ready_count;
 };
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
@@ -126,7 +133,9 @@ static const struct netkraft_ffm_abi *g_abi = NULL;
 static int g_null_fd = -1;
 
 static struct nk_fd_info g_fds[NK_MAX_FDS];
+static int g_nk_to_pfd[NK_MAX_NK_FDS];
 static struct nk_ep_table g_epolls[NK_MAX_EPOLLS];
+static int g_max_ep_idx = -1;
 
 static void parse_target_ports(const char *s)
 {
@@ -245,13 +254,22 @@ static void preload_cleanup(void)
 		real_close(g_null_fd);
 		g_null_fd = -1;
 	}
+	memset(g_nk_to_pfd, 0, sizeof(g_nk_to_pfd));
 	pthread_mutex_unlock(&g_nk_mu);
 	pthread_mutex_lock(&g_ep_mu);
 	for (int i = 0; i < NK_MAX_EPOLLS; i++) {
 		free(g_epolls[i].entries);
+		free(g_epolls[i].fd_slot);
+		free(g_epolls[i].ready_q);
 		g_epolls[i].entries = NULL;
+		g_epolls[i].fd_slot = NULL;
+		g_epolls[i].ready_q = NULL;
+		g_epolls[i].ready_head = 0;
+		g_epolls[i].ready_tail = 0;
+		g_epolls[i].ready_count = 0;
 		g_epolls[i].used = 0;
 	}
+	g_max_ep_idx = -1;
 	pthread_mutex_unlock(&g_ep_mu);
 }
 
@@ -301,12 +319,60 @@ static short nk_ready_to_poll(int r)
 	return ev;
 }
 
+static void ep_push_ready_locked(struct nk_ep_table *t, int slot)
+{
+	if (!t->ready_q || t->entries[slot].in_ready || t->ready_count >= NK_MAX_EP_FDS)
+		return;
+	t->entries[slot].in_ready = 1;
+	t->ready_q[t->ready_tail] = slot;
+	t->ready_tail = (t->ready_tail + 1) % NK_MAX_EP_FDS;
+	t->ready_count++;
+}
+
+static void ep_enqueue_dirty_locked(int nk_fd, int rmask)
+{
+	if (nk_fd < 0 || nk_fd >= NK_MAX_NK_FDS)
+		return;
+	int pfd_p1 = g_nk_to_pfd[nk_fd];
+	if (pfd_p1 <= 0)
+		return;
+	int pfd = pfd_p1 - 1;
+	uint32_t cur = nk_ready_to_epoll(rmask);
+	if (cur == 0)
+		return;
+	for (int i = 0; i <= g_max_ep_idx; i++) {
+		struct nk_ep_table *t = &g_epolls[i];
+		if (!t->used || !t->fd_slot || !t->entries)
+			continue;
+		int sp1 = t->fd_slot[pfd];
+		if (sp1 <= 0)
+			continue;
+		int slot = sp1 - 1;
+		struct nk_ep_entry *e = &t->entries[slot];
+		if (e->used && (!(e->events & EPOLLONESHOT) || e->oneshot_armed)
+		    && ((cur & e->events) != 0)) {
+			ep_push_ready_locked(t, slot);
+		}
+	}
+}
+
+/* Caller holds g_nk_mu and must NOT already hold g_ep_mu. */
 static void pump_nk_locked(void)
 {
 	if (g_abi == NULL)
 		return;
 	int pairs[256];
-	g_abi->poll_events_shard(0, pairs, 128);
+	for (int round = 0; round < 4; round++) {
+		int n = g_abi->poll_events_shard(0, pairs, 128);
+		if (n <= 0)
+			break;
+		pthread_mutex_lock(&g_ep_mu);
+		for (int k = 0; k < n; k++)
+			ep_enqueue_dirty_locked(pairs[k * 2], pairs[k * 2 + 1]);
+		pthread_mutex_unlock(&g_ep_mu);
+		if (n < 128)
+			break;
+	}
 }
 
 /* ------------------------------------------------------------------------- */
@@ -332,38 +398,56 @@ static struct nk_ep_table *ep_find_locked(int epfd, int create)
 	t->max_slot = -1;
 	t->kern_poll_skip = 0;
 	t->entries = NULL;
+	t->fd_slot = NULL;
+	t->ready_q = NULL;
+	t->ready_head = 0;
+	t->ready_tail = 0;
+	t->ready_count = 0;
+	if (free_idx > g_max_ep_idx)
+		g_max_ep_idx = free_idx;
 	return t;
 }
 
 static void ep_remove_fd_all(int fd)
 {
+	if (fd < 0 || fd >= NK_MAX_FDS)
+		return;
 	pthread_mutex_lock(&g_ep_mu);
-	for (int i = 0; i < NK_MAX_EPOLLS; i++) {
+	for (int i = 0; i <= g_max_ep_idx; i++) {
 		struct nk_ep_table *t = &g_epolls[i];
-		if (!t->used || !t->entries)
+		if (!t->used || !t->entries || !t->fd_slot)
 			continue;
-		for (int j = 0; j <= t->max_slot; j++) {
-			if (t->entries[j].used && t->entries[j].fd == fd) {
-				t->entries[j].used = 0;
+		int sp1 = t->fd_slot[fd];
+		if (sp1 > 0) {
+			int slot = sp1 - 1;
+			t->fd_slot[fd] = 0;
+			if (t->entries[slot].used) {
+				t->entries[slot].used = 0;
 				if (t->nk_fds > 0)
 					t->nk_fds--;
 			}
+			while (t->max_slot >= 0 && !t->entries[t->max_slot].used)
+				t->max_slot--;
 		}
-		while (t->max_slot >= 0 && !t->entries[t->max_slot].used)
-			t->max_slot--;
 	}
-	if (fd >= 0 && fd < NK_MAX_FDS)
-		g_fds[fd].epoll_refs = 0;
+	g_fds[fd].epoll_refs = 0;
 	pthread_mutex_unlock(&g_ep_mu);
 }
 
 static void ep_drop_epfd(int epfd)
 {
 	pthread_mutex_lock(&g_ep_mu);
-	for (int i = 0; i < NK_MAX_EPOLLS; i++) {
+	for (int i = 0; i <= g_max_ep_idx; i++) {
 		if (g_epolls[i].used && g_epolls[i].epfd == epfd) {
 			free(g_epolls[i].entries);
+			free(g_epolls[i].fd_slot);
+			free(g_epolls[i].ready_q);
 			g_epolls[i].entries = NULL;
+			g_epolls[i].fd_slot = NULL;
+			g_epolls[i].ready_q = NULL;
+			g_epolls[i].ready_head = 0;
+			g_epolls[i].ready_tail = 0;
+			g_epolls[i].ready_count = 0;
 			g_epolls[i].used = 0;
 			g_epolls[i].epfd = -1;
 			g_epolls[i].kernel_fds = 0;
@@ -372,80 +456,115 @@ static void ep_drop_epfd(int epfd)
 			g_epolls[i].kern_poll_skip = 0;
 		}
 	}
+	while (g_max_ep_idx >= 0 && !g_epolls[g_max_ep_idx].used)
+		g_max_ep_idx--;
 	pthread_mutex_unlock(&g_ep_mu);
 }
 
 static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 {
+	int need_nk = (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD);
+	if (need_nk)
+		pthread_mutex_lock(&g_nk_mu);
 	pthread_mutex_lock(&g_ep_mu);
 	struct nk_ep_table *t = ep_find_locked(epfd, op == EPOLL_CTL_ADD);
 	if (!t) {
 		pthread_mutex_unlock(&g_ep_mu);
+		if (need_nk)
+			pthread_mutex_unlock(&g_nk_mu);
 		errno = (op == EPOLL_CTL_ADD) ? ENOMEM : ENOENT;
 		return -1;
 	}
 	if (!t->entries && op == EPOLL_CTL_ADD) {
-		t->entries = calloc(NK_MAX_EP_FDS, sizeof(struct nk_ep_entry));
-		if (!t->entries) {
+		struct nk_ep_entry *entries = calloc(NK_MAX_EP_FDS, sizeof(struct nk_ep_entry));
+		int *fd_slot = calloc(NK_MAX_FDS, sizeof(int));
+		int *ready_q = calloc(NK_MAX_EP_FDS, sizeof(int));
+		if (!entries || !fd_slot || !ready_q) {
+			free(entries);
+			free(fd_slot);
+			free(ready_q);
 			pthread_mutex_unlock(&g_ep_mu);
+			if (need_nk)
+				pthread_mutex_unlock(&g_nk_mu);
 			errno = ENOMEM;
 			return -1;
 		}
+		t->entries = entries;
+		t->fd_slot = fd_slot;
+		t->ready_q = ready_q;
+		t->ready_head = 0;
+		t->ready_tail = 0;
+		t->ready_count = 0;
 	}
-	if (!t->entries) {
+	if (!t->entries || !t->fd_slot) {
 		pthread_mutex_unlock(&g_ep_mu);
+		if (need_nk)
+			pthread_mutex_unlock(&g_nk_mu);
 		errno = ENOENT;
 		return -1;
 	}
 
-	int match = -1;
-	int free_slot = -1;
-	for (int j = 0; j < NK_MAX_EP_FDS; j++) {
-		if (t->entries[j].used && t->entries[j].fd == fd) {
-			match = j;
-			break;
-		}
-		if (!t->entries[j].used && free_slot < 0)
-			free_slot = j;
-	}
+	int sp1 = (fd >= 0 && fd < NK_MAX_FDS) ? t->fd_slot[fd] : 0;
+	int match = (sp1 > 0) ? (sp1 - 1) : -1;
 
 	if (op == EPOLL_CTL_ADD) {
 		if (!ev) {
 			pthread_mutex_unlock(&g_ep_mu);
+			pthread_mutex_unlock(&g_nk_mu);
 			errno = EINVAL;
 			return -1;
 		}
 		if (match >= 0) {
 			pthread_mutex_unlock(&g_ep_mu);
+			pthread_mutex_unlock(&g_nk_mu);
 			errno = EEXIST;
 			return -1;
 		}
+		int free_slot = -1;
+		for (int j = 0; j < NK_MAX_EP_FDS; j++) {
+			if (!t->entries[j].used) {
+				free_slot = j;
+				break;
+			}
+		}
 		if (free_slot < 0) {
 			pthread_mutex_unlock(&g_ep_mu);
+			pthread_mutex_unlock(&g_nk_mu);
 			errno = ENOSPC;
 			return -1;
 		}
+		uint8_t was_in_ready = t->entries[free_slot].in_ready;
 		t->entries[free_slot].used = 1;
 		t->entries[free_slot].fd = fd;
 		t->entries[free_slot].events = ev->events | EPOLLERR | EPOLLHUP;
 		t->entries[free_slot].data = ev->data;
 		t->entries[free_slot].last_ready = 0;
 		t->entries[free_slot].oneshot_armed = 1;
+		t->entries[free_slot].in_ready = was_in_ready;
+		t->fd_slot[fd] = free_slot + 1;
 		if (free_slot > t->max_slot)
 			t->max_slot = free_slot;
 		t->nk_fds++;
 		g_fds[fd].epoll_refs++;
+		if (g_abi && is_nk_fd(fd)) {
+			uint32_t cur = nk_ready_to_epoll(g_abi->ready(g_fds[fd].nk_fd));
+			if ((cur & t->entries[free_slot].events) != 0)
+				ep_push_ready_locked(t, free_slot);
+		}
 		pthread_mutex_unlock(&g_ep_mu);
+		pthread_mutex_unlock(&g_nk_mu);
 		return 0;
 	}
 	if (op == EPOLL_CTL_MOD) {
 		if (!ev) {
 			pthread_mutex_unlock(&g_ep_mu);
+			pthread_mutex_unlock(&g_nk_mu);
 			errno = EINVAL;
 			return -1;
 		}
 		if (match < 0) {
 			pthread_mutex_unlock(&g_ep_mu);
+			pthread_mutex_unlock(&g_nk_mu);
 			errno = ENOENT;
 			return -1;
 		}
@@ -453,7 +572,13 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		t->entries[match].data = ev->data;
 		t->entries[match].last_ready = 0;
 		t->entries[match].oneshot_armed = 1;
+		if (g_abi && is_nk_fd(fd)) {
+			uint32_t cur = nk_ready_to_epoll(g_abi->ready(g_fds[fd].nk_fd));
+			if ((cur & t->entries[match].events) != 0)
+				ep_push_ready_locked(t, match);
+		}
 		pthread_mutex_unlock(&g_ep_mu);
+		pthread_mutex_unlock(&g_nk_mu);
 		return 0;
 	}
 	if (op == EPOLL_CTL_DEL) {
@@ -462,6 +587,7 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 			errno = ENOENT;
 			return -1;
 		}
+		t->fd_slot[fd] = 0;
 		t->entries[match].used = 0;
 		if (t->nk_fds > 0)
 			t->nk_fds--;
@@ -473,6 +599,8 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		return 0;
 	}
 	pthread_mutex_unlock(&g_ep_mu);
+	if (need_nk)
+		pthread_mutex_unlock(&g_nk_mu);
 	errno = EINVAL;
 	return -1;
 }
@@ -486,16 +614,21 @@ static int collect_nk_epoll_events(struct nk_ep_table *t, struct epoll_event *ou
 	pthread_mutex_lock(&g_nk_mu);
 	pump_nk_locked();
 	pthread_mutex_lock(&g_ep_mu);
-	for (int j = 0; j <= t->max_slot && count < maxev; j++) {
-		struct nk_ep_entry *e = &t->entries[j];
-		if (!e->used)
+	if (!t->used || !t->entries || !t->ready_q || t->ready_count == 0) {
+		pthread_mutex_unlock(&g_ep_mu);
+		pthread_mutex_unlock(&g_nk_mu);
+		return 0;
+	}
+	int to_check = t->ready_count;
+	while (to_check > 0 && count < maxev && t->ready_count > 0) {
+		int slot = t->ready_q[t->ready_head];
+		t->ready_head = (t->ready_head + 1) % NK_MAX_EP_FDS;
+		t->ready_count--;
+		to_check--;
+		struct nk_ep_entry *e = &t->entries[slot];
+		e->in_ready = 0;
+		if (!e->used || !is_nk_fd(e->fd))
 			continue;
-		if (!is_nk_fd(e->fd)) {
-			e->used = 0;
-			if (t->nk_fds > 0)
-				t->nk_fds--;
-			continue;
-		}
 		if ((e->events & EPOLLONESHOT) && !e->oneshot_armed)
 			continue;
 		uint32_t cur = nk_ready_to_epoll(g_abi->ready(g_fds[e->fd].nk_fd));
@@ -508,6 +641,8 @@ static int collect_nk_epoll_events(struct nk_ep_table *t, struct epoll_event *ou
 			count++;
 			if (want & EPOLLONESHOT)
 				e->oneshot_armed = 0;
+			else if (!(want & EPOLLET))
+				ep_push_ready_locked(t, slot);
 		}
 	}
 	pthread_mutex_unlock(&g_ep_mu);
@@ -591,6 +726,8 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	g_fds[fd].nk_fd = nk_fd;
 	g_fds[fd].local_ip_be = ip_be;
 	g_fds[fd].local_port = port;
+	if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS)
+		g_nk_to_pfd[nk_fd] = fd + 1;
 	pthread_mutex_unlock(&g_nk_mu);
 	g_in_preload = 0;
 	return 0;
@@ -654,6 +791,11 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 			g_fds[pfd].local_port = g_fds[fd].local_port;
 			g_fds[pfd].peer_ip_be = pip;
 			g_fds[pfd].peer_port = (uint16_t)pport;
+			if (nk_cfd >= 0 && nk_cfd < NK_MAX_NK_FDS) {
+				pthread_mutex_lock(&g_nk_mu);
+				g_nk_to_pfd[nk_cfd] = pfd + 1;
+				pthread_mutex_unlock(&g_nk_mu);
+			}
 
 			if (addr && addrlen) {
 				if (g_fds[fd].is_ipv6 && *addrlen >= sizeof(struct sockaddr_in6)) {
@@ -720,7 +862,10 @@ int close(int fd)
 			g_in_preload = 1;
 			ep_remove_fd_all(fd);
 			pthread_mutex_lock(&g_nk_mu);
-			g_abi->close(g_fds[fd].nk_fd);
+			int old_nk = g_fds[fd].nk_fd;
+			if (old_nk >= 0 && old_nk < NK_MAX_NK_FDS)
+				g_nk_to_pfd[old_nk] = 0;
+			g_abi->close(old_nk);
 			pthread_mutex_unlock(&g_nk_mu);
 			memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
 			int rc = real_close(fd);
