@@ -27,7 +27,7 @@ import netkraft.net.flow_steer : FlowSteerConfig, MAX_FLOW_SHARDS;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.net.ipv6.dispatch : Ipv6Config;
 import netkraft.net.ipv6.route : isZeroIp6;
-import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, MAP_ANONYMOUS,
+import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, XdpStatistics, MAP_ANONYMOUS,
     MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE;
 import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice,
     openTapDevice;
@@ -104,7 +104,8 @@ extern (C) struct NetkraftShardStats
     uint free_umem_frames;
     uint zero_copy;
     uint tx_csum_offload;
-    uint reserved;
+    uint xdp_tx_invalid_descs;
+    uint xdp_rx_ring_full;
 }
 
 extern (C) struct NetkraftHostStats
@@ -481,6 +482,8 @@ private extern (C) @trusted @nogc nothrow
         return HostFfmOps.recv(g_rt.shards[s], fd, buf, len);
     }
 
+    /// Thread affinity: callers must run on the owner thread of the fd shard.
+    /// AF_XDP TX producer state is non-atomic.
     long host_ffm_send(int fd, const(ubyte)* data, size_t len, int flushNow)
     {
         if (!g_rt.running)
@@ -495,6 +498,7 @@ private extern (C) @trusted @nogc nothrow
         return HostFfmOps.send(g_rt.shards[s], g_rt.fdQueues[s], fd, data, len, nowMs, flushNow);
     }
 
+    /// Thread affinity: callers must run on the owner thread of the fd shard.
     int host_ffm_shutdown_wr(int fd)
     {
         if (!g_rt.running)
@@ -508,6 +512,7 @@ private extern (C) @trusted @nogc nothrow
         return HostFfmOps.shutdownWr(g_rt.shards[s], g_rt.fdQueues[s], fd, nowMs);
     }
 
+    /// Thread affinity: callers must run on the owner thread of the fd shard.
     int host_ffm_close(int fd)
     {
         if (!g_rt.running)
@@ -536,6 +541,7 @@ private extern (C) @trusted @nogc nothrow
         return host_ffm_flush_tx_shard(0);
     }
 
+    /// Thread affinity: callers must run on the owner thread of shard.
     int host_ffm_flush_tx_shard(int shard)
     {
         if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
@@ -563,6 +569,7 @@ private extern (C) @trusted @nogc nothrow
         return cast(int) g_rt.fdQueues[shard].flushAllTx();
     }
 
+    /// Thread affinity: callers must run on the owner thread of shard.
     int host_ffm_poll_events_shard(int shard, int* outPairs, int maxEvents)
     {
         if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
@@ -1450,6 +1457,19 @@ private void fillStatsInto(NetkraftHostStats* dst, ulong seqVal) @trusted @nogc 
             ds.tx_pending = cast(uint) g_rt.xdpQueues[s].txPending();
             ds.free_umem_frames = g_rt.xdpQueues[s].freeFrameCount();
             ds.zero_copy = g_rt.xdpQueues[s].isZeroCopy() ? 1u : 0u;
+            XdpStatistics xst;
+            if (g_rt.xdpQueues[s].readStatistics(xst))
+            {
+                ds.xdp_tx_invalid_descs = xst.tx_invalid_descs > uint.max
+                    ? uint.max : cast(uint) xst.tx_invalid_descs;
+                ds.xdp_rx_ring_full = xst.rx_ring_full > uint.max
+                    ? uint.max : cast(uint) xst.rx_ring_full;
+            }
+            else
+            {
+                ds.xdp_tx_invalid_descs = 0;
+                ds.xdp_rx_ring_full = 0;
+            }
         }
         else if (g_rt.fdQueues !is null)
         {
@@ -1457,8 +1477,14 @@ private void fillStatsInto(NetkraftHostStats* dst, ulong seqVal) @trusted @nogc 
             ds.tx_pending = cast(uint) g_rt.fdQueues[s].txPending();
             ds.free_umem_frames = 0;
             ds.zero_copy = 0;
+            ds.xdp_tx_invalid_descs = 0;
+            ds.xdp_rx_ring_full = 0;
         }
-        ds.reserved = 0;
+        else
+        {
+            ds.xdp_tx_invalid_descs = 0;
+            ds.xdp_rx_ring_full = 0;
+        }
     }
     foreach (s; n .. NK_HOST_STATS_MAX_SHARDS)
         dst.shards[s] = NetkraftShardStats.init;

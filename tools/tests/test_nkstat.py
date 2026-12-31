@@ -66,7 +66,8 @@ def _build_snapshot(
             4000 - i,
             1,
             0,
-            0,
+            7 + i,
+            11 + i,
         )
     return bytes(buf)
 
@@ -98,7 +99,7 @@ class NkstatTests(unittest.TestCase):
         for i in range(3):
             base = 64 + i * 80
             struct.pack_into(
-                "<QQQQQIIIIIIIII",
+                "<QQQQQIIIIIIIIII",
                 raw,
                 base,
                 10000 + i * 100 + 1,
@@ -114,7 +115,8 @@ class NkstatTests(unittest.TestCase):
                 600 + i,
                 i & 1,
                 (i + 1) & 1,
-                0,
+                70 + i,
+                80 + i,
             )
 
         snap = nkstat.decode_stats(bytes(raw))
@@ -135,6 +137,8 @@ class NkstatTests(unittest.TestCase):
             self.assertEqual(s["free_umem_frames"], 600 + i)
             self.assertEqual(s["zero_copy"], i & 1)
             self.assertEqual(s["tx_csum_offload"], (i + 1) & 1)
+            self.assertEqual(s["xdp_tx_invalid_descs"], 70 + i)
+            self.assertEqual(s["xdp_rx_ring_full"], 80 + i)
 
     def test_decode_and_format_show_and_prom(self) -> None:
         raw = _build_snapshot()
@@ -153,6 +157,8 @@ class NkstatTests(unittest.TestCase):
         prom = nkstat.format_prom(snap)
         self.assertIn('netkraft_shard_rx_frames_total{shard="0"} 1000', prom)
         self.assertIn('netkraft_shard_tx_frames_total{shard="1"} 2001', prom)
+        self.assertIn('netkraft_shard_xdp_tx_invalid_descs_total{shard="0"} 7', prom)
+        self.assertIn('netkraft_shard_xdp_rx_ring_full_total{shard="1"} 12', prom)
         self.assertIn("netkraft_mtu_bytes 1500", prom)
         self.assertIn("netkraft_ring_bytes 524288", prom)
 

@@ -1,6 +1,7 @@
 /* Smoke test for build/libnetkraft.so C headers and FFM v4 registry ABI. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,8 @@ int main(void)
 	assert(sizeof(struct netkraft_ffm_abi) == 208u);
 	assert(sizeof(struct netkraft_host_config) == 80u);
 	assert(sizeof(struct netkraft_shard_stats) == 80u);
+	assert(offsetof(struct netkraft_shard_stats, xdp_tx_invalid_descs) == 72u);
+	assert(offsetof(struct netkraft_shard_stats, xdp_rx_ring_full) == 76u);
 	assert(sizeof(struct netkraft_host_stats) == 1344u);
 	assert(NK_HOST_ABI_VERSION == 2u);
 	assert(NK_HOST_CONFIG_V1_SIZE == 64u);
