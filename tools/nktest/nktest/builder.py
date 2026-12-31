@@ -219,6 +219,74 @@ def _build_host_binary(
     )
 
 
+def _detect_ldc2() -> str:
+    env_ldc = os.environ.get("LDC2", "").strip()
+    if env_ldc:
+        return env_ldc
+    preferred = Path("/home/nikolay/dlang/ldc-1.43.0/bin/ldc2")
+    if preferred.is_file():
+        return str(preferred)
+    return "ldc2"
+
+
+def _build_host_xdp_binary(
+    sample: SampleSpec,
+    cell: MatrixCell,
+    log_path: Path,
+    no_cache: bool = False,
+) -> BuildArtifact:
+    """Build dynamic build/netkraft_host_xdp and build/xdp_port_steer.bpf.o."""
+    host_bin = REPO_ROOT / "build" / "netkraft_host_xdp"
+    bpf_obj = REPO_ROOT / "build" / "xdp_port_steer.bpf.o"
+    marker = REPO_ROOT / "build" / ".netkraft_host_xdp.hash"
+    main_d = REPO_ROOT / "samples" / "host" / "main.d"
+    bpf_c = REPO_ROOT / "src" / "netkraft" / "plat" / "host" / "xdp_port_steer.bpf.c"
+    hash_text = (
+        "host-xdp\n"
+        + main_d.read_text(encoding="utf-8")
+        + bpf_c.read_text(encoding="utf-8")
+    )
+    build_hash = compute_build_hash(sample, hash_text, None)
+    if (
+        not no_cache
+        and host_bin.is_file()
+        and bpf_obj.is_file()
+        and marker.is_file()
+        and marker.read_text(encoding="utf-8").strip() == build_hash
+    ):
+        return BuildArtifact(
+            build_hash=build_hash,
+            kernel_path=host_bin,
+            initrd_path=bpf_obj,
+            defconfig_path=REPO_ROOT / "Makefile",
+            build_dir=host_bin.parent,
+            cached=True,
+        )
+
+    ldc2 = _detect_ldc2()
+    cmd = ["make", "-C", str(REPO_ROOT), f"LDC2={ldc2}", "host-xdp", "xdp-bpf"]
+    with open(log_path, "w", encoding="utf-8") as log_fh:
+        log_fh.write(f"# CMD: {' '.join(cmd)}\n")
+        proc = subprocess.run(
+            cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True, check=False
+        )
+    if proc.returncode != 0 or not host_bin.is_file() or not bpf_obj.is_file():
+        raise RuntimeError(
+            f"Host AF_XDP build failed for {cell.cell_id} "
+            f"(rc={proc.returncode}), see {log_path}"
+        )
+    marker.write_text(build_hash, encoding="utf-8")
+
+    return BuildArtifact(
+        build_hash=build_hash,
+        kernel_path=host_bin,
+        initrd_path=bpf_obj,
+        defconfig_path=REPO_ROOT / "Makefile",
+        build_dir=host_bin.parent,
+        cached=False,
+    )
+
+
 def _build_variant_host_binary(
     sample: SampleSpec,
     cell: MatrixCell,
@@ -389,6 +457,8 @@ def build_cell(
     no_cache: bool = False,
 ) -> BuildArtifact:
     """Build the unikernel (or Linux host binary) locally for one matrix cell."""
+    if cell.driver_name == "host-xdp":
+        return _build_host_xdp_binary(sample, cell, log_path, no_cache=no_cache)
     if cell.driver_name == "host" or sample.kind == "host":
         return _build_host_binary(sample, cell, log_path, no_cache=no_cache)
     if variant_spec(sample, cell).get("build") == "nk-guest":

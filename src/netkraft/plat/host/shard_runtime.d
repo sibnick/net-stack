@@ -589,7 +589,12 @@ private extern (C) @trusted @nogc nothrow
                     drainEventFd(wfd);
                     return 1;
                 }
-                if (rxFd >= 0)
+                if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.xdpQueues !is null)
+                {
+                    if (g_rt.xdpQueues[shard].hasRxPending())
+                        return 1;
+                }
+                else if (rxFd >= 0)
                 {
                     pollfd rp = {rxFd, POLLIN, 0};
                     if (poll(&rp, 1, 0) > 0)
@@ -603,6 +608,12 @@ private extern (C) @trusted @nogc nothrow
         {
             atomicStore!(MemoryOrder.rel)(g_rt.sleepingFlags[shard], 0u);
             drainEventFd(wfd);
+            return 1;
+        }
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.xdpQueues !is null
+                && g_rt.xdpQueues[shard].hasRxPending())
+        {
+            atomicStore!(MemoryOrder.rel)(g_rt.sleepingFlags[shard], 0u);
             return 1;
         }
 
@@ -794,6 +805,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         }
         AfXdpConfig xcfg;
         foreach (ushort s; 0 .. nq)
+            g_rt.xdpQueues[s] = AfXdpQueue.init;
+        foreach (ushort s; 0 .. nq)
         {
             if (!g_rt.xdpQueues[s].open(devName, s, xcfg))
             {
@@ -805,7 +818,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         const(char)[] bpfPath = bpfEnv !is null && bpfEnv[0] != '\0'
             ? bpfEnv[0 .. strlen(bpfEnv)]
             : DEFAULT_XDP_BPF_OBJ;
-        if (!g_rt.steer.attach(devName, bpfPath, g_rt.localIpBe, true))
+        if (!g_rt.steer.attach(devName, bpfPath, g_rt.localIpBe, false))
         {
             netkraft_host_shutdown();
             return null;

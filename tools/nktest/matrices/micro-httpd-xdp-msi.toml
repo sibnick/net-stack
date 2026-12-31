@@ -1,0 +1,16 @@
+# micro-httpd with NetKraft over AF_XDP on the msi host (multi-queue veth).
+# Compares 1 queue and 4 queues with XDP eBPF port steering. [Ticket 83760a77c1]
+#
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-xdp-msi.toml --conns 64 --run-id xdp-veth-c64
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-xdp-msi.toml --conns 256 --run-id xdp-veth-c256
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/micro-httpd-xdp-msi.toml --conns 512 --run-id xdp-veth-c512
+
+samples = ["micro-httpd-host"]
+envs = ["host-xdp:msi"]
+vcpus = [4]
+queues = [1, 4]
+suites = ["smoke", "bench"]
+bench_paths = ["/", "/user/42", "POST /user"]
+conns = 64
+duration = 15
+threads = 4

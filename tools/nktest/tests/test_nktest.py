@@ -912,6 +912,72 @@ class NktestFunctionalTests(unittest.TestCase):
         dry = json.loads(res_dry.stdout)
         self.assertEqual(dry["cells"][0]["suites"], ["functional"])
 
+    def test_host_xdp_matrix_config_and_dry_run(self) -> None:
+        from nktest.config import load_matrix_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "env.toml"
+            cfg_path.write_text(
+                "[hosts.msi]\n"
+                'ssh_target = "msi"\n'
+                'xdp_mode = "veth"\n'
+                'xdp_if = "nkxdp0"\n'
+                'xdp_peer_if = "nkxdp1"\n'
+                'xdp_client_netns = "nkxdp-cli"\n'
+                'xdp_ip = "10.92.0.2"\n'
+                'xdp_peer_ip = "10.92.0.1"\n'
+                "xdp_spin_us = 25\n"
+                'xdp_nic_if = "enp61s0"\n',
+                encoding="utf-8",
+            )
+            cfg = load_env_config(cfg_path)
+        host = cfg.hosts["msi"]
+        self.assertEqual(host.xdp_mode, "veth")
+        self.assertEqual(host.xdp_if, "nkxdp0")
+        self.assertEqual(host.xdp_spin_us, 25)
+        self.assertEqual(host.xdp_nic_if, "enp61s0")
+
+        plan = expand_matrix(
+            samples=["micro-httpd-host"],
+            envs=["host-xdp:msi", "host-xdp:msi:nic"],
+            vcpus_list=[4],
+            queues_list=[1, 4],
+            suites=["smoke", "bench"],
+            env_cfg=cfg,
+        )
+        self.assertEqual(len(plan.cells), 4)
+        self.assertEqual(plan.estimated_cost_usd, 0.0)
+        self.assertEqual(plan.cells[0].driver_name, "host-xdp")
+        self.assertEqual(plan.cells[0].host_alias, "msi")
+        self.assertEqual(plan.cells[2].host_alias, "msi:nic")
+
+        matrix_path = NKTEST_ROOT / "matrices" / "micro-httpd-xdp-msi.toml"
+        m = load_matrix_file(matrix_path)
+        self.assertEqual(m["envs"], ["host-xdp:msi"])
+        self.assertEqual(m["queues"], [1, 4])
+        self.assertEqual(m["bench_paths"], ["/", "/user/42", "POST /user"])
+
+        cli = str(NKTEST_ROOT / "nktest.py")
+        res_dry = subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "run",
+                "--config",
+                str(NKTEST_ROOT / "env.example.toml"),
+                "--matrix",
+                str(matrix_path),
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        dry = json.loads(res_dry.stdout)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["cell_count"], 2)
+        self.assertEqual(dry["estimated_cost_usd"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
