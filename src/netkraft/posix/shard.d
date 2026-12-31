@@ -282,6 +282,18 @@ struct SocketShardT(SocketLimits L = TestLimits)
         return initialized ? table.earliestTimerDeadlineMs() : ulong.max;
     }
 
+    /// Attaches caller-owned mmap TX and RX ring arenas to this shard's table.
+    bool attachRingArenas(ubyte[] txArena, ubyte[] rxArena, size_t ringBytes) @trusted
+    {
+        return table.attachRingArenas(txArena, rxArena, ringBytes);
+    }
+
+    /// Returns the active per-socket TX/RX ring size in bytes.
+    size_t effectiveRingBytes() const pure
+    {
+        return table.effectiveRingBytes();
+    }
+
     /// Returns true when fd belongs to this shard's descriptor range.
     bool ownsFd(int fd) const pure
     {

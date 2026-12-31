@@ -20,7 +20,7 @@ import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC,
     NK_FFM_V4_SIZE, NK_FFM_VERSION_4, beToIpv4, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
-import netkraft.meta.config : ServeLimits, SocketLimits;
+import netkraft.meta.config : ScaleLimits, ServeLimits, SocketLimits;
 import netkraft.net.flow_steer : FlowSteerConfig, MAX_FLOW_SHARDS;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, MAP_ANONYMOUS,
@@ -36,7 +36,11 @@ import netkraft.posix.shard : ArpPropagationBus, SocketShardT;
 @safe @nogc nothrow:
 
 /// Host ABI version matching host_abi.h.
-enum uint NK_HOST_ABI_VERSION = 1u;
+enum uint NK_HOST_ABI_VERSION = 2u;
+enum size_t NK_HOST_CONFIG_V1_SIZE = 64;
+enum uint NK_HOST_DEFAULT_RING_BYTES = 64u * 1024u;
+enum uint NK_HOST_MIN_RING_BYTES = 4u * 1024u;
+enum uint NK_HOST_MAX_RING_BYTES = 4u * 1024u * 1024u;
 
 /// Backend selector matching enum netkraft_host_backend in host_abi.h.
 enum uint NK_HOST_BACKEND_LOOPBACK = 0u;
@@ -47,8 +51,8 @@ enum uint NK_HOST_BACKEND_AF_XDP = 3u;
 /// Maximum shards supported by HostShardRuntime.
 enum ushort HOST_MAX_SHARDS = MAX_FLOW_SHARDS;
 
-/// Per-shard limits profile (2048 TCP slots, 1024 backlog, 4 KiB rings).
-alias HostShardLimits = ServeLimits;
+/// Per-shard limits profile (16,384 TCP slots, 4096 backlog, external mmap rings).
+alias HostShardLimits = ScaleLimits;
 alias HostShard = SocketShardT!HostShardLimits;
 alias HostFfmOps = FfmShardOpsT!HostShardLimits;
 
@@ -68,9 +72,12 @@ extern (C) struct NetkraftHostConfig
     uint spin_us;
     const(ushort)* ports;
     uint port_count;
+    uint ring_bytes;
+    uint max_tcp_per_shard;
+    ulong flags;
 }
 
-static assert(NetkraftHostConfig.sizeof == 64);
+static assert(NetkraftHostConfig.sizeof == 80);
 static assert(NetkraftHostConfig.dev_name.offsetof == 8);
 static assert(NetkraftHostConfig.ip_be.offsetof == 16);
 static assert(NetkraftHostConfig.mac.offsetof == 28);
@@ -78,6 +85,9 @@ static assert(NetkraftHostConfig.queues.offsetof == 36);
 static assert(NetkraftHostConfig.spin_us.offsetof == 40);
 static assert(NetkraftHostConfig.ports.offsetof == 48);
 static assert(NetkraftHostConfig.port_count.offsetof == 56);
+static assert(NetkraftHostConfig.ring_bytes.offsetof == 60);
+static assert(NetkraftHostConfig.max_tcp_per_shard.offsetof == 64);
+static assert(NetkraftHostConfig.flags.offsetof == 72);
 
 private enum int MADV_HUGEPAGE = 14;
 private enum int EFD_NONBLOCK = 0x800;
@@ -138,6 +148,12 @@ private struct HostShardState
 {
     HostShard* shards;
     size_t shardsBytes;
+
+    ubyte*[HOST_MAX_SHARDS] txArenas;
+    size_t[HOST_MAX_SHARDS] txArenaBytes;
+    ubyte*[HOST_MAX_SHARDS] rxArenas;
+    size_t[HOST_MAX_SHARDS] rxArenaBytes;
+    size_t activeRingBytes;
 
     AfXdpQueue* xdpQueues;
     size_t xdpQueuesBytes;
@@ -707,9 +723,16 @@ private void closeSecondaryListeners(int upto) @trusted
 /// the registered ABI table pointer. Returns null on error.
 export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfig)* cfg) @trusted @nogc nothrow
 {
-    if (g_rt.running || cfg is null || cfg.struct_size < NetkraftHostConfig.sizeof)
+    if (g_rt.running || cfg is null || cfg.struct_size < NK_HOST_CONFIG_V1_SIZE)
         return null;
     if (cfg.backend > NK_HOST_BACKEND_AF_XDP)
+        return null;
+
+    uint ringBytes = NK_HOST_DEFAULT_RING_BYTES;
+    if (cfg.struct_size >= NetkraftHostConfig.sizeof && cfg.ring_bytes != 0)
+        ringBytes = cfg.ring_bytes;
+    if (ringBytes < NK_HOST_MIN_RING_BYTES || ringBytes > NK_HOST_MAX_RING_BYTES
+            || (ringBytes & (ringBytes - 1)) != 0)
         return null;
 
     ushort nq = cfg.queues == 0 ? 1 : cfg.queues;
@@ -753,6 +776,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     g_rt = HostShardState.init;
     g_rt.backend = cfg.backend;
     g_rt.activeShards = nq;
+    g_rt.activeRingBytes = ringBytes;
     g_rt.spinUs = cfg.spin_us;
     g_rt.localIpBe = ipv4ToBe(ip);
     g_rt.startNs = monotonicNs();
@@ -777,9 +801,21 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         ? FlowSteerConfig.hardwareTrust()
         : FlowSteerConfig.defaultSoftware();
 
+    immutable size_t arenaLen = cast(size_t) HostShardLimits.maxTcp * cast(size_t) ringBytes;
     foreach (ushort s; 0 .. nq)
     {
         if (!g_rt.shards[s].init(s, nq, icfg, steerCfg))
+        {
+            netkraft_host_shutdown();
+            return null;
+        }
+        g_rt.txArenas[s] = cast(ubyte*) allocArena(arenaLen, g_rt.txArenaBytes[s], true);
+        g_rt.rxArenas[s] = cast(ubyte*) allocArena(arenaLen, g_rt.rxArenaBytes[s], true);
+        if (g_rt.txArenas[s] is null || g_rt.rxArenas[s] is null
+                || !g_rt.shards[s].attachRingArenas(
+                    g_rt.txArenas[s][0 .. arenaLen],
+                    g_rt.rxArenas[s][0 .. arenaLen],
+                    ringBytes))
         {
             netkraft_host_shutdown();
             return null;
@@ -980,6 +1016,13 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @no
             return null;
         cfg.spin_us = v;
     }
+    if (const(char)* s = getenv("NETKRAFT_RING_KB"))
+    {
+        uint kb;
+        if (!parseEnvUint(s[0 .. strlen(s)], kb) || kb < 4 || kb > 4096 || (kb & (kb - 1)) != 0)
+            return null;
+        cfg.ring_bytes = kb * 1024u;
+    }
 
     ushort[64] ports;
     uint portCount = 0;
@@ -1035,6 +1078,20 @@ export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
         freeArena(g_rt.shards, g_rt.shardsBytes);
         g_rt.shards = null;
     }
+    foreach (s; 0 .. HOST_MAX_SHARDS)
+    {
+        if (g_rt.txArenas[s] !is null)
+        {
+            freeArena(g_rt.txArenas[s], g_rt.txArenaBytes[s]);
+            g_rt.txArenas[s] = null;
+        }
+        if (g_rt.rxArenas[s] !is null)
+        {
+            freeArena(g_rt.rxArenas[s], g_rt.rxArenaBytes[s]);
+            g_rt.rxArenas[s] = null;
+        }
+    }
+    g_rt.activeRingBytes = 0;
 
     g_rt.activeShards = 0;
     g_rt.localIpBe = 0;
