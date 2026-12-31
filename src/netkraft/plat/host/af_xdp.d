@@ -34,6 +34,11 @@ enum ushort XDP_USE_NEED_WAKEUP = 1 << 3;
 enum ushort XDP_USE_SG = 1 << 4;
 
 enum uint XDP_RING_NEED_WAKEUP = 1 << 0;
+enum uint XDP_UMEM_TX_METADATA_LEN = 1u << 2;
+enum ulong XDP_TXMD_FLAGS_TIMESTAMP = 1UL << 0;
+enum ulong XDP_TXMD_FLAGS_CHECKSUM = 1UL << 1;
+enum uint XDP_PKT_CONTD = 1u << 0;
+enum uint XDP_TX_METADATA = 1u << 1;
 
 enum int XDP_MMAP_OFFSETS = 1;
 enum int XDP_RX_RING = 2;
@@ -99,6 +104,14 @@ extern (C) struct XdpUmemReg
     uint tx_metadata_len;
 }
 
+extern (C) struct XskTxMetadata
+{
+    ulong flags;
+    ushort csum_start;
+    ushort csum_offset;
+    uint reserved;
+}
+
 extern (C) struct XdpDesc
 {
     ulong addr;
@@ -125,6 +138,7 @@ static assert(SockAddrXdp.sizeof == 16);
 static assert(XdpRingOffset.sizeof == 32);
 static assert(XdpMmapOffsets.sizeof == 128);
 static assert(XdpUmemReg.sizeof == 32);
+static assert(XskTxMetadata.sizeof == 16);
 static assert(XdpDesc.sizeof == 16);
 static assert(XdpOptions.sizeof == 4);
 static assert(XdpStatistics.sizeof == 48);
@@ -182,6 +196,8 @@ struct AfXdpConfig
     uint headroom = 0;
     bool forceCopy = false;
     bool useNeedWakeup = true;
+    bool enableTxMetadata = false;
+    bool enableSg = false;
 
     /// Returns true when all ring sizes, frame size, and headroom are valid.
     bool isValid() const
@@ -316,6 +332,9 @@ struct AfXdpQueue
     private bool ioErr_;
     private bool zeroCopy_;
     private bool useNeedWakeup_;
+    private bool txMetadataActive_;
+    private bool sgActive_;
+    private uint headroom_;
     private bool synthetic_;
     private AfXdpConfig cfg_;
 
@@ -399,13 +418,47 @@ struct AfXdpQueue
         mr.addr = cast(ulong) umem_;
         mr.len = cast(ulong) umemSize_;
         mr.chunk_size = cfg.frameSize;
-        mr.headroom = cfg.headroom;
-        mr.flags = 0;
-        mr.tx_metadata_len = 0;
-        if (setsockopt(fd_, SOL_XDP, XDP_UMEM_REG, &mr, cast(uint) mr.sizeof) != 0)
+        txMetadataActive_ = false;
+        headroom_ = cfg.headroom;
+        if (cfg.enableTxMetadata)
         {
-            close();
-            return false;
+            immutable uint mdHead = cfg.headroom >= XskTxMetadata.sizeof
+                ? cfg.headroom : cast(uint) XskTxMetadata.sizeof;
+            mr.headroom = mdHead;
+            mr.flags = XDP_UMEM_TX_METADATA_LEN;
+            mr.tx_metadata_len = cast(uint) XskTxMetadata.sizeof;
+            if (setsockopt(fd_, SOL_XDP, XDP_UMEM_REG, &mr, cast(uint) mr.sizeof) == 0)
+            {
+                txMetadataActive_ = true;
+                headroom_ = mdHead;
+            }
+            else if (isFallbackBindErrno(errno))
+            {
+                mr.headroom = cfg.headroom;
+                mr.flags = 0;
+                mr.tx_metadata_len = 0;
+                if (setsockopt(fd_, SOL_XDP, XDP_UMEM_REG, &mr, cast(uint) mr.sizeof) != 0)
+                {
+                    close();
+                    return false;
+                }
+            }
+            else
+            {
+                close();
+                return false;
+            }
+        }
+        else
+        {
+            mr.headroom = cfg.headroom;
+            mr.flags = 0;
+            mr.tx_metadata_len = 0;
+            if (setsockopt(fd_, SOL_XDP, XDP_UMEM_REG, &mr, cast(uint) mr.sizeof) != 0)
+            {
+                close();
+                return false;
+            }
         }
 
         if (setsockopt(fd_, SOL_XDP, XDP_UMEM_FILL_RING, &cfg.fillRingSize, uint.sizeof) != 0
@@ -435,6 +488,7 @@ struct AfXdpQueue
         }
 
         immutable ushort wakeFlag = cfg.useNeedWakeup ? XDP_USE_NEED_WAKEUP : 0;
+        immutable ushort sgFlag = cfg.enableSg ? XDP_USE_SG : 0;
         SockAddrXdp sa;
         sa.sxdp_family = cast(ushort) AF_XDP;
         sa.sxdp_ifindex = idx;
@@ -442,12 +496,28 @@ struct AfXdpQueue
         sa.sxdp_shared_umem_fd = 0;
 
         bool bound = false;
+        sgActive_ = false;
         if (!cfg.forceCopy)
         {
-            sa.sxdp_flags = cast(ushort)(XDP_ZEROCOPY | wakeFlag);
+            sa.sxdp_flags = cast(ushort)(XDP_ZEROCOPY | wakeFlag | sgFlag);
             if (bind(fd_, &sa, cast(uint) sa.sizeof) == 0)
             {
                 bound = true;
+                sgActive_ = cfg.enableSg;
+            }
+            else if (!isFallbackBindErrno(errno))
+            {
+                close();
+                return false;
+            }
+        }
+        if (!bound && cfg.enableSg)
+        {
+            sa.sxdp_flags = cast(ushort)(XDP_COPY | wakeFlag | XDP_USE_SG);
+            if (bind(fd_, &sa, cast(uint) sa.sizeof) == 0)
+            {
+                bound = true;
+                sgActive_ = true;
             }
             else if (!isFallbackBindErrno(errno))
             {
@@ -490,6 +560,10 @@ struct AfXdpQueue
         qid_ = queueId;
         synthetic_ = true;
         useNeedWakeup_ = cfg.useNeedWakeup;
+        txMetadataActive_ = cfg.enableTxMetadata;
+        sgActive_ = cfg.enableSg;
+        headroom_ = (cfg.enableTxMetadata && cfg.headroom < XskTxMetadata.sizeof)
+            ? cast(uint) XskTxMetadata.sizeof : cfg.headroom;
         clockNsFn_ = clockFn !is null ? clockFn : &monotonicNs;
         umem_ = umemPtr;
         umemSize_ = cast(size_t) cfg.numFrames * cast(size_t) cfg.frameSize;
@@ -533,6 +607,9 @@ struct AfXdpQueue
         ifindex_ = 0;
         ioErr_ = false;
         zeroCopy_ = false;
+        txMetadataActive_ = false;
+        sgActive_ = false;
+        headroom_ = 0;
         synthetic_ = false;
         rxPendingAvail_ = 0;
         txStaged_ = 0;
@@ -569,10 +646,22 @@ struct AfXdpQueue
         return ioErr_;
     }
 
-    /// P0 AF_XDP uses software checksums; metadata offload is Stage P1.
+    /// Returns true when XDP_UMEM_TX_METADATA_LEN offload hints are active.
+    bool txMetadataActive() const pure
+    {
+        return txMetadataActive_;
+    }
+
+    /// Returns true when scatter-gather multi-chunk frames (XDP_USE_SG) are active.
+    bool sgActive() const pure
+    {
+        return sgActive_;
+    }
+
+    /// Returns true when hardware TX checksum metadata offload is active.
     bool supportsChecksumOffload() const pure
     {
-        return false;
+        return txMetadataActive_;
     }
 
     /// P0 AF_XDP uses single-MSS frames; GSO offload is Stage P1.
@@ -709,7 +798,8 @@ struct AfXdpQueue
         return avail;
     }
 
-    /// Pops one RX frame into dst and returns its UMEM chunk to the free stack.
+    /// Pops one RX frame (reassembling XDP_PKT_CONTD chunks) into dst and
+    /// returns all UMEM chunks to the free stack.
     bool recvPacketChecked(ubyte[] dst, out size_t len, out ulong tsNs, out bool hwCsumValid) @trusted
     {
         len = 0;
@@ -718,29 +808,46 @@ struct AfXdpQueue
         if (rxPendingAvail_ == 0 || rxRing_.ring is null || umem_ is null)
             return false;
 
-        immutable XdpDesc d = rxRing_.ring[rxRing_.cachedCons & rxRing_.mask];
-        rxRing_.release(1);
-        rxPendingAvail_ -= 1;
-        if (framesInRx_ > 0)
-            framesInRx_ -= 1;
-
-        bool copied = false;
-        if (d.addr < umemSize_ && d.len > 0 && d.len <= umemSize_ - d.addr && dst.length >= d.len)
+        size_t total = 0;
+        bool valid = true;
+        while (rxPendingAvail_ > 0)
         {
-            const(ubyte)[] src = umem_[cast(size_t) d.addr .. cast(size_t)(d.addr + d.len)];
-            dst[0 .. d.len] = src[];
-            len = d.len;
-            tsNs = clockNsFn_ !is null ? clockNsFn_() : 0;
-            hwCsumValid = false;
-            copied = true;
+            immutable XdpDesc d = rxRing_.ring[rxRing_.cachedCons & rxRing_.mask];
+            rxRing_.release(1);
+            rxPendingAvail_ -= 1;
+            if (framesInRx_ > 0)
+                framesInRx_ -= 1;
+
+            if (valid && d.addr < umemSize_ && d.len > 0 && d.len <= umemSize_ - d.addr
+                    && total + d.len <= dst.length)
+            {
+                const(ubyte)[] src = umem_[cast(size_t) d.addr .. cast(size_t)(d.addr + d.len)];
+                dst[total .. total + d.len] = src[];
+                total += d.len;
+            }
+            else
+            {
+                valid = false;
+            }
+            returnChunk(d.addr);
+            if ((d.options & XDP_PKT_CONTD) == 0)
+                break;
         }
-        returnChunk(d.addr);
+
         if (rxPendingAvail_ == 0)
             refillFillRing();
-        return copied;
+        if (valid && total > 0)
+        {
+            len = total;
+            tsNs = clockNsFn_ !is null ? clockNsFn_() : 0;
+            hwCsumValid = false;
+            return true;
+        }
+        return false;
     }
 
     /// Invokes sink zero-copy directly on UMEM slices for up to maxBurst frames.
+    /// Reassembles XDP_PKT_CONTD multi-chunk frames into a local jumbo buffer.
     /// Stops early when sink returns false.
     size_t pollRxDirect(RxDirectSink sink, void* ctx, size_t maxBurst = 32) @trusted
     {
@@ -753,19 +860,73 @@ struct AfXdpQueue
         if (avail == 0)
             return 0;
 
+        ubyte[9216] jumboBuf;
         uint consumed = 0;
-        foreach (i; 0 .. avail)
+        while (consumed < avail)
         {
-            immutable XdpDesc d = rxRing_.ring[(rxRing_.cachedCons + i) & rxRing_.mask];
+            immutable XdpDesc first = rxRing_.ring[(rxRing_.cachedCons + consumed) & rxRing_.mask];
             consumed += 1;
             bool keepGoing = true;
-            if (d.addr < umemSize_ && d.len > 0 && d.len <= umemSize_ - d.addr)
+            immutable ulong tsNs = clockNsFn_ !is null ? clockNsFn_() : 0;
+
+            if ((first.options & XDP_PKT_CONTD) == 0)
             {
-                const(ubyte)[] frame = umem_[cast(size_t) d.addr .. cast(size_t)(d.addr + d.len)];
-                immutable ulong tsNs = clockNsFn_ !is null ? clockNsFn_() : 0;
-                keepGoing = sink(ctx, frame, tsNs, false);
+                if (first.addr < umemSize_ && first.len > 0 && first.len <= umemSize_ - first.addr)
+                {
+                    const(ubyte)[] frame = umem_[cast(size_t) first.addr .. cast(size_t)(first.addr + first.len)];
+                    keepGoing = sink(ctx, frame, tsNs, false);
+                }
+                returnChunk(first.addr);
             }
-            returnChunk(d.addr);
+            else
+            {
+                size_t total = 0;
+                bool valid = true;
+                if (first.addr < umemSize_ && first.len > 0 && first.len <= umemSize_ - first.addr
+                        && first.len <= jumboBuf.length)
+                {
+                    jumboBuf[0 .. first.len] = umem_[cast(size_t) first.addr .. cast(size_t)(first.addr + first.len)];
+                    total = first.len;
+                }
+                else
+                {
+                    valid = false;
+                }
+                returnChunk(first.addr);
+
+                while (true)
+                {
+                    if (consumed >= avail)
+                    {
+                        immutable uint more = rxRing_.peek(consumed + 1);
+                        if (more <= consumed)
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    immutable XdpDesc cont = rxRing_.ring[(rxRing_.cachedCons + consumed) & rxRing_.mask];
+                    consumed += 1;
+                    if (valid && cont.addr < umemSize_ && cont.len > 0
+                            && cont.len <= umemSize_ - cont.addr
+                            && total + cont.len <= jumboBuf.length)
+                    {
+                        jumboBuf[total .. total + cont.len] =
+                            umem_[cast(size_t) cont.addr .. cast(size_t)(cont.addr + cont.len)];
+                        total += cont.len;
+                    }
+                    else
+                    {
+                        valid = false;
+                    }
+                    returnChunk(cont.addr);
+                    if ((cont.options & XDP_PKT_CONTD) == 0)
+                        break;
+                }
+                if (valid && total > 0)
+                    keepGoing = sink(ctx, jumboBuf[0 .. total], tsNs, false);
+            }
+
             if (!keepGoing)
                 break;
         }
@@ -778,31 +939,95 @@ struct AfXdpQueue
         return consumed;
     }
 
+    /// Copies frame into free UMEM chunk(s), writes XskTxMetadata when active
+    /// and csumSeed is set, and queues TX descriptor(s). Supports multi-chunk
+    /// scatter-gather frames via XDP_PKT_CONTD when sgActive() is true.
+    bool stageTxMarked(const(ubyte)[] frame, const bool csumSeed,
+            const ushort csumStart, const ushort csumOffset) @trusted
+    {
+        if (ioErr_ || txRing_.ring is null || umem_ is null || frameStack_ is null)
+            return false;
+        if (frame.length == 0 || headroom_ >= cfg_.frameSize)
+            return false;
+        immutable size_t maxPayload = cast(size_t)(cfg_.frameSize - headroom_);
+
+        if (frame.length <= maxPayload)
+        {
+            if (txRing_.freeCount() == 0 || frameStackTop_ == 0)
+                reclaimCompletions();
+            if (txRing_.freeCount() == 0 || frameStackTop_ == 0)
+                return false;
+
+            frameStackTop_ -= 1;
+            immutable ulong chunkBase = frameStack_[frameStackTop_];
+            immutable ulong pktAddr = chunkBase + headroom_;
+            umem_[cast(size_t) pktAddr .. cast(size_t) pktAddr + frame.length] = frame[];
+
+            uint opts = 0;
+            if (txMetadataActive_ && csumSeed && csumStart > 0 && headroom_ >= XskTxMetadata.sizeof)
+            {
+                auto md = cast(XskTxMetadata*)(umem_ + cast(size_t)(pktAddr - XskTxMetadata.sizeof));
+                md.flags = XDP_TXMD_FLAGS_CHECKSUM;
+                md.csum_start = csumStart;
+                md.csum_offset = csumOffset;
+                md.reserved = 0;
+                opts |= XDP_TX_METADATA;
+            }
+
+            immutable uint slot = txRing_.cachedProd & txRing_.mask;
+            txRing_.ring[slot] = XdpDesc(pktAddr, cast(uint) frame.length, opts);
+            txRing_.cachedProd += 1;
+            txStaged_ += 1;
+            return true;
+        }
+
+        if (!sgActive_)
+            return false;
+
+        immutable size_t numChunks = (frame.length + maxPayload - 1) / maxPayload;
+        if (numChunks > txRing_.size)
+            return false;
+        if (txRing_.freeCount() < numChunks || frameStackTop_ < numChunks)
+            reclaimCompletions();
+        if (txRing_.freeCount() < numChunks || frameStackTop_ < numChunks)
+            return false;
+
+        size_t off = 0;
+        foreach (i; 0 .. numChunks)
+        {
+            immutable size_t take = (frame.length - off) < maxPayload
+                ? (frame.length - off) : maxPayload;
+            frameStackTop_ -= 1;
+            immutable ulong chunkBase = frameStack_[frameStackTop_];
+            immutable ulong pktAddr = chunkBase + headroom_;
+            umem_[cast(size_t) pktAddr .. cast(size_t) pktAddr + take] = frame[off .. off + take];
+
+            uint opts = (i + 1 < numChunks) ? XDP_PKT_CONTD : 0;
+            if (i == 0 && txMetadataActive_ && csumSeed && csumStart > 0
+                    && headroom_ >= XskTxMetadata.sizeof)
+            {
+                auto md = cast(XskTxMetadata*)(umem_ + cast(size_t)(pktAddr - XskTxMetadata.sizeof));
+                md.flags = XDP_TXMD_FLAGS_CHECKSUM;
+                md.csum_start = csumStart;
+                md.csum_offset = csumOffset;
+                md.reserved = 0;
+                opts |= XDP_TX_METADATA;
+            }
+
+            immutable uint slot = txRing_.cachedProd & txRing_.mask;
+            txRing_.ring[slot] = XdpDesc(pktAddr, cast(uint) take, opts);
+            txRing_.cachedProd += 1;
+            txStaged_ += 1;
+            off += take;
+        }
+        return true;
+    }
+
     /// Copies frame into a free UMEM chunk and queues a TX descriptor.
     /// Returns false when the TX ring or free-frame stack is exhausted.
     bool stageTxBatched(const(ubyte)[] frame, const bool csumSeed = false) @trusted
     {
-        if (ioErr_ || txRing_.ring is null || umem_ is null || frameStack_ is null)
-            return false;
-        immutable size_t maxPayload = cast(size_t)(cfg_.frameSize - cfg_.headroom);
-        if (frame.length == 0 || frame.length > maxPayload)
-            return false;
-
-        if (txRing_.freeCount() == 0 || frameStackTop_ == 0)
-            reclaimCompletions();
-        if (txRing_.freeCount() == 0 || frameStackTop_ == 0)
-            return false;
-
-        frameStackTop_ -= 1;
-        immutable ulong chunkBase = frameStack_[frameStackTop_];
-        immutable ulong pktAddr = chunkBase + cfg_.headroom;
-        umem_[cast(size_t) pktAddr .. cast(size_t) pktAddr + frame.length] = frame[];
-
-        immutable uint slot = txRing_.cachedProd & txRing_.mask;
-        txRing_.ring[slot] = XdpDesc(pktAddr, cast(uint) frame.length, 0);
-        txRing_.cachedProd += 1;
-        txStaged_ += 1;
-        return true;
+        return stageTxMarked(frame, csumSeed, 0, 0);
     }
 
     /// Publishes staged TX descriptors, kicks the kernel when required, and
@@ -948,7 +1173,8 @@ version (unittest)
         shared uint txProd, txCons, txFlags;
         XdpDesc[RING_SZ] txDesc;
 
-        void attach(ref AfXdpQueue q, uint headroom = 0) @trusted
+        void attach(ref AfXdpQueue q, uint headroom = 0,
+                bool enableTxMetadata = false, bool enableSg = false) @trusted
         {
             frProd = 0; frCons = 0; frFlags = 0;
             crProd = 0; crCons = 0; crFlags = 0;
@@ -963,6 +1189,8 @@ version (unittest)
             cfg.fillRingSize = RING_SZ;
             cfg.compRingSize = RING_SZ;
             cfg.headroom = headroom;
+            cfg.enableTxMetadata = enableTxMetadata;
+            cfg.enableSg = enableSg;
 
             XdpProdRing!ulong fill;
             fill.bind(&frProd, &frCons, &frFlags, frDesc.ptr, RING_SZ);
@@ -1258,5 +1486,108 @@ version (unittest)
         sr.drainTxAndComplete(txSlices[], txLens[]);
         q.reclaimCompletions();
         assert(q.accountedFrameCount() == SynthRings.FRAMES);
+    }
+
+    @("AfXdpQueue: XskTxMetadata offload hints and multi-chunk SG jumbo frames")
+    @trusted unittest
+    {
+        auto sr = cast(SynthRings*) malloc(SynthRings.sizeof);
+        assert(sr !is null);
+        scope (exit)
+            free(sr);
+        memset(sr, 0, SynthRings.sizeof);
+
+        // 1. Metadata active: XskTxMetadata written at pktAddr - 16 with XDP_TX_METADATA.
+        AfXdpQueue q;
+        sr.attach(q, 0, true, true);
+        scope (exit)
+            q.close();
+        assert(q.txMetadataActive() && q.supportsChecksumOffload() && q.sgActive());
+
+        ubyte[64] small;
+        foreach (i; 0 .. small.length)
+            small[i] = cast(ubyte) i;
+        assert(q.stageTxMarked(small[], true, 34, 16));
+        assert(q.flushAllTx() == 1);
+        immutable uint tslot = (atomicLoad!(MemoryOrder.acq)(sr.txProd) - 1) & (SynthRings.RING_SZ - 1);
+        immutable XdpDesc td = sr.txDesc[tslot];
+        assert((td.options & XDP_TX_METADATA) != 0);
+        assert((td.options & XDP_PKT_CONTD) == 0);
+        auto md = cast(const(XskTxMetadata)*)(sr.umem.ptr + cast(size_t)(td.addr - XskTxMetadata.sizeof));
+        assert(md.flags == XDP_TXMD_FLAGS_CHECKSUM);
+        assert(md.csum_start == 34 && md.csum_offset == 16);
+        ubyte[64] tmpOut;
+        ubyte[][1] tmpSlices = [tmpOut[]];
+        size_t[1] tmpLens;
+        assert(sr.drainTxAndComplete(tmpSlices[], tmpLens[]) == 1);
+        assert(q.reclaimCompletions() == 1);
+        assert(q.accountedFrameCount() == SynthRings.FRAMES);
+
+        // 2. Multi-chunk SG TX for a 4200 B jumbo frame (FRAME_SZ=2048, headroom=16 -> 2032 B/chunk -> 3 chunks).
+        ubyte[4200] jumbo;
+        foreach (i; 0 .. jumbo.length)
+            jumbo[i] = cast(ubyte)((i * 37) & 0xFF);
+        assert(q.stageTxMarked(jumbo[], true, 34, 16));
+        assert(q.txPending() == 3);
+        assert(q.flushAllTx() == 3);
+
+        immutable uint tp = atomicLoad!(MemoryOrder.acq)(sr.txProd);
+        uint tc = atomicLoad!(MemoryOrder.raw)(sr.txCons);
+        assert(tp - tc == 3);
+        size_t reasm = 0;
+        ubyte[4200] gotTx;
+        foreach (ci; 0 .. 3)
+        {
+            immutable XdpDesc d = sr.txDesc[tc & (SynthRings.RING_SZ - 1)];
+            if (ci == 0)
+                assert((d.options & XDP_TX_METADATA) != 0 && (d.options & XDP_PKT_CONTD) != 0);
+            else if (ci == 1)
+                assert((d.options & XDP_TX_METADATA) == 0 && (d.options & XDP_PKT_CONTD) != 0);
+            else
+                assert((d.options & XDP_TX_METADATA) == 0 && (d.options & XDP_PKT_CONTD) == 0);
+            gotTx[reasm .. reasm + d.len] = sr.umem[cast(size_t) d.addr .. cast(size_t)(d.addr + d.len)];
+            reasm += d.len;
+            immutable uint cp = atomicLoad!(MemoryOrder.raw)(sr.crProd);
+            sr.crDesc[cp & (SynthRings.RING_SZ - 1)] = d.addr;
+            atomicStore!(MemoryOrder.rel)(sr.crProd, cp + 1);
+            tc += 1;
+        }
+        atomicStore!(MemoryOrder.rel)(sr.txCons, tc);
+        assert(reasm == jumbo.length && gotTx[] == jumbo[]);
+        assert(q.reclaimCompletions() == 3);
+        assert(q.accountedFrameCount() == SynthRings.FRAMES);
+
+        // 3. Multi-chunk SG RX reassembly via recvPacketChecked (3 chunks -> 4200 B).
+        foreach (ci; 0 .. 3)
+        {
+            immutable size_t off = ci * 1500;
+            immutable size_t take = (jumbo.length - off) < 1500 ? (jumbo.length - off) : 1500;
+            immutable uint fc = atomicLoad!(MemoryOrder.raw)(sr.frCons);
+            immutable ulong addr = sr.frDesc[fc & (SynthRings.RING_SZ - 1)];
+            atomicStore!(MemoryOrder.raw)(sr.frCons, fc + 1);
+            sr.umem[cast(size_t) addr .. cast(size_t) addr + take] = jumbo[off .. off + take];
+            immutable uint rp = atomicLoad!(MemoryOrder.raw)(sr.rxProd);
+            sr.rxDesc[rp & (SynthRings.RING_SZ - 1)] = XdpDesc(addr, cast(uint) take,
+                    ci < 2 ? XDP_PKT_CONTD : 0);
+            atomicStore!(MemoryOrder.rel)(sr.rxProd, rp + 1);
+        }
+        assert(q.pollRx(8) == 3);
+        ubyte[9216] rxJumbo;
+        size_t rxLen;
+        ulong rxTs;
+        bool hwCsum;
+        assert(q.recvPacketChecked(rxJumbo[], rxLen, rxTs, hwCsum));
+        assert(rxLen == jumbo.length && rxJumbo[0 .. rxLen] == jumbo[]);
+        assert(q.accountedFrameCount() == SynthRings.FRAMES);
+
+        // 4. Fallback without metadata or SG rejects oversized frames and leaves options == 0.
+        q.close();
+        sr.attach(q, 0, false, false);
+        assert(!q.txMetadataActive() && !q.supportsChecksumOffload() && !q.sgActive());
+        assert(!q.stageTxMarked(jumbo[], true, 34, 16));
+        assert(q.stageTxMarked(small[], true, 34, 16));
+        assert(q.flushAllTx() == 1);
+        immutable uint tslot2 = (atomicLoad!(MemoryOrder.acq)(sr.txProd) - 1) & (SynthRings.RING_SZ - 1);
+        assert(sr.txDesc[tslot2].options == 0);
     }
 }

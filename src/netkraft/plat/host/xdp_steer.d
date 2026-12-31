@@ -61,6 +61,7 @@ private enum int RTLD_LOCAL = 0x0000;
 // Interface ioctls (<linux/sockios.h>).
 private enum c_ulong SIOCGIFADDR = 0x8915;
 private enum c_ulong SIOCGIFNETMASK = 0x891B;
+private enum c_ulong SIOCGIFMTU = 0x8921;
 
 private enum uint RTF_GATEWAY = 0x0002;
 
@@ -99,12 +100,14 @@ struct HostIfInfo
     ubyte[16] ip6;
     ubyte prefixLen6;
     ubyte[16] gateway6;
+    ushort mtu;
     bool hasMac;
     bool hasIp;
     bool hasNetmask;
     bool hasGateway;
     bool hasIp6;
     bool hasGateway6;
+    bool hasMtu;
 }
 
 private bool parseHexBytes(const(char)[] hex, ubyte[] dst) pure
@@ -351,6 +354,22 @@ bool discoverHostIf(const(char)[] ifname, out HostIfInfo info) @trusted
             info.netmask = ifr.ifr_union[4 .. 8];
             info.hasNetmask = true;
         }
+        ifr = IfReq.init;
+        foreach (k, c; ifname)
+            ifr.ifr_name[k] = cast(ubyte) c;
+        if (ioctl(ctl, SIOCGIFMTU, &ifr) == 0)
+        {
+            immutable int mtuVal = cast(int)(
+                cast(uint) ifr.ifr_union[0]
+                | (cast(uint) ifr.ifr_union[1] << 8)
+                | (cast(uint) ifr.ifr_union[2] << 16)
+                | (cast(uint) ifr.ifr_union[3] << 24));
+            if (mtuVal >= 576 && mtuVal <= 9000)
+            {
+                info.mtu = cast(ushort) mtuVal;
+                info.hasMtu = true;
+            }
+        }
         close(ctl);
     }
 
@@ -408,7 +427,7 @@ bool discoverHostIf(const(char)[] ifname, out HostIfInfo info) @trusted
             info.hasGateway6 = parseProcNetIpv6Route(buf[0 .. used], ifname, info.gateway6);
     }
 
-    return info.hasMac || info.hasIp || info.hasNetmask || info.hasGateway || info.hasIp6;
+    return info.hasMac || info.hasIp || info.hasNetmask || info.hasGateway || info.hasIp6 || info.hasMtu;
 }
 
 // ---------------------------------------------------------------------------

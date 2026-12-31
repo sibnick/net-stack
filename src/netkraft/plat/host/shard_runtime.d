@@ -813,10 +813,29 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     ubyte[16] ip6;
     ubyte prefixLen6 = 64;
     ubyte[16] gw6;
+    ushort mtu = 1500;
+    bool mtuFromEnv = false;
+    bool reqTxCsum = false;
     bool enableIpv6 = false;
     immutable ulong cfgFlags = cfg.struct_size >= NetkraftHostConfig.sizeof ? cfg.flags : 0UL;
     if ((cfgFlags & NK_HOST_FLAG_ENABLE_IPV6) != 0)
         enableIpv6 = true;
+
+    if (const(char)* mtuEnv = getenv("NETKRAFT_MTU"))
+    {
+        uint mv;
+        if (parseEnvUint(mtuEnv[0 .. strlen(mtuEnv)], mv) && mv >= 576 && mv <= 9000)
+        {
+            mtu = cast(ushort) mv;
+            mtuFromEnv = true;
+        }
+    }
+    if (const(char)* csEnv = getenv("NETKRAFT_TX_CSUM"))
+    {
+        const(char)[] cs = csEnv[0 .. strlen(csEnv)];
+        if (cs == "1" || cs == "true" || cs == "on")
+            reqTxCsum = true;
+    }
 
     if (const(char)* ip6Env = getenv("NETKRAFT_IP6"))
     {
@@ -849,6 +868,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             }
             if (info.hasGateway6)
                 gw6 = info.gateway6;
+            if (!mtuFromEnv && info.hasMtu)
+                mtu = info.mtu;
         }
     }
 
@@ -878,12 +899,14 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     icfg.netmask = netmask;
     icfg.gateway = gw;
     icfg.localMac = mac;
+    icfg.mtu = mtu;
 
     Ipv6Config icfg6;
     icfg6.localIp = ip6;
     icfg6.prefixLen = prefixLen6;
     icfg6.gateway = gw6;
     icfg6.localMac = mac;
+    icfg6.mtu = mtu;
     icfg6.skipDad = true;
 
     g_rt.arpBus.init(nq);
@@ -951,14 +974,28 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             return null;
         }
         AfXdpConfig xcfg;
+        xcfg.enableTxMetadata = reqTxCsum;
+        xcfg.enableSg = (mtu > 1500);
         foreach (ushort s; 0 .. nq)
             g_rt.xdpQueues[s] = AfXdpQueue.init;
+        bool allTxCsum = true;
         foreach (ushort s; 0 .. nq)
         {
             if (!g_rt.xdpQueues[s].open(devName, s, xcfg))
             {
                 netkraft_host_shutdown();
                 return null;
+            }
+            if (!g_rt.xdpQueues[s].supportsChecksumOffload())
+                allTxCsum = false;
+        }
+        if (allTxCsum)
+        {
+            foreach (ushort s; 0 .. nq)
+            {
+                g_rt.shards[s].stack.config.txChecksumOffload = true;
+                if (enableIpv6)
+                    g_rt.shards[s].stack6.config.txChecksumOffload = true;
             }
         }
         const(char)* bpfEnv = getenv("NETKRAFT_BPF_OBJ");

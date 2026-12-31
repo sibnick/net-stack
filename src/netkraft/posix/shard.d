@@ -288,9 +288,17 @@ struct SocketShardT(SocketLimits L = TestLimits)
     UdpEndpointT!L udp;
     TcpEndpointT!L tcp;
     Table table;
-    ubyte[2048] rxBuf;
-    ubyte[3072] txBuf; // fits one GSO frame: 2x1460 payload plus headers
-    // (ticket 81e97e63fb; was 2048 for single-MSS frames)
+    static if (L.externalRings)
+    {
+        ubyte[9216] rxBuf;
+        ubyte[9216] txBuf;
+    }
+    else
+    {
+        ubyte[2048] rxBuf;
+        ubyte[3072] txBuf; // fits one GSO frame: 2x1460 payload plus headers
+        // (ticket 81e97e63fb; was 2048 for single-MSS frames)
+    }
     ubyte[Table.NDESCRIPTORS] prevReady;
     uint[Table.NDESCRIPTORS] prevGen; // slot generations (ticket 583967efd0)
     // OS handle snapshot per descriptor (ticket 4320fdb3f7). A wake
@@ -678,7 +686,60 @@ struct SocketShardT(SocketLimits L = TestLimits)
             if (mark.gsoTcp4)
                 return queue.stageTxGso(txBuf[0 .. len], mark.seed, mark.gsoSize);
         }
+        static if (__traits(hasMember, Q, "stageTxMarked"))
+        {
+            if (mark.seed)
+            {
+                ushort csStart = 0;
+                ushort csOff = 0;
+                computeL4CsumOffsets(txBuf[0 .. len], csStart, csOff);
+                return queue.stageTxMarked(txBuf[0 .. len], true, csStart, csOff);
+            }
+        }
         return queue.stageTxBatched(txBuf[0 .. len], mark.seed);
+    }
+
+    private static void computeL4CsumOffsets(const(ubyte)[] frame,
+            out ushort csumStart, out ushort csumOffset) pure
+    {
+        csumStart = 0;
+        csumOffset = 0;
+        if (frame.length < ETH_HLEN + 20)
+            return;
+        immutable ushort etype = cast(ushort)((cast(ushort) frame[12] << 8) | frame[13]);
+        if (etype == ETH_P_IP)
+        {
+            immutable size_t ihl = (frame[ETH_HLEN] & 0x0F) * 4;
+            if (ihl < 20 || frame.length < ETH_HLEN + ihl + 8)
+                return;
+            immutable ubyte proto = frame[ETH_HLEN + 9];
+            if (proto == 6)
+            {
+                csumStart = cast(ushort)(ETH_HLEN + ihl);
+                csumOffset = 16;
+            }
+            else if (proto == 17)
+            {
+                csumStart = cast(ushort)(ETH_HLEN + ihl);
+                csumOffset = 6;
+            }
+        }
+        else if (etype == ETH_P_IPV6)
+        {
+            if (frame.length < ETH_HLEN + 48)
+                return;
+            immutable ubyte nh = frame[ETH_HLEN + 6];
+            if (nh == 6)
+            {
+                csumStart = cast(ushort)(ETH_HLEN + 40);
+                csumOffset = 16;
+            }
+            else if (nh == 17)
+            {
+                csumStart = cast(ushort)(ETH_HLEN + 40);
+                csumOffset = 6;
+            }
+        }
     }
 
     /// Retries the held TX frame after a queue drain. True when nothing
