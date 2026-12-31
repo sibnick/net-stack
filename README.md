@@ -8,11 +8,11 @@ The project targets simple architecture, verifiable protocol correctness, and **
 
 ## 1. Architectural Highlights
 
-* **Platforms:** Unikraft OS (`posix-socket`, `posix-poll`, `uknetdev`, `ukalloc`) and a Linux host platform (`netkraft.plat.host`) for TAP and loopback development.
+* **Platforms:** Unikraft OS (`posix-socket`, `posix-poll`, `uknetdev`, `ukalloc`) and a Linux userspace platform (`netkraft.plat.host`) over `AF_XDP`, `AF_PACKET`, TAP, or loopback.
 * **Implementation Language:** D compiled with `-betterC`. Protocol modules enforce `@nogc`, `nothrow`, and `@safe`. Overflow-checked integer arithmetic (`netkraft.util.checked`) is active by default.
 * **Formal Core:** Compile-time function evaluation (CTFE) synthesizes TCP transition rules from the Cambridge Netsem HOL4/Lem specification and IPv6/NDP/extension-header tables from `spec/ipv6/`. Symbolic DDoS security proofs live in `spec/security/`.
 * **Memory and Concurrency:** Run-to-completion execution, zero-copy packet slicing, tiered RX rings, and lock-free per-queue `SocketShardT` SMP sharding with no garbage collector or Druntime.
-* **Integration Paths:** Built-in auto-starting runtime (`CONFIG_LIBNETKRAFT_AUTO_RUNTIME`) for POSIX and ELF-loader guests, a versioned direct FFM v4 C ABI (`netkraft.ffm`) with Java 25 bindings, and bare-metal D/C poll loops.
+* **Integration Paths:** Built-in auto-starting runtime (`CONFIG_LIBNETKRAFT_AUTO_RUNTIME`) for POSIX and ELF-loader guests, a versioned direct FFM v4 C ABI (`netkraft.ffm`) with Java 25 bindings, a Linux shared library (`libnetkraft.so`), `LD_PRELOAD` interposition (`libnetkraft_preload.so`), and bare-metal D/C poll loops.
 
 ---
 
@@ -30,7 +30,7 @@ The repository separates compile-time synthesis, protocol engines, and platform 
 │   └── upstream/         # Pinned Netsem Lem sources and support modules
 ├── src/
 │   └── netkraft/         # All D modules under one netkraft.* root
-│       ├── ffm/          # Direct Foreign Function & Memory (FFM v3) C ABI
+│       ├── ffm/          # Direct Foreign Function & Memory (FFM v4) C ABI and registry
 │       ├── meta/         # CTFE synthesis engine, flat lowering, and static config
 │       ├── proto/        # Shared protocol types, defined once
 │       ├── net/
@@ -45,7 +45,7 @@ The repository separates compile-time synthesis, protocol engines, and platform 
 │       │   └── udp/      # UDP endpoint handling
 │       ├── posix/        # POSIX socket shims, epoll, SocketShardT, 2MSL TIME_WAIT
 │       ├── plat/
-│       │   ├── host/     # Linux TAP/loopback device layer, HostRuntime, sample apps
+│       │   ├── host/     # Linux AF_XDP/TAP/AF_PACKET/loopback, HostShardRuntime, XDP eBPF, LD_PRELOAD, PCAP
 │       │   └── unikraft/ # uknetdev shims, ukalloc, clock, posix_netsock, auto-runtime, FFM glue
 │       └── util/         # Overflow-checked integer arithmetic (checked.d)
 ├── bindings/
@@ -175,27 +175,45 @@ make test-security-spec
 make test-tsan
 make test-asan
 
-# Run Phase 7 external wire conformance suites (tapnet, packetdrill, tcpreq, scapy)
+# Run Phase 7 external wire conformance suites (tapnet, packetdrill, tcpreq, scapy, scapy-v6, packetdrill-v6)
 make conformance-external
 
 # Run the frame mutation fuzzer (plain or ASan-instrumented)
 make test-fuzz
 make test-fuzz-asan
 
-# Build and boot Unikraft guest gates in QEMU (single-vCPU, 2-vCPU SMP, and DDoS priority)
+# Build and test Linux userspace libraries and XDP steering
+make shared
+make preload
+make xdp-bpf
+make host-xdp
+make test-shared
+make test-host-ffm
+make test-preload
+
+# Build and boot Unikraft guest gates in QEMU (single-vCPU, 2-vCPU SMP, DDoS priority, and IPv6)
 make test-unikraft
 make test-qemu
 make test-qemu-smp
 make test-qemu-ddos
+make test-qemu-ipv6
+
+# Run the fast unified E2E runner
+make e2e-fast
 ```
 
 Every Makefile in the repository defaults `UK_ROOT` to `.unikraft/unikraft`. Pass `UK_ROOT=/path/to/unikraft` to build against another Unikraft checkout.
 
-### Running Without Unikraft (Host Platform)
-The `netkraft.plat.host` modules run the stack on Linux without a Unikraft build or QEMU boot. The sample server provides TCP echo (port 7), UDP echo (port 7), and a fixed HTTP responder (port 80).
+### Running Without Unikraft (Linux Userspace Platform)
+The `netkraft.plat.host` modules run the stack on Linux without a Unikraft build or QEMU boot.
+
+* **Shared library (`make shared`):** Builds `build/libnetkraft.so` with the FFM v4 C ABI and multi-shard `HostShardRuntime` (`ScaleLimits` dynamic `mmap` arenas, RFC 7323 window scaling, IPv6 with `NdpPropagationBus`, Linux `rtnetlink` route and neighbor sync, and microsecond BBR pacing).
+* **Hybrid `AF_XDP` steering (`make xdp-bpf && make host-xdp`):** Compiles `xdp_port_steer.bpf.c` and builds `build/netkraft_host_xdp`. The loader attaches via `libxdp.so.1` or `libbpf.so.1` (`dlopen`), redirects configured ports to `XSKMAP`, and leaves other host traffic on the Linux kernel stack. It supports checksum metadata hints and jumbo MTU frames with software fallback.
+* **`LD_PRELOAD` interposition (`make preload`):** Builds `build/libnetkraft_preload.so` for unmodified POSIX binaries. It promotes matching ports onto NetKraft and dispatches mixed-FD `epoll_wait` from the shard dirty-FD queue.
+* **Telemetry and packet capture:** Set `NETKRAFT_STATS_PATH` to expose a seqlock-guarded shared-memory snapshot for `tools/nkstat.py` (`show`, `watch`, `prom`, `serve`). Set `NETKRAFT_PCAP` to write a bounded ring-buffered libpcap capture.
 
 ```bash
-# Build the sample server
+# Build the Linux sample server (TAP, AF_PACKET, or loopback)
 make host
 
 # Talk to real peers through a TAP interface (requires CAP_NET_ADMIN)
@@ -208,9 +226,12 @@ curl http://10.88.0.2/    # HTTP responder
 
 # Or run without privileges on a private loopback pair
 ./build/netkraft_host
+
+# Inspect live shared-memory stats as Prometheus metrics
+python3 tools/nkstat.py prom /tmp/netkraft-stats.bin
 ```
 
-Library users drive `HostRuntime` directly. It owns `Ipv4Stack` and `SocketTable`, pumps one device per poll round, and passes each emitted frame to a caller callback. See `tests/netkraft/host_smoke.d` for an example with a loopback device and a virtual clock.
+Library users drive `HostRuntime` or `HostShardRuntime` directly. See `tests/netkraft/host_smoke.d` for a single-device loopback example and `tests/netkraft/host_ffm_linux.d` for multi-shard FFM v4 usage.
 
 ### Unikraft Samples and Java FFM Bindings
 The `samples/` directory provides three integration patterns:
