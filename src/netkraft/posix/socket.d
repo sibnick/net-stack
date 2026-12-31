@@ -436,6 +436,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         bool tsRecentOpen; // the PAWS recent window is open
         ulong tsRecentOpenedAt; // virtual ms when the window opened
         bool synAcked; // our SYN is acknowledged
+        bool synBusyRetry; // SYN or SYN,ACK hit sinkBusy. Retry via tt_persist.
         bool finSent; // our FIN consumed one sequence number
         bool eofSeen; // peer FIN arrived and was acknowledged
         SocketError softError; // sticky SO_ERROR; ok means none
@@ -1567,6 +1568,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // timer and the 75 s connection-establishment timer.
         armShimRexmt(s.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
         noteDeadline(s.tt_rexmt.deadline);
+        if (r == SegSend.sinkBusy)
+        {
+            s.synBusyRetry = true;
+            armTxBusyRetry(*s, nowMs);
+        }
         s.tt_conn_est.arm(nowMs + TCPTV_KEEP_INIT_TICKS);
         noteDeadline(s.tt_conn_est.deadline);
         syncTimerBit(tidx);
@@ -2987,6 +2993,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.tt_conn_est.clear();
         s.pendingAck = false;
         s.delackSegs = 0;
+        s.synBusyRetry = false;
         s.finPending = false;
         s.rxWindowDirty = false;
         syncTimerBit(tidx);
@@ -3826,7 +3833,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// unacked, else the first in-flight data chunk. The bytes stay
     /// queued (advanceAck owns removal), so the retransmit repeats
     /// the original sequence numbers without moving sndNxt.
-    private void rexmitSlot(ref TcpSlot s, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    private SegSend rexmitSlot(ref TcpSlot s, ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
     {
         frameLen = 0;
         if (!s.synAcked)
@@ -3834,13 +3841,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (s.state == TcpState.SYN_RECEIVED)
             {
                 // Child: the SYN,ACK is outstanding; repeat it.
-                sendSlotSegment(s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
+                return sendSlotSegment(s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
                         s.rcvNxt.raw, true, null, nowMs, txFrameBuf, frameLen);
-                return;
             }
-            sendSlotSegment(s, TCP_SYN, s.sndNxt.raw - 1, 0, true, null,
+            return sendSlotSegment(s, TCP_SYN, s.sndNxt.raw - 1, 0, true, null,
                     nowMs, txFrameBuf, frameLen);
-            return;
         }
         if (s.txSent > 0 && s.txRing.length > 0)
         {
@@ -3848,18 +3853,17 @@ struct SocketTableT(SocketLimits L = TestLimits)
             immutable size_t n = s.txSent < effMss ? s.txSent : effMss;
             ubyte[POSIX_TCP_MSS] chunk;
             ringPeek(s.txRing, s.txHead & (s.txRing.length - 1), n, chunk[0 .. n]);
-            sendSlotSegment(s, TCP_PSH | TCP_ACK, s.sndUna.raw, s.rcvNxt.raw,
+            return sendSlotSegment(s, TCP_PSH | TCP_ACK, s.sndUna.raw, s.rcvNxt.raw,
                     false, chunk[0 .. n], nowMs, txFrameBuf, frameLen);
-            return;
         }
         // Ticket cf59875abd: the FIN is outstanding. Re-emit it at the
         // number the close path gave it, one below snd_nxt.
         if (s.finSent)
         {
-            sendSlotSegment(s, TCP_FIN | TCP_ACK, s.sndNxt.raw - 1, s.rcvNxt.raw,
+            return sendSlotSegment(s, TCP_FIN | TCP_ACK, s.sndNxt.raw - 1, s.rcvNxt.raw,
                     false, null, nowMs, txFrameBuf, frameLen);
-            return;
         }
+        return SegSend.failed;
     }
 
     /// Drive one descriptor's timers at nowMs. See tickTimers. txLen is
@@ -3951,6 +3955,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 return 1;
             }
 
+            SegSend rexRes = SegSend.failed;
             if (outcome.hasSegment && (!s.synAcked || outcome.seg.dataLen > 0
                     || s.txSent == 0) // Ticket cf59875abd: when the outstanding octet is
                 // our FIN and the model output does not carry it,
@@ -3958,13 +3963,31 @@ struct SocketTableT(SocketLimits L = TestLimits)
                  && !(s.finSent && s.sndUna != s.sndNxt
                     && outcome.seg.dataLen == 0 && (outcome.seg.flags & TCP_FIN) == 0))
             {
-                sendSlotSegment(*s, outcome.seg.flags, outcome.seg.seq,
+                rexRes = sendSlotSegment(*s, outcome.seg.flags, outcome.seg.seq,
                         outcome.seg.ack, outcome.hasMss,
                         outcome.seg.data[0 .. outcome.seg.dataLen], nowMs, txFrameBuf, flen);
             }
             else
             {
-                rexmitSlot(*s, nowMs, txFrameBuf, flen);
+                rexRes = rexmitSlot(*s, nowMs, txFrameBuf, flen);
+            }
+            if (rexRes == SegSend.sinkBusy)
+            {
+                txLen = 0;
+                s.tt_rexmt.arm(s.tt_rexmt.mode, s.tt_rexmt.shift,
+                        nowMs + POSIX_TX_BUSY_RETRY_MS);
+                noteDeadline(s.tt_rexmt.deadline);
+                syncTimerBit(idx);
+                return 1;
+            }
+            if (!s.synAcked && s.synBusyRetry)
+            {
+                s.synBusyRetry = false;
+                if (!s.finPending && !s.rstPending && s.txCount == s.txSent)
+                {
+                    s.tt_persist.clear();
+                    s.persistIntvlMs = 0;
+                }
             }
             if (ccEnabled() && s.txSent > 0)
             {
@@ -3991,6 +4014,37 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (s.rstPending)
             {
                 sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+                return 1;
+            }
+            if (s.synBusyRetry)
+            {
+                if (!s.synAcked && (s.state == TcpState.SYN_RECEIVED || s.state == TcpState.SYN_SENT))
+                {
+                    size_t synFlen;
+                    immutable SegSend synRes = s.state == TcpState.SYN_RECEIVED
+                        ? sendSlotSegment(*s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1, s.rcvNxt.raw,
+                                true, null, nowMs, txFrameBuf, synFlen)
+                        : sendSlotSegment(*s, TCP_SYN, s.sndNxt.raw - 1, 0,
+                                true, null, nowMs, txFrameBuf, synFlen);
+                    txLen = synFlen;
+                    if (synRes == SegSend.sinkBusy)
+                    {
+                        armTxBusyRetry(*s, nowMs);
+                    }
+                    else
+                    {
+                        s.synBusyRetry = false;
+                        s.tt_persist.clear();
+                        s.persistIntvlMs = 0;
+                    }
+                }
+                else
+                {
+                    s.synBusyRetry = false;
+                    s.tt_persist.clear();
+                    s.persistIntvlMs = 0;
+                }
+                syncTimerBit(idx);
                 return 1;
             }
             if (s.sndWnd > 0)
@@ -4214,6 +4268,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             ackedData = delta - 1; // the SYN octet occupies one number
             s.synAcked = true;
+            s.synBusyRetry = false;
+            if (s.tt_persist.armed && s.txCount == s.txSent && !s.finPending && !s.rstPending)
+            {
+                s.tt_persist.clear();
+                s.persistIntvlMs = 0;
+            }
         }
         if (ackedData > s.txSent)
             ackedData = cast(uint) s.txSent;
@@ -4602,10 +4662,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (rb !is null)
             rb.reset(c.rcvNxt);
         size_t flen;
-        sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw, true, null,
-                nowMs, txFrameBuf, flen);
+        immutable SegSend synAckRes = sendSlotSegment(*c, TCP_SYN | TCP_ACK, c.iss, c.rcvNxt.raw,
+                true, null, nowMs, txFrameBuf, flen);
         armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
         noteDeadline(c.tt_rexmt.deadline);
+        if (synAckRes == SegSend.sinkBusy)
+        {
+            c.synBusyRetry = true;
+            armTxBusyRetry(*c, nowMs);
+        }
         syncTimerBit(childIdx);
         s.backlog[(s.blHead + s.blCount) & LISTEN_BACKLOG_MASK] = childIdx;
         s.blCount += 1;
@@ -4994,11 +5059,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
                                 // Ticket b2f72f1c7e: the call also hands
                                 // out an ARP request frame; check the
                                 // length, not the flush result.
-                                flushSegment(idx, nowMs, txFrameBuf, flenFast, fastBusy);
-                                if (flenFast > 0)
+                                immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, flenFast, fastBusy);
+                                if (flushed || flenFast > 0)
                                     return flenFast;
                             }
                             return 0;
+                        }
+                        if (s.txCount > s.txSent && s.sndWnd > 0)
+                        {
+                            size_t flenFast;
+                            bool fastBusy;
+                            immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, flenFast, fastBusy);
+                            if (flushed || flenFast > 0)
+                                return flenFast;
                         }
                         size_t flenData;
                         sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
@@ -5019,6 +5092,32 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 }
             }
         }
+        // SYN_RECEIVED bare SYN retransmit: repeat SYN,ACK only when seq matches irs.
+        // Handle before makeFlatSlotState because makeFlatSlotState sets cb.irs = rcvNxt
+        // (irs + 1), which caused flatDeliverIn3Step to drop valid irs SYNs while letting
+        // shifted irs + 1 SYNs through.
+        if (s.state == TcpState.SYN_RECEIVED && th.isSyn() && !th.isAck())
+        {
+            size_t flen = 0;
+            if (th.seqNum() == s.rcvNxt.raw - 1)
+            {
+                immutable SegSend synRes = sendSlotSegment(*s, TCP_SYN | TCP_ACK,
+                        s.sndNxt.raw - 1, s.rcvNxt.raw, true, null, nowMs, txFrameBuf, flen);
+                if (synRes == SegSend.sinkBusy)
+                {
+                    s.synBusyRetry = true;
+                    armTxBusyRetry(*s, nowMs);
+                    syncTimerBit(idx);
+                }
+                return flen;
+            }
+            // RFC 5961 Section 4.2: an unexpected SYN whose sequence does not
+            // match irs must not elicit a duplicate SYN,ACK. Send a challenge ACK.
+            sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw,
+                    false, null, nowMs, txFrameBuf, flen);
+            return flen;
+        }
+
         FlatSocketState fs = makeFlatSlotState(*s, nowMs);
         FlatSegmentOut fsegOut;
         immutable FlatTransitionResult fres = modelDeliverSegment(fs, fseg, fsegOut);
@@ -5076,15 +5175,6 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 sendSlotSegment(*s, fsegOut.flags, fsegOut.seq, fsegOut.ack,
                         withOpts, null, nowMs, txFrameBuf, flen);
             }
-            return flen;
-        }
-
-        // SYN_RECEIVED bare SYN retransmit: repeat SYN,ACK.
-        if (s.state == TcpState.SYN_RECEIVED && th.isSyn() && !th.isAck())
-        {
-            size_t flen = 0;
-            sendSlotSegment(*s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
-                    s.rcvNxt.raw, true, null, nowMs, txFrameBuf, flen);
             return flen;
         }
 
@@ -5251,9 +5341,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             size_t flenAck;
             bool ackBusy;
-            flushSegment(idx, nowMs, txFrameBuf, flenAck, ackBusy);
-            if (flenAck > 0)
+            immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, flenAck, ackBusy);
+            if (flushed || flenAck > 0)
+            {
+                if (fres.nextState == TcpState.TIME_WAIT)
+                    enterTimeWait(idx, nowMs);
                 return flenAck;
+            }
         }
         size_t flen = 0;
         if (fres.hasSegmentOut)

@@ -4182,3 +4182,198 @@ unittest
     assert(e.tbl.activeRingsCount() == 0);
     assert(e.tbl.activeTimersCount() == 0);
 }
+
+@("TCP: passive SYN,ACK retries at 1 ms when emitSink is busy")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 4) == SocketError.ok);
+
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = true;
+    afterCloseSinkLastFlags = 0;
+    afterCloseSinkLastAck = 0;
+    e.tbl.setEmitSink(&afterCloseSink);
+    scope (exit)
+        e.tbl.setEmitSink(null);
+
+    immutable uint peerIsn = 50000;
+    size_t synLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            47001, 80, peerIsn, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. synLen], 1000, txBuf[]) == 0);
+    assert(afterCloseSinkCalls == 1);
+    assert(e.tbl.backlogWaiting(srv) == 1);
+
+    // Still busy at +1 ms: keeps retrying every 1 ms without waiting for 1 s RTO.
+    assert(e.tbl.tickTimers(1001, txBuf[], txLen) == 1);
+    assert(afterCloseSinkCalls == 2);
+    assert(afterCloseSinkLastFlags == (TCP_SYN | TCP_ACK));
+    assert(afterCloseSinkLastAck == peerIsn + 1);
+
+    // Sink opens at +2 ms: emits SYN,ACK and clears synBusyRetry.
+    afterCloseSinkBusy = false;
+    assert(e.tbl.tickTimers(1002, txBuf[], txLen) == 1);
+    assert(afterCloseSinkCalls == 3);
+    assert(afterCloseSinkLastFlags == (TCP_SYN | TCP_ACK));
+    assert(afterCloseSinkLastAck == peerIsn + 1);
+
+    // Complete handshake with peer ACK.
+    size_t ackLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            47001, 80, peerIsn + 1, afterCloseSinkLastSeq + 1, TCP_ACK, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. ackLen], 1003, txBuf[]) == 0);
+    int child;
+    ubyte[4] peerIp;
+    ushort peerPort;
+    assert(e.tbl.accept(srv, child, peerIp, peerPort) == SocketError.ok);
+    TcpState st;
+    assert(e.tbl.stateOf(child, st) && st == TcpState.ESTABLISHED);
+}
+
+@("TCP: SYN_RECEIVED bare SYN repeats SYN,ACK only when seq matches irs")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    ubyte[64] rxBuf;
+    size_t rxLen;
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 4) == SocketError.ok);
+
+    immutable uint peerIsn = 60000;
+    size_t synLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            47002, 80, peerIsn, 0, TCP_SYN, 16384, null, frame[]);
+    size_t saLen = e.tbl.ingest(frame[0 .. synLen], 1000, txBuf[]);
+    assert(saLen > 0);
+    uint saSeq, saAck;
+    ubyte saFlags;
+    tcpOf(txBuf[0 .. saLen], saSeq, saAck, saFlags);
+    assert(saFlags == (TCP_SYN | TCP_ACK));
+    assert(saAck == peerIsn + 1);
+
+    // Matching bare SYN (seq == irs) repeats SYN,ACK.
+    size_t dupLen = e.tbl.ingest(frame[0 .. synLen], 1010, txBuf[]);
+    assert(dupLen > 0);
+    tcpOf(txBuf[0 .. dupLen], saSeq, saAck, saFlags);
+    assert(saFlags == (TCP_SYN | TCP_ACK));
+    assert(saAck == peerIsn + 1);
+
+    // Shifted bare SYN (seq == irs + 1, as passt can send) gets a challenge ACK, not SYN,ACK.
+    size_t badSynLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            47002, 80, peerIsn + 1, 0, TCP_SYN, 16384, null, frame[]);
+    size_t chLen = e.tbl.ingest(frame[0 .. badSynLen], 1020, txBuf[]);
+    assert(chLen > 0);
+    uint chSeq, chAck;
+    ubyte chFlags;
+    tcpOf(txBuf[0 .. chLen], chSeq, chAck, chFlags);
+    assert(chFlags == TCP_ACK);
+    assert(chAck == peerIsn + 1);
+
+    // In-order ACK + request data at peerIsn + 1 delivers byte-exact payload.
+    static immutable ubyte[] req = cast(immutable(ubyte)[]) "GET / HTTP/1.1\r\n\r\n";
+    size_t dataLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            47002, 80, peerIsn + 1, saSeq + 1, TCP_ACK | TCP_PSH, 16384, req, frame[]);
+    e.tbl.ingest(frame[0 .. dataLen], 1030, txBuf[]);
+    int child;
+    ubyte[4] peerIp;
+    ushort peerPort;
+    assert(e.tbl.accept(srv, child, peerIp, peerPort) == SocketError.ok);
+    assert(e.tbl.recv(child, rxBuf[], rxLen) == SocketError.ok);
+    assert(rxLen == req.length);
+    assert(rxBuf[0 .. rxLen] == req);
+}
+
+@("TCP: RTO retransmit retries at 1 ms on sinkBusy without shifting backoff")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t txLen;
+    int srv = e.tbl.socket(SocketType.stream);
+    assert(e.tbl.bind(srv, e.localIp, 80) == SocketError.ok);
+    assert(e.tbl.listen(srv, 4) == SocketError.ok);
+
+    immutable uint peerIsn = 70000;
+    size_t synLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
+            47003, 80, peerIsn, 0, TCP_SYN, 16384, null, frame[]);
+    assert(e.tbl.ingest(frame[0 .. synLen], 1000, txBuf[]) > 0);
+
+    // First RTO at +1000 ms (2000) hits sinkBusy: must retry at 2001, not 3000/4000.
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = true;
+    afterCloseSinkLastFlags = 0;
+    e.tbl.setEmitSink(&afterCloseSink);
+    scope (exit)
+        e.tbl.setEmitSink(null);
+
+    assert(e.tbl.tickTimers(2000, txBuf[], txLen) == 1);
+    assert(afterCloseSinkCalls == 1);
+    assert(txLen == 0);
+
+    // Still not due before +1 ms.
+    assert(e.tbl.tickTimers(2000, txBuf[], txLen) == 0);
+
+    // At 2001 ms (1 ms later), sink accepts the retry and emits SYN,ACK.
+    afterCloseSinkBusy = false;
+    assert(e.tbl.tickTimers(2001, txBuf[], txLen) == 1);
+    assert(afterCloseSinkCalls == 2);
+    assert(afterCloseSinkLastFlags == (TCP_SYN | TCP_ACK));
+    assert(afterCloseSinkLastAck == peerIsn + 1);
+}
+
+@("TCP: fast-path inbound data without delack flushes queued TX bytes")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    uint iss;
+    handshakePeer(e, cli, 1000, 16384, iss);
+    ushort port = e.tbl.localPortOf(cli);
+
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = true;
+    afterCloseSinkLastFlags = 0;
+    afterCloseSinkLastSeq = 0;
+    e.tbl.setEmitSink(&afterCloseSink);
+    scope (exit)
+        e.tbl.setEmitSink(null);
+
+    // Queue TX payload while sink is busy: txSent remains 0 and armTxBusyRetry arms.
+    ubyte[1514] txBuf;
+    ubyte[1514] frame;
+    size_t wrote, txLen;
+    static immutable ubyte[] reply = cast(immutable(ubyte)[]) "HTTP/1.1 200 OK\r\n\r\n";
+    assert(e.tbl.send(cli, reply, 1010, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(wrote == reply.length);
+    assert(afterCloseSinkCalls == 1);
+
+    // First inbound data segment (deferred ACK): attempts flush, stays armed on sinkBusy.
+    size_t d1 = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40001, iss + 1, TCP_ACK | TCP_PSH, 16384,
+            cast(const(ubyte)[]) "A", frame[]);
+    assert(e.tbl.ingest(frame[0 .. d1], 1010, txBuf[]) == 0);
+    assert(afterCloseSinkCalls == 2);
+
+    // Second inbound data segment (!defer): sink is now open, so queued reply flushes immediately.
+    afterCloseSinkBusy = false;
+    size_t d2 = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
+            8099, port, 40002, iss + 1, TCP_ACK | TCP_PSH, 16384,
+            cast(const(ubyte)[]) "B", frame[]);
+    assert(e.tbl.ingest(frame[0 .. d2], 1010, txBuf[]) == 0);
+    assert(afterCloseSinkCalls == 3);
+    assert((afterCloseSinkLastFlags & TCP_PSH) != 0);
+    assert(afterCloseSinkLastSeq == iss + 1);
+    assert(afterCloseSinkLastAck == 40003);
+}
