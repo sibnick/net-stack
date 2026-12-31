@@ -159,6 +159,11 @@ enum ulong POSIX_TX_RETRY_MS = 1_000;
 /// the longer TX retry above.
 enum ulong POSIX_TX_BUSY_RETRY_MS = 1;
 
+/// Wall-clock cap for unbroken sinkBusy retries on a single slot.
+/// After this duration without an accepted frame, the slot times out
+/// so a wedged TX ring cannot pin descriptors and timers forever.
+enum ulong POSIX_TX_BUSY_MAX_MS = 30_000;
+
 /// Persist probe backoff cap: TCPTV_REXMTMAX = 64 s (TCP1_params.lem,
 /// pinned in netkraft.net.tcp.tcb).
 enum ulong POSIX_PERSIST_MAX_MS = 64_000;
@@ -437,6 +442,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ulong tsRecentOpenedAt; // virtual ms when the window opened
         bool synAcked; // our SYN is acknowledged
         bool synBusyRetry; // SYN or SYN,ACK hit sinkBusy. Retry via tt_persist.
+        bool sinkBusyActive; // true while unbroken sinkBusy retries are pending
+        ulong sinkBusySinceMs; // timestamp of the first refusal in this busy run
         bool finSent; // our FIN consumed one sequence number
         bool eofSeen; // peer FIN arrived and was acknowledged
         SocketError softError; // sticky SO_ERROR; ok means none
@@ -1937,8 +1944,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 // RFC 1122 4.2.2.13: abort with RST when closing with unread RX data.
                 if (s.rxCount > 0)
                 {
-                    sendSlotSegment(*s, TCP_RST | TCP_ACK, s.sndNxt.raw,
+                    immutable SegSend rstRes = sendSlotSegment(*s, TCP_RST | TCP_ACK, s.sndNxt.raw,
                             s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+                    if (emitSink !is null && rstRes != SegSend.sent)
+                    {
+                        deferCloseRst(tidx, TCP_RST | TCP_ACK, s.sndNxt.raw,
+                                s.rcvNxt.raw, rstRes, nowMs);
+                        return SocketError.ok;
+                    }
                     txLen = flen;
                     releaseSlot(tidx);
                     return SocketError.ok;
@@ -1994,8 +2007,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 if (s.rxCount > 0)
                 {
-                    sendSlotSegment(*s, TCP_RST | TCP_ACK, s.sndNxt.raw,
+                    immutable SegSend rstRes = sendSlotSegment(*s, TCP_RST | TCP_ACK, s.sndNxt.raw,
                             s.rcvNxt.raw, false, null, nowMs, txFrameBuf, flen);
+                    if (emitSink !is null && rstRes != SegSend.sent)
+                    {
+                        deferCloseRst(tidx, TCP_RST | TCP_ACK, s.sndNxt.raw,
+                                s.rcvNxt.raw, rstRes, nowMs);
+                        return SocketError.ok;
+                    }
                     txLen = flen;
                     releaseSlot(tidx);
                     return SocketError.ok;
@@ -2006,8 +2025,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             if (s.state == TcpState.SYN_SENT || s.state == TcpState.SYN_RECEIVED)
             {
-                sendSlotSegment(*s, TCP_RST, s.sndNxt.raw, 0, false, null,
+                immutable SegSend rstRes = sendSlotSegment(*s, TCP_RST, s.sndNxt.raw, 0, false, null,
                         nowMs, txFrameBuf, flen);
+                if (emitSink !is null && rstRes != SegSend.sent)
+                {
+                    deferCloseRst(tidx, TCP_RST, s.sndNxt.raw, 0, rstRes, nowMs);
+                    return SocketError.ok;
+                }
                 txLen = flen;
             }
         }
@@ -2994,6 +3018,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.pendingAck = false;
         s.delackSegs = 0;
         s.synBusyRetry = false;
+        s.sinkBusyActive = false;
+        s.sinkBusySinceMs = 0;
         s.finPending = false;
         s.rxWindowDirty = false;
         syncTimerBit(tidx);
@@ -3253,6 +3279,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // 85f7fd8cdb).
         if (res == SegSend.sent)
         {
+            s.sinkBusyActive = false;
+            s.sinkBusySinceMs = 0;
             immutable bool sync = s.rxWindowDirty || s.pendingAck;
             s.lastRxWindow = advertisedWindowBytes(s, wnd, isSyn);
             s.rxWindowDirty = false;
@@ -3654,6 +3682,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 // was committed. Arm the 1 ms busy clock even when a
                 // rexmt clock runs, so the retry rides the next pump
                 // round instead of waiting for the RTO floor.
+                if (sinkBusyTimedOut(*s, nowMs))
+                {
+                    dropTimedOut(tidx);
+                    return false;
+                }
                 sinkBusy = true;
                 armTxBusyRetry(*s, nowMs);
                 syncTimerBit(tidx);
@@ -3732,6 +3765,60 @@ struct SocketTableT(SocketLimits L = TestLimits)
         noteDeadline(s.tt_persist.deadline);
     }
 
+    /// Returns true after POSIX_TX_BUSY_MAX_MS of unbroken sinkBusy refusals.
+    private bool sinkBusyTimedOut(ref TcpSlot s, ulong nowMs) pure @nogc nothrow
+    {
+        if (!s.sinkBusyActive)
+        {
+            s.sinkBusyActive = true;
+            s.sinkBusySinceMs = nowMs;
+            return false;
+        }
+        if (nowMs >= s.sinkBusySinceMs && (nowMs - s.sinkBusySinceMs) >= POSIX_TX_BUSY_MAX_MS)
+        {
+            s.sinkBusyActive = false;
+            s.sinkBusySinceMs = 0;
+            return true;
+        }
+        return false;
+    }
+
+    /// Defers a refused close-time abort RST so sendPendingRst retries it.
+    private void deferCloseRst(int tidx, ubyte flags, uint seq, uint ack,
+            SegSend res, ulong nowMs)
+    {
+        TcpSlot* s = &tslots[tidx];
+        s.appClosed = true;
+        s.osSockHandle = null;
+        s.rstPending = true;
+        s.rstTimeoutClose = false;
+        s.rstRetries = (res == SegSend.sinkBusy) ? 0 : 1;
+        s.rstFlags = flags;
+        s.rstSeq = seq;
+        s.rstAck = ack;
+        s.tt_rexmt.clear();
+        s.tt_keep.clear();
+        s.tt_delack.clear();
+        s.tt_fin_wait_2.clear();
+        s.tt_conn_est.clear();
+        s.finPending = false;
+        s.synBusyRetry = false;
+        if (res == SegSend.sinkBusy)
+        {
+            if (!s.sinkBusyActive)
+            {
+                s.sinkBusyActive = true;
+                s.sinkBusySinceMs = nowMs;
+            }
+            armTxBusyRetry(*s, nowMs);
+        }
+        else
+        {
+            armTxRetry(*s, nowMs);
+        }
+        syncTimerBit(tidx);
+    }
+
     /// Re-drive a flush the shard sink refused, one clock tick later
     /// (ticket c2c1669fc1). The persist timer carries it, like the
     /// longer TX retry above.
@@ -3767,6 +3854,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.tt_rexmt.clear();
         if (res == SegSend.sinkBusy)
         {
+            if (sinkBusyTimedOut(*s, nowMs))
+            {
+                s.rstPending = false;
+                s.rstRetries = 0;
+                if (s.rstTimeoutClose)
+                {
+                    s.rstTimeoutClose = false;
+                    dropTimedOut(idx);
+                }
+                else
+                    releaseSlot(idx);
+                return res;
+            }
             armTxBusyRetry(*s, nowMs);
         }
         else
@@ -3974,6 +4074,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (rexRes == SegSend.sinkBusy)
             {
                 txLen = 0;
+                if (sinkBusyTimedOut(*s, nowMs))
+                {
+                    dropTimedOut(idx);
+                    return 1;
+                }
                 s.tt_rexmt.arm(s.tt_rexmt.mode, s.tt_rexmt.shift,
                         nowMs + POSIX_TX_BUSY_RETRY_MS);
                 noteDeadline(s.tt_rexmt.deadline);
@@ -4029,6 +4134,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     txLen = synFlen;
                     if (synRes == SegSend.sinkBusy)
                     {
+                        if (sinkBusyTimedOut(*s, nowMs))
+                        {
+                            txLen = 0;
+                            dropTimedOut(idx);
+                            return 1;
+                        }
                         armTxBusyRetry(*s, nowMs);
                     }
                     else
@@ -4053,6 +4164,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 bool busy;
                 immutable bool flushed = flushSegment(idx, nowMs, txFrameBuf, busyFlen, busy);
                 txLen = busyFlen;
+                if (!s.used || s.state == TcpState.CLOSED)
+                {
+                    txLen = 0;
+                    return 1;
+                }
                 if (flushed)
                     s.finPumpProbes = 0;
                 if (busy)
