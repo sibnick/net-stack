@@ -12,10 +12,13 @@ import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig,
     FlowSteerMode, FlowSteerResult, MAX_FLOW_SHARDS, classifyFlowFrameWithConfig;
 import netkraft.net.ipv4.arp : ArpCache;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6Stack;
+import netkraft.net.ipv6.ndp : NdpCache;
 import netkraft.net.tcp.endpoint : TcpEndpointT;
 import netkraft.net.udp.endpoint : UdpEndpointT;
 import netkraft.net.wire.headers : ARP_HTYPE_ETHER, ArpHeader, ETH_HLEN,
-    ETH_P_ARP, ETH_P_IP, EthHeader, parseArpHeader, parseEthHeader;
+    ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, EthHeader, parseArpHeader, parseEthHeader;
+import netkraft.net.wire.ipv6 : Ipv6Header, parseIpv6Header;
 import netkraft.net.wire.slice : PacketSlice;
 import netkraft.posix.socket;
 
@@ -164,6 +167,115 @@ struct ArpPropagationBusT(ushort MaxShards = MAX_FLOW_SHARDS)
 /// Default ARP propagation bus sizing up to MAX_FLOW_SHARDS shards.
 alias ArpPropagationBus = ArpPropagationBusT!MAX_FLOW_SHARDS;
 
+/// Resolved IPv6-to-MAC mapping propagated across shards.
+struct NdpUpdate
+{
+    ubyte[16] ipAddr;
+    ubyte[6] macAddr;
+    ulong updatedMs;
+}
+
+/// Lock-free single-producer single-consumer ring for cross-shard NDP updates.
+struct NdpSpscRing(size_t Capacity = 16)
+{
+    static assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0,
+            "NdpSpscRing Capacity must be a power of two >= 2.");
+
+    private enum size_t MASK = Capacity - 1;
+    private NdpUpdate[Capacity] slots;
+    align(64) private shared size_t head;
+    align(64) private shared size_t tail;
+
+    /// Resets head and tail cursors during single-thread initialization.
+    void reset() @trusted @nogc nothrow
+    {
+        atomicStore!(MemoryOrder.raw)(head, 0);
+        atomicStore!(MemoryOrder.raw)(tail, 0);
+    }
+
+    /// Pushes one NDP update from the producer shard. Returns false if full.
+    bool push(const ref NdpUpdate upd) @trusted @nogc nothrow
+    {
+        immutable size_t t = atomicLoad!(MemoryOrder.raw)(tail);
+        immutable size_t h = atomicLoad!(MemoryOrder.acq)(head);
+        if ((t - h) >= Capacity)
+            return false;
+        slots[t & MASK] = upd;
+        atomicStore!(MemoryOrder.rel)(tail, t + 1);
+        return true;
+    }
+
+    /// Pops one NDP update for the consumer shard. Returns false if empty.
+    bool pop(out NdpUpdate upd) @trusted @nogc nothrow
+    {
+        immutable size_t h = atomicLoad!(MemoryOrder.raw)(head);
+        immutable size_t t = atomicLoad!(MemoryOrder.acq)(tail);
+        if (h == t)
+            return false;
+        upd = slots[h & MASK];
+        atomicStore!(MemoryOrder.rel)(head, h + 1);
+        return true;
+    }
+}
+
+/// Matrix of SPSC rings propagating learned NDP mappings across active shards.
+struct NdpPropagationBusT(ushort MaxShards = MAX_FLOW_SHARDS)
+{
+    static assert(MaxShards >= 1 && MaxShards <= MAX_FLOW_SHARDS);
+
+@safe @nogc nothrow:
+    private NdpSpscRing!16[MaxShards][MaxShards] rings;
+    private ushort shardCount;
+
+    /// Initializes the bus for count active shards.
+    void init(ushort count) @trusted
+    {
+        shardCount = count <= MaxShards ? count : MaxShards;
+        foreach (s; 0 .. shardCount)
+            foreach (d; 0 .. shardCount)
+                rings[s][d].reset();
+    }
+
+    /// Publishes an IPv6-to-MAC mapping from sourceShard to all peer shards.
+    void publishFrom(ushort sourceShard, const ref ubyte[16] ip, const ref ubyte[6] mac, ulong nowMs) @trusted
+    {
+        if (sourceShard >= shardCount || shardCount <= 1)
+            return;
+        NdpUpdate upd = NdpUpdate(ip, mac, nowMs);
+        foreach (ushort dst; 0 .. shardCount)
+        {
+            if (dst != sourceShard)
+                rings[sourceShard][dst].push(upd);
+        }
+    }
+
+    /// Drains all queued NDP updates into targetShard's local NdpCache.
+    size_t drainTo(ushort targetShard, ref NdpCache cache) @trusted
+    {
+        if (targetShard >= shardCount || shardCount <= 1)
+            return 0;
+        size_t applied = 0;
+        foreach (ushort src; 0 .. shardCount)
+        {
+            if (src == targetShard)
+                continue;
+            NdpUpdate upd;
+            while (rings[src][targetShard].pop(upd))
+            {
+                if (!cache.hasEntry(upd.ipAddr))
+                {
+                    cache.insertStatic(upd.ipAddr, upd.macAddr, upd.updatedMs);
+                    applied += 1;
+                }
+            }
+        }
+        return applied;
+    }
+}
+
+/// Default NDP propagation bus sizing up to MAX_FLOW_SHARDS shards.
+alias NdpPropagationBus = NdpPropagationBusT!MAX_FLOW_SHARDS;
+
 /// Single-owner socket shard owning its stack, endpoints, and descriptor range.
 struct SocketShardT(SocketLimits L = TestLimits)
 {
@@ -171,6 +283,8 @@ struct SocketShardT(SocketLimits L = TestLimits)
     alias Table = SocketTableT!L;
 
     Ipv4Stack stack;
+    Ipv6Stack stack6;
+    bool ipv6Enabled;
     UdpEndpointT!L udp;
     TcpEndpointT!L tcp;
     Table table;
@@ -198,6 +312,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
     PosixWakeFn wakeFn;
     void* wakeCtx;
     private ArpPropagationBus* arpBus_;
+    private NdpPropagationBus* ndpBus_;
 
     /// Initializes this shard in place for shard id of totalShards.
     bool init(ushort id, ushort totalShards, const ref Ipv4Config cfg,
@@ -262,6 +377,33 @@ struct SocketShardT(SocketLimits L = TestLimits)
         if (!initialized || arpBus_ is null)
             return 0;
         return arpBus_.drainTo(shardId, stack.arp);
+    }
+
+    /// Initializes the optional IPv6 stack and links it into this shard's table.
+    bool initV6(const ref Ipv6Config cfg, ulong nowMs = 0)
+    {
+        if (!initialized)
+            return false;
+        if (!stack6.init(cfg, nowMs))
+            return false;
+        if (!table.linkV6(&stack6))
+            return false;
+        ipv6Enabled = true;
+        return true;
+    }
+
+    /// Attaches or detaches the lock-free cross-shard NDP propagation bus.
+    void attachNdpBus(NdpPropagationBus* bus) @trusted
+    {
+        ndpBus_ = bus;
+    }
+
+    /// Drains any NDP entries learned by peer shards into this shard's cache.
+    size_t syncNdpUpdates() @trusted
+    {
+        if (!initialized || !ipv6Enabled || ndpBus_ is null)
+            return 0;
+        return ndpBus_.drainTo(shardId, stack6.ndp);
     }
 
     /// Returns the first descriptor owned by this shard.
@@ -354,7 +496,26 @@ struct SocketShardT(SocketLimits L = TestLimits)
             stats.txFrames += 1;
         if (arpBus_ !is null && shardCount > 1)
             propagateLearnedArp(rxFrame, nowMs);
+        if (ipv6Enabled && ndpBus_ !is null && shardCount > 1)
+            propagateLearnedNdp(rxFrame, nowMs);
         return txLen;
+    }
+
+    private void propagateLearnedNdp(const(ubyte)[] rxFrame, ulong nowMs) @trusted
+    {
+        PacketSlice ps = PacketSlice(rxFrame);
+        EthHeader eth;
+        if (!parseEthHeader(ps, eth) || eth.etherType() != ETH_P_IPV6)
+            return;
+        Ipv6Header ip6;
+        if (!parseIpv6Header(ps, ip6) || !ip6.isValid())
+            return;
+        if (stack6.ndp.hasEntry(ip6.srcAddr))
+        {
+            immutable ptrdiff_t slot = stack6.ndp.findSlot(ip6.srcAddr);
+            if (slot >= 0)
+                ndpBus_.publishFrom(shardId, ip6.srcAddr, stack6.ndp.entries[slot].mac, nowMs);
+        }
     }
 
     private void propagateLearnedArp(const(ubyte)[] rxFrame, ulong nowMs) @trusted
@@ -549,6 +710,16 @@ struct SocketShardT(SocketLimits L = TestLimits)
                 stats.txFrames += 1;
                 if (!stageTxOrHold(queue, txLen))
                     return 0; // transient saturation: the held frame retries
+            }
+        }
+        if (ipv6Enabled)
+        {
+            immutable size_t v6Len = stack6.tickTimers(nowMs, txBuf[]);
+            if (v6Len > 0)
+            {
+                stats.txFrames += 1;
+                if (!stageTxOrHold(queue, v6Len))
+                    return 0;
             }
         }
         return 0;

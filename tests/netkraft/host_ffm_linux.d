@@ -370,3 +370,138 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     }
     assert(gotTotal == payload.length);
 }
+
+@("NdpPropagationBus: propagates learned IPv6 neighbor across 4 shards")
+@trusted unittest
+{
+    import netkraft.net.ipv6.ndp : NdpCache;
+    import netkraft.posix.shard : NdpPropagationBus;
+
+    NdpPropagationBus bus;
+    bus.init(4);
+
+    static immutable ubyte[16] peerIp6 = [
+        0xFD, 0x00, 0x00, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01
+    ];
+    static immutable ubyte[6] peerMac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+
+    bus.publishFrom(0, peerIp6, peerMac, 100);
+
+    NdpCache[4] caches;
+    assert(bus.drainTo(0, caches[0]) == 0);
+    foreach (ushort s; 1 .. 4)
+    {
+        assert(bus.drainTo(s, caches[s]) == 1);
+        assert(caches[s].hasEntry(peerIp6));
+        immutable ptrdiff_t slot = caches[s].findSlot(peerIp6);
+        assert(slot >= 0 && caches[s].entries[slot].mac == peerMac);
+    }
+    // Second drain is empty.
+    assert(bus.drainTo(1, caches[1]) == 0);
+}
+
+@("SocketShardT: dual-stack IPv6 passive neighbor learning and TCP echo")
+@trusted unittest
+{
+    import core.stdc.stdlib : calloc, free;
+    import netkraft.meta.config : TestLimits;
+    import netkraft.net.ipv4.dispatch : Ipv4Config;
+    import netkraft.net.ipv6.dispatch : Ipv6Config;
+    import netkraft.posix.shard : SocketShardT;
+    import netkraft.posix.socket : SocketError, SocketType;
+
+    auto srv = cast(SocketShardT!TestLimits*) calloc(1, SocketShardT!TestLimits.sizeof);
+    auto cli = cast(SocketShardT!TestLimits*) calloc(1, SocketShardT!TestLimits.sizeof);
+    assert(srv !is null && cli !is null);
+    scope (exit)
+    {
+        free(srv);
+        free(cli);
+    }
+
+    static immutable ubyte[4] ip4S = [10, 93, 0, 2];
+    static immutable ubyte[4] ip4C = [10, 93, 0, 1];
+    static immutable ubyte[4] mask4 = [255, 255, 255, 0];
+    static immutable ubyte[16] ip6S = [0xFD, 0, 0, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    static immutable ubyte[16] ip6C = [0xFD, 0, 0, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    static immutable ubyte[6] macS = [0x02, 0, 0, 0, 0, 0x02];
+    static immutable ubyte[6] macC = [0x02, 0, 0, 0, 0, 0x01];
+
+    Ipv4Config c4S = {localIp: ip4S, netmask: mask4, localMac: macS};
+    Ipv4Config c4C = {localIp: ip4C, netmask: mask4, localMac: macC};
+    Ipv6Config c6S = {localIp: ip6S, prefixLen: 64, localMac: macS, skipDad: true};
+    Ipv6Config c6C = {localIp: ip6C, prefixLen: 64, localMac: macC, skipDad: true};
+
+    assert((*srv).init(0, 1, c4S) && (*cli).init(0, 1, c4C));
+    assert(srv.initV6(c6S) && cli.initV6(c6C));
+    // Server starts with empty NDP cache (must learn client MAC passively from SYN!).
+    assert(!srv.stack6.ndp.hasEntry(ip6C));
+
+    immutable int lfd = srv.table.socketV6(SocketType.stream);
+    assert(lfd >= 0);
+    ubyte[16] any6;
+    assert(srv.table.bindV6(lfd, any6, 3000) == SocketError.ok);
+    assert(srv.table.listen(lfd, 4) == SocketError.ok);
+
+    // Craft a minimal IPv6 TCP SYN frame from client to server port 3000.
+    import netkraft.net.wire.checksum : tcpv6Checksum;
+    import netkraft.net.wire.endian : writeU16BE;
+    import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, IPPROTO_TCP,
+        TCP_HLEN_MIN, TCP_SYN, TcpHeader, writeEthHeader, writeTcpHeader;
+    import netkraft.net.wire.ipv6 : IPV6_HLEN, Ipv6Header, writeIpv6Header;
+    import netkraft.net.wire.slice : MutPacketSlice;
+
+    ubyte[ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN] synFrame;
+    auto m = MutPacketSlice(synFrame[]);
+    EthHeader eh;
+    eh.dstMac = macS; eh.srcMac = macC; eh.etherType = ETH_P_IPV6;
+    Ipv6Header ih;
+    ih.setVerTcFlow(6, 0, 0);
+    ih.payloadLength = TCP_HLEN_MIN;
+    ih.nextHeader = IPPROTO_TCP;
+    ih.hopLimit = 64;
+    ih.srcAddr = ip6C;
+    ih.dstAddr = ip6S;
+    TcpHeader th;
+    th.srcPort(50000); th.dstPort(3000);
+    th.seqNum(1000); th.ackNum(0);
+    th.setDataOffset(5); th.flags = TCP_SYN; th.window(16384);
+    assert(writeEthHeader(m, eh) && writeIpv6Header(m, ih) && writeTcpHeader(m, th));
+    writeU16BE(synFrame[ETH_HLEN + IPV6_HLEN + 16 .. ETH_HLEN + IPV6_HLEN + 18],
+            tcpv6Checksum(ip6C, ip6S, synFrame[ETH_HLEN + IPV6_HLEN .. $]));
+
+    ubyte[2048] reply;
+    immutable size_t rlen = srv.ingest(synFrame[], 10, reply[]);
+    // Passive neighbor learning must populate macC and emit SYN-ACK immediately.
+    assert(srv.stack6.ndp.hasEntry(ip6C));
+    assert(rlen >= ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN);
+}
+
+@("HostShardRuntime: NK_HOST_FLAG_ENABLE_IPV6 dual-stack 4-shard fan-out")
+@trusted unittest
+{
+    import netkraft.plat.host.shard_runtime : NK_HOST_FLAG_ENABLE_IPV6;
+
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 4;
+    cfg.spin_us = 10;
+    cfg.flags = NK_HOST_FLAG_ENABLE_IPV6;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.shardCount() == 4);
+
+    immutable int lfd = abi.socketTcp();
+    assert(lfd >= 0);
+    assert(abi.bind(lfd, 0, 3000) == 0);
+    assert(abi.listen(lfd, 64) == 0);
+    foreach (int s; 0 .. 4)
+        assert(abi.shardListenFd(s) >= 0);
+    assert(netkraft_host_shutdown() == 0);
+}
