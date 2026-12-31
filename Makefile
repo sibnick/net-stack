@@ -2,6 +2,15 @@
 # Compiles D (-betterC) runtime modules and runs host CTFE and unit tests.
 
 LDC2        ?= ldc2
+LDC_MIN_MAJOR := 1
+LDC_MIN_MINOR := 43
+ifneq ($(filter-out clean test-hygiene,$(or $(MAKECMDGOALS),all)),)
+LDC_VER_RAW := $(shell $(LDC2) --version 2>/dev/null | head -n 1)
+LDC_VER_OK  := $(shell $(LDC2) --version 2>/dev/null | head -n 1 | tr -c '0-9.' ' ' | awk -v maj=$(LDC_MIN_MAJOR) -v min=$(LDC_MIN_MINOR) '{ split($$1, a, "."); if (a[1]+0 > maj || (a[1]+0 == maj && a[2]+0 >= min)) print "ok"; else print "bad" }')
+ifneq ($(LDC_VER_OK),ok)
+$(error NetKraft requires LDC >= $(LDC_MIN_MAJOR).$(LDC_MIN_MINOR) (found: $(or $(LDC_VER_RAW),missing) via LDC2=$(LDC2)). Pass LDC2=/path/to/ldc2 or put LDC >= 1.43 on PATH)
+endif
+endif
 AR          ?= ar
 BUILD_DIR   ?= build
 UK_ROOT     ?= $(CURDIR)/.unikraft/unikraft

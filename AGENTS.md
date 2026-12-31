@@ -12,6 +12,11 @@ This document provides system directives, technical standards, and workflow inst
    - Never delete or modify `.fslckout` or `_FOSSIL_` database files.
    - Do not attempt history rewriting (no rebase/reset; use `fossil amend` or `fossil undo`).
    - Run SQL queries with `--readonly` flag: `fossil sql --readonly "..."`.
+4. **D Compiler Requirement**:
+   - Builds and tests require `LDC >= 1.43.0` (matching `.github/workflows/ci.yml`).
+   - System `ldc2 1.36` fails `@safe` checks on `MAP_FAILED = cast(void*) -1`.
+   - Pass `LDC2=~/dlang/ldc-1.43.0/bin/ldc2` or put `LDC >= 1.43` on `PATH`:
+     `make LDC2=~/dlang/ldc-1.43.0/bin/ldc2 test`
 
 ---
 
