@@ -541,8 +541,6 @@ struct SocketShardT(SocketLimits L = TestLimits)
         }
         stats.rxFrames += 1;
         immutable size_t txLen = table.ingest(rxFrame, nowMs, txFrameBuf, hwCsumValid);
-        if (txLen > 0)
-            stats.txFrames += 1;
         if (arpBus_ !is null && shardCount > 1)
             propagateLearnedArp(rxFrame, nowMs);
         if (ipv6Enabled && ndpBus_ !is null && shardCount > 1)
@@ -708,6 +706,7 @@ struct SocketShardT(SocketLimits L = TestLimits)
     {
         if (txLen == 0)
             return true;
+        stats.txFrames += 1;
         if (txTapFn !is null)
             txTapFn(txTapCtx, txBuf[0 .. txLen]);
         immutable TxOffloadMark mark = table.takeTxOffload();
@@ -811,7 +810,6 @@ struct SocketShardT(SocketLimits L = TestLimits)
             stats.timerFirings += 1;
             if (txLen > 0)
             {
-                stats.txFrames += 1;
                 if (!stageTxOrHold(queue, txLen))
                     return 0; // transient saturation: the held frame retries
             }
@@ -821,7 +819,6 @@ struct SocketShardT(SocketLimits L = TestLimits)
             immutable size_t v6Len = stack6.tickTimers(nowMs, txBuf[]);
             if (v6Len > 0)
             {
-                stats.txFrames += 1;
                 if (!stageTxOrHold(queue, v6Len))
                     return 0;
             }
@@ -841,7 +838,6 @@ struct SocketShardT(SocketLimits L = TestLimits)
             size_t txLen = 0;
             if (!table.flushOnePendingTx(nowMs, txBuf[], txLen) || txLen == 0)
                 break;
-            stats.txFrames += 1;
             sent += 1;
             if (!stageTxOrHold(queue, txLen))
                 break;
