@@ -88,6 +88,7 @@ struct netkraft_shard_stats {
 	uint32_t free_umem_frames;
 	uint32_t zero_copy;
 	uint32_t tx_csum_offload;
+	/* v1 ABI stores saturating UINT32_MAX snapshots of kernel u64 XDP counters. */
 	uint32_t xdp_tx_invalid_descs;
 	uint32_t xdp_rx_ring_full;
 };
