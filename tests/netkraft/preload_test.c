@@ -12,14 +12,23 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t g_got_sig = 0;
+static void sig_handler(int sig)
+{
+	(void)sig;
+	g_got_sig = 1;
+}
 
 int main(void)
 {
@@ -140,6 +149,54 @@ int main(void)
 		assert(recvmsg(afd, &in_hdr, 0) == 2 && strcmp(buf, "OK") == 0);
 		close(afd);
 		close(cfd);
+	}
+
+	/* Verify dup/dup2/F_DUPFD preserve NetKraft metadata on preloaded FDs. */
+	int dfd = dup(lfd);
+	assert(dfd >= 0);
+	blen = sizeof(bound);
+	memset(&bound, 0, sizeof(bound));
+	assert(getsockname(dfd, (struct sockaddr *)&bound, &blen) == 0);
+	assert(ntohs(bound.sin_port) == 3000);
+	int fdfd = fcntl(lfd, F_DUPFD, 100);
+	assert(fdfd >= 100);
+	blen = sizeof(bound);
+	memset(&bound, 0, sizeof(bound));
+	assert(getsockname(fdfd, (struct sockaddr *)&bound, &blen) == 0);
+	assert(ntohs(bound.sin_port) == 3000);
+	assert(dup2(lfd, dfd) == dfd);
+	assert(close(dfd) == 0);
+	assert(close(fdfd) == 0);
+
+	/* Verify ioctl(FIONREAD) initializes output and unknown ioctl returns ENOTTY. */
+	int avail = -1;
+	if (getenv("NETKRAFT_BACKEND"))
+		assert(ioctl(lfd, FIONREAD, &avail) == 0 && avail >= 0);
+	assert(ioctl(lfd, 0x12345678UL, &avail) == -1 && errno == ENOTTY);
+
+	/* Verify SO_ERROR reads cleanly and unknown getsockopt returns ENOPROTOOPT. */
+	opt = -1;
+	olen = sizeof(opt);
+	assert(getsockopt(lfd, SOL_SOCKET, SO_ERROR, &opt, &olen) == 0 && opt == 0);
+	errno = 0;
+	assert(getsockopt(lfd, SOL_SOCKET, 9999, &opt, &olen) == -1 && errno == ENOPROTOOPT);
+
+	/* Verify mixed-FD epoll_wait propagates EINTR when a signal arrives. */
+	struct sigaction sa_sig = { .sa_handler = sig_handler };
+	sigemptyset(&sa_sig.sa_mask);
+	assert(sigaction(SIGALRM, &sa_sig, NULL) == 0);
+	g_got_sig = 0;
+	alarm(1);
+	struct epoll_event sig_ev[2];
+	int sn = epoll_wait(ep, sig_ev, 2, 2000);
+	alarm(0);
+	assert(sn == -1 && errno == EINTR && g_got_sig == 1);
+
+	/* Verify shutdown(SHUT_RD) causes subsequent read to return EOF in preload mode. */
+	if (getenv("NETKRAFT_BACKEND")) {
+		assert(shutdown(lfd, SHUT_RD) == 0);
+		char eof_buf[4];
+		assert(recv(lfd, eof_buf, sizeof(eof_buf), MSG_DONTWAIT) == 0);
 	}
 
 	assert(epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL) == 0);
