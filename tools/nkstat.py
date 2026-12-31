@@ -16,9 +16,13 @@ MAX_SHARDS = 16
 
 HEADER_FMT = "<QIIQQQIIIIII"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
-SHARD_FMT = "<QQQQQIIIIIIIII"
+SHARD_FMT = "<QQQQQIIIIIIIII4x"
 SHARD_SIZE = struct.calcsize(SHARD_FMT)
 TOTAL_SIZE = HEADER_SIZE + MAX_SHARDS * SHARD_SIZE
+
+assert HEADER_SIZE == 64
+assert SHARD_SIZE == 80
+assert TOTAL_SIZE == 1344
 
 BACKEND_NAMES = {0: "loopback", 1: "tap", 2: "raw", 3: "af_xdp"}
 CC_NAMES = {0: "newreno", 1: "cubic", 2: "bbr"}
