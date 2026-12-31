@@ -218,6 +218,8 @@ import netkraft.posix.socket : SocketError;
         assert(q.flushedCount >= 2);
 
         assert(Ops.close(*sh, q, cfd, 14) == 0);
+        assert(sh.stats.txFrames == q.stagedCount);
+        assert(sh.stats.txFrames >= 3);
     }
 
     @("FFM ABI: FfmShardOpsT.shutdownWr emits FIN, blocks send, keeps recv open")
@@ -267,6 +269,7 @@ import netkraft.posix.socket : SocketError;
         immutable size_t beforeFin = q.stagedCount;
         assert(Ops.shutdownWr(*sh, q, cfd, 12) == 0);
         assert(q.stagedCount == beforeFin + 1);
+        assert(sh.stats.txFrames == q.stagedCount);
         PacketSlice finPs = PacketSlice(q.frames[beforeFin][ETH_HLEN + IPV4_HLEN_MIN .. q.lens[beforeFin]]);
         TcpHeader finHdr;
         assert(parseTcpHeader(finPs, finHdr) && finHdr.isFin() && finHdr.isAck());
