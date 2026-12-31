@@ -10,7 +10,7 @@
 ///   - netkraft_host_shutdown
 module netkraft.plat.host.shard_runtime;
 
-import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
+import core.atomic : MemoryOrder, atomicFence, atomicLoad, atomicStore, cas;
 import core.stdc.errno : errno, EAGAIN, EINTR, EWOULDBLOCK;
 import core.stdc.stdio : fprintf, stderr;
 import core.stdc.stdlib : getenv;
@@ -240,7 +240,7 @@ private struct HostShardState
     char[256] statsPath;
     size_t statsPathLen;
     shared ulong nextStatsPubNs;
-    ulong statsSeq;
+    shared ulong statsSeq;
     PcapTap pcap;
     bool pcapActive;
 
@@ -250,8 +250,6 @@ private struct HostShardState
 
     int[HOST_MAX_SHARDS] listenFds = -1;
     shared uint shardsReady;
-    ubyte[4] listenIp;
-    ushort listenPort;
 
     ulong startNs;
     uint localIpBe;
@@ -407,8 +405,6 @@ private extern (C) @trusted @nogc nothrow
         immutable int s = shardOfFd(fd);
         if (s < 0 || port < 0 || port > 65535)
             return -22;
-        g_rt.listenIp = beToIpv4(ipBe);
-        g_rt.listenPort = cast(ushort) port;
         if (g_rt.ipv6Active && ipBe == 0)
             return HostFfmOps.bindV6Any(g_rt.shards[s], fd, port);
         return HostFfmOps.bind(g_rt.shards[s], fd, ipBe, port);
@@ -428,8 +424,29 @@ private extern (C) @trusted @nogc nothrow
             return rc0;
         g_rt.listenFds[0] = fd;
 
-        immutable uint ipBe = ipv4ToBe(g_rt.listenIp);
-        immutable int port = cast(int) g_rt.listenPort;
+        ubyte[4] lip;
+        ushort lport = 0;
+        bool useV6Any = false;
+        if (g_rt.ipv6Active)
+        {
+            ubyte[16] lip6;
+            if (g_rt.shards[0].table.localOfV6(fd, lip6, lport))
+            {
+                useV6Any = isZeroIp6(lip6);
+                if (!useV6Any)
+                    g_rt.shards[0].table.localOf(fd, lip, lport);
+            }
+            else
+            {
+                g_rt.shards[0].table.localOf(fd, lip, lport);
+            }
+        }
+        else
+        {
+            g_rt.shards[0].table.localOf(fd, lip, lport);
+        }
+        immutable uint ipBe = useV6Any ? 0u : ipv4ToBe(lip);
+        immutable int port = cast(int) lport;
         for (int s = 1; s < cast(int) g_rt.activeShards; s++)
         {
             immutable int lfd = g_rt.ipv6Active
@@ -459,14 +476,14 @@ private extern (C) @trusted @nogc nothrow
             g_rt.listenFds[s] = lfd;
         }
 
-        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.listenPort != 0
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && lport != 0
                 && g_rt.steer.isAttached())
         {
-            if (!g_rt.steer.addTcpPort(g_rt.listenPort))
+            if (!g_rt.steer.addTcpPort(lport))
             {
                 g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
                 fprintf(stderr, "netkraft: failed to arm XDP steer for TCP port %u\n",
-                        cast(uint) g_rt.listenPort);
+                        cast(uint) lport);
             }
         }
 
@@ -640,28 +657,7 @@ private extern (C) @trusted @nogc nothrow
                 g_rt.shards[shard].retryHeldTx(*q);
             }
             if (g_rt.shards[shard].txHoldLen == 0)
-            {
-                size_t len;
-                ulong tsNs;
-                bool hwCsum;
-                while (g_rt.shards[shard].txHoldLen == 0
-                        && q.recvPacketChecked(g_rt.shards[shard].rxBuf[], len, tsNs, hwCsum))
-                {
-                    if (g_rt.pcapActive)
-                        g_rt.pcap.capture(g_rt.shards[shard].rxBuf[0 .. len], tsNs);
-                    immutable ulong pktMs = tsNs >= g_rt.startNs
-                        ? (tsNs - g_rt.startNs) / 1_000_000UL : rxCtx.nowMs;
-                    if (pktMs > rxCtx.nowMs)
-                        rxCtx.nowMs = pktMs;
-                    immutable size_t txLen = g_rt.shards[shard].ingest(
-                            g_rt.shards[shard].rxBuf[0 .. len], rxCtx.nowMs,
-                            g_rt.shards[shard].txBuf[], hwCsum);
-                    if (txLen > 0 && !g_rt.shards[shard].stageTxOrHold(*q, txLen))
-                        break;
-                }
-                if (g_rt.shards[shard].txHoldLen == 0)
-                    q.pollRxDirect(&rxDirectXdpSink, &rxCtx, 64);
-            }
+                q.pollRxDirect(&rxDirectXdpSink, &rxCtx, 64);
             g_rt.shards[shard].tickShardTimers(*q, rxCtx.nowMs);
             if (g_rt.shards[shard].txHoldLen == 0)
                 g_rt.shards[shard].drainPendingTx(*q, rxCtx.nowMs, 64);
@@ -677,28 +673,7 @@ private extern (C) @trusted @nogc nothrow
                 g_rt.shards[shard].retryHeldTx(*q);
             }
             if (g_rt.shards[shard].txHoldLen == 0)
-            {
-                size_t len;
-                ulong tsNs;
-                bool hwCsum;
-                while (g_rt.shards[shard].txHoldLen == 0
-                        && q.recvPacketChecked(g_rt.shards[shard].rxBuf[], len, tsNs, hwCsum))
-                {
-                    if (g_rt.pcapActive)
-                        g_rt.pcap.capture(g_rt.shards[shard].rxBuf[0 .. len], tsNs);
-                    immutable ulong pktMs = tsNs >= g_rt.startNs
-                        ? (tsNs - g_rt.startNs) / 1_000_000UL : rxCtx.nowMs;
-                    if (pktMs > rxCtx.nowMs)
-                        rxCtx.nowMs = pktMs;
-                    immutable size_t txLen = g_rt.shards[shard].ingest(
-                            g_rt.shards[shard].rxBuf[0 .. len], rxCtx.nowMs,
-                            g_rt.shards[shard].txBuf[], hwCsum);
-                    if (txLen > 0 && !g_rt.shards[shard].stageTxOrHold(*q, txLen))
-                        break;
-                }
-                if (g_rt.shards[shard].txHoldLen == 0)
-                    q.pollRxDirect(&rxDirectFdSink, &rxCtx, 64);
-            }
+                q.pollRxDirect(&rxDirectFdSink, &rxCtx, 64);
             g_rt.shards[shard].tickShardTimers(*q, rxCtx.nowMs);
             if (g_rt.shards[shard].txHoldLen == 0)
                 g_rt.shards[shard].drainPendingTx(*q, rxCtx.nowMs, 64);
@@ -878,6 +853,18 @@ private extern (C) @trusted @nogc nothrow
             pr = poll(pfds.ptr, nfds, cast(int) remMs);
             if (pr >= 0 || errno != EINTR)
                 break;
+            immutable ulong retryNow = monotonicNs();
+            if (retryNow >= deadlineNs)
+            {
+                pr = 0;
+                break;
+            }
+            immutable ulong retryRemNs = deadlineNs - retryNow;
+            remMs = (retryRemNs + 999_999UL) / 1_000_000UL;
+            if (remMs == 0)
+                remMs = 1;
+            if (remMs > cast(ulong) int.max)
+                remMs = cast(ulong) int.max;
         }
 
         atomicStore!(MemoryOrder.rel)(g_rt.sleepingFlags[shard], 0u);
@@ -916,6 +903,8 @@ private void closeFdOnShard(int s, int fd) @trusted
         HostFfmOps.close(g_rt.shards[s], g_rt.fdQueues[s], fd, nowMs);
 }
 
+/// Closes secondary shard listeners created during a failed host_ffm_listen.
+/// Shard 0's fd stays owned by the caller, who must close it on error.
 private void closeSecondaryListeners(int upto) @trusted
 {
     for (int j = 1; j < upto; j++)
@@ -933,6 +922,12 @@ private void closeSecondaryListeners(int upto) @trusted
 // Public C lifecycle API (src/netkraft/plat/host/host_abi.h)
 // ---------------------------------------------------------------------------
 
+/// Returns the compiled NK_HOST_ABI_VERSION value for runtime negotiation.
+export extern (C) uint netkraft_host_abi_version() @safe @nogc nothrow
+{
+    return NK_HOST_ABI_VERSION;
+}
+
 /// Starts the Linux multi-shard host runtime, registers FFM v4, and returns
 /// the registered ABI table pointer. Returns null on error.
 export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfig)* cfg) @trusted @nogc nothrow
@@ -943,7 +938,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         return null;
 
     uint ringBytes = NK_HOST_DEFAULT_RING_BYTES;
-    if (cfg.struct_size >= NetkraftHostConfig.sizeof && cfg.ring_bytes != 0)
+    if (cfg.struct_size >= NK_HOST_CONFIG_V1_SIZE && cfg.ring_bytes != 0)
         ringBytes = cfg.ring_bytes;
     if (ringBytes < NK_HOST_MIN_RING_BYTES || ringBytes > NK_HOST_MAX_RING_BYTES
             || (ringBytes & (ringBytes - 1)) != 0)
@@ -1448,7 +1443,12 @@ export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
 // Telemetry ABI and seqlock-guarded shared-memory stats snapshot
 // ---------------------------------------------------------------------------
 
-private void fillStatsInto(NetkraftHostStats* dst, ulong seqVal) @trusted @nogc nothrow
+private ulong loadRelaxedU64(ref const ulong v) @trusted @nogc nothrow
+{
+    return atomicLoad!(MemoryOrder.raw)(*cast(shared const(ulong)*) &v);
+}
+
+private void fillStatsInto(NetkraftHostStats* dst) @trusted @nogc nothrow
 {
     dst.magic = NK_HOST_STATS_MAGIC;
     dst.version_ = NK_HOST_STATS_VERSION;
@@ -1468,11 +1468,11 @@ private void fillStatsInto(NetkraftHostStats* dst, ulong seqVal) @trusted @nogc 
         auto ds = &dst.shards[s];
         if (g_rt.shards !is null)
         {
-            ds.rx_frames = g_rt.shards[s].stats.rxFrames;
-            ds.tx_frames = g_rt.shards[s].stats.txFrames;
-            ds.rx_missteered = g_rt.shards[s].stats.rxMissteered;
-            ds.timer_firings = g_rt.shards[s].stats.timerFirings;
-            ds.wake_events = g_rt.shards[s].stats.wakeEvents;
+            ds.rx_frames = loadRelaxedU64(g_rt.shards[s].stats.rxFrames);
+            ds.tx_frames = loadRelaxedU64(g_rt.shards[s].stats.txFrames);
+            ds.rx_missteered = loadRelaxedU64(g_rt.shards[s].stats.rxMissteered);
+            ds.timer_firings = loadRelaxedU64(g_rt.shards[s].stats.timerFirings);
+            ds.wake_events = loadRelaxedU64(g_rt.shards[s].stats.wakeEvents);
             ds.active_tcp = cast(uint) g_rt.shards[s].activeTcpCount();
             ds.active_udp = cast(uint) g_rt.shards[s].activeUdpCount();
             ds.time_wait = cast(uint) g_rt.shards[s].timeWaitCount();
@@ -1515,18 +1515,19 @@ private void fillStatsInto(NetkraftHostStats* dst, ulong seqVal) @trusted @nogc 
     }
     foreach (s; n .. NK_HOST_STATS_MAX_SHARDS)
         dst.shards[s] = NetkraftShardStats.init;
-    dst.seq = seqVal;
 }
 
 private void publishStatsSnapshot() @trusted @nogc nothrow
 {
     if (g_rt.statsMap is null)
         return;
-    immutable ulong oddSeq = g_rt.statsSeq + 1;
+    immutable ulong oddSeq = atomicLoad!(MemoryOrder.raw)(g_rt.statsSeq) + 1;
     atomicStore!(MemoryOrder.rel)(*cast(shared ulong*)&g_rt.statsMap.seq, oddSeq);
-    fillStatsInto(g_rt.statsMap, oddSeq);
+    atomicFence();
+    fillStatsInto(g_rt.statsMap);
+    atomicFence();
     immutable ulong evenSeq = oddSeq + 1;
-    g_rt.statsSeq = evenSeq;
+    atomicStore!(MemoryOrder.rel)(g_rt.statsSeq, evenSeq);
     atomicStore!(MemoryOrder.rel)(*cast(shared ulong*)&g_rt.statsMap.seq, evenSeq);
 }
 
@@ -1591,7 +1592,7 @@ private void openStatsShmFromEnv() @trusted @nogc nothrow
     g_rt.statsPath[0 .. plen] = p[0 .. plen];
     g_rt.statsPath[plen] = '\0';
     g_rt.statsPathLen = plen;
-    g_rt.statsSeq = 0;
+    atomicStore!(MemoryOrder.raw)(g_rt.statsSeq, 0UL);
     atomicStore!(MemoryOrder.rel)(g_rt.nextStatsPubNs, 0UL);
     publishStatsSnapshot();
 }
@@ -1622,7 +1623,8 @@ export extern (C) int netkraft_host_get_stats(NetkraftHostStats* outStats) @trus
 {
     if (!g_rt.running || outStats is null)
         return -1;
-    fillStatsInto(outStats, g_rt.statsSeq);
+    fillStatsInto(outStats);
+    outStats.seq = atomicLoad!(MemoryOrder.acq)(g_rt.statsSeq);
     return 0;
 }
 

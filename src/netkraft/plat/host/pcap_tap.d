@@ -38,6 +38,8 @@ private void writeU32LE(ubyte[] dst, size_t off, uint v) pure
     dst[off + 3] = cast(ubyte)((v >> 24) & 0xFF);
 }
 
+private extern (C) int sched_yield() @nogc nothrow;
+
 /// Thread-safe buffered libpcap writer (-betterC, zero heap allocation).
 struct PcapTap
 {
@@ -52,12 +54,19 @@ struct PcapTap
     private ubyte[PCAP_BUF_CAP] buf_;
     private size_t bufUsed_;
     private bool active_;
+    private bool writeErr_;
 
     private void lock() @trusted
     {
+        uint spins = 0;
         while (!cas(&lock_, 0u, 1u))
         {
-            // Short spin while another shard flushes a small record.
+            spins += 1;
+            if (spins >= 64)
+            {
+                sched_yield();
+                spins = 0;
+            }
         }
     }
 
@@ -66,7 +75,7 @@ struct PcapTap
         atomicStore!(MemoryOrder.rel)(lock_, 0u);
     }
 
-    private void flushLocked() @trusted
+    private bool flushLocked() @trusted
     {
         size_t off = 0;
         while (off < bufUsed_ && fd_ >= 0)
@@ -76,13 +85,22 @@ struct PcapTap
             {
                 if (errno == EINTR)
                     continue;
-                break;
+                writeErr_ = true;
+                active_ = false;
+                bufUsed_ = 0;
+                return false;
             }
             if (n == 0)
-                break;
+            {
+                writeErr_ = true;
+                active_ = false;
+                bufUsed_ = 0;
+                return false;
+            }
             off += cast(size_t) n;
         }
         bufUsed_ = 0;
+        return true;
     }
 
     /// Opens path and writes the 24-byte libpcap global header.
@@ -124,6 +142,7 @@ struct PcapTap
         writeU32LE(buf_[0 .. PCAP_GLOBAL_HDR_LEN], 16, snaplen_);
         writeU32LE(buf_[0 .. PCAP_GLOBAL_HDR_LEN], 20, PCAP_LINKTYPE_ETHERNET);
         bufUsed_ = PCAP_GLOBAL_HDR_LEN;
+        writeErr_ = false;
         active_ = true;
         return true;
     }
@@ -155,7 +174,13 @@ struct PcapTap
             return;
         }
         if (bufUsed_ + recBytes > PCAP_BUF_CAP)
-            flushLocked();
+        {
+            if (!flushLocked())
+            {
+                dropped_ += 1;
+                return;
+            }
+        }
 
         immutable uint tsSec = cast(uint)(tsNs / 1_000_000_000UL);
         immutable uint tsUsec = cast(uint)((tsNs % 1_000_000_000UL) / 1_000UL);
@@ -210,10 +235,16 @@ struct PcapTap
         return captured_;
     }
 
-    /// Returns total dropped packet count (exceeded maxBytes).
+    /// Returns total dropped packet count (exceeded maxBytes or write error).
     ulong droppedPackets() const pure
     {
         return dropped_;
+    }
+
+    /// Returns true after a write error stopped capture.
+    bool hasWriteError() const pure
+    {
+        return writeErr_;
     }
 }
 
@@ -279,5 +310,28 @@ version (unittest)
         assert(readU32LE(raw[], 32) == 64);
         assert(readU32LE(raw[], 36) == 120);
         assert(raw[40 .. 104] == pkt[0 .. 64]);
+    }
+
+    @("PcapTap: write error latches hasWriteError and stops capture")
+    @trusted unittest
+    {
+        static immutable string PATH = "/tmp/nk_pcap_tap_err_ut.pcap";
+        auto tap = cast(PcapTap*) calloc(1, PcapTap.sizeof);
+        assert(tap !is null);
+        scope (exit)
+        {
+            unlink(PATH.ptr);
+            free(tap);
+        }
+
+        assert(tap.open(PATH, 64, 1024 * 1024));
+        // Close the underlying fd to force EBADF on the next flush.
+        posixClose(tap.fd_);
+        tap.flush();
+        assert(tap.hasWriteError());
+        assert(!tap.isActive());
+        ubyte[64] pkt;
+        tap.capture(pkt[], 1_000_000_000UL);
+        assert(tap.capturedPackets() == 0);
     }
 }

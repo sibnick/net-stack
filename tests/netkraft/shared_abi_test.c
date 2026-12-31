@@ -35,6 +35,7 @@ int main(void)
 	assert(offsetof(struct netkraft_shard_stats, xdp_rx_ring_full) == 76u);
 	assert(sizeof(struct netkraft_host_stats) == 1344u);
 	assert(NK_HOST_ABI_VERSION == 2u);
+	assert(netkraft_host_abi_version() == NK_HOST_ABI_VERSION);
 	assert(NK_HOST_CONFIG_V1_SIZE == 64u);
 	hcfg.struct_size = (uint32_t)sizeof(hcfg);
 	hcfg.backend = NK_HOST_BACKEND_LOOPBACK;
@@ -125,13 +126,16 @@ int main(void)
 	assert(access(stats_path, F_OK) != 0);
 	unsetenv("NETKRAFT_STATS_PATH");
 
-	/* Verify v1 config struct_size (64 B) stays backward compatible. */
+	/* Verify v1 config struct_size (64 B) stays backward compatible and honors ring_bytes. */
 	hcfg.struct_size = NK_HOST_CONFIG_V1_SIZE;
 	hcfg.queues = 1u;
-	hcfg.ring_bytes = 0u;
+	hcfg.ring_bytes = 131072u;
 	abi = netkraft_host_init(&hcfg);
 	assert(abi != NULL);
 	assert(abi->shard_count() == 1);
+	struct netkraft_host_stats v1st = {0};
+	assert(netkraft_host_get_stats(&v1st) == 0);
+	assert(v1st.ring_bytes == 131072u);
 	assert(netkraft_host_shutdown() == 0);
 
 	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard v2+v1 host runtime ok)\n",

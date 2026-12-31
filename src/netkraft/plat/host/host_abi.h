@@ -45,6 +45,9 @@ struct netkraft_host_config {
 	uint64_t flags;            /* reserved for P1 feature flags, 0 = default */
 };
 
+/* Returns the compiled NK_HOST_ABI_VERSION value for runtime negotiation. */
+uint32_t netkraft_host_abi_version(void);
+
 /* Starts the Linux host runtime, registers FFM v4, and returns the ABI table.
  * Returns NULL on error.
  *
