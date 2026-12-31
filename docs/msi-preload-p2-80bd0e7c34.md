@@ -124,6 +124,36 @@ SHARD           RX           TX     MISS     TIMERS       WAKE    TCP   UDP     
     0      3290821      3290517        0          0          0      1     0      0      2048  0    0
 ```
 
+## Dirty-FD Ready-Queue Results (Ticket `4b1f45b465`)
+
+To avoid scanning `0..max_slot` on every `epoll_wait`, `src/netkraft/plat/host/preload.c` now dispatches events from `poll_events_shard()`:
+
+1. Added an O(1) reverse map (`g_nk_to_pfd`) from NetKraft descriptors to POSIX descriptors.
+2. Added per-epoll O(1) slot lookup (`fd_slot`) and a circular FIFO ready queue (`ready_q`) preserving LT, `EPOLLET`, and `EPOLLONESHOT` behavior.
+3. Routed dirty-FD pairs returned by `poll_events_shard()` into all matching `epoll` tables under strict `g_nk_mu -> g_ep_mu` lock order.
+4. Changed `collect_nk_epoll_events()` to drain only `ready_q` (zero `ready()` calls when idle) and re-arm active LT entries at the tail.
+
+### Scaling on `msi` (`c32` to `c512`, 1-queue SKB `veth`, Unmodified `epoll_httpd`)
+
+| Concurrency | Native Linux (Arm A) | Dirty-FD `LD_PRELOAD` (Arm B) | Speedup | Native p50 / p99 | Dirty-FD p50 / p99 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `c32` (`-t2`) | 117,448.92 req/s | **227,885.85 req/s** | **1.94x** | 254 us / 522 us | **143 us / 218 us** |
+| `c64` (`-t4`) | 103,000.80 req/s | **198,393.07 req/s** | **1.93x** | 545 us / 1.34 ms | **317 us / 0.95 ms** |
+| `c256` (`-t4`) | 96,750.80 req/s | **184,516.18 req/s** | **1.91x** | 2.31 ms / 3.36 ms | **1.12 ms / 2.25 ms** |
+| `c512` (`-t4`) | 104,367.79 req/s | **150,375.93 req/s** | **1.44x** | 4.66 ms / 6.64 ms | **2.67 ms / 4.82 ms** |
+
+Compared to the prior `max_slot` scan run, `c32` p99 latency dropped from 313 us to 218 us (-30%) and `c64` throughput rose from 185,132.59 to 198,393.07 req/s (+7.2%).
+All four tiers completed with zero errors and zero non-2xx responses.
+Live `nkstat.py show` after Arm B (`6,140,122` total HTTP requests across `c32` to `c512`):
+
+```
+pid=445777 backend=af_xdp shards=1 ring_bytes=65536 mtu=1500 cc=newreno uptime_ms=32546 seq=264
+SHARD           RX           TX     MISS     TIMERS       WAKE    TCP   UDP     TW FREE_UMEM ZC CSUM
+    0      6127630      6125239        0          0          0    513     0      0      2048  0    0
+```
+
+Post-shutdown checks passed: `/user/health` (`ok`), `/blob/64` (65,536 bytes), port 2222 echo (`KERNEL-OK`) before and after `wrk`, `stats.bin` unlinked, and no NetKraft XDP program attached.
+
 ## Observation
 
 Ticket `357e000931` moved `stats.txFrames` into `SocketShardT.stageTxOrHold()`.
