@@ -17,7 +17,8 @@ external groups and prints PASS, FAIL, or SKIP per group.
 | `tools.lock` | Pinned base image digest, packetdrill, tcpreq, Scapy, and image names |
 | `Containerfile` | Builds the harness image from the pins |
 | `qemu/Containerfile` | Adds `qemu-system-x86` to the harness image for the guest gate |
-| `setup.sh` | Builds and verifies both images (`make tapnet-setup`) |
+| `nginx/Containerfile` | Adds the pinned nginx, perl, and Test::Nginx tree for the nginx suite |
+| `setup.sh` | Builds and verifies all three images (`make tapnet-setup`) |
 | `probe.sh` | Prints `SKIP <target>: <reason>` when the machine cannot run the harness |
 | `run.sh` | Runs one command in the harness container with the fixed flag set |
 | `suite.sh` | Shared gate body for `test-packetdrill`, `test-tcpreq`, `test-scapy`, `test-fuzz` |
@@ -35,7 +36,7 @@ One command. It needs network access and podman, and no sudo.
 make tapnet-setup          # same as: bash tests/conformance/setup.sh
 ```
 
-`setup.sh` reads every pin from `tools.lock` and builds two images:
+`setup.sh` reads every pin from `tools.lock` and builds three images:
 
 1. `netkraft-tapnet:phase7` from `Containerfile`. It carries iproute2,
    nftables, ethtool, and tcpdump, plus packetdrill and tcpreq at their
@@ -44,10 +45,15 @@ make tapnet-setup          # same as: bash tests/conformance/setup.sh
    image above plus `qemu-system-x86`, which the unikernel tap gate
    needs. QEMU runs inside the container because its tap netdev lives in
    the container namespace.
+3. `netkraft-tapnet-nginx:phase7` from `nginx/Containerfile`. It is the
+   harness image plus the pinned nginx build, perl, and the pinned
+   upstream Test::Nginx tree, which the nginx suite gate needs
+   (`make test-nginx-suite`, ticket 6bca1e55cab0).
 
 `setup.sh` then verifies the pins inside the images: both tool binaries,
 the three vendored patch markers, the Scapy version string, the network
-tools, and the QEMU emulator. A failed check stops the setup.
+tools, the QEMU emulator, and the nginx plus test-tree pins. A failed
+check stops the setup.
 
 ## Permissions
 
@@ -63,6 +69,7 @@ then exits 0.
 | the harness image exists | Run `make tapnet-setup`. |
 | the container can open `/dev/net/tun` | Enable unprivileged user namespaces. |
 | `test-qemu-tap` only: the QEMU image carries `qemu-system-x86_64` | Rebuild it with `make tapnet-setup`. |
+| `test-nginx-suite` only: the nginx image carries `nginx`, `prove`, and the test tree | Rebuild it with: `bash tests/conformance/nginx/build-image.sh`. |
 
 No gate uses sudo. Inside the container the harness is root in its own
 user and network namespace, so `NET_ADMIN` and `NET_RAW` are namespaced
@@ -118,6 +125,7 @@ ride on top of their pin and are verified inside the image:
 | `make test-scapy` | thirteen hostile-input checks against the host runner | SKIP, exit 0 |
 | `make test-fuzz` | frame mutation fuzz. `FUZZ_SECS=<n>` sizes the budget | SKIP, exit 0 |
 | `make test-qemu-tap` | the same thirteen checks against the unikernel guest | SKIP, exit 0 |
+| `make test-nginx-suite` | upstream nginx Test::Nginx tests, native plus `LD_PRELOAD` arms | SKIP, exit 0 |
 | `make tapnet-setup` | build both images | fails without podman |
 
 `make conformance-external` fails only on a FAIL. A SKIP is a report,
@@ -212,6 +220,7 @@ frames. Then open the matching artifact.
 | scapy | `scapy/<check>.pcap`, `scapy/<check>.frames.jsonl` | `suites/scapy/README.md` |
 | qemu tap | `qemu-tap/<check>.pcap`, `qemu-tap/<check>.runner.log` | `suites/scapy/README.md` |
 | fuzz | `fuzz/report.txt`, `fuzz/coverage.json`, frame rings | `suites/fuzz/README.md` |
+| nginx suite | `nginx-testnginx/armA/`, `nginx-testnginx/armB/` prove logs | `suites/nginx-testnginx/README.md` |
 
 Then work the case:
 

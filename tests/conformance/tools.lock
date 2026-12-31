@@ -33,6 +33,21 @@ scapy_repo=https://github.com/secdev/scapy.git
 scapy_revision=e2e35c07bce2f40e7513e1b29a6d300d5329dbc3
 scapy_version=2.8.0.post0
 
+# nginx Test::Nginx suite (ticket 6bca1e55cab0). The nginx binary
+# builds from the official release tarball for tag release-1.28.0; the
+# GitHub git mirror omits the configure script, so the tarball is the
+# canonical source. The sha256 is the digest measured 2026-12-31. The
+# upstream tests live in the separate nginx-tests repository, which has
+# no per-release tags, so its pin is one commit dated just before the
+# nginx release. nginx/Containerfile builds netkraft-tapnet-nginx:phase7
+# on top of the harness image.
+nginx_version=1.28.0
+nginx_tarball_url=https://nginx.org/download/nginx-1.28.0.tar.gz
+nginx_tarball_sha256=c6b5c6b086c0df9d3ca3ff5e084c1d0ef909e6038279c71c1c3e985f576ff76a
+nginx_tests_repo=https://github.com/nginx/nginx-tests.git
+nginx_tests_revision=d964853731321ed99827916355dff54d983e57c0
+nginx_image_name=netkraft-tapnet-nginx:phase7
+
 # QEMU tap variant (ticket 89e1009af9). The pinned unikernel guest
 # boots inside the harness container, so the QEMU emulator must live
 # there too. qemu/Containerfile builds this image on top of the harness

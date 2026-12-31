@@ -36,6 +36,16 @@ if [ "${image_key}" = qemu_image_name ]; then
         || skip "${image_name} has no qemu-system-x86_64; rebuild it with: bash tests/conformance/setup.sh"
 fi
 
+# The nginx variant has to carry the nginx binary, prove, and the
+# upstream test tree: an image built before nginx/Containerfile landed
+# is stale, so report it instead of failing the gate on missing files.
+if [ "${image_key}" = nginx_image_name ]; then
+    podman run --rm "${image_name}" sh -c \
+        'command -v nginx prove patch >/dev/null && test -f /opt/nginx-tests/lib/Test/Nginx.pm' \
+        2>/dev/null \
+        || skip "${image_name} has no nginx or test tree; rebuild it with: bash tests/conformance/nginx/build-image.sh"
+fi
+
 # Live check: create nothing, just prove the container sees the TUN
 # node with the capability set the targets use.
 podman run --rm \
