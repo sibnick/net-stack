@@ -38,7 +38,7 @@ struct netkraft_host_config {
 	uint8_t reserved;
 	uint16_t queues;           /* shard/queue count (1..16), 0 = default 1 */
 	uint32_t spin_us;          /* adaptive wait_shard busy-spin budget in us */
-	const uint16_t *ports;     /* target TCP/UDP ports for XDP steer */
+	const uint16_t *ports;     /* target TCP ports for XDP steer; UDP uses XdpSteer.addUdpPort */
 	uint32_t port_count;
 	uint32_t ring_bytes;       /* per-socket TX/RX ring bytes (0 = 64 KiB, pow2 4 KiB..4 MiB) */
 	uint32_t max_tcp_per_shard;/* informational cap, 0 = default (16384) */
@@ -65,6 +65,11 @@ int netkraft_host_shutdown(void);
 #define NK_HOST_STATS_MAGIC      0x4E4B535441543031ULL /* "NKSTAT01" */
 #define NK_HOST_STATS_VERSION    1u
 #define NK_HOST_STATS_MAX_SHARDS 16u
+
+#define NK_HOST_STATS_FLAG_IPV6              (1u << 0)
+#define NK_HOST_STATS_FLAG_XDP_STEER_ATTACHED (1u << 1)
+#define NK_HOST_STATS_FLAG_XDP_STEER_NETLINK  (1u << 2)
+#define NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED (1u << 3)
 
 struct netkraft_shard_stats {
 	uint64_t rx_frames;

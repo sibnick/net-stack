@@ -1,8 +1,8 @@
 /* NetKraft selective XDP port-steering eBPF program.
  *
  * Redirects frames matching configured TCP or UDP destination ports (and
- * optional IPv4 VIP) to xsks_map[rx_queue_index]. Passes SSH, DNS, routing,
- * and all other traffic to the Linux kernel with XDP_PASS.
+ * optional IPv4 or IPv6 VIP) to xsks_map[rx_queue_index]. Passes SSH, DNS,
+ * routing, and all other traffic to the Linux kernel with XDP_PASS.
  *
  * Compiled with clang -O2 -g -target bpf against Linux UAPI headers only.
  */

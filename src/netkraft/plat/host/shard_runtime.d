@@ -12,6 +12,7 @@ module netkraft.plat.host.shard_runtime;
 
 import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
 import core.stdc.errno : errno, EAGAIN, EINTR, EWOULDBLOCK;
+import core.stdc.stdio : fprintf, stderr;
 import core.stdc.stdlib : getenv;
 import core.stdc.string : strlen;
 import core.sys.posix.fcntl : O_CLOEXEC, O_CREAT, O_RDWR, O_TRUNC, open;
@@ -35,7 +36,7 @@ import netkraft.plat.host.fd_queue : FdQueue;
 import netkraft.plat.host.netlink_sync : NetlinkEvent, NetlinkSync, NetlinkSyncBus;
 import netkraft.plat.host.pcap_tap : PCAP_DEFAULT_MAX_BYTES, PCAP_DEFAULT_SNAPLEN, PcapTap;
 import netkraft.plat.host.time : monotonicNs;
-import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo, XdpSteer,
+import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo, XdpAttachBackend, XdpSteer,
     discoverHostIf;
 import netkraft.posix.shard : ArpPropagationBus, NdpPropagationBus, SocketShardT;
 
@@ -48,6 +49,12 @@ enum uint NK_HOST_DEFAULT_RING_BYTES = 64u * 1024u;
 enum uint NK_HOST_MIN_RING_BYTES = 4u * 1024u;
 enum uint NK_HOST_MAX_RING_BYTES = 4u * 1024u * 1024u;
 enum ulong NK_HOST_FLAG_ENABLE_IPV6 = 1UL << 0;
+
+/// Runtime stats flag bits matching host_abi.h.
+enum uint NK_HOST_STATS_FLAG_IPV6 = 1u << 0;
+enum uint NK_HOST_STATS_FLAG_XDP_STEER_ATTACHED = 1u << 1;
+enum uint NK_HOST_STATS_FLAG_XDP_STEER_NETLINK = 1u << 2;
+enum uint NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED = 1u << 3;
 
 /// Backend selector matching enum netkraft_host_backend in host_abi.h.
 enum uint NK_HOST_BACKEND_LOOPBACK = 0u;
@@ -455,7 +462,12 @@ private extern (C) @trusted @nogc nothrow
         if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.listenPort != 0
                 && g_rt.steer.isAttached())
         {
-            g_rt.steer.addTcpPort(g_rt.listenPort);
+            if (!g_rt.steer.addTcpPort(g_rt.listenPort))
+            {
+                g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
+                fprintf(stderr, "netkraft: failed to arm XDP steer for TCP port %u\n",
+                        cast(uint) g_rt.listenPort);
+            }
         }
 
         atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 1u);
@@ -1167,10 +1179,20 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             netkraft_host_shutdown();
             return null;
         }
+        g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ATTACHED;
+        if (g_rt.steer.backend() == XdpAttachBackend.libbpfNetlink)
+            g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_NETLINK;
         if (cfg.ports !is null && cfg.port_count > 0)
         {
             foreach (i; 0 .. cfg.port_count)
-                g_rt.steer.addTcpPort(cfg.ports[i]);
+            {
+                if (!g_rt.steer.addTcpPort(cfg.ports[i]))
+                {
+                    g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
+                    fprintf(stderr, "netkraft: failed to arm XDP steer for TCP port %u\n",
+                            cast(uint) cfg.ports[i]);
+                }
+            }
         }
         foreach (ushort s; 0 .. nq)
         {
