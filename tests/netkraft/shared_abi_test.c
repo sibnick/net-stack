@@ -26,12 +26,13 @@ int main(void)
 
 	/* Verify binary layout invariants across both C headers. */
 	assert(sizeof(struct netkraft_ffm_abi) == 208u);
-	assert(sizeof(struct netkraft_host_config) == 64u);
-	assert(NK_HOST_ABI_VERSION == 1u);
+	assert(sizeof(struct netkraft_host_config) == 80u);
+	assert(NK_HOST_ABI_VERSION == 2u);
+	assert(NK_HOST_CONFIG_V1_SIZE == 64u);
 	hcfg.struct_size = (uint32_t)sizeof(hcfg);
 	hcfg.backend = NK_HOST_BACKEND_LOOPBACK;
 	hcfg.queues = 1u;
-	assert(hcfg.struct_size >= 48u);
+	assert(hcfg.struct_size == 80u);
 
 	/* Registry starts empty and inactive. */
 	assert(netkraft_ffm_get_abi() == NULL);
@@ -70,10 +71,12 @@ int main(void)
 
 	hcfg.queues = 2u;
 	hcfg.spin_us = 10u;
+	hcfg.ring_bytes = 262144u;
 	abi = netkraft_host_init(&hcfg);
 	assert(abi != NULL);
 	assert(abi->version == NK_FFM_VERSION_4);
 	assert(abi->shard_count() == 2);
+	assert(abi->fd_stride() == 16448);
 
 	int lfd = abi->socket_tcp();
 	assert(lfd >= 0);
@@ -91,7 +94,16 @@ int main(void)
 	assert(abi->wait_shard(1, 5000000LL) == 1);
 	assert(netkraft_host_shutdown() == 0);
 
-	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard host runtime ok)\n",
+	/* Verify v1 config struct_size (64 B) stays backward compatible. */
+	hcfg.struct_size = NK_HOST_CONFIG_V1_SIZE;
+	hcfg.queues = 1u;
+	hcfg.ring_bytes = 0u;
+	abi = netkraft_host_init(&hcfg);
+	assert(abi != NULL);
+	assert(abi->shard_count() == 1);
+	assert(netkraft_host_shutdown() == 0);
+
+	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard v2+v1 host runtime ok)\n",
 	       env_val, NK_FFM_VERSION_4, (unsigned)sizeof(struct netkraft_ffm_abi));
 	return 0;
 }

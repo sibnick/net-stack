@@ -59,7 +59,7 @@ import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn,
     ModelSockState, ModelTimerOutcome, flatInitSocketState,
     modelDeliverDrop, modelDeliverIn1, modelDeliverSegment, modelEvalRst,
     modelOutputSegmentForState, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
-import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept;
+import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept, scaleWindow;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.congestion : CcState;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal, recvAcceptable;
@@ -375,6 +375,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
     enum uint TX_RING_BYTES = L.txRingBytes;
     enum uint RX_RING_BYTES = L.rxRingBytes;
     enum uint MAX_TIME_WAIT = L.maxTimeWait;
+    private enum size_t MAX_LISTENERS = MAX_TCP_SOCKETS < 16 ? MAX_TCP_SOCKETS : 16;
 
     /// Total descriptor capacity.
     enum int NDESCRIPTORS = MAX_UDP_SOCKETS + MAX_TCP_SOCKETS;
@@ -446,11 +447,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte[] rxRing;
         size_t rxHead;
         size_t rxCount;
-        ushort lastRxWindow; // window carried by the last emitted TCP segment
+        uint lastRxWindow; // byte window carried by the last emitted TCP segment
+        ubyte sndScale; // RFC 7323 peer shift (applied to inbound window)
+        ubyte rcvScale; // RFC 7323 local shift (applied to outbound window)
+        bool wscaleEnabled; // true when both SYN and SYN,ACK offered WSCALE
         bool rxWindowDirty; // recv freed space since the last pump check
         bool wakeDipTx; // send hit the TX ring bound since the last wake pass
         bool wakeDipRx; // recv drained the RX ring since the last wake pass
-        int[LISTEN_BACKLOG_MAX] backlog; // listener: child slot ids
+        int backlogIdx = -1; // index into listenBacklogSlab, or -1
+        int[] backlog; // listener-only child slot slice
         size_t blHead;
         size_t blCount;
         size_t backlogLimit; // listen backlog capped at LISTEN_BACKLOG_MAX
@@ -511,8 +516,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private UdpSlot[MAX_UDP_SOCKETS] uslots;
     private TcpSlot[MAX_TCP_SOCKETS] tslots;
     private TimeWaitEntry[MAX_TIME_WAIT] timeWaits;
-    private ubyte[cast(size_t) MAX_TCP_SOCKETS * TX_RING_BYTES] txSlab;
-    private ubyte[cast(size_t) MAX_TCP_SOCKETS * RX_RING_BYTES] rxSlab;
+    static if (!L.externalRings)
+    {
+        private ubyte[cast(size_t) MAX_TCP_SOCKETS * TX_RING_BYTES] txSlab;
+        private ubyte[cast(size_t) MAX_TCP_SOCKETS * RX_RING_BYTES] rxSlab;
+    }
+    private ubyte[] extTxSlab;
+    private ubyte[] extRxSlab;
+    private size_t extRingBytes;
+    private int[LISTEN_BACKLOG_MAX][MAX_LISTENERS] listenBacklogSlab;
+    private SlotFreeList!MAX_LISTENERS backlogFree;
     private SlotFreeList!MAX_UDP_SOCKETS udpFree;
     private SlotFreeList!MAX_TCP_SOCKETS tcpFree;
     private SlotFreeList!MAX_TCP_SOCKETS ringFree;
@@ -823,6 +836,44 @@ struct SocketTableT(SocketLimits L = TestLimits)
             portRefMap.setSeed(DEFAULT_FLOW_STEER_SEED);
         }
         return true;
+    }
+
+    /// Attaches caller-owned mmap TX and RX ring arenas for all TCP slots.
+    /// Must be called before any connection acquires rings.
+    bool attachRingArenas(ubyte[] txArena, ubyte[] rxArena, size_t ringBytes) @trusted
+    {
+        if (activeRings != 0)
+            return false;
+        if (ringBytes < 2048 || ringBytes > 4 * 1024 * 1024)
+            return false;
+        if ((ringBytes & (ringBytes - 1)) != 0)
+            return false;
+        immutable size_t need = cast(size_t) MAX_TCP_SOCKETS * ringBytes;
+        if (txArena.length < need || rxArena.length < need)
+            return false;
+        extTxSlab = txArena[0 .. need];
+        extRxSlab = rxArena[0 .. need];
+        extRingBytes = ringBytes;
+        return true;
+    }
+
+    /// Returns the active per-socket TX/RX ring size in bytes.
+    size_t effectiveRingBytes() const pure
+    {
+        return extRingBytes > 0 ? extRingBytes : RX_RING_BYTES;
+    }
+
+    /// Returns the RFC 7323 receive window scale shift for the active ring size.
+    /// Returns 0 when ring size fits inside 16 bits so no WSCALE option is emitted.
+    private ubyte desiredRcvScale() const pure
+    {
+        immutable size_t rb = effectiveRingBytes();
+        if (rb <= 65_535)
+            return 0;
+        ubyte k = 1;
+        while (k < 14 && (rb >> k) > 65_535)
+            k += 1;
+        return k;
     }
 
     /// Attaches an optional IPv6 stack for dual-stack operation (`Ticket 953a1254cf`).
@@ -1197,11 +1248,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         if (s.state != TcpState.CLOSED)
             return SocketError.invalid;
+        if (!acquireBacklog(*s))
+            return SocketError.full;
         if (s.localPort == 0)
         {
             ushort p = pickTcpPort();
             if (p == 0)
+            {
+                releaseBacklog(*s);
                 return SocketError.full;
+            }
             s.localPort = p;
             addPortRef(p);
         }
@@ -1265,6 +1321,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.sndNxt = SeqLocal(s.iss + 1);
         s.rcvNxt = SeqForeign(0);
         s.sndWnd = 0;
+        s.rcvScale = desiredRcvScale();
+        s.sndScale = 0;
+        s.wscaleEnabled = false;
         s.sinceMs = nowMs;
         s.state = TcpState.SYN_SENT;
         size_t n;
@@ -2577,19 +2636,62 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return i;
     }
 
+    private bool acquireBacklog(ref TcpSlot s)
+    {
+        if (s.backlogIdx >= 0)
+            return true;
+        immutable int i = backlogFree.alloc();
+        if (i < 0)
+            return false;
+        s.backlogIdx = i;
+        s.backlog = listenBacklogSlab[i][];
+        s.blHead = 0;
+        s.blCount = 0;
+        return true;
+    }
+
+    private void releaseBacklog(ref TcpSlot s)
+    {
+        if (s.backlogIdx >= 0 && s.backlogIdx < cast(int) MAX_LISTENERS)
+            backlogFree.release(s.backlogIdx);
+        s.backlogIdx = -1;
+        s.backlog = null;
+        s.blHead = 0;
+        s.blCount = 0;
+    }
+
     private bool acquireRings(ref TcpSlot s)
     {
         if (s.ringIdx >= 0)
             return true;
-        immutable int i = ringFree.alloc();
-        if (i < 0)
+        immutable size_t rbytes = effectiveRingBytes();
+        if (extRingBytes > 0)
+        {
+            immutable int i = ringFree.alloc();
+            if (i < 0)
+                return false;
+            activeRings += 1;
+            s.ringIdx = i;
+            immutable size_t start = cast(size_t) i * rbytes;
+            s.txRing = extTxSlab[start .. start + rbytes];
+            s.rxRing = extRxSlab[start .. start + rbytes];
+        }
+        else static if (!L.externalRings)
+        {
+            immutable int i = ringFree.alloc();
+            if (i < 0)
+                return false;
+            activeRings += 1;
+            s.ringIdx = i;
+            immutable size_t txStart = cast(size_t) i * TX_RING_BYTES;
+            immutable size_t rxStart = cast(size_t) i * RX_RING_BYTES;
+            s.txRing = txSlab[txStart .. txStart + TX_RING_BYTES];
+            s.rxRing = rxSlab[rxStart .. rxStart + RX_RING_BYTES];
+        }
+        else
+        {
             return false;
-        activeRings += 1;
-        s.ringIdx = i;
-        immutable size_t txStart = cast(size_t) i * TX_RING_BYTES;
-        immutable size_t rxStart = cast(size_t) i * RX_RING_BYTES;
-        s.txRing = txSlab[txStart .. txStart + TX_RING_BYTES];
-        s.rxRing = rxSlab[rxStart .. rxStart + RX_RING_BYTES];
+        }
         s.txHead = 0;
         s.txCount = 0;
         s.txSent = 0;
@@ -2673,6 +2775,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         clearTimerBit(tidx);
         if (tcp_ !is null)
             tcp_.resetSlot(cast(uint) tidx);
+        releaseBacklog(*s);
         releaseRings(*s);
         *s = TcpSlot.init;
         tcpFree.release(tidx);
@@ -2822,12 +2925,25 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return modelOutputSegmentForState(q, s.state, ms);
     }
 
-    /// Clamp advertised receive window to [0, 65535] so ring sizes
-    /// larger than 65535 never truncate on the wire.
-    private static ushort advertisedWindow(const ref TcpSlot s) pure @nogc nothrow
+    /// Encode advertised receive window for the TCP header.
+    /// SYN and SYN,ACK headers are never scaled (RFC 7323 section 2.2).
+    private static ushort advertisedWindow(const ref TcpSlot s, bool isSyn = false) pure @nogc nothrow
     {
         immutable size_t freeBytes = s.rxRing.length > s.rxCount ? s.rxRing.length - s.rxCount : 0;
+        if (!isSyn && s.wscaleEnabled)
+        {
+            immutable size_t scaled = freeBytes >> s.rcvScale;
+            return cast(ushort)(scaled > 65535 ? 65535 : scaled);
+        }
         return cast(ushort)(freeBytes > 65535 ? 65535 : freeBytes);
+    }
+
+    /// Returns the advertised receive window in unscaled byte units.
+    private static uint advertisedWindowBytes(const ref TcpSlot s, ushort wireWnd, bool isSyn = false) pure @nogc nothrow
+    {
+        if (!isSyn && s.wscaleEnabled)
+            return scaleWindow(wireWnd, s.rcvScale);
+        return wireWnd;
     }
 
     /// Build and send one segment from slot state. The source is the
@@ -2838,7 +2954,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
             bool withOpts, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
             out size_t frameLen, ushort gsoSize = 0)
     {
-        immutable ushort wnd = advertisedWindow(s);
+        immutable bool isSyn = (flags & TCP_SYN) != 0;
+        immutable ushort wnd = advertisedWindow(s, isSyn);
+        immutable ubyte optWscale = (withOpts && isSyn) ? s.rcvScale : 0;
         SegSend res;
         if (s.peerIsIpv6)
         {
@@ -2851,7 +2969,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (isZeroIp6(srcIp6))
                 srcIp6 = stack6_.config.localIp;
             res = buildTcpSegmentV6(srcIp6, s.peerIp6, s.localPort, s.peerPort,
-                    seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen);
+                    seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen, optWscale);
         }
         else
         {
@@ -2860,7 +2978,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 srcIp = stack_.config.localIp;
             res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
                     seq, ack, flags, wnd, withOpts, data, gsoSize, nowMs,
-                    txFrameBuf, frameLen, &tslots[slotIndexOf(s)]); // the cache lives in the table slot
+                    txFrameBuf, frameLen, &tslots[slotIndexOf(s)], optWscale); // the cache lives in the table slot
         }
         // Ticket c2c1669fc1: commit-after-accept. With a shard sink
         // installed the table owns frame delivery: hand the built
@@ -2891,7 +3009,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (res == SegSend.sent)
         {
             immutable bool sync = s.rxWindowDirty || s.pendingAck;
-            s.lastRxWindow = wnd;
+            s.lastRxWindow = advertisedWindowBytes(s, wnd, isSyn);
             s.rxWindowDirty = false;
             if (s.pendingAck)
             {
@@ -2919,17 +3037,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private SegSend buildTcpSegment(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
             ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
             bool withOpts, const(ubyte)[] data, ushort gsoSize, ulong nowMs,
-            ubyte[] txFrameBuf, out size_t frameLen, TcpSlot* macCache = null)
+            ubyte[] txFrameBuf, out size_t frameLen, TcpSlot* macCache = null,
+            ubyte optWscale = 0)
     {
         frameLen = 0;
         immutable size_t dataCap = gsoSize != 0 ? POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS
             : POSIX_TCP_MSS;
         if (data.length > dataCap)
             return SegSend.failed;
-        immutable size_t hlen = TCP_HLEN_MIN + (withOpts ? 4 : 0);
+        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) : 0;
+        immutable size_t hlen = TCP_HLEN_MIN + optBytes;
         // Sized for a full GSO frame; the plain path only uses the
         // head of it. [Ticket 81e97e63fb]
-        ubyte[TCP_HLEN_MIN + 4 + POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS] seg;
+        ubyte[TCP_HLEN_MIN + 8 + POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS] seg;
 
         TcpHeader th;
         th.srcPort(sp);
@@ -2953,6 +3073,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             seg[len + 2] = cast(ubyte)(POSIX_TCP_MSS >> 8);
             seg[len + 3] = cast(ubyte)(POSIX_TCP_MSS & 0xFF);
             len += 4;
+            if (optWscale > 0)
+            {
+                seg[len + 0] = 1; // NOP pad
+                seg[len + 1] = 3; // RFC 7323 window scale
+                seg[len + 2] = 3;
+                seg[len + 3] = optWscale > 14 ? 14 : optWscale;
+                len += 4;
+            }
         }
         seg[len .. len + data.length] = data[];
         len += data.length;
@@ -3032,13 +3160,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private SegSend buildTcpSegmentV6(const ref ubyte[16] srcIp6,
             const ref ubyte[16] dstIp6, ushort sp, ushort dp, uint seq, uint ack,
             ubyte flags, ushort wnd, bool withOpts, const(ubyte)[] data,
-            ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+            ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen,
+            ubyte optWscale = 0)
     {
         frameLen = 0;
         if (stack6_ is null || data.length > POSIX_TCP6_MSS)
             return SegSend.failed;
-        immutable size_t hlen = TCP_HLEN_MIN + (withOpts ? 4 : 0);
-        ubyte[TCP_HLEN_MIN + 4 + POSIX_TCP6_MSS] seg;
+        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) : 0;
+        immutable size_t hlen = TCP_HLEN_MIN + optBytes;
+        ubyte[TCP_HLEN_MIN + 8 + POSIX_TCP6_MSS] seg;
 
         TcpHeader th;
         th.srcPort(sp);
@@ -3062,6 +3192,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             seg[len + 2] = cast(ubyte)(POSIX_TCP6_MSS >> 8);
             seg[len + 3] = cast(ubyte)(POSIX_TCP6_MSS & 0xFF);
             len += 4;
+            if (optWscale > 0)
+            {
+                seg[len + 0] = 1; // NOP pad
+                seg[len + 1] = 3; // RFC 7323 window scale
+                seg[len + 2] = 3;
+                seg[len + 3] = optWscale > 14 ? 14 : optWscale;
+                len += 4;
+            }
         }
         seg[len .. len + data.length] = data[];
         len += data.length;
@@ -3469,10 +3607,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             s.rxWindowDirty = false;
             immutable ushort wnd = advertisedWindow(*s);
+            immutable uint wndBytes = advertisedWindowBytes(*s, wnd);
             immutable bool canReceive = s.state == TcpState.ESTABLISHED
                 || s.state == TcpState.FIN_WAIT_1 || s.state == TcpState.FIN_WAIT_2;
-            if (canReceive && wnd > s.lastRxWindow
-                    && (cast(uint) wnd - s.lastRxWindow >= POSIX_TCP_MSS || s.rxCount == 0))
+            if (canReceive && wndBytes > s.lastRxWindow
+                    && (wndBytes - s.lastRxWindow >= POSIX_TCP_MSS || s.rxCount == 0))
             {
                 s.pendingAck = true;
                 if (!s.tt_delack.armed)
@@ -4051,8 +4190,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
         immutable uint freeBytes = cast(uint)(s.rxRing.length > s.rxCount
                 ? s.rxRing.length - s.rxCount : 0);
-        immutable uint bufLen = s.rxRing.length > 0 ? cast(uint) s.rxRing.length : RX_RING_BYTES;
-        fs.rcvBuf = bufLen > 65_535u ? 65_535u : bufLen;
+        immutable size_t rawBufLen = s.rxRing.length > 0 ? s.rxRing.length : effectiveRingBytes();
+        fs.rcvBuf = rawBufLen > 65_535 ? 65_535u : cast(uint) rawBufLen;
         fs.rcvqLen = cast(uint) s.rxCount;
 
         fs.cb.iss = SeqLocal(s.iss);
@@ -4116,7 +4255,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// Opens a passive child descriptor from a verified `deliver_in_1` output state.
     private size_t spawnPassiveChild(int listenIdx, ref const(FlatSocketState) childFs,
             ulong nowMs, ubyte[] txFrameBuf, bool isV6 = false,
-            ubyte[16] localIp6 = (ubyte[16]).init, ubyte[16] peerIp6 = (ubyte[16]).init)
+            ubyte[16] localIp6 = (ubyte[16]).init, ubyte[16] peerIp6 = (ubyte[16]).init,
+            const RcvOptions ro = RcvOptions.init)
     {
         TcpSlot* s = &tslots[listenIdx];
         if (s.blCount >= s.backlogLimit)
@@ -4160,6 +4300,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         c.sndNxt = SeqLocal(c.iss + 1);
         c.rcvNxt = childFs.cb.rcv_nxt;
         c.sndWnd = childFs.cb.snd_wnd;
+        immutable ubyte wantScale = desiredRcvScale();
+        if (wantScale > 0 && ro.hasWs)
+        {
+            c.rcvScale = wantScale;
+            c.sndScale = ro.ws > 14 ? 14 : ro.ws;
+            c.wscaleEnabled = true;
+        }
         // The SYN that opened this child is its first window image.
         // The model seeds snd_wl1 the same way (flat.d).
         c.sndWl1 = childFs.cb.rcv_nxt.raw;
@@ -4405,7 +4552,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             fsL.listenBacklog = cast(uint) s.blCount;
             fsL.listenBacklogMax = cast(uint) s.backlogLimit;
             fsL.nextIss = issCounter + 1000;
-            fsL.rcvBuf = RX_RING_BYTES > 65_535u ? 65_535u : RX_RING_BYTES;
+            immutable size_t lBufLen = effectiveRingBytes();
+            fsL.rcvBuf = lBufLen > 65_535 ? 65_535u : cast(uint) lBufLen;
             fsL.cb.t_advmss.present = true;
             fsL.cb.t_advmss.value = isV6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
             FlatSocketState childFs;
@@ -4413,7 +4561,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             immutable FlatTransitionResult fres = modelDeliverIn1(fsL, fseg, childFs, fsegOut);
             if (!fres.matched || !fres.spawnedChild)
                 return 0;
-            return spawnPassiveChild(idx, childFs, nowMs, txFrameBuf, isV6, v6Local, v6Peer);
+            return spawnPassiveChild(idx, childFs, nowMs, txFrameBuf, isV6, v6Local, v6Peer, ro);
         }
 
         // Active slot: dispatch deliver_in_2 (SYN_SENT) or deliver_in_3 (connected).
@@ -4481,10 +4629,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     // RFC 793 3.9 through the same tracking pair as
                     // the isAck block: without a newer window image
                     // the window stands (ticket deffa899f5).
+                    immutable uint fastSegWin = s.wscaleEnabled
+                        ? scaleWindow(th.window(), s.sndScale) : th.window();
                     if (windowMayAdvance(*s, th.seqNum(), fastAck,
-                            th.window(), (th.flags & TCP_FIN) != 0))
+                            fastSegWin, (th.flags & TCP_FIN) != 0))
                     {
-                        s.sndWnd = th.window();
+                        s.sndWnd = fastSegWin;
                         s.sndWl1 = th.seqNum();
                         s.sndWl2 = fastAck;
                         s.sndWlValid = true;
@@ -4598,6 +4748,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 rb.reset(s.rcvNxt);
             if (fres.ackAdvanced)
             {
+                if (s.rcvScale > 0 && ro.hasWs)
+                {
+                    s.sndScale = ro.ws > 14 ? 14 : ro.ws;
+                    s.wscaleEnabled = true;
+                }
                 s.sndWnd = fs.cb.snd_wnd;
                 // The model seeds the pair on this transition
                 // (flat.d SYN-SENT): seed the slot to match.
@@ -4649,15 +4804,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // acknowledgement exceeds sndNxt.
             immutable uint freeWin = cast(uint)(s.rxRing.length > s.rxCount
                     ? s.rxRing.length - s.rxCount : 0);
-            immutable uint rcvWnd = freeWin > 65_535u ? 65_535u : freeWin;
+            immutable uint maxWin = s.wscaleEnabled ? scaleWindow(65_535, s.rcvScale) : 65_535u;
+            immutable uint rcvWnd = freeWin > maxWin ? maxWin : freeWin;
             immutable uint segSeqLen = cast(uint)(data.length + ((th.flags & TCP_FIN) != 0 ? 1 : 0));
             immutable bool ackAcceptable = !SeqLocal(th.ackNum()).gt(s.sndNxt);
             immutable bool seqAcceptable = recvAcceptable(s.rcvNxt, rcvWnd,
                     SeqForeign(th.seqNum()), segSeqLen);
+            immutable uint segWin = s.wscaleEnabled
+                ? scaleWindow(th.window(), s.sndScale) : th.window();
             if (ackAcceptable && seqAcceptable && windowMayAdvance(*s,
-                    th.seqNum(), th.ackNum(), th.window(), (th.flags & TCP_FIN) != 0))
+                    th.seqNum(), th.ackNum(), segWin, (th.flags & TCP_FIN) != 0))
             {
-                s.sndWnd = th.window();
+                s.sndWnd = segWin;
                 s.sndWl1 = th.seqNum();
                 s.sndWl2 = th.ackNum();
                 s.sndWlValid = true;

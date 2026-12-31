@@ -77,6 +77,7 @@ struct SocketLimits
     uint txRingBytes = 2048;
     uint rxRingBytes = 2048;
     uint maxTimeWait = 16;
+    bool externalRings = false;
 }
 
 /// Small limits profile for stack-allocated tests and packet replay.
@@ -91,6 +92,11 @@ enum SocketLimits RuntimeLimits = SocketLimits(32, 64, 32, 16384, 16384, 256);
 /// which fits twelve 327 B responses plus ACK slack. The static data
 /// image grows by about 40 MiB with this profile. [Ticket a7cd39829e]
 enum SocketLimits ServeLimits = SocketLimits(32, 2048, 1024, 4096, 4096, 2048);
+
+/// High-scale Linux host profile: 16,384 TCP slots per shard (65,536 across
+/// 4 shards), 4096 listen backlog, 16,384 2MSL records, and external mmap
+/// TX/RX ring arenas sized at runtime (64 KiB default, up to 4 MiB).
+enum SocketLimits ScaleLimits = SocketLimits(64, 16384, 4096, 65536, 65536, 16384, true);
 
 /// Profile an app instantiates. The default is RuntimeLimits. Build
 /// with -d-version=NETKRAFT_SERVE_LIMITS for the serve profile, or
@@ -130,7 +136,9 @@ bool isValidSocketLimits(SocketLimits limits)
 static assert(isValidSocketLimits(TestLimits));
 static assert(isValidSocketLimits(RuntimeLimits));
 static assert(isValidSocketLimits(ServeLimits));
+static assert(isValidSocketLimits(ScaleLimits));
 static assert(ServeLimits.maxTcp >= 1024 && ServeLimits.listenBacklog >= 1024);
+static assert(ScaleLimits.maxTcp == 16384 && ScaleLimits.externalRings);
 
 /// Validates a DeterminizationPolicy at compile time.
 bool isValidPolicy(DeterminizationPolicy policy)

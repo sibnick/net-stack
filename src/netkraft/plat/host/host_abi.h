@@ -15,7 +15,8 @@
 extern "C" {
 #endif
 
-#define NK_HOST_ABI_VERSION 1u
+#define NK_HOST_ABI_VERSION 2u
+#define NK_HOST_CONFIG_V1_SIZE 64u
 
 enum netkraft_host_backend {
 	NK_HOST_BACKEND_LOOPBACK = 0,
@@ -38,6 +39,9 @@ struct netkraft_host_config {
 	uint32_t spin_us;          /* adaptive wait_shard busy-spin budget in us */
 	const uint16_t *ports;     /* target TCP/UDP ports for XDP steer */
 	uint32_t port_count;
+	uint32_t ring_bytes;       /* per-socket TX/RX ring bytes (0 = 64 KiB, pow2 4 KiB..4 MiB) */
+	uint32_t max_tcp_per_shard;/* informational cap, 0 = default (16384) */
+	uint64_t flags;            /* reserved for P1 feature flags, 0 = default */
 };
 
 /* Starts the Linux host runtime, registers FFM v4, and returns the ABI table.

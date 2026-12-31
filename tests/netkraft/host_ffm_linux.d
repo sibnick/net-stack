@@ -88,6 +88,7 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     // Slots 16..17: shard discovery.
     assert(abi.shardCount() == 4);
     assert(abi.fdStride() == HostFfmOps.FD_STRIDE);
+    assert(abi.fdStride() == 16448);
 
     // Slots 5..7 + 18: socket, bind, listen fan-out across all 4 shards.
     immutable int lfd = abi.socketTcp();
@@ -141,11 +142,13 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
         unsetenv("NETKRAFT_BACKEND");
         unsetenv("NETKRAFT_QUEUES");
         unsetenv("NETKRAFT_SPIN_US");
+        unsetenv("NETKRAFT_RING_KB");
     }
 
     setenv("NETKRAFT_BACKEND", "loopback", 1);
     setenv("NETKRAFT_QUEUES", "2", 1);
     setenv("NETKRAFT_SPIN_US", "50", 1);
+    setenv("NETKRAFT_RING_KB", "256", 1);
 
     const(FfmAbiTable)* abi = netkraft_host_init_from_env();
     assert(abi !is null);
@@ -176,4 +179,194 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
 
     // Pure timeout returns 0.
     assert(abi.waitShard(0, 5_000_000L) == 0);
+}
+
+@("RFC 7323 window scale: >80 KiB in flight with 256 KiB external rings")
+@trusted unittest
+{
+    import core.stdc.stdlib : calloc, free;
+    import netkraft.meta.config : SocketLimits;
+    import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+    import netkraft.net.tcp.endpoint : TcpEndpointT;
+    import netkraft.net.tcp.options : RcvOptions, parseOptions;
+    import netkraft.net.udp.endpoint : UdpEndpointT;
+    import netkraft.net.wire.headers : ETH_HLEN, Ipv4Header, TcpHeader, parseIpv4Header,
+        parseTcpHeader;
+    import netkraft.net.wire.slice : PacketSlice;
+    import netkraft.posix.socket : SocketError, SocketTableT, SocketType;
+
+    enum SocketLimits ExtLim = SocketLimits(4, 4, 4, 65536, 65536, 4, true);
+    enum size_t RING_BYTES = 256 * 1024;
+    enum size_t ARENA_BYTES = ExtLim.maxTcp * RING_BYTES;
+
+    static struct Peer
+    {
+        Ipv4Stack ip;
+        UdpEndpointT!ExtLim udp;
+        TcpEndpointT!ExtLim tcp;
+        SocketTableT!ExtLim tbl;
+        ubyte* txMem;
+        ubyte* rxMem;
+    }
+
+    auto a = cast(Peer*) calloc(1, Peer.sizeof);
+    auto b = cast(Peer*) calloc(1, Peer.sizeof);
+    assert(a !is null && b !is null);
+    scope (exit)
+    {
+        if (a.txMem !is null) free(a.txMem);
+        if (a.rxMem !is null) free(a.rxMem);
+        if (b.txMem !is null) free(b.txMem);
+        if (b.rxMem !is null) free(b.rxMem);
+        free(a);
+        free(b);
+    }
+
+    a.txMem = cast(ubyte*) calloc(1, ARENA_BYTES);
+    a.rxMem = cast(ubyte*) calloc(1, ARENA_BYTES);
+    b.txMem = cast(ubyte*) calloc(1, ARENA_BYTES);
+    b.rxMem = cast(ubyte*) calloc(1, ARENA_BYTES);
+    assert(a.txMem !is null && a.rxMem !is null && b.txMem !is null && b.rxMem !is null);
+
+    static immutable ubyte[4] ipA = [10, 0, 0, 1];
+    static immutable ubyte[4] ipB = [10, 0, 0, 2];
+    static immutable ubyte[4] mask = [255, 255, 255, 0];
+    static immutable ubyte[6] macA = [0x02, 0, 0, 0, 0, 1];
+    static immutable ubyte[6] macB = [0x02, 0, 0, 0, 0, 2];
+
+    Ipv4Config cfgA, cfgB;
+    cfgA.localIp = ipA; cfgA.netmask = mask; cfgA.localMac = macA;
+    cfgB.localIp = ipB; cfgB.netmask = mask; cfgB.localMac = macB;
+    assert(a.ip.init(cfgA) && b.ip.init(cfgB));
+    a.ip.arp.update(ipB, macB, 0);
+    b.ip.arp.update(ipA, macA, 0);
+
+    assert(a.tbl.link(&a.ip, &a.udp, &a.tcp));
+    assert(b.tbl.link(&b.ip, &b.udp, &b.tcp));
+    assert(a.tbl.attachRingArenas(a.txMem[0 .. ARENA_BYTES], a.rxMem[0 .. ARENA_BYTES], RING_BYTES));
+    assert(b.tbl.attachRingArenas(b.txMem[0 .. ARENA_BYTES], b.rxMem[0 .. ARENA_BYTES], RING_BYTES));
+    assert(a.tbl.effectiveRingBytes() == RING_BYTES);
+
+    immutable int lfd = b.tbl.socket(SocketType.stream);
+    assert(lfd >= 0);
+    assert(b.tbl.bind(lfd, ipB, 4000) == SocketError.ok);
+    assert(b.tbl.listen(lfd, 4) == SocketError.ok);
+
+    immutable int cfd = a.tbl.socket(SocketType.stream);
+    assert(cfd >= 0);
+
+    ubyte[2048] f1, f2;
+    size_t l1 = 0, l2 = 0;
+    ulong t = 10;
+
+    // 1. Client SYN must carry WSCALE option (shift 3 for 256 KiB rings).
+    assert(a.tbl.connect(cfd, ipB, 4000, t, f1[], l1) == SocketError.wouldBlock);
+    assert(l1 > ETH_HLEN + 20);
+    {
+        auto ps = PacketSlice(f1[ETH_HLEN .. l1]);
+        Ipv4Header iph; TcpHeader th;
+        assert(parseIpv4Header(ps, iph) && parseTcpHeader(ps, th));
+        immutable size_t optStart = ETH_HLEN + iph.headerLength() + 20;
+        immutable size_t optEnd = ETH_HLEN + iph.headerLength() + th.headerLength();
+        RcvOptions opts;
+        assert(parseOptions(f1[optStart .. optEnd], opts));
+        assert(opts.hasWs && opts.ws == 3);
+    }
+
+    // 2. Server replies with SYN-ACK carrying WSCALE option.
+    l2 = b.tbl.ingest(f1[0 .. l1], t, f2[]);
+    assert(l2 > ETH_HLEN + 20);
+    {
+        auto ps = PacketSlice(f2[ETH_HLEN .. l2]);
+        Ipv4Header iph; TcpHeader th;
+        assert(parseIpv4Header(ps, iph) && parseTcpHeader(ps, th));
+        immutable size_t optStart = ETH_HLEN + iph.headerLength() + 20;
+        immutable size_t optEnd = ETH_HLEN + iph.headerLength() + th.headerLength();
+        RcvOptions opts;
+        assert(parseOptions(f2[optStart .. optEnd], opts));
+        assert(opts.hasWs && opts.ws == 3);
+    }
+
+    // 3. Client finishes 3-way handshake.
+    l1 = a.tbl.ingest(f2[0 .. l2], t, f1[]);
+    assert(l1 > 0);
+    b.tbl.ingest(f1[0 .. l1], t, f2[]);
+
+    int afd;
+    ubyte[4] peerIp;
+    ushort peerPort;
+    assert(b.tbl.accept(lfd, afd, peerIp, peerPort) == SocketError.ok);
+
+    // 4. Send 96 KiB (> 64 KiB) without server recv() and verify zero stall.
+    ubyte[96 * 1024] payload;
+    foreach (i; 0 .. payload.length)
+        payload[i] = cast(ubyte)(i & 0xFF);
+    size_t sentTotal = 0;
+    while (sentTotal < payload.length)
+    {
+        size_t wr = 0;
+        l1 = 0;
+        immutable size_t chunk = (payload.length - sentTotal) > 4096 ? 4096 : (payload.length - sentTotal);
+        auto err = a.tbl.send(cfd, payload[sentTotal .. sentTotal + chunk], t, f1[], wr, l1);
+        assert(err == SocketError.ok && wr > 0);
+        sentTotal += wr;
+        while (l1 > 0)
+        {
+            l2 = b.tbl.ingest(f1[0 .. l1], t, f2[]);
+            l1 = l2 > 0 ? a.tbl.ingest(f2[0 .. l2], t, f1[]) : 0;
+        }
+        // Pump any remaining queued segments.
+        foreach (_; 0 .. 16)
+        {
+            t += 1;
+            l1 = 0;
+            a.tbl.tickTimers(t, f1[], l1);
+            if (l1 == 0)
+                break;
+            while (l1 > 0)
+            {
+                l2 = b.tbl.ingest(f1[0 .. l1], t, f2[]);
+                l1 = l2 > 0 ? a.tbl.ingest(f2[0 .. l2], t, f1[]) : 0;
+            }
+        }
+    }
+    // Final pump so all delayed-ACK-gated segments drain into server RX.
+    foreach (_; 0 .. 32)
+    {
+        t += 200;
+        l1 = 0; l2 = 0;
+        b.tbl.tickTimers(t, f2[], l2);
+        if (l2 > 0)
+        {
+            l1 = a.tbl.ingest(f2[0 .. l2], t, f1[]);
+            while (l1 > 0)
+            {
+                l2 = b.tbl.ingest(f1[0 .. l1], t, f2[]);
+                l1 = l2 > 0 ? a.tbl.ingest(f2[0 .. l2], t, f1[]) : 0;
+            }
+            continue;
+        }
+        a.tbl.tickTimers(t, f1[], l1);
+        if (l1 == 0)
+            break;
+        while (l1 > 0)
+        {
+            l2 = b.tbl.ingest(f1[0 .. l1], t, f2[]);
+            l1 = l2 > 0 ? a.tbl.ingest(f2[0 .. l2], t, f1[]) : 0;
+        }
+    }
+
+    // Drain server RX without stalling and confirm all 96 KiB arrived intact.
+    ubyte[4096] rxBuf;
+    size_t gotTotal = 0;
+    foreach (_; 0 .. 128)
+    {
+        size_t n = 0;
+        auto err = b.tbl.recv(afd, rxBuf[], n);
+        if (err == SocketError.ok && n > 0)
+            gotTotal += n;
+        else
+            break;
+    }
+    assert(gotTotal == payload.length);
 }

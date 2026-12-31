@@ -88,6 +88,7 @@ __gshared Sample g_sample;
     bool showStats;
     ushort queues = 1;
     uint spinUs = 50;
+    uint ringKb = 64;
     ushort[64] xdpPorts;
     uint xdpPortCount;
 
@@ -141,6 +142,12 @@ __gshared Sample g_sample;
         else if (opt == "--spin-us")
         {
             enforce(parseUintStr(val, spinUs), "bad --spin-us");
+            i += 1;
+        }
+        else if (opt == "--ring-kb")
+        {
+            enforce(parseUintStr(val, ringKb) && ringKb >= 4 && ringKb <= 4096
+                    && (ringKb & (ringKb - 1)) == 0, "bad --ring-kb");
             i += 1;
         }
         else if (opt == "--ports")
@@ -214,6 +221,7 @@ __gshared Sample g_sample;
         hcfg.spin_us = spinUs;
         hcfg.ports = xdpPorts.ptr;
         hcfg.port_count = xdpPortCount;
+        hcfg.ring_bytes = ringKb * 1024u;
         runXdpServer(&hcfg, devName[0 .. devLen]);
         return;
     }
@@ -387,7 +395,7 @@ int xdigit(dchar c) pure @nogc nothrow
 void usage()
 {
     log("usage: netkraft_host [--tap <name> | --dev <ifname> | --xdp <ifname>]");
-    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--bpf path]");
+    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--ring-kb kb] [--bpf path]");
     log("                     [--ip a.b.c.d] [--netmask a.b.c.d] [--gw a.b.c.d]");
     log("                     [--mac xx:xx:xx:xx:xx:xx] [--stats]");
 }
@@ -435,7 +443,6 @@ private bool parsePortsStr(const string s, ushort[] outPorts, out uint count) pu
 // Multi-shard AF_XDP FFM v4 worker loop
 // ---------------------------------------------------------------------------
 
-private enum size_t XDP_MAX_CONNS = 2048;
 private enum size_t XDP_RX_CAP = 1600;
 private enum size_t XDP_REPLY_CAP = 256;
 
@@ -463,7 +470,8 @@ private struct XdpWorkerCtx
     int shard;
     int fdBase;
     int listenFd;
-    XdpHttpConn[XDP_MAX_CONNS] conns;
+    int connCap;
+    XdpHttpConn* conns;
 }
 
 @trusted private void runXdpServer(const(NetkraftHostConfig)* hcfg, const char[] devName)
@@ -479,14 +487,15 @@ private struct XdpWorkerCtx
     signal(SIGTERM, &xdpSignalHandler);
 
     immutable int lfd = abi.socketTcp();
-    if (lfd < 0 || abi.bind(lfd, 0, MICRO_PORT) != 0 || abi.listen(lfd, 512) != 0)
+    if (lfd < 0 || abi.bind(lfd, 0, MICRO_PORT) != 0 || abi.listen(lfd, 4096) != 0)
         die("AF_XDP listener setup failed");
 
     immutable int sc = abi.shardCount();
     immutable int stride = abi.fdStride();
     log("up");
-    printf("netkraft-host: backend=af_xdp device=%.*s shards=%d port=%u\n",
-            cast(int) devName.length, devName.ptr, sc, cast(uint) MICRO_PORT);
+    printf("netkraft-host: backend=af_xdp device=%.*s shards=%d stride=%d ring_kb=%u port=%u\n",
+            cast(int) devName.length, devName.ptr, sc, stride,
+            hcfg.ring_bytes / 1024u, cast(uint) MICRO_PORT);
     fflush(stdout);
 
     pthread_t[HOST_MAX_SHARDS] threads;
@@ -495,14 +504,17 @@ private struct XdpWorkerCtx
     for (int s = 0; s < sc; s++)
     {
         auto ctx = cast(XdpWorkerCtx*) calloc(1, XdpWorkerCtx.sizeof);
-        if (ctx is null)
+        auto conns = cast(XdpHttpConn*) calloc(cast(size_t) stride, XdpHttpConn.sizeof);
+        if (ctx is null || conns is null)
             die("calloc failed");
         ctx.abi = abi;
         ctx.shard = s;
         ctx.fdBase = s * stride;
         ctx.listenFd = abi.shardListenFd(s);
-        foreach (ref c; ctx.conns)
-            c.fd = -1;
+        ctx.connCap = stride;
+        ctx.conns = conns;
+        foreach (j; 0 .. stride)
+            conns[j].fd = -1;
         ctxs[s] = ctx;
     }
 
@@ -517,7 +529,10 @@ private struct XdpWorkerCtx
     for (int s = 1; s < sc; s++)
         pthread_join(threads[s], null);
     for (int s = 0; s < sc; s++)
+    {
+        free(ctxs[s].conns);
         free(ctxs[s]);
+    }
 }
 
 @trusted extern (C) private void* xdpWorkerMain(void* arg) @nogc nothrow
@@ -545,7 +560,7 @@ private struct XdpWorkerCtx
                         break;
                     didWork = true;
                     immutable int slot = cfd - w.fdBase;
-                    if (slot >= 0 && slot < cast(int) XDP_MAX_CONNS)
+                    if (slot >= 0 && slot < w.connCap)
                     {
                         w.conns[slot].fd = cfd;
                         w.conns[slot].rxLen = 0;
@@ -562,7 +577,7 @@ private struct XdpWorkerCtx
             else
             {
                 immutable int slot = fd - w.fdBase;
-                if (slot >= 0 && slot < cast(int) XDP_MAX_CONNS && w.conns[slot].fd == fd)
+                if (slot >= 0 && slot < w.connCap && w.conns[slot].fd == fd)
                 {
                     didWork = true;
                     if (!stepXdpConn(abi, w.conns[slot]))
