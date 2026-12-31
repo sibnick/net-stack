@@ -16,7 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 int main(void)
@@ -89,6 +91,26 @@ int main(void)
 	int pn = poll(pfds, 2, 100);
 	assert(pn >= 1 && (pfds[1].revents & POLLIN) != 0);
 
+	/* Mixed-FD ppoll(), select(), and pselect() must report the pipe readable. */
+	struct timespec ts = { .tv_sec = 0, .tv_nsec = 100000000L };
+	int ppn = ppoll(pfds, 2, &ts, NULL);
+	assert(ppn >= 1 && (pfds[1].revents & POLLIN) != 0);
+
+	fd_set rfds;
+	FD_ZERO(&rfds);
+	FD_SET(lfd, &rfds);
+	FD_SET(pfd[0], &rfds);
+	int maxfd = (lfd > pfd[0] ? lfd : pfd[0]) + 1;
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+	assert(select(maxfd, &rfds, NULL, NULL, &tv) == 1);
+	assert(FD_ISSET(pfd[0], &rfds) && !FD_ISSET(lfd, &rfds));
+
+	FD_ZERO(&rfds);
+	FD_SET(lfd, &rfds);
+	FD_SET(pfd[0], &rfds);
+	assert(pselect(maxfd, &rfds, NULL, NULL, &ts, NULL) == 1);
+	assert(FD_ISSET(pfd[0], &rfds) && !FD_ISSET(lfd, &rfds));
+
 	char got = 0;
 	assert(read(pfd[0], &got, 1) == 1 && got == 'P');
 
@@ -108,9 +130,14 @@ int main(void)
 				usleep(1000);
 		}
 		assert(afd >= 0);
-		assert(send(cfd, "OK", 2, 0) == 2);
+		char out_msg[] = "OK";
+		struct iovec out_iov = { .iov_base = out_msg, .iov_len = 2 };
+		struct msghdr out_hdr = { .msg_iov = &out_iov, .msg_iovlen = 1 };
+		assert(sendmsg(cfd, &out_hdr, 0) == 2);
 		char buf[4] = {0};
-		assert(recv(afd, buf, 2, 0) == 2 && strcmp(buf, "OK") == 0);
+		struct iovec in_iov = { .iov_base = buf, .iov_len = 2 };
+		struct msghdr in_hdr = { .msg_iov = &in_iov, .msg_iovlen = 1 };
+		assert(recvmsg(afd, &in_hdr, 0) == 2 && strcmp(buf, "OK") == 0);
 		close(afd);
 		close(cfd);
 	}

@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -72,6 +73,12 @@ static int (*real_epoll_wait)(int, struct epoll_event *, int, int);
 static int (*real_epoll_pwait)(int, struct epoll_event *, int, int, const sigset_t *);
 static int (*real_poll)(struct pollfd *, nfds_t, int);
 static int (*real___poll_chk)(struct pollfd *, nfds_t, int, size_t);
+static int (*real_ppoll)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
+static int (*real___ppoll_chk)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *, size_t);
+static int (*real_select)(int, fd_set *, fd_set *, fd_set *, struct timeval *);
+static int (*real_pselect)(int, fd_set *, fd_set *, fd_set *, const struct timespec *, const sigset_t *);
+static ssize_t (*real_recvmsg)(int, struct msghdr *, int);
+static ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
 
 struct nk_fd_info {
 	uint8_t is_candidate;
@@ -206,6 +213,12 @@ static void resolve_syms(void)
 	LOAD_SYM(epoll_pwait);
 	LOAD_SYM(poll);
 	LOAD_SYM(__poll_chk);
+	LOAD_SYM(ppoll);
+	LOAD_SYM(__ppoll_chk);
+	LOAD_SYM(select);
+	LOAD_SYM(pselect);
+	LOAD_SYM(recvmsg);
+	LOAD_SYM(sendmsg);
 #undef LOAD_SYM
 
 	const char *spin_env = getenv("NETKRAFT_SPIN_US");
@@ -285,14 +298,16 @@ static uint64_t now_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-static void sleep_us(long us)
+static int sleep_us(long us)
 {
 	if (us <= 0)
-		return;
+		return 0;
 	struct timespec req;
 	req.tv_sec = us / 1000000L;
 	req.tv_nsec = (us % 1000000L) * 1000L;
-	nanosleep(&req, NULL);
+	if (nanosleep(&req, NULL) < 0 && errno == EINTR)
+		return -1;
+	return 0;
 }
 
 static uint32_t nk_ready_to_epoll(int r)
@@ -1104,6 +1119,69 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 	return total;
 }
 
+static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockaddr *addr, socklen_t *addrlen);
+
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_recvmsg(fd, msg, flags);
+	if (!msg) {
+		errno = EFAULT;
+		return -1;
+	}
+	msg->msg_flags = 0;
+	msg->msg_controllen = 0;
+	ssize_t total = 0;
+	for (size_t i = 0; i < msg->msg_iovlen; i++) {
+		if (!msg->msg_iov || msg->msg_iov[i].iov_len == 0)
+			continue;
+		int cur_flags = (total > 0) ? (flags | MSG_DONTWAIT) : flags;
+		ssize_t n = do_recv(fd, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len, cur_flags);
+		if (n < 0) {
+			if (total > 0 && errno == EAGAIN)
+				break;
+			return -1;
+		}
+		total += n;
+		if ((size_t)n < msg->msg_iov[i].iov_len)
+			break;
+	}
+	if (msg->msg_name && msg->msg_namelen > 0) {
+		socklen_t nlen = msg->msg_namelen;
+		if (fill_sockaddr(&g_fds[fd], 1, (struct sockaddr *)msg->msg_name, &nlen) == 0)
+			msg->msg_namelen = nlen;
+	}
+	return total;
+}
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_sendmsg(fd, msg, flags);
+	if (!msg) {
+		errno = EFAULT;
+		return -1;
+	}
+	ssize_t total = 0;
+	for (size_t i = 0; i < msg->msg_iovlen; i++) {
+		if (!msg->msg_iov || msg->msg_iov[i].iov_len == 0)
+			continue;
+		int cur_flags = (total > 0) ? (flags | MSG_DONTWAIT) : flags;
+		ssize_t n = do_send(fd, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len, cur_flags);
+		if (n < 0) {
+			if (total > 0 && errno == EAGAIN)
+				return total;
+			return -1;
+		}
+		total += n;
+		if ((size_t)n < msg->msg_iov[i].iov_len)
+			break;
+	}
+	return total;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Socket metadata and options                                               */
 /* ------------------------------------------------------------------------- */
@@ -1420,11 +1498,23 @@ int epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int timeout
 	return do_epoll_wait(epfd, events, maxevents, timeout, sigmask, 1);
 }
 
-int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+static int do_poll_ns(struct pollfd *fds, nfds_t nfds, int64_t timeout_ns,
+                      const sigset_t *sigmask)
 {
-	ensure_init();
-	if (g_in_preload || !g_enabled || !fds || nfds == 0)
-		return real_poll(fds, nfds, timeout);
+	if (!fds || nfds == 0) {
+		if (sigmask && real_ppoll) {
+			struct timespec ts;
+			const struct timespec *pts = NULL;
+			if (timeout_ns >= 0) {
+				ts.tv_sec = timeout_ns / 1000000000LL;
+				ts.tv_nsec = timeout_ns % 1000000000LL;
+				pts = &ts;
+			}
+			return real_ppoll(fds, nfds, pts, sigmask);
+		}
+		int ms = (timeout_ns < 0) ? -1 : (int)((timeout_ns + 999999LL) / 1000000LL);
+		return real_poll(fds, nfds, ms);
+	}
 
 	int has_nk = 0;
 	int has_kern = 0;
@@ -1434,11 +1524,29 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 		else if (fds[i].fd >= 0)
 			has_kern = 1;
 	}
-	if (!has_nk)
-		return real_poll(fds, nfds, timeout);
+	if (!has_nk) {
+		if ((sigmask || (timeout_ns > 0 && timeout_ns < 1000000LL)) && real_ppoll) {
+			struct timespec ts;
+			const struct timespec *pts = NULL;
+			if (timeout_ns >= 0) {
+				ts.tv_sec = timeout_ns / 1000000000LL;
+				ts.tv_nsec = timeout_ns % 1000000000LL;
+				pts = &ts;
+			}
+			return real_ppoll(fds, nfds, pts, sigmask);
+		}
+		int ms = (timeout_ns < 0) ? -1 : (int)((timeout_ns + 999999LL) / 1000000LL);
+		return real_poll(fds, nfds, ms);
+	}
 
 	g_in_preload = 1;
-	uint64_t deadline = (timeout > 0) ? now_ns() + (uint64_t)timeout * 1000000ULL : 0;
+	sigset_t saved_mask;
+	int have_saved = 0;
+	if (sigmask) {
+		pthread_sigmask(SIG_SETMASK, sigmask, &saved_mask);
+		have_saved = 1;
+	}
+	uint64_t deadline = (timeout_ns > 0) ? now_ns() + (uint64_t)timeout_ns : 0;
 	for (;;) {
 		int ready = 0;
 		pthread_mutex_lock(&g_nk_mu);
@@ -1468,14 +1576,27 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 						kn++;
 					}
 				}
-				if (kn > 0 && real_poll(kbuf, kn, 0) > 0) {
-					nfds_t ki = 0;
-					for (nfds_t i = 0; i < nfds; i++) {
-						if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
-							fds[i].revents = kbuf[ki].revents;
-							if (kbuf[ki].revents != 0)
-								ready++;
-							ki++;
+				if (kn > 0) {
+					int kr = real_poll(kbuf, kn, 0);
+					if (kr < 0) {
+						int err = errno;
+						if (kbuf != stack_k)
+							free(kbuf);
+						if (have_saved)
+							pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
+						g_in_preload = 0;
+						errno = err;
+						return -1;
+					}
+					if (kr > 0) {
+						nfds_t ki = 0;
+						for (nfds_t i = 0; i < nfds; i++) {
+							if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
+								fds[i].revents = kbuf[ki].revents;
+								if (kbuf[ki].revents != 0)
+									ready++;
+								ki++;
+							}
 						}
 					}
 				}
@@ -1484,16 +1605,35 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 			}
 		}
 
-		if (ready > 0 || timeout == 0) {
+		if (ready > 0 || timeout_ns == 0) {
+			if (have_saved)
+				pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
 			g_in_preload = 0;
 			return ready;
 		}
-		if (timeout > 0 && now_ns() >= deadline) {
+		if (timeout_ns > 0 && now_ns() >= deadline) {
+			if (have_saved)
+				pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
 			g_in_preload = 0;
 			return 0;
 		}
-		sleep_us(200);
+		if (sleep_us(200) < 0) {
+			if (have_saved)
+				pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
+			g_in_preload = 0;
+			errno = EINTR;
+			return -1;
+		}
 	}
+}
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !fds || nfds == 0)
+		return real_poll(fds, nfds, timeout);
+	int64_t tns = (timeout < 0) ? -1 : (int64_t)timeout * 1000000LL;
+	return do_poll_ns(fds, nfds, tns, NULL);
 }
 
 int __poll_chk(struct pollfd *fds, nfds_t nfds, int timeout, size_t fdslen)
@@ -1506,4 +1646,153 @@ int __poll_chk(struct pollfd *fds, nfds_t nfds, int timeout, size_t fdslen)
 	if (nfds > fdslen / sizeof(struct pollfd))
 		abort();
 	return poll(fds, nfds, timeout);
+}
+
+int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const sigset_t *sigmask)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !fds || nfds == 0)
+		return real_ppoll(fds, nfds, tmo_p, sigmask);
+	int64_t tns = -1;
+	if (tmo_p) {
+		if (tmo_p->tv_sec < 0 || tmo_p->tv_nsec < 0 || tmo_p->tv_nsec >= 1000000000L) {
+			errno = EINVAL;
+			return -1;
+		}
+		tns = (int64_t)tmo_p->tv_sec * 1000000000LL + (int64_t)tmo_p->tv_nsec;
+	}
+	return do_poll_ns(fds, nfds, tns, sigmask);
+}
+
+int __ppoll_chk(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p,
+                const sigset_t *sigmask, size_t fdslen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled) {
+		if (real___ppoll_chk)
+			return real___ppoll_chk(fds, nfds, tmo_p, sigmask, fdslen);
+		if (nfds > fdslen / sizeof(struct pollfd))
+			abort();
+		return real_ppoll(fds, nfds, tmo_p, sigmask);
+	}
+	if (nfds > fdslen / sizeof(struct pollfd))
+		abort();
+	return ppoll(fds, nfds, tmo_p, sigmask);
+}
+
+static int do_select_ns(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
+                        int64_t timeout_ns, const sigset_t *sigmask)
+{
+	if (nfds < 0 || nfds > FD_SETSIZE) {
+		errno = EINVAL;
+		return -1;
+	}
+	struct pollfd stack_p[64];
+	nfds_t count = 0;
+	for (int fd = 0; fd < nfds; fd++) {
+		int want = (rfds && FD_ISSET(fd, rfds))
+			|| (wfds && FD_ISSET(fd, wfds))
+			|| (efds && FD_ISSET(fd, efds));
+		if (want)
+			count++;
+	}
+	struct pollfd *pbuf = (count <= 64) ? stack_p : calloc(count, sizeof(struct pollfd));
+	if (!pbuf) {
+		errno = ENOMEM;
+		return -1;
+	}
+	nfds_t idx = 0;
+	for (int fd = 0; fd < nfds; fd++) {
+		short ev = 0;
+		if (rfds && FD_ISSET(fd, rfds))
+			ev |= POLLIN;
+		if (wfds && FD_ISSET(fd, wfds))
+			ev |= POLLOUT;
+		if (efds && FD_ISSET(fd, efds))
+			ev |= POLLPRI;
+		if (ev != 0) {
+			pbuf[idx].fd = fd;
+			pbuf[idx].events = ev;
+			pbuf[idx].revents = 0;
+			idx++;
+		}
+	}
+	int rc = do_poll_ns(pbuf, count, timeout_ns, sigmask);
+	if (rc < 0) {
+		if (pbuf != stack_p)
+			free(pbuf);
+		return -1;
+	}
+	if (rfds)
+		FD_ZERO(rfds);
+	if (wfds)
+		FD_ZERO(wfds);
+	if (efds)
+		FD_ZERO(efds);
+	int bits = 0;
+	for (nfds_t i = 0; i < count; i++) {
+		int fd = pbuf[i].fd;
+		short rev = pbuf[i].revents;
+		if (rfds && (rev & (POLLIN | POLLHUP | POLLERR))) {
+			FD_SET(fd, rfds);
+			bits++;
+		}
+		if (wfds && (rev & (POLLOUT | POLLERR))) {
+			FD_SET(fd, wfds);
+			bits++;
+		}
+		if (efds && (rev & POLLPRI)) {
+			FD_SET(fd, efds);
+			bits++;
+		}
+	}
+	if (pbuf != stack_p)
+		free(pbuf);
+	return bits;
+}
+
+static int select_has_nk(int nfds, const fd_set *rfds, const fd_set *wfds, const fd_set *efds)
+{
+	int lim = (nfds > FD_SETSIZE) ? FD_SETSIZE : nfds;
+	for (int fd = 0; fd < lim; fd++) {
+		if (((rfds && FD_ISSET(fd, rfds))
+		     || (wfds && FD_ISSET(fd, wfds))
+		     || (efds && FD_ISSET(fd, efds)))
+		    && is_nk_fd(fd))
+			return 1;
+	}
+	return 0;
+}
+
+int select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *tv)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || nfds <= 0 || !select_has_nk(nfds, rfds, wfds, efds))
+		return real_select(nfds, rfds, wfds, efds, tv);
+	int64_t tns = -1;
+	if (tv) {
+		if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000L) {
+			errno = EINVAL;
+			return -1;
+		}
+		tns = (int64_t)tv->tv_sec * 1000000000LL + (int64_t)tv->tv_usec * 1000LL;
+	}
+	return do_select_ns(nfds, rfds, wfds, efds, tns, NULL);
+}
+
+int pselect(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
+            const struct timespec *ts, const sigset_t *sigmask)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || nfds <= 0 || !select_has_nk(nfds, rfds, wfds, efds))
+		return real_pselect(nfds, rfds, wfds, efds, ts, sigmask);
+	int64_t tns = -1;
+	if (ts) {
+		if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L) {
+			errno = EINVAL;
+			return -1;
+		}
+		tns = (int64_t)ts->tv_sec * 1000000000LL + (int64_t)ts->tv_nsec;
+	}
+	return do_select_ns(nfds, rfds, wfds, efds, tns, sigmask);
 }
