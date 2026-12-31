@@ -8,6 +8,7 @@
  * When NETKRAFT_BACKEND is unset or empty, all calls pass straight to glibc.
  */
 #define _GNU_SOURCE
+#undef _FORTIFY_SOURCE
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -46,8 +47,11 @@ static int (*real_accept4)(int, struct sockaddr *, socklen_t *, int);
 static int (*real_close)(int);
 static int (*real_shutdown)(int, int);
 static ssize_t (*real_read)(int, void *, size_t);
+static ssize_t (*real___read_chk)(int, void *, size_t, size_t);
 static ssize_t (*real_recv)(int, void *, size_t, int);
+static ssize_t (*real___recv_chk)(int, void *, size_t, size_t, int);
 static ssize_t (*real_recvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
+static ssize_t (*real___recvfrom_chk)(int, void *, size_t, size_t, int, struct sockaddr *, socklen_t *);
 static ssize_t (*real_readv)(int, const struct iovec *, int);
 static ssize_t (*real_write)(int, const void *, size_t);
 static ssize_t (*real_send)(int, const void *, size_t, int);
@@ -58,6 +62,7 @@ static int (*real_getsockopt)(int, int, int, void *, socklen_t *);
 static int (*real_getsockname)(int, struct sockaddr *, socklen_t *);
 static int (*real_getpeername)(int, struct sockaddr *, socklen_t *);
 static int (*real_fcntl)(int, int, ...);
+static int (*real_fcntl64)(int, int, ...);
 static int (*real_ioctl)(int, unsigned long, ...);
 static int (*real_epoll_create)(int);
 static int (*real_epoll_create1)(int);
@@ -65,6 +70,7 @@ static int (*real_epoll_ctl)(int, int, int, struct epoll_event *);
 static int (*real_epoll_wait)(int, struct epoll_event *, int, int);
 static int (*real_epoll_pwait)(int, struct epoll_event *, int, int, const sigset_t *);
 static int (*real_poll)(struct pollfd *, nfds_t, int);
+static int (*real___poll_chk)(struct pollfd *, nfds_t, int, size_t);
 
 struct nk_fd_info {
 	uint8_t is_candidate;
@@ -101,6 +107,7 @@ struct nk_ep_table {
 	int epfd;
 	int kernel_fds;
 	int nk_fds;
+	int max_slot;
 	struct nk_ep_entry *entries;
 };
 
@@ -110,6 +117,7 @@ static pthread_mutex_t g_ep_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread int g_in_preload = 0;
 
 static int g_enabled = 0;
+static uint32_t g_spin_us = 50;
 static uint16_t g_ports[NK_MAX_PORTS];
 static size_t g_port_count = 0;
 static const struct netkraft_ffm_abi *g_abi = NULL;
@@ -163,8 +171,11 @@ static void resolve_syms(void)
 	LOAD_SYM(close);
 	LOAD_SYM(shutdown);
 	LOAD_SYM(read);
+	LOAD_SYM(__read_chk);
 	LOAD_SYM(recv);
+	LOAD_SYM(__recv_chk);
 	LOAD_SYM(recvfrom);
+	LOAD_SYM(__recvfrom_chk);
 	LOAD_SYM(readv);
 	LOAD_SYM(write);
 	LOAD_SYM(send);
@@ -175,6 +186,7 @@ static void resolve_syms(void)
 	LOAD_SYM(getsockname);
 	LOAD_SYM(getpeername);
 	LOAD_SYM(fcntl);
+	LOAD_SYM(fcntl64);
 	LOAD_SYM(ioctl);
 	LOAD_SYM(epoll_create);
 	LOAD_SYM(epoll_create1);
@@ -182,7 +194,16 @@ static void resolve_syms(void)
 	LOAD_SYM(epoll_wait);
 	LOAD_SYM(epoll_pwait);
 	LOAD_SYM(poll);
+	LOAD_SYM(__poll_chk);
 #undef LOAD_SYM
+
+	const char *spin_env = getenv("NETKRAFT_SPIN_US");
+	if (spin_env && spin_env[0] != '\0') {
+		char *end = NULL;
+		unsigned long sv = strtoul(spin_env, &end, 10);
+		if (end != spin_env && *end == '\0')
+			g_spin_us = (uint32_t)sv;
+	}
 
 	const char *backend = getenv("NETKRAFT_BACKEND");
 	if (backend && backend[0] != '\0') {
@@ -307,6 +328,7 @@ static struct nk_ep_table *ep_find_locked(int epfd, int create)
 	t->epfd = epfd;
 	t->kernel_fds = 0;
 	t->nk_fds = 0;
+	t->max_slot = -1;
 	t->entries = NULL;
 	return t;
 }
@@ -318,13 +340,15 @@ static void ep_remove_fd_all(int fd)
 		struct nk_ep_table *t = &g_epolls[i];
 		if (!t->used || !t->entries)
 			continue;
-		for (int j = 0; j < NK_MAX_EP_FDS; j++) {
+		for (int j = 0; j <= t->max_slot; j++) {
 			if (t->entries[j].used && t->entries[j].fd == fd) {
 				t->entries[j].used = 0;
 				if (t->nk_fds > 0)
 					t->nk_fds--;
 			}
 		}
+		while (t->max_slot >= 0 && !t->entries[t->max_slot].used)
+			t->max_slot--;
 	}
 	pthread_mutex_unlock(&g_ep_mu);
 }
@@ -340,6 +364,7 @@ static void ep_drop_epfd(int epfd)
 			g_epolls[i].epfd = -1;
 			g_epolls[i].kernel_fds = 0;
 			g_epolls[i].nk_fds = 0;
+			g_epolls[i].max_slot = -1;
 		}
 	}
 	pthread_mutex_unlock(&g_ep_mu);
@@ -401,6 +426,8 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		t->entries[free_slot].data = ev->data;
 		t->entries[free_slot].last_ready = 0;
 		t->entries[free_slot].oneshot_armed = 1;
+		if (free_slot > t->max_slot)
+			t->max_slot = free_slot;
 		t->nk_fds++;
 		pthread_mutex_unlock(&g_ep_mu);
 		return 0;
@@ -432,6 +459,8 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		t->entries[match].used = 0;
 		if (t->nk_fds > 0)
 			t->nk_fds--;
+		while (t->max_slot >= 0 && !t->entries[t->max_slot].used)
+			t->max_slot--;
 		pthread_mutex_unlock(&g_ep_mu);
 		return 0;
 	}
@@ -449,7 +478,7 @@ static int collect_nk_epoll_events(struct nk_ep_table *t, struct epoll_event *ou
 	pthread_mutex_lock(&g_nk_mu);
 	pump_nk_locked();
 	pthread_mutex_lock(&g_ep_mu);
-	for (int j = 0; j < NK_MAX_EP_FDS && count < maxev; j++) {
+	for (int j = 0; j <= t->max_slot && count < maxev; j++) {
 		struct nk_ep_entry *e = &t->entries[j];
 		if (!e->used)
 			continue;
@@ -794,12 +823,32 @@ ssize_t read(int fd, void *buf, size_t count)
 	return do_recv(fd, buf, count, 0);
 }
 
+ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real___read_chk ? real___read_chk(fd, buf, nbytes, buflen) : real_read(fd, buf, nbytes);
+	if (nbytes > buflen)
+		abort();
+	return do_recv(fd, buf, nbytes, 0);
+}
+
 ssize_t recv(int fd, void *buf, size_t len, int flags)
 {
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_recv(fd, buf, len, flags);
 	return do_recv(fd, buf, len, flags);
+}
+
+ssize_t __recv_chk(int fd, void *buf, size_t n, size_t buflen, int flags)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real___recv_chk ? real___recv_chk(fd, buf, n, buflen, flags) : real_recv(fd, buf, n, flags);
+	if (n > buflen)
+		abort();
+	return do_recv(fd, buf, n, flags);
 }
 
 ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src, socklen_t *srclen)
@@ -818,6 +867,19 @@ ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src,
 		*srclen = sizeof(sin);
 	}
 	return n;
+}
+
+ssize_t __recvfrom_chk(int fd, void *buf, size_t n, size_t buflen, int flags,
+                       struct sockaddr *src, socklen_t *srclen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real___recvfrom_chk
+			? real___recvfrom_chk(fd, buf, n, buflen, flags, src, srclen)
+			: real_recvfrom(fd, buf, n, flags, src, srclen);
+	if (n > buflen)
+		abort();
+	return recvfrom(fd, buf, n, flags, src, srclen);
 }
 
 ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
@@ -992,21 +1054,15 @@ int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen)
 	return fill_sockaddr(&g_fds[fd], 1, addr, addrlen);
 }
 
-int fcntl(int fd, int cmd, ...)
+static int do_fcntl(int fd, int cmd, unsigned long arg, int (*real_fn)(int, int, ...))
 {
-	ensure_init();
-	va_list ap;
-	va_start(ap, cmd);
-	unsigned long arg = va_arg(ap, unsigned long);
-	va_end(ap);
-
 	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS)
-		return real_fcntl(fd, cmd, arg);
+		return real_fn(fd, cmd, arg);
 
 	if (!is_nk_fd(fd)) {
 		if (g_fds[fd].is_candidate && cmd == F_SETFL)
 			g_fds[fd].is_nonblock = (arg & O_NONBLOCK) ? 1 : 0;
-		return real_fcntl(fd, cmd, arg);
+		return real_fn(fd, cmd, arg);
 	}
 
 	if (cmd == F_GETFL)
@@ -1015,7 +1071,27 @@ int fcntl(int fd, int cmd, ...)
 		g_fds[fd].is_nonblock = (arg & O_NONBLOCK) ? 1 : 0;
 		return 0;
 	}
-	return real_fcntl(fd, cmd, arg);
+	return real_fn(fd, cmd, arg);
+}
+
+int fcntl(int fd, int cmd, ...)
+{
+	ensure_init();
+	va_list ap;
+	va_start(ap, cmd);
+	unsigned long arg = va_arg(ap, unsigned long);
+	va_end(ap);
+	return do_fcntl(fd, cmd, arg, real_fcntl);
+}
+
+int fcntl64(int fd, int cmd, ...)
+{
+	ensure_init();
+	va_list ap;
+	va_start(ap, cmd);
+	unsigned long arg = va_arg(ap, unsigned long);
+	va_end(ap);
+	return do_fcntl(fd, cmd, arg, real_fcntl64 ? real_fcntl64 : real_fcntl);
 }
 
 int ioctl(int fd, unsigned long request, ...)
@@ -1097,7 +1173,9 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 	}
 
 	g_in_preload = 1;
-	uint64_t deadline = (timeout > 0) ? now_ns() + (uint64_t)timeout * 1000000ULL : 0;
+	uint64_t now = now_ns();
+	uint64_t deadline = (timeout > 0) ? now + (uint64_t)timeout * 1000000ULL : 0;
+	uint64_t spin_until = (g_spin_us > 0) ? now + (uint64_t)g_spin_us * 1000ULL : 0;
 	for (;;) {
 		int total = collect_nk_epoll_events(t, events, maxevents);
 		if (total < maxevents && kern_cnt > 0) {
@@ -1115,10 +1193,13 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 			g_in_preload = 0;
 			return total;
 		}
-		if (timeout > 0 && now_ns() >= deadline) {
+		now = now_ns();
+		if (timeout > 0 && now >= deadline) {
 			g_in_preload = 0;
 			return 0;
 		}
+		if (spin_until != 0 && now < spin_until)
+			continue;
 		if (kern_cnt > 0) {
 			int kn = use_pwait
 				? real_epoll_pwait(epfd, events, maxevents, 1, sigmask)
@@ -1134,6 +1215,8 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 		} else {
 			sleep_us(200);
 		}
+		if (g_spin_us > 0)
+			spin_until = now_ns() + (uint64_t)g_spin_us * 1000ULL;
 	}
 }
 
@@ -1227,4 +1310,16 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 		}
 		sleep_us(200);
 	}
+}
+
+int __poll_chk(struct pollfd *fds, nfds_t nfds, int timeout, size_t fdslen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled)
+		return real___poll_chk
+			? real___poll_chk(fds, nfds, timeout, fdslen)
+			: real_poll(fds, nfds, timeout);
+	if (nfds > fdslen / sizeof(struct pollfd))
+		abort();
+	return poll(fds, nfds, timeout);
 }
