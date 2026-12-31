@@ -778,6 +778,11 @@ else
                 else diagFlushZero++;
             }
         }
+        if (hasPosixTxHold(0))
+        {
+            flushPosixTxHold(0);
+            work = 1;
+        }
         device.pollRx();
         if (device.hasIoError())
         {
@@ -806,6 +811,28 @@ else
                     diagStageFail++;
                 break;
             }
+        }
+
+        if (device.txPending() > 0)
+        {
+            version (NETKRAFT_DIAG)
+            {
+                if (device.txPending() > diagTxPendMax)
+                    diagTxPendMax = device.txPending();
+            }
+            immutable size_t n = device.flushAllTx();
+            if (n > 0)
+                work = 1;
+            version (NETKRAFT_DIAG)
+            {
+                if (n > 0) diagFlush++;
+                else diagFlushZero++;
+            }
+        }
+        if (hasPosixTxHold(0))
+        {
+            flushPosixTxHold(0);
+            work = 1;
         }
 
         while (table.tickTimers(nowMs, txBuffer[], len) > 0)
