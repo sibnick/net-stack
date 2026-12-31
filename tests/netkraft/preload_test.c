@@ -193,6 +193,13 @@ int main(void)
 		struct iovec out_iov = { .iov_base = out_msg, .iov_len = 2 };
 		struct msghdr out_hdr = { .msg_iov = &out_iov, .msg_iovlen = 1 };
 		assert(sendmsg(cfd, &out_hdr, 0) == 2);
+		char b0 = 0, b1 = 0;
+		struct iovec p_iov[2] = {
+			{ .iov_base = &b0, .iov_len = 1 },
+			{ .iov_base = &b1, .iov_len = 1 },
+		};
+		struct msghdr p_hdr = { .msg_iov = p_iov, .msg_iovlen = 2 };
+		assert(recvmsg(afd, &p_hdr, MSG_PEEK) == 2 && b0 == 'O' && b1 == 'K');
 		char buf[4] = {0};
 		struct iovec in_iov = { .iov_base = buf, .iov_len = 2 };
 		struct msghdr in_hdr = { .msg_iov = &in_iov, .msg_iovlen = 1 };
@@ -358,6 +365,42 @@ int main(void)
 	ev.data.fd = lfd2;
 	assert(epoll_ctl(ep2, EPOLL_CTL_ADD, lfd2, &ev) == 0);
 	assert(close(ep2) == 0);
+
+	/* Verify EPOLLET edge-triggering on mixed pipe + NK listener. */
+	int etp[2];
+	assert(pipe(etp) == 0);
+	int ep_et = epoll_create1(EPOLL_CLOEXEC);
+	assert(ep_et >= 0);
+	ev.events = EPOLLIN | EPOLLET;
+	ev.data.fd = etp[0];
+	assert(epoll_ctl(ep_et, EPOLL_CTL_ADD, etp[0], &ev) == 0);
+	ev.events = EPOLLIN | EPOLLET;
+	ev.data.fd = lfd2;
+	assert(epoll_ctl(ep_et, EPOLL_CTL_ADD, lfd2, &ev) == 0);
+	char et_b = 'E';
+	assert(write(etp[1], &et_b, 1) == 1);
+	struct epoll_event et_ev[2];
+	assert(epoll_wait(ep_et, et_ev, 2, 100) == 1 && et_ev[0].data.fd == etp[0]);
+	assert(epoll_wait(ep_et, et_ev, 2, 10) == 0);
+	assert(read(etp[0], &et_b, 1) == 1 && et_b == 'E');
+	assert(write(etp[1], &et_b, 1) == 1);
+	assert(epoll_wait(ep_et, et_ev, 2, 100) == 1 && et_ev[0].data.fd == etp[0]);
+	ev.events = EPOLLIN | EPOLLET | EPOLLONESHOT;
+	ev.data.fd = lfd2;
+	assert(epoll_ctl(ep_et, EPOLL_CTL_MOD, lfd2, &ev) == 0);
+	assert(close(ep_et) == 0);
+	assert(close(etp[0]) == 0);
+	assert(close(etp[1]) == 0);
+
+	/* Verify close_range removes tracked kernel fds from epoll tables. */
+	int crp[2];
+	assert(pipe(crp) == 0);
+	ev.events = EPOLLIN;
+	ev.data.fd = crp[0];
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, crp[0], &ev) == 0);
+	assert(close_range((unsigned int)crp[0], (unsigned int)crp[0], 0) == 0);
+	assert(epoll_wait(ep, out, 4, 0) == 0);
+	assert(close(crp[1]) == 0);
 
 	/* Verify SA_RESTART handlers interrupt NK-only epoll_pwait/poll/ppoll/select/pselect. */
 	struct sigaction sa_restart = { .sa_handler = sig_handler, .sa_flags = SA_RESTART };

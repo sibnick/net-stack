@@ -4,7 +4,7 @@
 LDC2        ?= ldc2
 LDC_MIN_MAJOR := 1
 LDC_MIN_MINOR := 43
-ifneq ($(filter-out clean test-hygiene,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(filter-out clean test-hygiene test-reference test-packetref test-security-spec test-qemu-host tapnet-setup xdp-bpf,$(or $(MAKECMDGOALS),all)),)
 LDC_VER_RAW := $(shell $(LDC2) --version 2>/dev/null | head -n 1)
 LDC_VER_OK  := $(shell $(LDC2) --version 2>/dev/null | head -n 1 | tr -c '0-9.' ' ' | awk -v maj=$(LDC_MIN_MAJOR) -v min=$(LDC_MIN_MINOR) '{ split($$1, a, "."); if (a[1]+0 > maj || (a[1]+0 == maj && a[2]+0 >= min)) print "ok"; else print "bad" }')
 ifneq ($(LDC_VER_OK),ok)
@@ -104,7 +104,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared preload test-preload test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test-raw-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared preload test-preload test-preload-tsan test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test-raw-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -441,6 +441,12 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(PRELOAD_TEST_BIN)
 	$(PRELOAD_TEST_BIN)
 	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 $(PRELOAD_TEST_BIN)
+
+test-preload-tsan: $(SHARED_TARGET) $(PRELOAD_SRC) tests/netkraft/preload_test.c tests/netkraft/preload_tsan.supp src/netkraft/plat/host/host_abi.h src/netkraft/ffm/ffm_abi.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O1 -g -fPIC -shared -fsanitize=thread -Wall -Wextra -Werror -Isrc $(PRELOAD_SRC) -L$(BUILD_DIR) -lnetkraft -Wl,-rpath,'$$ORIGIN' -ldl -lpthread -o $(BUILD_DIR)/libnetkraft_preload_tsan.so
+	$(CC) -std=c17 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(BUILD_DIR)/netkraft_preload_test_tsan
+	TSAN_OPTIONS="halt_on_error=1 suppressions=tests/netkraft/preload_tsan.supp" setarch $$(uname -m) -R env LD_PRELOAD=$(abspath $(BUILD_DIR)/libnetkraft_preload_tsan.so) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 $(BUILD_DIR)/netkraft_preload_test_tsan
 
 # Hermetic Linux netns + veth AF_XDP integration test (ticket a4707b49e4).
 $(AF_XDP_VETH_BIN): $(SRCS) tests/netkraft/af_xdp_veth.d

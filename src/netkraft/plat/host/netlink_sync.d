@@ -789,7 +789,8 @@ struct NetlinkSync
         if (!issueDumpStage(1))
         {
             dumpRetryPending_ = true;
-            dumpStageStartNs_ = 0;
+            dumpStageStartNs_ = nowNs;
+            nextResyncAllowedNs_ = nowNs + NETLINK_RESYNC_MIN_BACKOFF_NS;
             return false;
         }
         dumpRetryPending_ = false;
@@ -826,13 +827,14 @@ struct NetlinkSync
         else
         {
             dumpRetryPending_ = true;
-            dumpStageStartNs_ = 0;
+            dumpStageStartNs_ = nowNs;
+            nextResyncAllowedNs_ = nowNs + NETLINK_RESYNC_MIN_BACKOFF_NS;
         }
     }
 
     private void checkDumpTimeoutAt(ulong nowNs) pure
     {
-        if (dumpStep_ != 0 && !dumpRetryPending_ && dumpStageStartNs_ != 0
+        if (dumpStep_ != 0 && dumpStageStartNs_ != 0
                 && nowNs >= dumpStageStartNs_ + NETLINK_DUMP_STAGE_TIMEOUT_NS)
         {
             dumpTimeoutCount_ += 1;
@@ -865,7 +867,7 @@ struct NetlinkSync
                 }
                 else
                 {
-                    dumpStageStartNs_ = 0;
+                    nextResyncAllowedNs_ = nowNs + NETLINK_RESYNC_MIN_BACKOFF_NS;
                 }
             }
             else if (resyncNeeded_ && dumpStep_ == 0)
@@ -1342,4 +1344,17 @@ unittest
     assert(nl.dumpStep_ == 0);
     assert(nl.resyncBackoffNs_ == 0);
     assert(nl.nextResyncAllowedNs_ == 0);
+
+    // 4. Stuck dumpRetryPending_ stage also times out and resets dumpStep_.
+    nl.dumpStep_ = 2;
+    nl.dumpRetryPending_ = true;
+    nl.dumpStageStartNs_ = 30_000_000_000UL;
+    nl.checkDumpTimeoutAt(30_000_000_000UL + NETLINK_DUMP_STAGE_TIMEOUT_NS - 1);
+    assert(nl.dumpStep_ == 2);
+    assert(nl.dumpTimeoutCount() == 1);
+    nl.checkDumpTimeoutAt(30_000_000_000UL + NETLINK_DUMP_STAGE_TIMEOUT_NS);
+    assert(nl.dumpStep_ == 0);
+    assert(!nl.dumpRetryPending_);
+    assert(nl.resyncNeeded_);
+    assert(nl.dumpTimeoutCount() == 2);
 }

@@ -123,8 +123,9 @@ for name in "${scripts[@]}"; do
         echo "PASS packetdrill-v6/${name}"
         pass=$((pass + 1))
         continue
+    else
+        rc=$?
     fi
-    rc=$?
 
     cp -f "${log}" "${art}/${name}.attempt1.log" 2>/dev/null || true
     cp -f "${runner_log}" "${art}/${name}.attempt1.runner.log" 2>/dev/null || true

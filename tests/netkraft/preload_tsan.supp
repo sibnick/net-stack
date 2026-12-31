@@ -1,0 +1,4 @@
+# test_peek_close_race intentionally races recv(MSG_PEEK) against close(fd)
+# on the same descriptor. Suppress only libtsan's synthetic OS-fd shadow check
+# while keeping all preload.c and preload_test.c memory accesses checked.
+race:tsan_interceptors_posix.cpp
