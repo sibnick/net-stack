@@ -6,7 +6,8 @@
 /// allocation on the packet path.
 module netkraft.plat.host.fd_queue;
 
-import netkraft.plat.host.device : NetDevice;
+import netkraft.plat.host.device : DeviceKind, NetDevice;
+import netkraft.plat.host.raw_rx : repairDeferredChecksum;
 import netkraft.plat.host.time : monotonicNs;
 import netkraft.plat.host.tuntap : readFrame, writeFrame;
 
@@ -19,8 +20,7 @@ enum size_t FD_QUEUE_RING_CAP = 64;
 enum size_t FD_QUEUE_FRAME_MAX = 2048;
 
 /// Callback invoked by pollRxDirect for each read frame.
-alias RxDirectSink = bool function(void* ctx, const(ubyte)[] frame, ulong tsNs,
-        bool hwCsumValid) @trusted @nogc nothrow;
+alias RxDirectSink = bool function(void* ctx, const(ubyte)[] frame, ulong tsNs, bool hwCsumValid) @trusted @nogc nothrow;
 
 /// Optional monotonic nanosecond clock source.
 alias ClockNsFn = ulong function() @safe @nogc nothrow;
@@ -134,6 +134,8 @@ struct FdQueueT(size_t Capacity = FD_QUEUE_RING_CAP)
                 ioErr_ = true;
                 break;
             }
+            if (dev_.kind == DeviceKind.raw)
+                repairDeferredChecksum(rxBufs_[slot][0 .. cast(size_t) n]); // [Ticket 5e6d6ed0e7]
             rxLens_[slot] = cast(size_t) n;
             rxTsNs_[slot] = clockNsFn_ !is null ? clockNsFn_() : 0;
             rxTail_ += 1;
@@ -159,6 +161,8 @@ struct FdQueueT(size_t Capacity = FD_QUEUE_RING_CAP)
                 ioErr_ = true;
                 break;
             }
+            if (dev_.kind == DeviceKind.raw)
+                repairDeferredChecksum(directBuf_[0 .. cast(size_t) n]); // [Ticket 5e6d6ed0e7]
             immutable ulong tsNs = clockNsFn_ !is null ? clockNsFn_() : 0;
             count += 1;
             if (!sink(ctx, directBuf_[0 .. cast(size_t) n], tsNs, false))
@@ -233,9 +237,9 @@ version (unittest)
     import netkraft.net.ipv4.dispatch : Ipv4Config;
     import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
     import netkraft.net.wire.endian : writeU16BE;
-    import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP,
-        IPV4_HLEN_MIN, Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_PSH, TCP_SYN,
-        TcpHeader, parseTcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
+    import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, IPV4_HLEN_MIN, Ipv4Header, TCP_ACK,
+        TCP_HLEN_MIN, TCP_PSH, TCP_SYN, TcpHeader, parseTcpHeader,
+        writeEthHeader, writeIpv4Header, writeTcpHeader;
     import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
     import netkraft.plat.host.device : DeviceKind, openLoopback;
     import netkraft.posix.shard : SocketShardT;
@@ -267,10 +271,10 @@ version (unittest)
         return !cap.stopAfterFirst;
     }
 
-    private size_t buildTestTcpFrame(const ref ubyte[6] dstMac, const ref ubyte[6] srcMac,
-            const ref ubyte[4] srcIp, const ref ubyte[4] dstIp, ushort srcPort,
-            ushort dstPort, uint seq, uint ack, ubyte flags, ushort window,
-            const(ubyte)[] payload, ubyte[] frame) pure
+    private size_t buildTestTcpFrame(const ref ubyte[6] dstMac,
+            const ref ubyte[6] srcMac, const ref ubyte[4] srcIp, const ref ubyte[4] dstIp,
+            ushort srcPort, ushort dstPort, uint seq, uint ack, ubyte flags,
+            ushort window, const(ubyte)[] payload, ubyte[] frame) pure
     {
         immutable size_t tcpLen = TCP_HLEN_MIN + payload.length;
         immutable size_t totalLen = IPV4_HLEN_MIN + tcpLen;
@@ -370,7 +374,8 @@ version (unittest)
         ulong tsNs;
         bool hwCsum;
         assert(q.recvPacketChecked(outBuf[], outLen, tsNs, hwCsum));
-        assert(outLen == f1.length && outBuf[0 .. outLen] == f1[] && tsNs == g_fakeClockNs && !hwCsum);
+        assert(outLen == f1.length && outBuf[0 .. outLen] == f1[] && tsNs == g_fakeClockNs
+                && !hwCsum);
         assert(q.recvPacketChecked(outBuf[], outLen, tsNs, hwCsum));
         assert(outLen == f2.length && outBuf[0 .. outLen] == f2[]);
         assert(q.recvPacketChecked(outBuf[], outLen, tsNs, hwCsum));
@@ -384,8 +389,12 @@ version (unittest)
         static immutable ubyte[4] GUEST_IP = [10, 88, 0, 2];
         static immutable ubyte[4] PEER_IP = [10, 88, 0, 1];
         static immutable ubyte[4] NETMASK = [255, 255, 255, 0];
-        static immutable ubyte[6] GUEST_MAC = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
-        static immutable ubyte[6] PEER_MAC = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        static immutable ubyte[6] GUEST_MAC = [
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x02
+        ];
+        static immutable ubyte[6] PEER_MAC = [
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x01
+        ];
 
         import core.sys.posix.sys.socket : AF_UNIX, SOCK_DGRAM, socketpair;
         import netkraft.plat.host.tuntap : setNonBlocking;
@@ -439,8 +448,8 @@ version (unittest)
 
         // Peer sends SYN onto dev.rxFd via peerDev.txFd.
         ubyte[256] wire;
-        size_t n = buildTestTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 51001, 4000,
-                1000, 0, TCP_SYN, 4096, null, wire[]);
+        size_t n = buildTestTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP,
+                51001, 4000, 1000, 0, TCP_SYN, 4096, null, wire[]);
         assert(n > 0 && writeFrame(peerDev.txFd, wire[0 .. n]));
 
         assert(sh.pumpQueue(*q, 10) == 0);
@@ -455,12 +464,12 @@ version (unittest)
         immutable uint srvIsn = synAck.seqNum();
 
         // Complete handshake and send payload.
-        n = buildTestTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 51001, 4000,
-                1001, srvIsn + 1, TCP_ACK, 4096, null, wire[]);
+        n = buildTestTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 51001,
+                4000, 1001, srvIsn + 1, TCP_ACK, 4096, null, wire[]);
         assert(n > 0 && writeFrame(peerDev.txFd, wire[0 .. n]));
         static immutable ubyte[5] hello = ['H', 'E', 'L', 'L', 'O'];
-        n = buildTestTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 51001, 4000,
-                1001, srvIsn + 1, cast(ubyte)(TCP_ACK | TCP_PSH), 4096, hello[], wire[]);
+        n = buildTestTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 51001,
+                4000, 1001, srvIsn + 1, cast(ubyte)(TCP_ACK | TCP_PSH), 4096, hello[], wire[]);
         assert(n > 0 && writeFrame(peerDev.txFd, wire[0 .. n]));
         assert(sh.pumpQueue(*q, 11) == 0);
 
