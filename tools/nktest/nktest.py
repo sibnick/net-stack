@@ -134,6 +134,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     preflight = args.preflight_smoke
     min_busy_pct = 50.0
     functional_cfg: dict[str, object] = {}
+    netem_delay_ms = 0.0
+    netem_loss_pct = 0.0
+    cc_algo = ""
+    ring_kb = 0
 
     if args.matrix:
         m = load_matrix_file(Path(args.matrix))
@@ -157,6 +161,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         preflight = bool(m.get("preflight_smoke", preflight))
         min_busy_pct = float(m.get("min_server_busy_pct", 50.0))
         functional_cfg = dict(m.get("functional", {}))
+        netem_delay_ms = float(m.get("netem_delay_ms", netem_delay_ms))
+        netem_loss_pct = float(m.get("netem_loss_pct", netem_loss_pct))
+        cc_algo = str(m.get("cc_algo", cc_algo))
+        ring_kb = int(m.get("ring_kb", ring_kb))
 
     if args.sample:
         samples = _csv_str(args.sample)
@@ -252,6 +260,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         timeout_s=args.timeout,
         bench_paths=bench_paths,
         functional_cfg=functional_cfg,
+        netem_delay_ms=netem_delay_ms,
+        netem_loss_pct=netem_loss_pct,
+        cc_algo=cc_algo,
+        ring_kb=ring_kb,
     )
 
     results: list[CellResult] = []

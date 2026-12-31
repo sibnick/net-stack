@@ -172,6 +172,20 @@ class HostXdpDriver(Driver):
         ]
         bench_json = json.dumps(entries, separators=(",", ":"))
         srv_timeout = max(dur * max(len(entries), 1) + 90, 120)
+        netem_args = ""
+        if opts.netem_delay_ms > 0 or opts.netem_loss_pct > 0:
+            parts = []
+            if opts.netem_delay_ms > 0:
+                half_ms = opts.netem_delay_ms / 2.0
+                parts.append(f"delay {half_ms:g}ms")
+            if opts.netem_loss_pct > 0:
+                parts.append(f"loss {opts.netem_loss_pct:g}%")
+            netem_args = " ".join(parts)
+        extra_xdp_args = ""
+        if opts.ring_kb > 0:
+            extra_xdp_args += f" --ring-kb {opts.ring_kb}"
+        if opts.cc_algo:
+            extra_xdp_args += f" --cc {shlex.quote(opts.cc_algo)}"
 
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -197,6 +211,8 @@ cleanup() {{
     done
     sudo kill -9 "$HOST_PID" 2>/dev/null || true
   fi
+  sudo tc qdisc del dev "$SRV_IF" root 2>/dev/null || true
+  sudo ip netns exec "$CLI_NS" tc qdisc del dev "$CLI_IF" root 2>/dev/null || true
   sudo ip link del "$SRV_IF" 2>/dev/null || true
   sudo ip netns del "$CLI_NS" 2>/dev/null || true
 }}
@@ -215,6 +231,11 @@ sudo ip netns exec "$CLI_NS" ip link set "$CLI_IF" up
 sudo ip netns exec "$CLI_NS" ip route add default via "$SRV_IP" dev "$CLI_IF" || true
 sudo ethtool -K "$SRV_IF" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
 sudo ip netns exec "$CLI_NS" ethtool -K "$CLI_IF" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
+
+if [ -n {shlex.quote(netem_args)} ]; then
+  sudo tc qdisc replace dev "$SRV_IF" root netem {netem_args}
+  sudo ip netns exec "$CLI_NS" tc qdisc replace dev "$CLI_IF" root netem {netem_args}
+fi
 
 # Configure strict 1:1 XPS on the client peer so multi-queue veth keeps
 # every flow on one queue when paired with pinned wrk processes.
@@ -243,7 +264,7 @@ sudo timeout {srv_timeout} $SRV_CPU_PREFIX "$BIN" \\
   --spin-us {host_cfg.xdp_spin_us} \\
   --bpf "$BPF" \\
   --ip "$SRV_IP" \\
-  --gw "$CLI_IP" >"$SERIAL" 2>&1 &
+  --gw "$CLI_IP"{extra_xdp_args} >"$SERIAL" 2>&1 < /dev/null &
 HOST_PID=$!
 
 # Find the actual netkraft_host_xdp PID (comm truncated to 15 chars).

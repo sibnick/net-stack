@@ -34,6 +34,10 @@ class RunOptions:
     # bench never touched the server, so the number is not valid.
     min_server_busy_pct: float = 50.0
     functional_cfg: dict[str, Any] = field(default_factory=dict)
+    netem_delay_ms: float = 0.0
+    netem_loss_pct: float = 0.0
+    cc_algo: str = ""
+    ring_kb: int = 0
 
 
 def generator_bench_cell(

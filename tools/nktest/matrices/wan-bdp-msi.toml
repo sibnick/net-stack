@@ -1,0 +1,18 @@
+# High-BDP WAN benchmark matrix over AF_XDP with tc netem on msi. [Ticket cc2574661e]
+#
+#   tools/nktest/nktest.py run --matrix tools/nktest/matrices/wan-bdp-msi.toml --run-id wan-bdp-bbr
+
+samples = ["micro-httpd-host"]
+envs = ["host-xdp:msi"]
+vcpus = [4]
+queues = [1]
+suites = ["smoke", "bench"]
+bench_paths = ["/blob/256"]
+conns = 8
+duration = 15
+threads = 2
+netem_delay_ms = 20.0
+netem_loss_pct = 0.1
+cc_algo = "bbr"
+ring_kb = 512
+min_server_busy_pct = 1.0
