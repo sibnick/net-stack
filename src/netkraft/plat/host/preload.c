@@ -548,6 +548,15 @@ static void ep_drop_epfd(int epfd)
 	pthread_mutex_lock(&g_ep_mu);
 	for (int i = 0; i <= g_max_ep_idx; i++) {
 		if (g_epolls[i].used && g_epolls[i].epfd == epfd) {
+			if (g_epolls[i].entries) {
+				for (int j = 0; j <= g_epolls[i].max_slot; j++) {
+					struct nk_ep_entry *e = &g_epolls[i].entries[j];
+					if (e->used && e->fd >= 0 && e->fd < NK_MAX_FDS) {
+						if (__atomic_load_n(&g_fds[e->fd].epoll_refs, __ATOMIC_RELAXED) > 0)
+							__atomic_fetch_sub(&g_fds[e->fd].epoll_refs, 1, __ATOMIC_RELEASE);
+					}
+				}
+			}
 			free(g_epolls[i].entries);
 			free(g_epolls[i].fd_slot);
 			free(g_epolls[i].ready_q);
@@ -969,6 +978,10 @@ int accept4(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_accept4(fd, addr, addrlen, flags);
+	if ((flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != 0) {
+		errno = EINVAL;
+		return -1;
+	}
 	return do_accept(fd, addr, addrlen, flags);
 }
 
@@ -1440,24 +1453,73 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 		errno = EFAULT;
 		return -1;
 	}
+	if (msg->msg_iovlen > 0 && !msg->msg_iov) {
+		errno = EFAULT;
+		return -1;
+	}
 	msg->msg_flags = 0;
 	msg->msg_controllen = 0;
-	ssize_t total = 0;
-	for (size_t i = 0; i < msg->msg_iovlen; i++) {
-		if (!msg->msg_iov || msg->msg_iov[i].iov_len == 0)
-			continue;
-		int cur_flags = (total > 0) ? (flags | MSG_DONTWAIT) : flags;
-		ssize_t n = do_recv(fd, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len, cur_flags);
-		if (n < 0) {
-			if (total > 0 && errno == EAGAIN)
-				break;
+
+	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
+	size_t total_req = 0;
+	for (size_t i = 0; i < msg->msg_iovlen; i++)
+		total_req += msg->msg_iov[i].iov_len;
+
+	pthread_mutex_lock(&g_nk_mu);
+	if (!g_fds[fd].is_nk) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EBADF;
+		return -1;
+	}
+	if (g_fds[fd].is_listener) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = ENOTCONN;
+		return -1;
+	}
+	if (flags & MSG_OOB) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	if (total_req == 0) {
+		int r = (g_abi != NULL) ? g_abi->ready(g_fds[fd].nk_fd) : 0;
+		pthread_mutex_unlock(&g_nk_mu);
+		if (!(r & NK_FFM_READY_READABLE) && nonblock) {
+			errno = EAGAIN;
 			return -1;
 		}
-		total += n;
-		if ((size_t)n < msg->msg_iov[i].iov_len)
-			break;
+		return 0;
 	}
-	if (msg->msg_name && msg->msg_namelen > 0) {
+	pthread_mutex_unlock(&g_nk_mu);
+
+	int waitall = ((flags & MSG_WAITALL) && !nonblock && !(flags & MSG_PEEK)) ? 1 : 0;
+	ssize_t total = 0;
+	for (size_t i = 0; i < msg->msg_iovlen; i++) {
+		if (msg->msg_iov[i].iov_len == 0)
+			continue;
+		uint8_t *ptr = (uint8_t *)msg->msg_iov[i].iov_base;
+		size_t rem = msg->msg_iov[i].iov_len;
+		while (rem > 0) {
+			int cur_flags = (total > 0 && !waitall) ? (flags | MSG_DONTWAIT) : flags;
+			ssize_t n = do_recv(fd, ptr, rem, cur_flags);
+			if (n < 0) {
+				if (total > 0 && errno == EAGAIN)
+					goto done;
+				return -1;
+			}
+			if (n == 0)
+				goto done;
+			total += n;
+			ptr += n;
+			rem -= (size_t)n;
+			if (!waitall && (size_t)n < msg->msg_iov[i].iov_len)
+				goto done;
+			if (!waitall)
+				break;
+		}
+	}
+done:
+	if (total > 0 && msg->msg_name && msg->msg_namelen > 0 && g_fds[fd].peer_port != 0) {
 		socklen_t nlen = msg->msg_namelen;
 		if (fill_sockaddr(&g_fds[fd], 1, (struct sockaddr *)msg->msg_name, &nlen) == 0)
 			msg->msg_namelen = nlen;
@@ -1471,6 +1533,10 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_sendmsg(fd, msg, flags);
 	if (!msg) {
+		errno = EFAULT;
+		return -1;
+	}
+	if (msg->msg_iovlen > 0 && !msg->msg_iov) {
 		errno = EFAULT;
 		return -1;
 	}
@@ -1551,6 +1617,21 @@ int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
 		} else if (optname == SO_SNDBUF) {
 			out = g_fds[fd].so_sndbuf ? g_fds[fd].so_sndbuf : 65536;
 			handled = 1;
+#ifdef SO_DOMAIN
+		} else if (optname == SO_DOMAIN) {
+			out = g_fds[fd].is_ipv6 ? AF_INET6 : AF_INET;
+			handled = 1;
+#endif
+#ifdef SO_PROTOCOL
+		} else if (optname == SO_PROTOCOL) {
+			out = IPPROTO_TCP;
+			handled = 1;
+#endif
+#ifdef SO_ACCEPTCONN
+		} else if (optname == SO_ACCEPTCONN) {
+			out = g_fds[fd].is_listener ? 1 : 0;
+			handled = 1;
+#endif
 		}
 	} else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
 		out = g_fds[fd].tcp_nodelay;
@@ -1800,6 +1881,11 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 		}
 	}
 	if (timeout == 0) {
+		if (use_pwait && sigmask != NULL && kern_cnt == 0) {
+			int kn = real_epoll_pwait(epfd, events, maxevents, 0, sigmask);
+			g_in_preload = 0;
+			return kn;
+		}
 		g_in_preload = 0;
 		return 0;
 	}
@@ -1825,24 +1911,16 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 			g_in_preload = 0;
 			return 0;
 		}
-		if (kern_cnt > 0) {
-			int kn = use_pwait
-				? real_epoll_pwait(epfd, events, maxevents, 1, sigmask)
-				: real_epoll_wait(epfd, events, maxevents, 1);
-			if (kn > 0) {
-				g_in_preload = 0;
-				return kn;
-			}
-			if (kn < 0) {
-				g_in_preload = 0;
-				return -1;
-			}
-		} else {
-			if (sleep_us(200) < 0) {
-				g_in_preload = 0;
-				errno = EINTR;
-				return -1;
-			}
+		int kn = use_pwait
+			? real_epoll_pwait(epfd, events, maxevents, 1, sigmask)
+			: real_epoll_wait(epfd, events, maxevents, 1);
+		if (kn > 0) {
+			g_in_preload = 0;
+			return kn;
+		}
+		if (kn < 0) {
+			g_in_preload = 0;
+			return -1;
 		}
 		total = collect_nk_epoll_events(t, events, maxevents);
 		if (total > 0) {
@@ -1915,12 +1993,26 @@ static int do_poll_ns(struct pollfd *fds, nfds_t nfds, int64_t timeout_ns,
 	}
 
 	g_in_preload = 1;
-	sigset_t saved_mask;
-	int have_saved = 0;
-	if (sigmask) {
-		pthread_sigmask(SIG_SETMASK, sigmask, &saved_mask);
-		have_saved = 1;
+	struct pollfd stack_k[64];
+	struct pollfd *kbuf = NULL;
+	nfds_t kn = 0;
+	if (has_kern) {
+		kbuf = (nfds <= 64) ? stack_k : calloc(nfds, sizeof(struct pollfd));
+		if (!kbuf) {
+			g_in_preload = 0;
+			errno = ENOMEM;
+			return -1;
+		}
+		for (nfds_t i = 0; i < nfds; i++) {
+			if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
+				kbuf[kn].fd = fds[i].fd;
+				kbuf[kn].events = fds[i].events;
+				kbuf[kn].revents = 0;
+				kn++;
+			}
+		}
 	}
+
 	uint64_t deadline = (timeout_ns > 0) ? now_ns() + (uint64_t)timeout_ns : 0;
 	for (;;) {
 		int ready = 0;
@@ -1938,66 +2030,119 @@ static int do_poll_ns(struct pollfd *fds, nfds_t nfds, int64_t timeout_ns,
 		}
 		pthread_mutex_unlock(&g_nk_mu);
 
-		if (has_kern) {
-			struct pollfd stack_k[64];
-			struct pollfd *kbuf = (nfds <= 64) ? stack_k : calloc(nfds, sizeof(struct pollfd));
-			if (kbuf) {
-				nfds_t kn = 0;
-				for (nfds_t i = 0; i < nfds; i++) {
-					if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
-						kbuf[kn].fd = fds[i].fd;
-						kbuf[kn].events = fds[i].events;
-						kbuf[kn].revents = 0;
-						kn++;
-					}
-				}
-				if (kn > 0) {
-					int kr = real_poll(kbuf, kn, 0);
-					if (kr < 0) {
-						int err = errno;
-						if (kbuf != stack_k)
-							free(kbuf);
-						if (have_saved)
-							pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
-						g_in_preload = 0;
-						errno = err;
-						return -1;
-					}
-					if (kr > 0) {
-						nfds_t ki = 0;
-						for (nfds_t i = 0; i < nfds; i++) {
-							if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
-								fds[i].revents = kbuf[ki].revents;
-								if (kbuf[ki].revents != 0)
-									ready++;
-								ki++;
-							}
+		if (ready > 0) {
+			if (has_kern && kn > 0) {
+				int kr = real_poll(kbuf, kn, 0);
+				if (kr > 0) {
+					nfds_t ki = 0;
+					for (nfds_t i = 0; i < nfds; i++) {
+						if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
+							fds[i].revents = kbuf[ki].revents;
+							if (kbuf[ki].revents != 0)
+								ready++;
+							ki++;
 						}
 					}
 				}
-				if (kbuf != stack_k)
-					free(kbuf);
 			}
-		}
-
-		if (ready > 0 || timeout_ns == 0) {
-			if (have_saved)
-				pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
+			if (kbuf && kbuf != stack_k)
+				free(kbuf);
 			g_in_preload = 0;
 			return ready;
 		}
-		if (timeout_ns > 0 && now_ns() >= deadline) {
-			if (have_saved)
-				pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
+
+		if (timeout_ns == 0) {
+			if (has_kern && kn > 0) {
+				int kr;
+				if (real_ppoll) {
+					struct timespec zero_ts = {0, 0};
+					kr = real_ppoll(kbuf, kn, &zero_ts, sigmask);
+				} else {
+					kr = real_poll(kbuf, kn, 0);
+				}
+				if (kr < 0) {
+					int err = errno;
+					if (kbuf != stack_k)
+						free(kbuf);
+					g_in_preload = 0;
+					errno = err;
+					return -1;
+				}
+				if (kr > 0) {
+					nfds_t ki = 0;
+					for (nfds_t i = 0; i < nfds; i++) {
+						if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
+							fds[i].revents = kbuf[ki].revents;
+							if (kbuf[ki].revents != 0)
+								ready++;
+							ki++;
+						}
+					}
+				}
+			} else if (sigmask && real_ppoll) {
+				struct timespec zero_ts = {0, 0};
+				if (real_ppoll(NULL, 0, &zero_ts, sigmask) < 0) {
+					int err = errno;
+					if (kbuf && kbuf != stack_k)
+						free(kbuf);
+					g_in_preload = 0;
+					errno = err;
+					return -1;
+				}
+			}
+			if (kbuf && kbuf != stack_k)
+				free(kbuf);
 			g_in_preload = 0;
-			return 0;
+			return ready;
 		}
-		if (sleep_us(200) < 0) {
-			if (have_saved)
-				pthread_sigmask(SIG_SETMASK, &saved_mask, NULL);
+
+		int64_t slice_ns = 1000000LL;
+		if (timeout_ns > 0) {
+			uint64_t now = now_ns();
+			if (now >= deadline) {
+				if (kbuf && kbuf != stack_k)
+					free(kbuf);
+				g_in_preload = 0;
+				return 0;
+			}
+			uint64_t rem = deadline - now;
+			if (rem < (uint64_t)slice_ns)
+				slice_ns = (int64_t)rem;
+		}
+		int kr;
+		if (real_ppoll) {
+			struct timespec ts;
+			ts.tv_sec = slice_ns / 1000000000LL;
+			ts.tv_nsec = slice_ns % 1000000000LL;
+			kr = real_ppoll((has_kern && kn > 0) ? kbuf : NULL,
+			                (has_kern && kn > 0) ? kn : 0, &ts, sigmask);
+		} else {
+			int ms = (int)((slice_ns + 999999LL) / 1000000LL);
+			kr = real_poll((has_kern && kn > 0) ? kbuf : NULL,
+			               (has_kern && kn > 0) ? kn : 0, ms);
+		}
+		if (kr < 0) {
+			int err = errno;
+			if (kbuf && kbuf != stack_k)
+				free(kbuf);
 			g_in_preload = 0;
-			errno = EINTR;
+			errno = err;
 			return -1;
+		}
+		if (kr > 0 && has_kern && kn > 0) {
+			nfds_t ki = 0;
+			for (nfds_t i = 0; i < nfds; i++) {
+				if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
+					fds[i].revents = kbuf[ki].revents;
+					if (kbuf[ki].revents != 0)
+						ready++;
+					ki++;
+				}
+			}
+			if (kbuf != stack_k)
+				free(kbuf);
+			g_in_preload = 0;
+			return ready;
 		}
 	}
 }

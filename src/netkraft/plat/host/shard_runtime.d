@@ -414,11 +414,32 @@ private extern (C) @trusted @nogc nothrow
     {
         if (!g_rt.running)
             return -22;
-        if (atomicLoad!(MemoryOrder.acq)(g_rt.shardsReady) != 0u)
-            return -16; // -EBUSY
         immutable int s0 = shardOfFd(fd);
         if (s0 != 0)
             return -22;
+        if (atomicLoad!(MemoryOrder.acq)(g_rt.shardsReady) != 0u)
+        {
+            if (g_rt.activeShards > 1)
+                return -16; // -EBUSY: multi-shard fan-out supports one listener
+            immutable int rcExtra = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
+            if (rcExtra != 0)
+                return rcExtra;
+            if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.steer.isAttached())
+            {
+                ubyte[4] elip;
+                ushort elport = 0;
+                if (g_rt.shards[0].table.localOf(fd, elip, elport) && elport != 0)
+                {
+                    if (!g_rt.steer.addTcpPort(elport))
+                    {
+                        g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
+                        fprintf(stderr, "netkraft: failed to arm XDP steer for TCP port %u\n",
+                                cast(uint) elport);
+                    }
+                }
+            }
+            return 0;
+        }
         immutable int rc0 = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
         if (rc0 != 0)
             return rc0;

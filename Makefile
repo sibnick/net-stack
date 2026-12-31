@@ -422,7 +422,7 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(PRELOAD_TEST_BIN)
 	$(PRELOAD_TEST_BIN)
-	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000 $(PRELOAD_TEST_BIN)
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 $(PRELOAD_TEST_BIN)
 
 # Hermetic Linux netns + veth AF_XDP integration test (ticket a4707b49e4).
 $(AF_XDP_VETH_BIN): $(SRCS) tests/netkraft/af_xdp_veth.d
