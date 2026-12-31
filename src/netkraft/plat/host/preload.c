@@ -1,0 +1,1230 @@
+/* libnetkraft_preload.so: LD_PRELOAD POSIX interposition and mixed-FD epoll.
+ *
+ * Intercepts TCP sockets bound to ports listed in NETKRAFT_PORTS and routes
+ * them through HostShardRuntime (AF_XDP, TAP, RAW, or loopback) via
+ * libnetkraft.so. All other sockets, pipes, timers, and files pass through
+ * transparently to glibc, including inside the same epoll or poll instance.
+ *
+ * When NETKRAFT_BACKEND is unset or empty, all calls pass straight to glibc.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "netkraft/ffm/ffm_abi.h"
+#include "netkraft/plat/host/host_abi.h"
+
+#define NK_MAX_FDS     65536
+#define NK_MAX_PORTS   64
+#define NK_MAX_EPOLLS  128
+#define NK_MAX_EP_FDS  4096
+
+/* Real glibc entry points resolved once via dlsym(RTLD_NEXT, ...). */
+static int (*real_socket)(int, int, int);
+static int (*real_bind)(int, const struct sockaddr *, socklen_t);
+static int (*real_listen)(int, int);
+static int (*real_accept)(int, struct sockaddr *, socklen_t *);
+static int (*real_accept4)(int, struct sockaddr *, socklen_t *, int);
+static int (*real_close)(int);
+static int (*real_shutdown)(int, int);
+static ssize_t (*real_read)(int, void *, size_t);
+static ssize_t (*real_recv)(int, void *, size_t, int);
+static ssize_t (*real_recvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
+static ssize_t (*real_readv)(int, const struct iovec *, int);
+static ssize_t (*real_write)(int, const void *, size_t);
+static ssize_t (*real_send)(int, const void *, size_t, int);
+static ssize_t (*real_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+static ssize_t (*real_writev)(int, const struct iovec *, int);
+static int (*real_setsockopt)(int, int, int, const void *, socklen_t);
+static int (*real_getsockopt)(int, int, int, void *, socklen_t *);
+static int (*real_getsockname)(int, struct sockaddr *, socklen_t *);
+static int (*real_getpeername)(int, struct sockaddr *, socklen_t *);
+static int (*real_fcntl)(int, int, ...);
+static int (*real_ioctl)(int, unsigned long, ...);
+static int (*real_epoll_create)(int);
+static int (*real_epoll_create1)(int);
+static int (*real_epoll_ctl)(int, int, int, struct epoll_event *);
+static int (*real_epoll_wait)(int, struct epoll_event *, int, int);
+static int (*real_epoll_pwait)(int, struct epoll_event *, int, int, const sigset_t *);
+static int (*real_poll)(struct pollfd *, nfds_t, int);
+
+struct nk_fd_info {
+	uint8_t is_candidate;
+	uint8_t is_nk;
+	uint8_t is_listener;
+	uint8_t is_nonblock;
+	uint8_t is_ipv6;
+	uint8_t reserved[3];
+	int nk_fd;
+	uint32_t local_ip_be;
+	uint16_t local_port;
+	uint16_t peer_port;
+	uint32_t peer_ip_be;
+	int so_error;
+	int so_reuseaddr;
+	int so_reuseport;
+	int tcp_nodelay;
+	int so_keepalive;
+	int so_rcvbuf;
+	int so_sndbuf;
+};
+
+struct nk_ep_entry {
+	int used;
+	int fd;
+	uint32_t events;
+	epoll_data_t data;
+	uint32_t last_ready;
+	int oneshot_armed;
+};
+
+struct nk_ep_table {
+	int used;
+	int epfd;
+	int kernel_fds;
+	int nk_fds;
+	struct nk_ep_entry *entries;
+};
+
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_nk_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_ep_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int g_in_preload = 0;
+
+static int g_enabled = 0;
+static uint16_t g_ports[NK_MAX_PORTS];
+static size_t g_port_count = 0;
+static const struct netkraft_ffm_abi *g_abi = NULL;
+static int g_null_fd = -1;
+
+static struct nk_fd_info g_fds[NK_MAX_FDS];
+static struct nk_ep_table g_epolls[NK_MAX_EPOLLS];
+
+static void parse_target_ports(const char *s)
+{
+	g_port_count = 0;
+	if (!s || s[0] == '\0')
+		return;
+	const char *p = s;
+	while (*p && g_port_count < NK_MAX_PORTS) {
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		if (!*p)
+			break;
+		char *end = NULL;
+		unsigned long v = strtoul(p, &end, 10);
+		if (end == p || v == 0 || v > 65535UL)
+			break;
+		g_ports[g_port_count++] = (uint16_t)v;
+		p = end;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == ',')
+			p++;
+	}
+}
+
+static int port_is_target(uint16_t port)
+{
+	for (size_t i = 0; i < g_port_count; i++) {
+		if (g_ports[i] == port)
+			return 1;
+	}
+	return 0;
+}
+
+static void resolve_syms(void)
+{
+	g_in_preload = 1;
+#define LOAD_SYM(name) real_##name = dlsym(RTLD_NEXT, #name)
+	LOAD_SYM(socket);
+	LOAD_SYM(bind);
+	LOAD_SYM(listen);
+	LOAD_SYM(accept);
+	LOAD_SYM(accept4);
+	LOAD_SYM(close);
+	LOAD_SYM(shutdown);
+	LOAD_SYM(read);
+	LOAD_SYM(recv);
+	LOAD_SYM(recvfrom);
+	LOAD_SYM(readv);
+	LOAD_SYM(write);
+	LOAD_SYM(send);
+	LOAD_SYM(sendto);
+	LOAD_SYM(writev);
+	LOAD_SYM(setsockopt);
+	LOAD_SYM(getsockopt);
+	LOAD_SYM(getsockname);
+	LOAD_SYM(getpeername);
+	LOAD_SYM(fcntl);
+	LOAD_SYM(ioctl);
+	LOAD_SYM(epoll_create);
+	LOAD_SYM(epoll_create1);
+	LOAD_SYM(epoll_ctl);
+	LOAD_SYM(epoll_wait);
+	LOAD_SYM(epoll_pwait);
+	LOAD_SYM(poll);
+#undef LOAD_SYM
+
+	const char *backend = getenv("NETKRAFT_BACKEND");
+	if (backend && backend[0] != '\0') {
+		parse_target_ports(getenv("NETKRAFT_PORTS"));
+		g_enabled = (g_port_count > 0) ? 1 : 0;
+	}
+	g_in_preload = 0;
+}
+
+static inline void ensure_init(void)
+{
+	pthread_once(&g_init_once, resolve_syms);
+}
+
+static int ensure_runtime_locked(void)
+{
+	if (g_abi != NULL)
+		return 0;
+	if (g_null_fd < 0)
+		g_null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	g_abi = netkraft_host_init_from_env();
+	if (g_abi == NULL)
+		return -1;
+	return 0;
+}
+
+__attribute__((destructor))
+static void preload_cleanup(void)
+{
+	g_in_preload = 1;
+	pthread_mutex_lock(&g_nk_mu);
+	if (g_abi != NULL) {
+		netkraft_host_shutdown();
+		g_abi = NULL;
+	}
+	if (g_null_fd >= 0 && real_close != NULL) {
+		real_close(g_null_fd);
+		g_null_fd = -1;
+	}
+	pthread_mutex_unlock(&g_nk_mu);
+	pthread_mutex_lock(&g_ep_mu);
+	for (int i = 0; i < NK_MAX_EPOLLS; i++) {
+		free(g_epolls[i].entries);
+		g_epolls[i].entries = NULL;
+		g_epolls[i].used = 0;
+	}
+	pthread_mutex_unlock(&g_ep_mu);
+}
+
+static inline int is_nk_fd(int fd)
+{
+	return (fd >= 0 && fd < NK_MAX_FDS && g_fds[fd].is_nk);
+}
+
+static uint64_t now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void sleep_us(long us)
+{
+	if (us <= 0)
+		return;
+	struct timespec req;
+	req.tv_sec = us / 1000000L;
+	req.tv_nsec = (us % 1000000L) * 1000L;
+	nanosleep(&req, NULL);
+}
+
+static uint32_t nk_ready_to_epoll(int r)
+{
+	uint32_t ev = 0;
+	if (r & NK_FFM_READY_READABLE)
+		ev |= EPOLLIN;
+	if (r & NK_FFM_READY_WRITABLE)
+		ev |= EPOLLOUT;
+	if (r & NK_FFM_READY_ERROR)
+		ev |= EPOLLERR | EPOLLHUP;
+	return ev;
+}
+
+static short nk_ready_to_poll(int r)
+{
+	short ev = 0;
+	if (r & NK_FFM_READY_READABLE)
+		ev |= POLLIN;
+	if (r & NK_FFM_READY_WRITABLE)
+		ev |= POLLOUT;
+	if (r & NK_FFM_READY_ERROR)
+		ev |= POLLERR | POLLHUP;
+	return ev;
+}
+
+static void pump_nk_locked(void)
+{
+	if (g_abi == NULL)
+		return;
+	int pairs[256];
+	g_abi->poll_events_shard(0, pairs, 128);
+	g_abi->flush_tx_shard(0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Epoll tracking table                                                      */
+/* ------------------------------------------------------------------------- */
+
+static struct nk_ep_table *ep_find_locked(int epfd, int create)
+{
+	int free_idx = -1;
+	for (int i = 0; i < NK_MAX_EPOLLS; i++) {
+		if (g_epolls[i].used && g_epolls[i].epfd == epfd)
+			return &g_epolls[i];
+		if (!g_epolls[i].used && free_idx < 0)
+			free_idx = i;
+	}
+	if (!create || free_idx < 0)
+		return NULL;
+	struct nk_ep_table *t = &g_epolls[free_idx];
+	t->used = 1;
+	t->epfd = epfd;
+	t->kernel_fds = 0;
+	t->nk_fds = 0;
+	t->entries = NULL;
+	return t;
+}
+
+static void ep_remove_fd_all(int fd)
+{
+	pthread_mutex_lock(&g_ep_mu);
+	for (int i = 0; i < NK_MAX_EPOLLS; i++) {
+		struct nk_ep_table *t = &g_epolls[i];
+		if (!t->used || !t->entries)
+			continue;
+		for (int j = 0; j < NK_MAX_EP_FDS; j++) {
+			if (t->entries[j].used && t->entries[j].fd == fd) {
+				t->entries[j].used = 0;
+				if (t->nk_fds > 0)
+					t->nk_fds--;
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_ep_mu);
+}
+
+static void ep_drop_epfd(int epfd)
+{
+	pthread_mutex_lock(&g_ep_mu);
+	for (int i = 0; i < NK_MAX_EPOLLS; i++) {
+		if (g_epolls[i].used && g_epolls[i].epfd == epfd) {
+			free(g_epolls[i].entries);
+			g_epolls[i].entries = NULL;
+			g_epolls[i].used = 0;
+			g_epolls[i].epfd = -1;
+			g_epolls[i].kernel_fds = 0;
+			g_epolls[i].nk_fds = 0;
+		}
+	}
+	pthread_mutex_unlock(&g_ep_mu);
+}
+
+static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
+{
+	pthread_mutex_lock(&g_ep_mu);
+	struct nk_ep_table *t = ep_find_locked(epfd, op == EPOLL_CTL_ADD);
+	if (!t) {
+		pthread_mutex_unlock(&g_ep_mu);
+		errno = (op == EPOLL_CTL_ADD) ? ENOMEM : ENOENT;
+		return -1;
+	}
+	if (!t->entries && op == EPOLL_CTL_ADD) {
+		t->entries = calloc(NK_MAX_EP_FDS, sizeof(struct nk_ep_entry));
+		if (!t->entries) {
+			pthread_mutex_unlock(&g_ep_mu);
+			errno = ENOMEM;
+			return -1;
+		}
+	}
+	if (!t->entries) {
+		pthread_mutex_unlock(&g_ep_mu);
+		errno = ENOENT;
+		return -1;
+	}
+
+	int match = -1;
+	int free_slot = -1;
+	for (int j = 0; j < NK_MAX_EP_FDS; j++) {
+		if (t->entries[j].used && t->entries[j].fd == fd) {
+			match = j;
+			break;
+		}
+		if (!t->entries[j].used && free_slot < 0)
+			free_slot = j;
+	}
+
+	if (op == EPOLL_CTL_ADD) {
+		if (!ev) {
+			pthread_mutex_unlock(&g_ep_mu);
+			errno = EINVAL;
+			return -1;
+		}
+		if (match >= 0) {
+			pthread_mutex_unlock(&g_ep_mu);
+			errno = EEXIST;
+			return -1;
+		}
+		if (free_slot < 0) {
+			pthread_mutex_unlock(&g_ep_mu);
+			errno = ENOSPC;
+			return -1;
+		}
+		t->entries[free_slot].used = 1;
+		t->entries[free_slot].fd = fd;
+		t->entries[free_slot].events = ev->events | EPOLLERR | EPOLLHUP;
+		t->entries[free_slot].data = ev->data;
+		t->entries[free_slot].last_ready = 0;
+		t->entries[free_slot].oneshot_armed = 1;
+		t->nk_fds++;
+		pthread_mutex_unlock(&g_ep_mu);
+		return 0;
+	}
+	if (op == EPOLL_CTL_MOD) {
+		if (!ev) {
+			pthread_mutex_unlock(&g_ep_mu);
+			errno = EINVAL;
+			return -1;
+		}
+		if (match < 0) {
+			pthread_mutex_unlock(&g_ep_mu);
+			errno = ENOENT;
+			return -1;
+		}
+		t->entries[match].events = ev->events | EPOLLERR | EPOLLHUP;
+		t->entries[match].data = ev->data;
+		t->entries[match].last_ready = 0;
+		t->entries[match].oneshot_armed = 1;
+		pthread_mutex_unlock(&g_ep_mu);
+		return 0;
+	}
+	if (op == EPOLL_CTL_DEL) {
+		if (match < 0) {
+			pthread_mutex_unlock(&g_ep_mu);
+			errno = ENOENT;
+			return -1;
+		}
+		t->entries[match].used = 0;
+		if (t->nk_fds > 0)
+			t->nk_fds--;
+		pthread_mutex_unlock(&g_ep_mu);
+		return 0;
+	}
+	pthread_mutex_unlock(&g_ep_mu);
+	errno = EINVAL;
+	return -1;
+}
+
+static int collect_nk_epoll_events(struct nk_ep_table *t, struct epoll_event *out, int maxev)
+{
+	int count = 0;
+	if (!t->entries || maxev <= 0)
+		return 0;
+
+	pthread_mutex_lock(&g_nk_mu);
+	pump_nk_locked();
+	pthread_mutex_lock(&g_ep_mu);
+	for (int j = 0; j < NK_MAX_EP_FDS && count < maxev; j++) {
+		struct nk_ep_entry *e = &t->entries[j];
+		if (!e->used)
+			continue;
+		if (!is_nk_fd(e->fd)) {
+			e->used = 0;
+			if (t->nk_fds > 0)
+				t->nk_fds--;
+			continue;
+		}
+		if ((e->events & EPOLLONESHOT) && !e->oneshot_armed)
+			continue;
+		uint32_t cur = nk_ready_to_epoll(g_abi->ready(g_fds[e->fd].nk_fd));
+		uint32_t want = e->events;
+		uint32_t fire = (want & EPOLLET) ? ((cur & want) & ~e->last_ready) : (cur & want);
+		e->last_ready = cur;
+		if (fire != 0) {
+			out[count].events = fire;
+			out[count].data = e->data;
+			count++;
+			if (want & EPOLLONESHOT)
+				e->oneshot_armed = 0;
+		}
+	}
+	pthread_mutex_unlock(&g_ep_mu);
+	pthread_mutex_unlock(&g_nk_mu);
+	return count;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Socket lifecycle                                                          */
+/* ------------------------------------------------------------------------- */
+
+int socket(int domain, int type, int protocol)
+{
+	ensure_init();
+	int fd = real_socket(domain, type, protocol);
+	if (fd < 0 || g_in_preload || !g_enabled)
+		return fd;
+	if (fd < NK_MAX_FDS && (domain == AF_INET || domain == AF_INET6)
+	    && ((type & 0xFF) == SOCK_STREAM)
+	    && (protocol == 0 || protocol == IPPROTO_TCP)) {
+		memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
+		g_fds[fd].is_candidate = 1;
+		g_fds[fd].is_ipv6 = (domain == AF_INET6) ? 1 : 0;
+		g_fds[fd].is_nonblock = (type & SOCK_NONBLOCK) ? 1 : 0;
+		g_fds[fd].nk_fd = -1;
+	}
+	return fd;
+}
+
+int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS || !addr)
+		return real_bind(fd, addr, addrlen);
+	if (!g_fds[fd].is_candidate || g_fds[fd].is_nk)
+		return real_bind(fd, addr, addrlen);
+
+	uint16_t port = 0;
+	uint32_t ip_be = 0;
+	if (addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+		port = ntohs(sin->sin_port);
+		ip_be = sin->sin_addr.s_addr;
+	} else if (addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+		port = ntohs(sin6->sin6_port);
+		ip_be = 0;
+	} else {
+		return real_bind(fd, addr, addrlen);
+	}
+
+	if (!port_is_target(port)) {
+		g_fds[fd].is_candidate = 0;
+		return real_bind(fd, addr, addrlen);
+	}
+
+	g_in_preload = 1;
+	pthread_mutex_lock(&g_nk_mu);
+	if (ensure_runtime_locked() != 0) {
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = ENODEV;
+		return -1;
+	}
+	int nk_fd = g_abi->socket_tcp();
+	if (nk_fd < 0) {
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = -nk_fd;
+		return -1;
+	}
+	int rc = g_abi->bind(nk_fd, ip_be, (int)port);
+	if (rc != 0) {
+		g_abi->close(nk_fd);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = -rc;
+		return -1;
+	}
+	g_fds[fd].is_nk = 1;
+	g_fds[fd].nk_fd = nk_fd;
+	g_fds[fd].local_ip_be = ip_be;
+	g_fds[fd].local_port = port;
+	pthread_mutex_unlock(&g_nk_mu);
+	g_in_preload = 0;
+	return 0;
+}
+
+int listen(int fd, int backlog)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_listen(fd, backlog);
+
+	g_in_preload = 1;
+	pthread_mutex_lock(&g_nk_mu);
+	int rc = g_abi->listen(g_fds[fd].nk_fd, backlog);
+	if (rc == 0)
+		g_fds[fd].is_listener = 1;
+	pthread_mutex_unlock(&g_nk_mu);
+	g_in_preload = 0;
+	if (rc != 0) {
+		errno = -rc;
+		return -1;
+	}
+	return 0;
+}
+
+static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
+{
+	uint64_t start = now_ns();
+	(void)start;
+	g_in_preload = 1;
+	for (;;) {
+		uint32_t pip = 0;
+		int pport = 0;
+		pthread_mutex_lock(&g_nk_mu);
+		pump_nk_locked();
+		int nk_cfd = g_abi->accept(g_fds[fd].nk_fd, &pip, &pport);
+		pthread_mutex_unlock(&g_nk_mu);
+
+		if (nk_cfd >= 0) {
+			if (g_null_fd < 0)
+				g_null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+			int pfd = (g_null_fd >= 0) ? dup(g_null_fd) : open("/dev/null", O_RDONLY | O_CLOEXEC);
+			if (pfd < 0 || pfd >= NK_MAX_FDS) {
+				pthread_mutex_lock(&g_nk_mu);
+				g_abi->close(nk_cfd);
+				pthread_mutex_unlock(&g_nk_mu);
+				if (pfd >= 0)
+					real_close(pfd);
+				g_in_preload = 0;
+				errno = EMFILE;
+				return -1;
+			}
+			if (flags & SOCK_CLOEXEC)
+				real_fcntl(pfd, F_SETFD, FD_CLOEXEC);
+			memset(&g_fds[pfd], 0, sizeof(g_fds[pfd]));
+			g_fds[pfd].is_nk = 1;
+			g_fds[pfd].nk_fd = nk_cfd;
+			g_fds[pfd].is_nonblock = (flags & SOCK_NONBLOCK) ? 1 : 0;
+			g_fds[pfd].is_ipv6 = g_fds[fd].is_ipv6;
+			g_fds[pfd].local_ip_be = g_fds[fd].local_ip_be;
+			g_fds[pfd].local_port = g_fds[fd].local_port;
+			g_fds[pfd].peer_ip_be = pip;
+			g_fds[pfd].peer_port = (uint16_t)pport;
+
+			if (addr && addrlen) {
+				if (g_fds[fd].is_ipv6 && *addrlen >= sizeof(struct sockaddr_in6)) {
+					struct sockaddr_in6 sin6;
+					memset(&sin6, 0, sizeof(sin6));
+					sin6.sin6_family = AF_INET6;
+					sin6.sin6_port = htons((uint16_t)pport);
+					sin6.sin6_addr.s6_addr[10] = 0xFF;
+					sin6.sin6_addr.s6_addr[11] = 0xFF;
+					memcpy(&sin6.sin6_addr.s6_addr[12], &pip, 4);
+					memcpy(addr, &sin6, sizeof(sin6));
+					*addrlen = sizeof(sin6);
+				} else if (*addrlen >= sizeof(struct sockaddr_in)) {
+					struct sockaddr_in sin;
+					memset(&sin, 0, sizeof(sin));
+					sin.sin_family = AF_INET;
+					sin.sin_port = htons((uint16_t)pport);
+					sin.sin_addr.s_addr = pip;
+					memcpy(addr, &sin, sizeof(sin));
+					*addrlen = sizeof(sin);
+				}
+			}
+			g_in_preload = 0;
+			return pfd;
+		}
+		if (nk_cfd != -EAGAIN) {
+			g_in_preload = 0;
+			errno = -nk_cfd;
+			return -1;
+		}
+		if (g_fds[fd].is_nonblock) {
+			g_in_preload = 0;
+			errno = EAGAIN;
+			return -1;
+		}
+		sleep_us(200);
+	}
+}
+
+int accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_accept(fd, addr, addrlen);
+	return do_accept(fd, addr, addrlen, 0);
+}
+
+int accept4(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_accept4(fd, addr, addrlen, flags);
+	return do_accept(fd, addr, addrlen, flags);
+}
+
+int close(int fd)
+{
+	ensure_init();
+	if (g_in_preload)
+		return real_close(fd);
+	if (g_enabled) {
+		ep_drop_epfd(fd);
+		if (is_nk_fd(fd)) {
+			g_in_preload = 1;
+			ep_remove_fd_all(fd);
+			pthread_mutex_lock(&g_nk_mu);
+			g_abi->close(g_fds[fd].nk_fd);
+			g_abi->flush_tx_shard(0);
+			pthread_mutex_unlock(&g_nk_mu);
+			memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
+			int rc = real_close(fd);
+			g_in_preload = 0;
+			return rc;
+		}
+		if (fd >= 0 && fd < NK_MAX_FDS)
+			memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
+	}
+	return real_close(fd);
+}
+
+int shutdown(int fd, int how)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_shutdown(fd, how);
+	g_in_preload = 1;
+	pthread_mutex_lock(&g_nk_mu);
+	int rc = 0;
+	if (how == SHUT_WR || how == SHUT_RDWR) {
+		rc = g_abi->shutdown_wr(g_fds[fd].nk_fd);
+		g_abi->flush_tx_shard(0);
+	}
+	pthread_mutex_unlock(&g_nk_mu);
+	g_in_preload = 0;
+	if (rc != 0) {
+		errno = -rc;
+		return -1;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Data transfer                                                             */
+/* ------------------------------------------------------------------------- */
+
+static ssize_t do_recv(int fd, void *buf, size_t len, int flags)
+{
+	if (flags & MSG_PEEK) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
+	g_in_preload = 1;
+	for (;;) {
+		pthread_mutex_lock(&g_nk_mu);
+		int64_t n = g_abi->recv(g_fds[fd].nk_fd, (uint8_t *)buf, len);
+		if (n == -EAGAIN) {
+			pump_nk_locked();
+			n = g_abi->recv(g_fds[fd].nk_fd, (uint8_t *)buf, len);
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+		if (n >= 0) {
+			g_in_preload = 0;
+			return (ssize_t)n;
+		}
+		if (n != -EAGAIN) {
+			g_in_preload = 0;
+			errno = (int)(-n);
+			return -1;
+		}
+		if (nonblock) {
+			g_in_preload = 0;
+			errno = EAGAIN;
+			return -1;
+		}
+		sleep_us(200);
+	}
+}
+
+static ssize_t do_send(int fd, const void *buf, size_t len, int flags)
+{
+	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
+	g_in_preload = 1;
+	for (;;) {
+		pthread_mutex_lock(&g_nk_mu);
+		int64_t n = g_abi->send(g_fds[fd].nk_fd, (const uint8_t *)buf, len, 1);
+		if (n == -EAGAIN) {
+			pump_nk_locked();
+			n = g_abi->send(g_fds[fd].nk_fd, (const uint8_t *)buf, len, 1);
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+		if (n >= 0) {
+			g_in_preload = 0;
+			return (ssize_t)n;
+		}
+		if (n != -EAGAIN) {
+			g_in_preload = 0;
+			errno = (int)(-n);
+			return -1;
+		}
+		if (nonblock) {
+			g_in_preload = 0;
+			errno = EAGAIN;
+			return -1;
+		}
+		sleep_us(200);
+	}
+}
+
+ssize_t read(int fd, void *buf, size_t count)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_read(fd, buf, count);
+	return do_recv(fd, buf, count, 0);
+}
+
+ssize_t recv(int fd, void *buf, size_t len, int flags)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_recv(fd, buf, len, flags);
+	return do_recv(fd, buf, len, flags);
+}
+
+ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src, socklen_t *srclen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_recvfrom(fd, buf, len, flags, src, srclen);
+	ssize_t n = do_recv(fd, buf, len, flags);
+	if (n >= 0 && src && srclen && *srclen >= sizeof(struct sockaddr_in)) {
+		struct sockaddr_in sin;
+		memset(&sin, 0, sizeof(sin));
+		sin.sin_family = AF_INET;
+		sin.sin_port = htons(g_fds[fd].peer_port);
+		sin.sin_addr.s_addr = g_fds[fd].peer_ip_be;
+		memcpy(src, &sin, sizeof(sin));
+		*srclen = sizeof(sin);
+	}
+	return n;
+}
+
+ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_readv(fd, iov, iovcnt);
+	ssize_t total = 0;
+	for (int i = 0; i < iovcnt; i++) {
+		if (iov[i].iov_len == 0)
+			continue;
+		ssize_t n = do_recv(fd, iov[i].iov_base, iov[i].iov_len, total > 0 ? MSG_DONTWAIT : 0);
+		if (n < 0) {
+			if (total > 0 && errno == EAGAIN)
+				return total;
+			return -1;
+		}
+		total += n;
+		if ((size_t)n < iov[i].iov_len)
+			break;
+	}
+	return total;
+}
+
+ssize_t write(int fd, const void *buf, size_t count)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_write(fd, buf, count);
+	return do_send(fd, buf, count, 0);
+}
+
+ssize_t send(int fd, const void *buf, size_t len, int flags)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_send(fd, buf, len, flags);
+	return do_send(fd, buf, len, flags);
+}
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *dst, socklen_t dstlen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_sendto(fd, buf, len, flags, dst, dstlen);
+	return do_send(fd, buf, len, flags);
+}
+
+ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_writev(fd, iov, iovcnt);
+	ssize_t total = 0;
+	for (int i = 0; i < iovcnt; i++) {
+		if (iov[i].iov_len == 0)
+			continue;
+		ssize_t n = do_send(fd, iov[i].iov_base, iov[i].iov_len, total > 0 ? MSG_DONTWAIT : 0);
+		if (n < 0) {
+			if (total > 0 && errno == EAGAIN)
+				return total;
+			return -1;
+		}
+		total += n;
+		if ((size_t)n < iov[i].iov_len)
+			break;
+	}
+	return total;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Socket metadata and options                                               */
+/* ------------------------------------------------------------------------- */
+
+int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS)
+		return real_setsockopt(fd, level, optname, optval, optlen);
+	int val = (optval && optlen >= sizeof(int)) ? *(const int *)optval : 0;
+	if (g_fds[fd].is_candidate || g_fds[fd].is_nk) {
+		if (level == SOL_SOCKET) {
+			if (optname == SO_REUSEADDR) g_fds[fd].so_reuseaddr = val;
+			else if (optname == SO_REUSEPORT) g_fds[fd].so_reuseport = val;
+			else if (optname == SO_KEEPALIVE) g_fds[fd].so_keepalive = val;
+			else if (optname == SO_RCVBUF) g_fds[fd].so_rcvbuf = val;
+			else if (optname == SO_SNDBUF) g_fds[fd].so_sndbuf = val;
+		} else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
+			g_fds[fd].tcp_nodelay = val;
+		}
+		if (g_fds[fd].is_nk)
+			return 0;
+	}
+	return real_setsockopt(fd, level, optname, optval, optlen);
+}
+
+int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_getsockopt(fd, level, optname, optval, optlen);
+	if (!optval || !optlen || *optlen < sizeof(int)) {
+		errno = EINVAL;
+		return -1;
+	}
+	int out = 0;
+	if (level == SOL_SOCKET) {
+		if (optname == SO_ERROR) out = g_fds[fd].so_error;
+		else if (optname == SO_TYPE) out = SOCK_STREAM;
+		else if (optname == SO_REUSEADDR) out = g_fds[fd].so_reuseaddr;
+		else if (optname == SO_REUSEPORT) out = g_fds[fd].so_reuseport;
+		else if (optname == SO_KEEPALIVE) out = g_fds[fd].so_keepalive;
+		else if (optname == SO_RCVBUF) out = g_fds[fd].so_rcvbuf ? g_fds[fd].so_rcvbuf : 65536;
+		else if (optname == SO_SNDBUF) out = g_fds[fd].so_sndbuf ? g_fds[fd].so_sndbuf : 65536;
+	} else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
+		out = g_fds[fd].tcp_nodelay;
+	}
+	memcpy(optval, &out, sizeof(int));
+	*optlen = sizeof(int);
+	return 0;
+}
+
+static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockaddr *addr, socklen_t *addrlen)
+{
+	if (!addr || !addrlen) {
+		errno = EFAULT;
+		return -1;
+	}
+	uint32_t ip_be = peer ? info->peer_ip_be : info->local_ip_be;
+	uint16_t port = peer ? info->peer_port : info->local_port;
+	if (info->is_ipv6 && *addrlen >= sizeof(struct sockaddr_in6)) {
+		struct sockaddr_in6 sin6;
+		memset(&sin6, 0, sizeof(sin6));
+		sin6.sin6_family = AF_INET6;
+		sin6.sin6_port = htons(port);
+		if (ip_be != 0) {
+			sin6.sin6_addr.s6_addr[10] = 0xFF;
+			sin6.sin6_addr.s6_addr[11] = 0xFF;
+			memcpy(&sin6.sin6_addr.s6_addr[12], &ip_be, 4);
+		}
+		memcpy(addr, &sin6, sizeof(sin6));
+		*addrlen = sizeof(sin6);
+		return 0;
+	}
+	if (*addrlen >= sizeof(struct sockaddr_in)) {
+		struct sockaddr_in sin;
+		memset(&sin, 0, sizeof(sin));
+		sin.sin_family = AF_INET;
+		sin.sin_port = htons(port);
+		sin.sin_addr.s_addr = ip_be;
+		memcpy(addr, &sin, sizeof(sin));
+		*addrlen = sizeof(sin);
+		return 0;
+	}
+	errno = EINVAL;
+	return -1;
+}
+
+int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_getsockname(fd, addr, addrlen);
+	return fill_sockaddr(&g_fds[fd], 0, addr, addrlen);
+}
+
+int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_getpeername(fd, addr, addrlen);
+	return fill_sockaddr(&g_fds[fd], 1, addr, addrlen);
+}
+
+int fcntl(int fd, int cmd, ...)
+{
+	ensure_init();
+	va_list ap;
+	va_start(ap, cmd);
+	unsigned long arg = va_arg(ap, unsigned long);
+	va_end(ap);
+
+	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS)
+		return real_fcntl(fd, cmd, arg);
+
+	if (!is_nk_fd(fd)) {
+		if (g_fds[fd].is_candidate && cmd == F_SETFL)
+			g_fds[fd].is_nonblock = (arg & O_NONBLOCK) ? 1 : 0;
+		return real_fcntl(fd, cmd, arg);
+	}
+
+	if (cmd == F_GETFL)
+		return g_fds[fd].is_nonblock ? (O_RDWR | O_NONBLOCK) : O_RDWR;
+	if (cmd == F_SETFL) {
+		g_fds[fd].is_nonblock = (arg & O_NONBLOCK) ? 1 : 0;
+		return 0;
+	}
+	return real_fcntl(fd, cmd, arg);
+}
+
+int ioctl(int fd, unsigned long request, ...)
+{
+	ensure_init();
+	va_list ap;
+	va_start(ap, request);
+	void *argp = va_arg(ap, void *);
+	va_end(ap);
+
+	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS)
+		return real_ioctl(fd, request, argp);
+
+	if (!is_nk_fd(fd)) {
+		if (g_fds[fd].is_candidate && request == FIONBIO && argp != NULL)
+			g_fds[fd].is_nonblock = (*(int *)argp != 0) ? 1 : 0;
+		return real_ioctl(fd, request, argp);
+	}
+
+	if (request == FIONBIO && argp != NULL) {
+		g_fds[fd].is_nonblock = (*(int *)argp != 0) ? 1 : 0;
+		return 0;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Mixed-FD epoll and poll multiplexer                                       */
+/* ------------------------------------------------------------------------- */
+
+int epoll_create(int size)
+{
+	ensure_init();
+	return real_epoll_create(size);
+}
+
+int epoll_create1(int flags)
+{
+	ensure_init();
+	return real_epoll_create1(flags);
+}
+
+int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled)
+		return real_epoll_ctl(epfd, op, fd, event);
+	if (is_nk_fd(fd))
+		return ep_ctl_nk(epfd, op, fd, event);
+
+	int rc = real_epoll_ctl(epfd, op, fd, event);
+	if (rc == 0) {
+		pthread_mutex_lock(&g_ep_mu);
+		struct nk_ep_table *t = ep_find_locked(epfd, op == EPOLL_CTL_ADD);
+		if (t) {
+			if (op == EPOLL_CTL_ADD)
+				t->kernel_fds++;
+			else if (op == EPOLL_CTL_DEL && t->kernel_fds > 0)
+				t->kernel_fds--;
+		}
+		pthread_mutex_unlock(&g_ep_mu);
+	}
+	return rc;
+}
+
+static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
+                         int timeout, const sigset_t *sigmask, int use_pwait)
+{
+	pthread_mutex_lock(&g_ep_mu);
+	struct nk_ep_table *t = ep_find_locked(epfd, 0);
+	int nk_cnt = t ? t->nk_fds : 0;
+	int kern_cnt = t ? t->kernel_fds : 0;
+	pthread_mutex_unlock(&g_ep_mu);
+
+	if (!t || nk_cnt == 0) {
+		return use_pwait
+			? real_epoll_pwait(epfd, events, maxevents, timeout, sigmask)
+			: real_epoll_wait(epfd, events, maxevents, timeout);
+	}
+
+	g_in_preload = 1;
+	uint64_t deadline = (timeout > 0) ? now_ns() + (uint64_t)timeout * 1000000ULL : 0;
+	for (;;) {
+		int total = collect_nk_epoll_events(t, events, maxevents);
+		if (total < maxevents && kern_cnt > 0) {
+			int kn = use_pwait
+				? real_epoll_pwait(epfd, events + total, maxevents - total, 0, sigmask)
+				: real_epoll_wait(epfd, events + total, maxevents - total, 0);
+			if (kn > 0)
+				total += kn;
+			else if (kn < 0 && total == 0) {
+				g_in_preload = 0;
+				return -1;
+			}
+		}
+		if (total > 0 || timeout == 0) {
+			g_in_preload = 0;
+			return total;
+		}
+		if (timeout > 0 && now_ns() >= deadline) {
+			g_in_preload = 0;
+			return 0;
+		}
+		if (kern_cnt > 0) {
+			int kn = use_pwait
+				? real_epoll_pwait(epfd, events, maxevents, 1, sigmask)
+				: real_epoll_wait(epfd, events, maxevents, 1);
+			if (kn > 0) {
+				g_in_preload = 0;
+				return kn;
+			}
+			if (kn < 0 && errno != EINTR) {
+				g_in_preload = 0;
+				return -1;
+			}
+		} else {
+			sleep_us(200);
+		}
+	}
+}
+
+int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled)
+		return real_epoll_wait(epfd, events, maxevents, timeout);
+	return do_epoll_wait(epfd, events, maxevents, timeout, NULL, 0);
+}
+
+int epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int timeout, const sigset_t *sigmask)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled)
+		return real_epoll_pwait(epfd, events, maxevents, timeout, sigmask);
+	return do_epoll_wait(epfd, events, maxevents, timeout, sigmask, 1);
+}
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !fds || nfds == 0)
+		return real_poll(fds, nfds, timeout);
+
+	int has_nk = 0;
+	int has_kern = 0;
+	for (nfds_t i = 0; i < nfds; i++) {
+		if (is_nk_fd(fds[i].fd))
+			has_nk = 1;
+		else if (fds[i].fd >= 0)
+			has_kern = 1;
+	}
+	if (!has_nk)
+		return real_poll(fds, nfds, timeout);
+
+	g_in_preload = 1;
+	uint64_t deadline = (timeout > 0) ? now_ns() + (uint64_t)timeout * 1000000ULL : 0;
+	for (;;) {
+		int ready = 0;
+		pthread_mutex_lock(&g_nk_mu);
+		pump_nk_locked();
+		for (nfds_t i = 0; i < nfds; i++) {
+			fds[i].revents = 0;
+			if (is_nk_fd(fds[i].fd)) {
+				short cur = nk_ready_to_poll(g_abi->ready(g_fds[fds[i].fd].nk_fd));
+				short ev = (short)(cur & (fds[i].events | POLLERR | POLLHUP));
+				fds[i].revents = ev;
+				if (ev != 0)
+					ready++;
+			}
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+
+		if (has_kern) {
+			struct pollfd stack_k[64];
+			struct pollfd *kbuf = (nfds <= 64) ? stack_k : calloc(nfds, sizeof(struct pollfd));
+			if (kbuf) {
+				nfds_t kn = 0;
+				for (nfds_t i = 0; i < nfds; i++) {
+					if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
+						kbuf[kn].fd = fds[i].fd;
+						kbuf[kn].events = fds[i].events;
+						kbuf[kn].revents = 0;
+						kn++;
+					}
+				}
+				if (kn > 0 && real_poll(kbuf, kn, 0) > 0) {
+					nfds_t ki = 0;
+					for (nfds_t i = 0; i < nfds; i++) {
+						if (!is_nk_fd(fds[i].fd) && fds[i].fd >= 0) {
+							fds[i].revents = kbuf[ki].revents;
+							if (kbuf[ki].revents != 0)
+								ready++;
+							ki++;
+						}
+					}
+				}
+				if (kbuf != stack_k)
+					free(kbuf);
+			}
+		}
+
+		if (ready > 0 || timeout == 0) {
+			g_in_preload = 0;
+			return ready;
+		}
+		if (timeout > 0 && now_ns() >= deadline) {
+			g_in_preload = 0;
+			return 0;
+		}
+		sleep_us(200);
+	}
+}

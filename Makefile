@@ -38,6 +38,9 @@ SHARED_SRCS := $(filter-out src/netkraft/plat/unikraft/%,$(SRCS)) src/netkraft/p
 SHARED_OBJS := $(patsubst src/%.d,$(BUILD_DIR)/pic/%.o,$(SHARED_SRCS)) $(BUILD_DIR)/pic/ldc_runtime.o
 SHARED_TARGET := $(BUILD_DIR)/libnetkraft.so
 SHARED_TEST_BIN := $(BUILD_DIR)/netkraft_shared_test
+PRELOAD_SRC := src/netkraft/plat/host/preload.c
+PRELOAD_TARGET := $(BUILD_DIR)/libnetkraft_preload.so
+PRELOAD_TEST_BIN := $(BUILD_DIR)/netkraft_preload_test
 AF_XDP_VETH_BIN := $(BUILD_DIR)/netkraft_af_xdp_veth
 XDP_BPF_SRC := src/netkraft/plat/host/xdp_port_steer.bpf.c
 XDP_BPF_OBJ := $(BUILD_DIR)/xdp_port_steer.bpf.o
@@ -91,7 +94,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared preload test-preload test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
 
 all: $(LIB_TARGET)
 
@@ -403,6 +406,19 @@ test-shared: $(SHARED_TARGET) $(XDP_BPF_OBJ) tests/netkraft/shared_abi_test.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -Isrc tests/netkraft/shared_abi_test.c -L$(BUILD_DIR) -lnetkraft -Wl,-rpath,$(abspath $(BUILD_DIR)) -o $(SHARED_TEST_BIN)
 	$(SHARED_TEST_BIN)
+
+# LD_PRELOAD POSIX interposition library and mixed-FD epoll test (P2.3).
+preload: $(PRELOAD_TARGET)
+
+$(PRELOAD_TARGET): $(SHARED_TARGET) $(PRELOAD_SRC) src/netkraft/plat/host/host_abi.h src/netkraft/ffm/ffm_abi.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O2 -fPIC -shared -Wall -Wextra -Werror -Isrc $(PRELOAD_SRC) -L$(BUILD_DIR) -lnetkraft -Wl,-rpath,'$$ORIGIN' -ldl -lpthread -o $@
+
+test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O2 -Wall -Wextra -Werror tests/netkraft/preload_test.c -o $(PRELOAD_TEST_BIN)
+	$(PRELOAD_TEST_BIN)
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000 $(PRELOAD_TEST_BIN)
 
 # Hermetic Linux netns + veth AF_XDP integration test (ticket a4707b49e4).
 $(AF_XDP_VETH_BIN): $(SRCS) tests/netkraft/af_xdp_veth.d
