@@ -75,6 +75,32 @@ struct CcState
         bbr = Bbr.init;
     }
 
+    // -- microsecond pacing schedule (ticket cc2574661e) -------------
+    // Parallel microsecond-resolution schedule for Linux host BBR so
+    // high-BDP flows pace at sub-millisecond spacing instead of 1 ms
+    // ticks. The 1 ms API above stays unchanged for Unikraft and
+    // byte-exact packet-replay compatibility.
+
+    /// Earliest microsecond timestamp for the next paced release; 0 when open.
+    ulong pacingNextSendUs(const CongestionAlgo algo) const pure @nogc nothrow
+    {
+        return algo == CongestionAlgo.bbr ? bbr.pacingNextUs : 0;
+    }
+
+    /// True when nowUs has reached the microsecond pacing schedule.
+    bool pacingAllowsUs(const CongestionAlgo algo, const ulong nowUs) const pure @nogc nothrow
+    {
+        return algo != CongestionAlgo.bbr || nowUs >= bbr.pacingNextUs;
+    }
+
+    /// Books one bytes-sized release into the microsecond pacing schedule.
+    ulong paceSegmentUs(const CongestionAlgo algo, const uint bytes, const ulong nowUs) pure @nogc nothrow
+    {
+        if (algo != CongestionAlgo.bbr)
+            return nowUs;
+        return bbr.scheduleNextSendUs(bytes, nowUs);
+    }
+
     // -- pacing schedule (ticket 76650adc30) -------------------------
     // The helpers let TcpEndpoint and SocketTable delay burst sends
     // until the platform clock (plat.unikraft.clock, 1 tick = 1 ms)
@@ -434,6 +460,11 @@ struct Bbr
     ulong pacingBudget; // release budget in milli-bytes (1 byte = 1000)
     ulong pacingStamp; // tick the budget was accrued through
     bool pacingIdle = true; // no release scheduled yet: bank one segment
+    // Microsecond pacing schedule (ticket cc2574661e).
+    ulong pacingNextUs;
+    ulong pacingBudgetUs; // release budget in micro-bytes (1 byte = 1_000_000)
+    ulong pacingStampUs;
+    bool pacingIdleUs = true;
 
     /// Earliest model tick at which releasing `bytes` is allowed at
     /// the current pacing rate (pacing_gain * BtlBw), and advance the
@@ -488,6 +519,46 @@ struct Bbr
         pacingStamp = t + wait;
         pacingNextTick = t + wait;
         return t + wait;
+    }
+
+    /// Microsecond-resolution pacing schedule mirroring scheduleNextSend.
+    /// Accrues in micro-bytes (1 byte = 1_000_000) at pacing_gain * BtlBw.
+    ulong scheduleNextSendUs(const uint bytes, const ulong nowUs) pure @nogc nothrow
+    {
+        immutable ulong rate = bbrPacingRate(this);
+        immutable ulong need = cast(ulong) bytes * 1_000_000UL;
+        if (rate == 0 || need == 0)
+        {
+            pacingNextUs = nowUs;
+            pacingStampUs = nowUs;
+            pacingBudgetUs = 0;
+            return nowUs;
+        }
+        immutable ulong t = pacingNextUs > nowUs ? pacingNextUs : nowUs;
+        if (pacingIdleUs)
+        {
+            pacingIdleUs = false;
+            pacingBudgetUs = 0;
+            pacingStampUs = t;
+            pacingNextUs = t;
+            return t;
+        }
+        pacingBudgetUs = addSat(pacingBudgetUs, mulSat(rate, t > pacingStampUs ? t - pacingStampUs : 0));
+        if (pacingBudgetUs > need)
+            pacingBudgetUs = need;
+        if (pacingBudgetUs >= need)
+        {
+            pacingBudgetUs -= need;
+            pacingStampUs = t;
+            pacingNextUs = t;
+            return t;
+        }
+        immutable ulong deficit = need - pacingBudgetUs;
+        immutable ulong waitUs = (deficit - 1) / rate + 1;
+        pacingBudgetUs = subSat(addSat(pacingBudgetUs, mulSat(waitUs, rate)), need);
+        pacingStampUs = t + waitUs;
+        pacingNextUs = t + waitUs;
+        return t + waitUs;
     }
 }
 
@@ -963,4 +1034,35 @@ unittest
     st.inRecovery = true;
     onAck(cb, st, CongestionAlgo.bbr, CcAck(1500, 9000, 7500, 1500, 20, 10));
     assert(!st.inRecovery && cb.snd_cwnd == 9000);
+}
+
+@("BBR sub-ms microsecond pacing spaces 100 MB/s segments at 15 us")
+unittest
+{
+    CcState st;
+    // In startup gain = 46/16; choose btlBwBps so pacing rate is 100_000_000 B/s.
+    // Set probeBw phase 2 (gain = 16/16 = 1.0) for exact 100 MB/s rate.
+    st.bbr.mode = BbrMode.probeBw;
+    st.bbr.probePhase = 2;
+    st.bbr.btlBwBps = 100_000_000UL;
+    assert(st.pacingRateBps(CongestionAlgo.bbr) == 100_000_000UL);
+
+    // First segment releases immediately at t=0; next 9 follow at 15 us spacing.
+    foreach (k; 0 .. 10)
+        assert(st.paceSegmentUs(CongestionAlgo.bbr, 1500, 0) == cast(ulong) k * 15UL);
+    assert(st.pacingNextSendUs(CongestionAlgo.bbr) == 135UL);
+    assert(!st.pacingAllowsUs(CongestionAlgo.bbr, 134UL));
+    assert(st.pacingAllowsUs(CongestionAlgo.bbr, 135UL));
+
+    // After a long idle gap, at most one segment of credit is banked.
+    assert(st.paceSegmentUs(CongestionAlgo.bbr, 1500, 10_000_000UL) == 10_000_000UL);
+    assert(st.paceSegmentUs(CongestionAlgo.bbr, 1500, 10_000_000UL) == 10_000_015UL);
+
+    // NewReno and CUBIC remain unpaced in microsecond API.
+    foreach (algo; [CongestionAlgo.newReno, CongestionAlgo.cubic])
+    {
+        assert(st.pacingAllowsUs(algo, 0));
+        assert(st.paceSegmentUs(algo, 1500, 77UL) == 77UL);
+        assert(st.pacingNextSendUs(algo) == 0);
+    }
 }

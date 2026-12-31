@@ -61,10 +61,10 @@ import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn,
     modelOutputSegmentForState, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
 import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept, scaleWindow;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
-import netkraft.net.tcp.congestion : CcState;
+import netkraft.net.tcp.congestion : BbrMode, CcAck, CcState, onAck, onDupAck, onTimeout;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal, recvAcceptable;
 import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_KEEP_INIT_TICKS,
-    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, UnitTimer, startRexmtTimer;
+    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, TcpCb, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
 import netkraft.net.wire.checksum : ipv6TransportChecksum, partialChecksumSeed,
@@ -473,6 +473,17 @@ struct SocketTableT(SocketLimits L = TestLimits)
         uint finPumpProbes; // zero-window pumps sent since a deferred close
         uint txRetryProbes; // failed non-finPending TX retries since last send
         CcState cc; // pacing schedule (ticket e8a828d3b3)
+        uint sndCwnd = 10 * POSIX_TCP_MSS; // IW10 (ticket cc2574661e)
+        uint sndSsthresh = 1_073_725_440;
+        uint sndRecover;
+        ubyte dupAcks;
+        uint srttMs;
+        ulong lastTxMs;
+        bool rttSampleActive;
+        uint rttSampleSeq;
+        ulong rttSampleMs;
+        uint bbrRoundDelivered;
+        ulong bbrRoundStartMs;
         void* osSockHandle;
         bool isIpv6;
         bool v6Only;
@@ -568,6 +579,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// on every site that can move ready(): slot alloc and release,
     /// ingest, accept, recv, send, connect, close, and timer expiry.
     private ulong[(NDESCRIPTORS + 63) / 64] wakeBits;
+    private ulong[(MAX_TCP_SOCKETS + 63) / 64] txPendingBits;
+    private size_t txPendingCount;
+    private size_t txDrainCursor;
     private ulong[(NDESCRIPTORS + 63) / 64] appBits;
     private size_t wakeCount;
     private size_t appCount;
@@ -579,6 +593,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private ushort nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
     private uint issCounter = 1000;
     private CongestionAlgo ccAlgo = CongestionAlgo.newReno;
+    private ulong clockUs;
+    private ulong nextPacingDeadlineUs = ulong.max;
     /// True while the last emitted TCP or UDP frame carries a partial
     /// checksum seed that the submit path must claim. Staging code
     /// consumes it through takeTxChecksumSeed. [Ticket f68a61f8b4]
@@ -821,6 +837,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             twHead = -1;
             twTail = -1;
             nextTimerDeadlineMs = ulong.max;
+            nextPacingDeadlineUs = ulong.max;
             nextEphemeral = POSIX_TCP_EPHEMERAL_FIRST;
             nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
             issCounter = 1000;
@@ -1126,6 +1143,211 @@ struct SocketTableT(SocketLimits L = TestLimits)
     CongestionAlgo congestionAlgo() const
     {
         return ccAlgo;
+    }
+
+    /// Sets the optional microsecond clock for sub-ms BBR pacing.
+    /// Zero falls back to the 1 ms tick schedule.
+    void setClockUs(ulong nowUs) pure @nogc nothrow
+    {
+        clockUs = nowUs;
+        if (nextPacingDeadlineUs == 0)
+            nextPacingDeadlineUs = ulong.max;
+        if (nowUs > 0 && nextPacingDeadlineUs != ulong.max && nowUs >= nextPacingDeadlineUs)
+            nextPacingDeadlineUs = ulong.max;
+    }
+
+    /// Earliest microsecond BBR pacing deadline pending, or ulong.max.
+    ulong earliestPacingDeadlineUs() const pure @nogc nothrow
+    {
+        if (ccAlgo != CongestionAlgo.bbr || nextPacingDeadlineUs == 0)
+            return ulong.max;
+        return nextPacingDeadlineUs;
+    }
+
+    /// Clears any cached pacing deadline before a fresh TX drain pass.
+    void resetPacingDeadline() pure @nogc nothrow
+    {
+        nextPacingDeadlineUs = ulong.max;
+    }
+
+    private bool ccEnabled() const pure @nogc nothrow
+    {
+        return ccAlgo != CongestionAlgo.newReno || clockUs > 0;
+    }
+
+    private void syncCcToSlot(ref TcpSlot s, const ref TcpCb cb) pure @nogc nothrow
+    {
+        s.sndCwnd = cb.snd_cwnd;
+        s.sndSsthresh = cb.snd_ssthresh;
+        s.sndRecover = cb.snd_recover.raw;
+        s.dupAcks = cb.t_dupacks;
+    }
+
+    private TcpCb snapshotCcFromSlot(const ref TcpSlot s) pure @nogc nothrow
+    {
+        TcpCb cb;
+        cb.snd_cwnd = s.sndCwnd > 0 ? s.sndCwnd : 10 * POSIX_TCP_MSS;
+        cb.snd_ssthresh = s.sndSsthresh > 0 ? s.sndSsthresh : 1_073_725_440;
+        cb.snd_una = s.sndUna;
+        cb.snd_nxt = s.sndNxt;
+        cb.snd_max = s.sndNxt;
+        cb.snd_recover = SeqLocal(s.sndRecover);
+        cb.t_dupacks = s.dupAcks;
+        return cb;
+    }
+
+    private void applyCcAck(ref TcpSlot s, uint ackedBytes, uint priorFlight,
+            uint ackRaw, ulong nowMs, size_t effMss) pure @nogc nothrow
+    {
+        if (!ccEnabled() || ackedBytes == 0)
+            return;
+        if (s.rttSampleActive && SeqLocal(ackRaw).gt(SeqLocal(s.rttSampleSeq)))
+        {
+            immutable ulong sample = nowMs > s.rttSampleMs ? (nowMs - s.rttSampleMs) : 1;
+            immutable uint sampMs = sample > uint.max ? uint.max : cast(uint) sample;
+            if (s.srttMs == 0)
+                s.srttMs = sampMs;
+            else
+                s.srttMs = (s.srttMs * 7 + sampMs) / 8;
+            if (s.srttMs == 0)
+                s.srttMs = 1;
+            s.rttSampleActive = false;
+        }
+        else if (s.srttMs == 0)
+        {
+            immutable ulong sample = nowMs > s.lastTxMs ? (nowMs - s.lastTxMs) : 1;
+            s.srttMs = sample > 0 ? (sample > uint.max ? uint.max : cast(uint) sample) : 1;
+        }
+        TcpCb cb = snapshotCcFromSlot(s);
+        immutable uint inFlight = s.sndNxt.raw >= s.sndUna.raw
+            ? (s.sndNxt.raw - s.sndUna.raw) : 0;
+        if (ccAlgo == CongestionAlgo.bbr)
+        {
+            immutable ulong sum = cast(ulong) s.bbrRoundDelivered + cast(ulong) ackedBytes;
+            s.bbrRoundDelivered = sum > uint.max ? uint.max : cast(uint) sum;
+            if (s.bbrRoundStartMs == 0)
+                s.bbrRoundStartMs = nowMs;
+            if (nowMs < s.bbrRoundStartMs + s.srttMs)
+            {
+                if (s.cc.bbr.btlBwBps == 0)
+                {
+                    immutable ulong grown = cast(ulong) cb.snd_cwnd + cast(ulong) ackedBytes;
+                    s.sndCwnd = grown > uint.max ? uint.max : cast(uint) grown;
+                }
+                return;
+            }
+            immutable uint roundBytes = s.bbrRoundDelivered;
+            s.bbrRoundDelivered = 0;
+            s.bbrRoundStartMs = nowMs;
+            onAck(cb, s.cc, CongestionAlgo.bbr, CcAck(roundBytes, priorFlight, inFlight,
+                    cast(uint) effMss, s.srttMs, nowMs));
+            immutable uint minCwnd = cast(uint)(effMss * (s.cc.bbr.mode == BbrMode.startup ? 10 : 4));
+            if (cb.snd_cwnd < minCwnd)
+                cb.snd_cwnd = minCwnd;
+            syncCcToSlot(s, cb);
+            return;
+        }
+        onAck(cb, s.cc, ccAlgo, CcAck(ackedBytes, priorFlight, inFlight,
+                cast(uint) effMss, s.srttMs, nowMs));
+        syncCcToSlot(s, cb);
+    }
+
+    private bool applyCcDupAck(ref TcpSlot s, uint inflight, ulong nowMs,
+            size_t effMss) pure @nogc nothrow
+    {
+        if (!ccEnabled())
+            return false;
+        TcpCb cb = snapshotCcFromSlot(s);
+        immutable bool retransmit = onDupAck(cb, s.cc, ccAlgo,
+                cast(uint) effMss, inflight, nowMs);
+        syncCcToSlot(s, cb);
+        return retransmit;
+    }
+
+    private void applyCcTimeout(ref TcpSlot s, uint inflight, ulong nowMs,
+            size_t effMss) pure @nogc nothrow
+    {
+        if (!ccEnabled())
+            return;
+        TcpCb cb = snapshotCcFromSlot(s);
+        onTimeout(cb, s.cc, ccAlgo, cast(uint) effMss, inflight, nowMs);
+        s.rttSampleActive = false;
+        syncCcToSlot(s, cb);
+    }
+
+    private void markTxPending(int tidx) pure @nogc nothrow
+    {
+        if (tidx < 0 || tidx >= MAX_TCP_SOCKETS)
+            return;
+        immutable size_t w = cast(size_t) tidx >> 6;
+        immutable ulong mask = 1UL << (cast(uint) tidx & 63u);
+        if ((txPendingBits[w] & mask) == 0)
+        {
+            txPendingBits[w] |= mask;
+            txPendingCount += 1;
+        }
+    }
+
+    private void clearTxPending(int tidx) pure @nogc nothrow
+    {
+        if (tidx < 0 || tidx >= MAX_TCP_SOCKETS)
+            return;
+        immutable size_t w = cast(size_t) tidx >> 6;
+        immutable ulong mask = 1UL << (cast(uint) tidx & 63u);
+        if ((txPendingBits[w] & mask) != 0)
+        {
+            txPendingBits[w] &= ~mask;
+            if (txPendingCount > 0)
+                txPendingCount -= 1;
+        }
+    }
+
+    /// Emits at most one queued data segment from a pending TCP slot using
+    /// a round-robin cursor across txPendingBits.
+    bool flushOnePendingTx(ulong nowMs, ubyte[] txFrameBuf, out size_t frameLen)
+    {
+        frameLen = 0;
+        if (txPendingCount == 0)
+            return false;
+        immutable int start = txDrainCursor < MAX_TCP_SOCKETS
+            ? cast(int) txDrainCursor : 0;
+        foreach (pass; 0 .. 2)
+        {
+            int cur = pass == 0 ? start : 0;
+            immutable int end = pass == 0 ? MAX_TCP_SOCKETS : start;
+            while (cur < end)
+            {
+                immutable int tidx = nextBit(txPendingBits, cur, end);
+                if (tidx < 0)
+                    break;
+                cur = tidx + 1;
+                TcpSlot* s = &tslots[tidx];
+                if (!s.used || s.txCount == s.txSent
+                        || (s.state != TcpState.ESTABLISHED && s.state != TcpState.CLOSE_WAIT
+                            && !s.finPending))
+                {
+                    clearTxPending(tidx);
+                    continue;
+                }
+                size_t flen;
+                bool busy;
+                immutable bool emitted = flushSegment(tidx, nowMs, txFrameBuf, flen, busy);
+                if (s.txCount == s.txSent)
+                    clearTxPending(tidx);
+                if (flen > 0)
+                {
+                    txDrainCursor = (tidx + 1) < MAX_TCP_SOCKETS ? cast(size_t)(tidx + 1) : 0;
+                    frameLen = flen;
+                    return emitted || flen > 0;
+                }
+                if (busy)
+                {
+                    txDrainCursor = cast(size_t) tidx;
+                    return false;
+                }
+            }
+        }
+        return false;
     }
 
     /// Seed the pacing bandwidth estimate (bytes/second) for the
@@ -1531,6 +1753,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         bool busy;
         flushSegment(tidx, nowMs, txFrameBuf, flen, busy);
         txLen = flen; // 0 when the flush emitted nothing [c2c1669fc1]
+        if (s.txCount > s.txSent)
+            markTxPending(tidx);
+        else
+            clearTxPending(tidx);
         if (s.sndWnd == 0 && s.txCount > s.txSent && !s.tt_persist.armed)
         {
             armPersist(*s, nowMs); // window closed: schedule a persist probe
@@ -3235,7 +3461,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.state != TcpState.ESTABLISHED && !draining && !closeWaitSend)
             return false;
         immutable uint inflight = s.sndNxt.raw - s.sndUna.raw - (s.synAcked ? 0 : 1);
-        immutable uint room = s.sndWnd >= inflight ? s.sndWnd - inflight : 0;
+        immutable uint effCwnd = ccEnabled()
+            ? (s.sndCwnd > 0 ? s.sndCwnd : 10 * POSIX_TCP_MSS)
+            : uint.max;
+        immutable uint effWnd = s.sndWnd < effCwnd ? s.sndWnd : effCwnd;
+        immutable uint room = effWnd >= inflight ? effWnd - inflight : 0;
         immutable size_t unsent = s.txCount - s.txSent;
         immutable size_t effMss = s.peerIsIpv6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
         size_t n = unsent < effMss ? unsent : effMss;
@@ -3248,8 +3478,17 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // plat.unikraft.clock) reaches the next scheduled tick. The
         // bytes stay queued for the next flush. NewReno and CUBIC
         // report an open schedule, so their releases never wait here.
-        if (!s.cc.pacingAllows(ccAlgo, nowMs))
+        immutable bool pacedHold = clockUs > 0
+            ? !s.cc.pacingAllowsUs(ccAlgo, clockUs)
+            : !s.cc.pacingAllows(ccAlgo, nowMs);
+        if (pacedHold)
         {
+            if (clockUs > 0 && ccAlgo == CongestionAlgo.bbr)
+            {
+                immutable ulong pUs = s.cc.pacingNextSendUs(ccAlgo);
+                if (pUs > clockUs && pUs < nextPacingDeadlineUs)
+                    nextPacingDeadlineUs = pUs;
+            }
             // Ticket b2f72f1c7e: a pacing hold must not strand the
             // bytes without a clock. Retry on the short TX clock.
             if (!s.tt_rexmt.armed && !s.tt_persist.armed)
@@ -3410,6 +3649,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.sndNxt = s.sndNxt.add(cast(uint) sendLen);
         s.txSent += sendLen;
         s.txRetryProbes = 0;
+        s.lastTxMs = nowMs;
+        if (!s.rttSampleActive && sendLen > 0)
+        {
+            s.rttSampleActive = true;
+            s.rttSampleSeq = sendSeq;
+            s.rttSampleMs = nowMs;
+        }
         if (carryFin)
         {
             // The FIN is on the wire: the slot now runs the normal
@@ -3427,7 +3673,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // Book this release in the pacing schedule: the next data
         // flush cannot precede the returned tick (ticket e8a828d3b3).
         // The call is inert for the unpaced window controllers.
-        s.cc.paceSegment(ccAlgo, cast(uint) sendLen, nowMs);
+        if (clockUs > 0)
+        {
+            immutable ulong nextUs = s.cc.paceSegmentUs(ccAlgo, cast(uint) sendLen, clockUs);
+            if (ccAlgo == CongestionAlgo.bbr && nextUs > clockUs && nextUs < nextPacingDeadlineUs)
+                nextPacingDeadlineUs = nextUs;
+        }
+        else
+        {
+            s.cc.paceSegment(ccAlgo, cast(uint) sendLen, nowMs);
+        }
         // Unacked octets are on the wire: start the RTO clock (the
         // model arms tt_rexmt with start_tt_rexmt_gen on output).
         if (!s.tt_rexmt.armed)
@@ -3698,6 +3953,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
             else
             {
                 rexmitSlot(*s, nowMs, txFrameBuf, flen);
+            }
+            if (ccEnabled() && s.txSent > 0)
+            {
+                immutable size_t effMss = s.peerIsIpv6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
+                immutable uint inf = s.sndNxt.raw >= s.sndUna.raw
+                    ? (s.sndNxt.raw - s.sndUna.raw) : 0;
+                applyCcTimeout(*s, inf, nowMs, effMss);
             }
             txLen = flen;
             immutable RexmtMode nextMode = s.state == TcpState.SYN_SENT
@@ -4624,8 +4886,32 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
                     syncTimerBit(idx);
                     // Ack and window mirror of the isAck block below.
+                    immutable uint fastPriorUna = s.sndUna.raw;
+                    immutable uint fastPriorFlight = s.sndNxt.raw >= s.sndUna.raw
+                        ? (s.sndNxt.raw - s.sndUna.raw) : 0;
                     advanceAck(*s, fastAck, nowMs);
                     syncTimerBit(idx);
+                    immutable uint fastAcked = s.sndUna.raw >= fastPriorUna
+                        ? (s.sndUna.raw - fastPriorUna) : 0;
+                    if (fastAcked > 0)
+                    {
+                        markEvent(FD_TCP_BASE + idx);
+                        immutable size_t fMss = s.peerIsIpv6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
+                        applyCcAck(*s, fastAcked, fastPriorFlight, fastAck, nowMs, fMss);
+                        if (s.txCount > s.txSent)
+                            markTxPending(idx);
+                    }
+                    else if (data.length == 0 && s.txSent > 0 && fastAck == s.sndUna.raw)
+                    {
+                        immutable size_t fMss = s.peerIsIpv6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
+                        if (applyCcDupAck(*s, fastPriorFlight, nowMs, fMss))
+                        {
+                            size_t rlen;
+                            rexmitSlot(*s, nowMs, txFrameBuf, rlen);
+                            if (rlen > 0)
+                                return rlen;
+                        }
+                    }
                     // RFC 793 3.9 through the same tracking pair as
                     // the isAck block: without a newer window image
                     // the window stands (ticket deffa899f5).
@@ -4797,8 +5083,33 @@ struct SocketTableT(SocketLimits L = TestLimits)
         bool ackFlush = false;
         if (th.isAck())
         {
+            immutable uint slowPriorUna = s.sndUna.raw;
+            immutable uint slowPriorFlight = s.sndNxt.raw >= s.sndUna.raw
+                ? (s.sndNxt.raw - s.sndUna.raw) : 0;
             advanceAck(*s, th.ackNum(), nowMs);
             syncTimerBit(idx);
+            immutable uint slowAcked = s.sndUna.raw >= slowPriorUna
+                ? (s.sndUna.raw - slowPriorUna) : 0;
+            if (slowAcked > 0)
+            {
+                markEvent(FD_TCP_BASE + idx);
+                immutable size_t sMss = s.peerIsIpv6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
+                applyCcAck(*s, slowAcked, slowPriorFlight, th.ackNum(), nowMs, sMss);
+                if (s.txCount > s.txSent)
+                    markTxPending(idx);
+            }
+            else if (data.length == 0 && s.txSent > 0 && th.ackNum() == s.sndUna.raw
+                    && s.state == TcpState.ESTABLISHED)
+            {
+                immutable size_t sMss = s.peerIsIpv6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS;
+                if (applyCcDupAck(*s, slowPriorFlight, nowMs, sMss))
+                {
+                    size_t rlen;
+                    rexmitSlot(*s, nowMs, txFrameBuf, rlen);
+                    if (rlen > 0)
+                        return rlen;
+                }
+            }
             // Ticket 356480eee1: ignore window updates on segments whose
             // sequence number falls outside the receive window or whose
             // acknowledgement exceeds sndNxt.

@@ -15,12 +15,13 @@ import core.stdc.errno : errno, EAGAIN, EINTR, EWOULDBLOCK;
 import core.stdc.stdlib : getenv;
 import core.stdc.string : strlen;
 import core.sys.posix.poll : poll, pollfd, POLLIN;
+import core.sys.posix.time : nanosleep, timespec;
 import core.sys.posix.unistd : close, read, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC,
     NK_FFM_V4_SIZE, NK_FFM_VERSION_4, beToIpv4, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
-import netkraft.meta.config : ScaleLimits, ServeLimits, SocketLimits;
+import netkraft.meta.config : CongestionAlgo, ScaleLimits, ServeLimits, SocketLimits;
 import netkraft.net.flow_steer : FlowSteerConfig, MAX_FLOW_SHARDS;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.net.ipv6.dispatch : Ipv6Config;
@@ -206,6 +207,11 @@ private struct RxCtx
 private ulong rtClockMs() @trusted
 {
     return (monotonicNs() - g_rt.startNs) / 1_000_000UL;
+}
+
+private ulong rtClockUs() @trusted
+{
+    return (monotonicNs() - g_rt.startNs) / 1_000UL;
 }
 
 private int shardOfFd(int fd) @trusted
@@ -416,6 +422,7 @@ private extern (C) @trusted @nogc nothrow
         if (s < 0)
             return -22;
         immutable ulong nowMs = rtClockMs();
+        g_rt.shards[s].setClockUs(rtClockUs());
         if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
             return HostFfmOps.send(g_rt.shards[s], g_rt.xdpQueues[s], fd, data, len, nowMs, flushNow);
         return HostFfmOps.send(g_rt.shards[s], g_rt.fdQueues[s], fd, data, len, nowMs, flushNow);
@@ -466,6 +473,8 @@ private extern (C) @trusted @nogc nothrow
     {
         if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
             return -22;
+        g_rt.shards[shard].setClockUs(rtClockUs());
+        immutable ulong nowMs = rtClockMs();
         if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
         {
             if (g_rt.shards[shard].txHoldLen > 0)
@@ -473,6 +482,8 @@ private extern (C) @trusted @nogc nothrow
                 g_rt.xdpQueues[shard].flushAllTx();
                 g_rt.shards[shard].retryHeldTx(g_rt.xdpQueues[shard]);
             }
+            if (g_rt.shards[shard].txHoldLen == 0)
+                g_rt.shards[shard].drainPendingTx(g_rt.xdpQueues[shard], nowMs, 64);
             return cast(int) g_rt.xdpQueues[shard].flushAllTx();
         }
         if (g_rt.shards[shard].txHoldLen > 0)
@@ -480,6 +491,8 @@ private extern (C) @trusted @nogc nothrow
             g_rt.fdQueues[shard].flushAllTx();
             g_rt.shards[shard].retryHeldTx(g_rt.fdQueues[shard]);
         }
+        if (g_rt.shards[shard].txHoldLen == 0)
+            g_rt.shards[shard].drainPendingTx(g_rt.fdQueues[shard], nowMs, 64);
         return cast(int) g_rt.fdQueues[shard].flushAllTx();
     }
 
@@ -516,6 +529,7 @@ private extern (C) @trusted @nogc nothrow
         RxCtx rxCtx;
         rxCtx.shard = shard;
         rxCtx.nowMs = rtClockMs();
+        g_rt.shards[shard].setClockUs(rtClockUs());
 
         if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
         {
@@ -547,6 +561,8 @@ private extern (C) @trusted @nogc nothrow
                     q.pollRxDirect(&rxDirectXdpSink, &rxCtx, 64);
             }
             g_rt.shards[shard].tickShardTimers(*q, rxCtx.nowMs);
+            if (g_rt.shards[shard].txHoldLen == 0)
+                g_rt.shards[shard].drainPendingTx(*q, rxCtx.nowMs, 64);
             if (q.txPending() > 0)
                 q.flushAllTx();
         }
@@ -580,6 +596,8 @@ private extern (C) @trusted @nogc nothrow
                     q.pollRxDirect(&rxDirectFdSink, &rxCtx, 64);
             }
             g_rt.shards[shard].tickShardTimers(*q, rxCtx.nowMs);
+            if (g_rt.shards[shard].txHoldLen == 0)
+                g_rt.shards[shard].drainPendingTx(*q, rxCtx.nowMs, 64);
             if (q.txPending() > 0)
                 q.flushAllTx();
         }
@@ -627,6 +645,44 @@ private extern (C) @trusted @nogc nothrow
                 return 1;
             if (timerNs < deadlineNs)
                 deadlineNs = timerNs;
+        }
+        // Bound sleep by sub-ms BBR pacing deadline when pending.
+        immutable ulong pUs = g_rt.shards[shard].nextPacingDeadlineUs();
+        bool subMsPacing = false;
+        if (pUs != ulong.max)
+        {
+            immutable ulong pOffNs = pUs > ulong.max / 1_000UL ? ulong.max : pUs * 1_000UL;
+            immutable ulong pNs = pOffNs > ulong.max - g_rt.startNs
+                ? ulong.max : g_rt.startNs + pOffNs;
+            if (pNs <= nowNs)
+                return 1;
+            if (pNs < deadlineNs)
+            {
+                deadlineNs = pNs;
+                subMsPacing = (pNs - nowNs) < 1_000_000UL;
+            }
+        }
+        if (subMsPacing)
+        {
+            immutable ulong waitNs = deadlineNs - nowNs;
+            if (waitNs > 100_000UL)
+            {
+                timespec req;
+                req.tv_sec = 0;
+                req.tv_nsec = cast(long) waitNs;
+                nanosleep(&req, null);
+                return 1;
+            }
+            while (monotonicNs() < deadlineNs)
+            {
+                if (atomicExchangeU32(g_rt.wakeFlags[shard], 0u) != 0u)
+                {
+                    drainEventFd(g_rt.wakeFds[shard]);
+                    return 1;
+                }
+                sched_yield();
+            }
+            return 1;
         }
 
         immutable int rxFd = rxFdOfShard(shard);
@@ -817,9 +873,21 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     bool mtuFromEnv = false;
     bool reqTxCsum = false;
     bool enableIpv6 = false;
+    CongestionAlgo ccAlgo = CongestionAlgo.newReno;
     immutable ulong cfgFlags = cfg.struct_size >= NetkraftHostConfig.sizeof ? cfg.flags : 0UL;
     if ((cfgFlags & NK_HOST_FLAG_ENABLE_IPV6) != 0)
         enableIpv6 = true;
+
+    if (const(char)* ccEnv = getenv("NETKRAFT_CC"))
+    {
+        const(char)[] cc = ccEnv[0 .. strlen(ccEnv)];
+        if (cc == "cubic")
+            ccAlgo = CongestionAlgo.cubic;
+        else if (cc == "bbr")
+            ccAlgo = CongestionAlgo.bbr;
+        else if (cc == "reno" || cc == "newreno")
+            ccAlgo = CongestionAlgo.newReno;
+    }
 
     if (const(char)* mtuEnv = getenv("NETKRAFT_MTU"))
     {
@@ -946,6 +1014,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             return null;
         }
         g_rt.shards[s].attachArpBus(&g_rt.arpBus);
+        g_rt.shards[s].setCongestionAlgo(ccAlgo);
         if (enableIpv6)
         {
             if (!g_rt.shards[s].initV6(icfg6))

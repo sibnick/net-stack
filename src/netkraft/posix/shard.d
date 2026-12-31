@@ -6,7 +6,7 @@
 module netkraft.posix.shard;
 
 import core.atomic : MemoryOrder, atomicLoad, atomicStore;
-import netkraft.meta.config : SocketLimits, TestLimits, defaultPolicy;
+import netkraft.meta.config : CongestionAlgo, SocketLimits, TestLimits, defaultPolicy;
 import netkraft.net.classify : PolicyState;
 import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig,
     FlowSteerMode, FlowSteerResult, MAX_FLOW_SHARDS, classifyFlowFrameWithConfig;
@@ -432,6 +432,26 @@ struct SocketShardT(SocketLimits L = TestLimits)
         return initialized ? table.earliestTimerDeadlineMs() : ulong.max;
     }
 
+    /// Sets the optional microsecond clock for sub-ms BBR pacing.
+    void setClockUs(ulong nowUs) pure
+    {
+        if (initialized)
+            table.setClockUs(nowUs);
+    }
+
+    /// Returns the earliest pending microsecond BBR pacing deadline, or ulong.max.
+    ulong nextPacingDeadlineUs() const pure
+    {
+        return initialized ? table.earliestPacingDeadlineUs() : ulong.max;
+    }
+
+    /// Sets the runtime congestion control algorithm on this shard's table.
+    void setCongestionAlgo(CongestionAlgo algo) pure
+    {
+        if (initialized)
+            table.congestion(algo);
+    }
+
     /// Attaches caller-owned mmap TX and RX ring arenas to this shard's table.
     bool attachRingArenas(ubyte[] txArena, ubyte[] rxArena, size_t ringBytes) @trusted
     {
@@ -784,6 +804,26 @@ struct SocketShardT(SocketLimits L = TestLimits)
             }
         }
         return 0;
+    }
+
+    /// Flushes up to maxSegs queued TX segments across pending TCP slots.
+    size_t drainPendingTx(Q)(ref Q queue, ulong nowMs, size_t maxSegs = 64) @trusted
+    {
+        if (!initialized || txHoldLen > 0)
+            return 0;
+        table.resetPacingDeadline();
+        size_t sent = 0;
+        while (sent < maxSegs && txHoldLen == 0)
+        {
+            size_t txLen = 0;
+            if (!table.flushOnePendingTx(nowMs, txBuf[], txLen) || txLen == 0)
+                break;
+            stats.txFrames += 1;
+            sent += 1;
+            if (!stageTxOrHold(queue, txLen))
+                break;
+        }
+        return sent;
     }
 
     /// Flushes staged TX frames on the queue pinned to this shard.

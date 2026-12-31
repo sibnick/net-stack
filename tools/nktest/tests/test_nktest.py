@@ -978,6 +978,28 @@ class NktestFunctionalTests(unittest.TestCase):
         self.assertEqual(dry["cell_count"], 2)
         self.assertEqual(dry["estimated_cost_usd"], 0.0)
 
+    def test_wan_bdp_matrix_loads_netem_and_cc_fields(self) -> None:
+        from nktest.config import load_matrix_file
+        from nktest.drivers import RunOptions
+
+        matrix_path = NKTEST_ROOT / "matrices" / "wan-bdp-msi.toml"
+        m = load_matrix_file(matrix_path)
+        self.assertEqual(m["netem_delay_ms"], 20.0)
+        self.assertEqual(m["netem_loss_pct"], 0.1)
+        self.assertEqual(m["cc_algo"], "bbr")
+        self.assertEqual(m["ring_kb"], 512)
+        self.assertEqual(m["bench_paths"], ["/blob/256"])
+
+        opts = RunOptions(
+            run_id="wan-test",
+            netem_delay_ms=m["netem_delay_ms"],
+            netem_loss_pct=m["netem_loss_pct"],
+            cc_algo=m["cc_algo"],
+            ring_kb=m["ring_kb"],
+        )
+        self.assertEqual(opts.cc_algo, "bbr")
+        self.assertEqual(opts.ring_kb, 512)
+
 
 if __name__ == "__main__":
     unittest.main()

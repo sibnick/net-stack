@@ -90,6 +90,8 @@ __gshared Sample g_sample;
     uint spinUs = 50;
     uint ringKb = 64;
     uint mtuOverride = 0;
+    char[16] ccName;
+    size_t ccLen;
     ushort[64] xdpPorts;
     uint xdpPortCount;
 
@@ -157,6 +159,14 @@ __gshared Sample g_sample;
                     "bad --mtu");
             i += 1;
         }
+        else if (opt == "--cc")
+        {
+            enforce(val == "reno" || val == "newreno" || val == "cubic" || val == "bbr",
+                    "bad --cc (expected reno|cubic|bbr)");
+            ccName[0 .. val.length] = cast(char[]) val;
+            ccLen = val.length;
+            i += 1;
+        }
         else if (opt == "--ports")
         {
             enforce(parsePortsStr(val, xdpPorts[], xdpPortCount), "bad --ports");
@@ -217,6 +227,11 @@ __gshared Sample g_sample;
             immutable size_t mlen = writeUintStr(mtuBuf[], mtuOverride);
             mtuBuf[mlen] = '\0';
             setenv("NETKRAFT_MTU", mtuBuf.ptr, 1);
+        }
+        if (ccLen > 0)
+        {
+            ccName[ccLen] = '\0';
+            setenv("NETKRAFT_CC", ccName.ptr, 1);
         }
         devName[devLen] = '\0';
         NetkraftHostConfig hcfg;
@@ -409,7 +424,7 @@ int xdigit(dchar c) pure @nogc nothrow
 void usage()
 {
     log("usage: netkraft_host [--tap <name> | --dev <ifname> | --xdp <ifname>]");
-    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--ring-kb kb] [--mtu bytes] [--bpf path]");
+    log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--ring-kb kb] [--mtu bytes] [--cc reno|cubic|bbr] [--bpf path]");
     log("                     [--ip a.b.c.d] [--netmask a.b.c.d] [--gw a.b.c.d]");
     log("                     [--mac xx:xx:xx:xx:xx:xx] [--stats]");
 }
@@ -486,6 +501,19 @@ private extern (C) @trusted @nogc nothrow void xdpSignalHandler(int)
     atomicStore!(MemoryOrder.rel)(g_xdpStop, 1u);
 }
 
+private enum size_t XDP_BLOB_MAX_BYTES = 1024 * 1024;
+private __gshared ubyte[XDP_BLOB_MAX_BYTES] g_xdpBlob;
+private __gshared bool g_xdpBlobReady;
+
+private void ensureXdpBlob() @trusted @nogc nothrow
+{
+    if (g_xdpBlobReady)
+        return;
+    foreach (i; 0 .. g_xdpBlob.length)
+        g_xdpBlob[i] = cast(ubyte)('A' + (i % 26));
+    g_xdpBlobReady = true;
+}
+
 private struct XdpHttpConn
 {
     int fd = -1;
@@ -494,6 +522,8 @@ private struct XdpHttpConn
     ubyte[XDP_REPLY_CAP] reply;
     const(ubyte)[] pend;
     size_t pendOff;
+    const(ubyte)[] pendBody;
+    size_t pendBodyOff;
     bool closeAfter;
 }
 
@@ -599,6 +629,8 @@ private struct XdpWorkerCtx
                         w.conns[slot].rxLen = 0;
                         w.conns[slot].pend = null;
                         w.conns[slot].pendOff = 0;
+                        w.conns[slot].pendBody = null;
+                        w.conns[slot].pendBodyOff = 0;
                         w.conns[slot].closeAfter = false;
                     }
                     else
@@ -620,6 +652,8 @@ private struct XdpWorkerCtx
                         w.conns[slot].rxLen = 0;
                         w.conns[slot].pend = null;
                         w.conns[slot].pendOff = 0;
+                        w.conns[slot].pendBody = null;
+                        w.conns[slot].pendBodyOff = 0;
                         w.conns[slot].closeAfter = false;
                     }
                 }
@@ -635,11 +669,11 @@ private struct XdpWorkerCtx
 
 @trusted private bool stepXdpConn(const(FfmAbiTable)* abi, ref XdpHttpConn c) @nogc nothrow
 {
-    if (c.pend.length > 0 && !flushXdpReply(abi, c))
+    if ((c.pend.length > 0 || c.pendBody.length > 0) && !flushXdpReply(abi, c))
         return false;
     foreach (_; 0 .. 4)
     {
-        if (c.pend.length > 0)
+        if (c.pend.length > 0 || c.pendBody.length > 0)
             break;
         if (c.rxLen >= c.rx.length)
             return false;
@@ -652,9 +686,9 @@ private struct XdpWorkerCtx
         if (!parseXdpRequests(c))
             return false;
     }
-    if (c.pend.length > 0 && !flushXdpReply(abi, c))
+    if ((c.pend.length > 0 || c.pendBody.length > 0) && !flushXdpReply(abi, c))
         return false;
-    if (c.pend.length == 0 && c.closeAfter)
+    if (c.pend.length == 0 && c.pendBody.length == 0 && c.closeAfter)
         return false;
     return true;
 }
@@ -673,10 +707,22 @@ private struct XdpWorkerCtx
     }
     c.pend = null;
     c.pendOff = 0;
+    while (c.pendBodyOff < c.pendBody.length)
+    {
+        immutable long n = abi.send(c.fd, c.pendBody.ptr + c.pendBodyOff,
+                c.pendBody.length - c.pendBodyOff, 0);
+        if (n == -11)
+            return true;
+        if (n <= 0)
+            return false;
+        c.pendBodyOff += cast(size_t) n;
+    }
+    c.pendBody = null;
+    c.pendBodyOff = 0;
     return true;
 }
 
-private bool parseXdpRequests(ref XdpHttpConn c) pure @nogc nothrow
+private bool parseXdpRequests(ref XdpHttpConn c) @trusted @nogc nothrow
 {
     if (c.rxLen < 4)
         return true;
@@ -687,10 +733,45 @@ private bool parseXdpRequests(ref XdpHttpConn c) pure @nogc nothrow
         {
             const(ubyte)[] block = c.rx[0 .. i];
             c.closeAfter = bytesContains(block, "Connection: close");
+            c.pendBody = null;
+            c.pendBodyOff = 0;
             if (bytesStartsWith(block, "GET / "))
                 c.pend = cast(const(ubyte)[]) OK_REPLY;
             else if (bytesStartsWith(block, "POST /user "))
                 c.pend = cast(const(ubyte)[]) OK_REPLY;
+            else if (bytesStartsWith(block, "GET /blob/"))
+            {
+                const(ubyte)[] rest = block[10 .. $];
+                uint kb = 0;
+                size_t k = 0;
+                bool ok = false;
+                while (k < rest.length && rest[k] >= '0' && rest[k] <= '9')
+                {
+                    kb = kb * 10 + cast(uint)(rest[k] - '0');
+                    k += 1;
+                    ok = true;
+                    if (kb > 1024)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok || kb == 0 || (k < rest.length && rest[k] != ' '))
+                    c.pend = cast(const(ubyte)[]) NOT_FOUND_REPLY;
+                else
+                {
+                    ensureXdpBlob();
+                    immutable size_t bodyLen = cast(size_t) kb * 1024UL;
+                    immutable size_t hlen = writeXdpEchoHdr(c.reply[], bodyLen);
+                    if (hlen == 0)
+                        c.pend = cast(const(ubyte)[]) NOT_FOUND_REPLY;
+                    else
+                    {
+                        c.pend = c.reply[0 .. hlen];
+                        c.pendBody = g_xdpBlob[0 .. bodyLen];
+                    }
+                }
+            }
             else if (bytesStartsWith(block, "GET /user/"))
             {
                 const(ubyte)[] rest = block[10 .. $];

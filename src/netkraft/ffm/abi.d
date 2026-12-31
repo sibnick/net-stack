@@ -228,6 +228,8 @@ struct FfmShardOpsT(SocketLimits L)
             return cast(long) mapFfmSocketError(err);
         if (txLen > 0)
             shard.stageTxOrHold(queue, txLen);
+        if (shard.txHoldLen == 0)
+            shard.drainPendingTx(queue, nowMs, 64);
         if ((flushNow != 0 && queue.txPending() > 0) || queue.txPending() >= 16)
             queue.flushAllTx();
         return cast(long) written;
