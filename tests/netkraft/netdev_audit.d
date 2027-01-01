@@ -10,8 +10,8 @@ import core.stdc.stdlib : free, malloc;
 
 import netkraft.plat.unikraft.alloc : UkAllocator;
 import netkraft.plat.unikraft.clock : PlatformClock;
-import netkraft.plat.unikraft.netdev : NetdevQueueT, NetdevShim, NetdevStatus,
-    UK_NETDEV_STATUS_MORE, UK_NETDEV_STATUS_SUCCESS,
+import netkraft.plat.unikraft.netdev : DEFAULT_RX_BURST, NetdevQueueT,
+    NetdevShim, NetdevStatus, UK_NETDEV_STATUS_MORE, UK_NETDEV_STATUS_SUCCESS,
     UkHwAddr, UkNetbuf, UkNetdevConf, UkNetdevInfo, UkNetdevOps, UkRxEnd, UkRxSlot;
 import netkraft.plat.unikraft.ring : PacketRing, RxTier;
 
@@ -40,6 +40,8 @@ private struct AuditDev
     size_t allocs;
     size_t frees;
     size_t txCalls;
+    int lastMax; /// last burst count the queue asked for
+    int lastCap; /// last slot-array capacity the queue passed
     int failRc; /// status to answer TX with; 0 means accept
     size_t failLeft; /// how many TX calls answer with failRc
     PacketRing!16 wire; /// frames the device will deliver on RX
@@ -179,15 +181,27 @@ static int aRxOne(void* dev, ushort qid, UkNetbuf** pkt) @system @nogc nothrow
 }
 
 /// Mirrors the batch C shim netkraft_uk_netdev_rx_burst: one call
-/// delivers the frame slots plus the stop status.
-static int aRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) @system @nogc nothrow
+/// delivers the frame slots plus the stop status, and it stops at the
+/// smaller of the requested count and the capacity it is given.
+static int aRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, int cap, UkRxEnd* end) @system @nogc nothrow
 {
+    auto m = cast(AuditDev*) dev;
+    m.lastMax = max;
+    m.lastCap = cap;
     end.pkt = null;
     end.rc = 0;
     end.bad = 0;
     end.underrun = 0;
     int n = 0;
-    while (n < max)
+    // Shim contract: the caller never asks for more slots than the
+    // capacity it names. Every burst call through these mocks is
+    // checked here. [Ticket f20b7138d2]
+    assert(max <= cap);
+    assert(cap > 0);
+    // Mirrors the C shim bound: stop at the smaller request. [Ticket
+    // f20b7138d2]
+    immutable int limit = max < cap ? max : cap;
+    while (n < limit)
     {
         UkNetbuf* pkt = null;
         int rc = aRxOne(dev, qid, &pkt);
@@ -578,6 +592,44 @@ unittest
     assert(!q.recvPacket(dst[], len, ts));
     assert(!q.hasIoError());
     assert(dev.live() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Burst capacity contract
+// ---------------------------------------------------------------------------
+
+// Ticket f20b7138d2: the batch RX shim takes the capacity of the caller
+// slot array next to the count it asks for. The queue must name the
+// array it really owns, so a shim that stops at the smaller bound can
+// never write past that array across the C boundary.
+@("poll paths hand the burst shim the capacity of its own slot array")
+unittest
+{
+    AuditDev dev;
+    NetdevShim shim;
+    NetdevQueueT!4 q;
+    bringUp(dev, shim, q, AuditOpsFlags(true));
+
+    ubyte[8] frame;
+    immutable size_t frameLen = fillFrame(0x50, frame[]);
+    // More frames wait than one burst can carry, so the request is
+    // smaller than the capacity the queue names. The mock wire holds
+    // 16 frames.
+    foreach (i; 0 .. 12)
+        dev.queueRx(frame[]);
+
+    AuditSink rec;
+    assert(() @trusted { return q.pollRxDirect(&auditSink, &rec, 64); }() == 4);
+    assert(dev.lastCap == cast(int) DEFAULT_RX_BURST);
+    assert(dev.lastMax <= dev.lastCap);
+
+    // The staged path follows the same contract.
+    assert(q.pollRx(64) > 0);
+    assert(dev.lastCap == cast(int) DEFAULT_RX_BURST);
+    assert(dev.lastMax <= dev.lastCap);
+    assert(!q.hasIoError());
+    assert(dev.live() == 0);
+    cast(void) frameLen;
 }
 
 // ---------------------------------------------------------------------------

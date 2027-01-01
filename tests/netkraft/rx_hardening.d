@@ -389,7 +389,7 @@ static int mRxOne(void* dev, ushort qid, UkNetbuf** pkt) @system @nogc nothrow
     return more ? UK_NETDEV_STATUS_SUCCESS | UK_NETDEV_STATUS_MORE : UK_NETDEV_STATUS_SUCCESS;
 }
 
-static int mRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) @system @nogc nothrow
+static int mRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, int cap, UkRxEnd* end) @system @nogc nothrow
 {
     cast(void) qid;
     auto m = cast(MockRxDev*) dev;
@@ -399,8 +399,11 @@ static int mRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* en
     end.underrun = m.burstEndUnderrun;
     if (!m.started)
         return 0;
+    // Mirrors the C shim bound: stop at the smaller request. [Ticket
+    // f20b7138d2]
+    immutable int limit = max < cap ? max : cap;
     size_t got = 0;
-    while (cast(int) got < max && m.rxQueued > m.rxHead)
+    while (cast(int) got < limit && m.rxQueued > m.rxHead)
     {
         auto item = &m.rxQueue[m.rxHead % m.rxQueue.length];
         m.rxHead++;

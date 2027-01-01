@@ -1394,7 +1394,7 @@ static ssize_t nk_send_iov_locked(posix_sock *sock, const struct iovec *iov,
 struct nk_sendmsg_args {
 	posix_sock *sock;
 	const struct iovec *iov;
-	size_t iovcnt;
+	int iovcnt; /* guest msg_iovlen, still signed; op_sendmsg checks it */
 	int flags;
 	const struct sockaddr *name;
 	socklen_t namelen;
@@ -1404,8 +1404,22 @@ static long op_sendmsg(void *p)
 {
 	struct nk_sendmsg_args *a = p;
 	uk_pollevent ev = nk_track_locked(a->sock);
-	long rc = nk_send_iov_locked(a->sock, a->iov, a->iovcnt, a->flags,
-	                             a->name, a->namelen);
+	size_t iovcnt;
+	long rc;
+
+	/* The guest libc (unikraft nolibc, musl shape) types msg_iovlen
+	 * as int. The count crosses to this thread signed on purpose.
+	 * Check it once here, before a cast can turn a negative count
+	 * into a huge bound that walks the loops in nk_send_iov_locked
+	 * past iov[]. [Ticket 869d739a0b]
+	 */
+	if (a->iovcnt < 0) {
+		nk_publish_unlocked(a->sock, ev);
+		return -EINVAL;
+	}
+	iovcnt = (size_t) a->iovcnt;
+	rc = nk_send_iov_locked(a->sock, a->iov, iovcnt, a->flags, a->name,
+	                        a->namelen);
 
 	nk_publish_unlocked(a->sock, ev);
 	return rc;
@@ -1444,10 +1458,24 @@ static long op_recvmsg(void *p)
 	const struct iovec *iov = msg->msg_iov;
 	ssize_t total = 0;
 	uk_pollevent ev = nk_track_locked(a->sock);
+	size_t iovcnt;
 	size_t i;
 
+	/* The guest libc (unikraft nolibc, musl shape) types msg_iovlen as
+	 * int, while the loop index is size_t. Check the signed bound once
+	 * and cache it as size_t. Every loop below then compares size_t
+	 * with size_t, so a clean -Wall -Wextra build of this shim is
+	 * silent, and a negative count cannot reach a loop as a huge bound
+	 * that walks past iov[]. [Ticket ab75bd609b]
+	 */
+	if (msg->msg_iovlen < 0) {
+		nk_publish_unlocked(a->sock, ev);
+		return -EINVAL;
+	}
+	iovcnt = (size_t) msg->msg_iovlen;
+
 	if (nk_dgram(a->sock)) {
-		if (msg->msg_iovlen == 1) {
+		if (iovcnt == 1) {
 			if (!iov[0].iov_base && iov[0].iov_len > 0) {
 				nk_publish_unlocked(a->sock, ev);
 				return -EFAULT;
@@ -1461,7 +1489,7 @@ static long op_recvmsg(void *p)
 			ssize_t n;
 			size_t off = 0;
 
-			for (i = 0; i < (size_t) msg->msg_iovlen; i++) {
+			for (i = 0; i < iovcnt; i++) {
 				if (!iov[i].iov_base && iov[i].iov_len > 0) {
 					nk_publish_unlocked(a->sock, ev);
 					return -EFAULT;
@@ -1475,7 +1503,7 @@ static long op_recvmsg(void *p)
 			} else {
 				size_t rem = (size_t) n;
 
-				for (i = 0; i < (size_t) msg->msg_iovlen && rem > 0; i++) {
+				for (i = 0; i < iovcnt && rem > 0; i++) {
 					size_t take = rem < iov[i].iov_len
 					              ? rem : iov[i].iov_len;
 					if (take > 0) {
@@ -1492,7 +1520,7 @@ static long op_recvmsg(void *p)
 		return total;
 	}
 
-	for (i = 0; i < (size_t) msg->msg_iovlen; i++) {
+	for (i = 0; i < iovcnt; i++) {
 		ssize_t n = nk_recvfrom_locked(a->sock, iov[i].iov_base,
 		                               iov[i].iov_len, a->flags,
 		                               i == 0 ? msg->msg_name : NULL,

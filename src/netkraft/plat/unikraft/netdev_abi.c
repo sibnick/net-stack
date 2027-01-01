@@ -297,18 +297,22 @@ struct netkraft_rx_end {
  * a clean stop is the missing MORE bit or an empty queue; a frame
  * with the underrun bit is delivered and flagged; a failed pop ends
  * the burst and hands its buffer back for free.
- * [Ticket 8544104a75]
+ * cap is the real capacity of slots. The burst stops at the smaller
+ * of max and cap, so a caller that miscounts its own array cannot
+ * write past it across the C/D boundary. A negative bound stops the
+ * burst with no slot written. [Ticket 8544104a75, f20b7138d2]
  */
 int netkraft_uk_netdev_rx_burst(void *dev, uint16_t qid,
                                 struct netkraft_rx_slot *slots, int max,
-                                struct netkraft_rx_end *end) {
+                                int cap, struct netkraft_rx_end *end) {
   int n = 0;
+  int limit = max < cap ? max : cap;
 
   end->pkt = NULL;
   end->rc = 0;
   end->bad = 0;
   end->underrun = 0;
-  while (n < max) {
+  while (n < limit) {
     struct uk_netbuf *nb = NULL;
     int rc = uk_netdev_rx_one(dev, qid, &nb);
 

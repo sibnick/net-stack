@@ -167,9 +167,19 @@ static int tfb_prof_bucket(uint64_t us) {
  */
 static void tfb_prof_node_drained(struct tfb_resp *r) {
   unsigned long cpu = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
-  struct tfb_worker *w = &tfb_workers[cpu];
-  uint64_t us =
-      (uint64_t)ukarch_time_nsec_to_usec(ukplat_monotonic_clock() - r->t_prof);
+  struct tfb_worker *w;
+  uint64_t us;
+
+  /* A guest with more vCPUs than workers runs this hook on a CPU with
+   * no worker slot. tfb_worker_main only warns about that drift, so
+   * drop the sample here. Writing tfb_workers[cpu] past the array
+   * would land in worker_ready, worker_failed, core_alloc and
+   * core_pool. [Ticket f20b7138d2]
+   */
+  if (cpu >= TFB_MAX_WORKERS)
+    return;
+  w = &tfb_workers[cpu];
+  us = (uint64_t)ukarch_time_nsec_to_usec(ukplat_monotonic_clock() - r->t_prof);
 
   w->prof.life_n++;
   w->prof.life_sum_us += us;
