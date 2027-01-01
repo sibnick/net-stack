@@ -46,6 +46,14 @@
 #define NK_PEEK_CAP    4096u
 #define NK_KERN_WORDS  (NK_MAX_FDS / 64)
 
+/* connect(2) state of one tracked fd. The shim tracks it so a repeat
+ * connect() reports the errno Linux reports for that state
+ * (ticket 200c00b5a2). NONE also covers a handshake that already
+ * failed: its errno stays readable through getsockopt(SO_ERROR). */
+#define NK_CONNECT_NONE      0
+#define NK_CONNECT_IN_FLIGHT 1 /* SYN outstanding, handshake not finished */
+#define NK_CONNECT_DONE      2 /* handshake finished, socket connected */
+
 /* Real glibc entry points resolved once via dlsym(RTLD_NEXT, ...). */
 static int (*real_socket)(int, int, int);
 static int (*real_bind)(int, const struct sockaddr *, socklen_t);
@@ -98,7 +106,7 @@ struct nk_fd_info {
 	uint8_t is_nonblock;
 	uint8_t is_ipv6;
 	uint8_t rd_shutdown;
-	uint8_t conn_inflight; /* connect accepted, handshake not finished */
+	uint8_t conn_state; /* connect(2) state: NK_CONNECT_* */
 	uint8_t reserved[1];
 	int nk_fd;
 	/* local_ip_be and peer_ip_be store IPv4 in FFM ABI numeric form:
@@ -436,13 +444,13 @@ static short nk_ready_to_poll(int r)
 	return ev;
 }
 
-/* Readiness for a tracked fd, plus connect() state. An in-progress
- * handshake reports nothing until it finishes. A latched connect error
+/* Readiness for a tracked fd, plus connect() state. A handshake in
+ * flight reports nothing until it finishes. A latched connect error
  * adds POLLERR so POLLOUT waiters wake and read SO_ERROR. */
 static int nk_poll_ready(int fd)
 {
 	int r = g_abi->ready(g_fds[fd].nk_fd);
-	if (g_fds[fd].conn_inflight && r == 0)
+	if (g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT && r == 0)
 		return 0;
 	int ev = nk_ready_to_poll(r);
 	if (__atomic_load_n(&g_fds[fd].so_error, __ATOMIC_ACQUIRE) != 0)
@@ -454,7 +462,7 @@ static int nk_poll_ready(int fd)
 static uint32_t nk_epoll_ready(int fd)
 {
 	int r = g_abi->ready(g_fds[fd].nk_fd);
-	if (g_fds[fd].conn_inflight && r == 0)
+	if (g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT && r == 0)
 		return 0;
 	uint32_t ev = nk_ready_to_epoll(r);
 	if (__atomic_load_n(&g_fds[fd].so_error, __ATOMIC_ACQUIRE) != 0)
@@ -1033,7 +1041,7 @@ static int connect_finish_locked(int fd, int blocking, int first)
 		int latched = __atomic_exchange_n(&g_fds[fd].so_error, 0,
 		                                  __ATOMIC_ACQ_REL);
 		if (latched != 0) {
-			g_fds[fd].conn_inflight = 0;
+			g_fds[fd].conn_state = NK_CONNECT_NONE;
 			/* connect() failures keep the errno readable once more
 			 * through getsockopt(SO_ERROR), like the kernel. */
 			ep_latch_so_error_force(fd, latched);
@@ -1043,14 +1051,14 @@ static int connect_finish_locked(int fd, int blocking, int first)
 		int err = (g_abi->so_error != NULL) ? g_abi->so_error(g_fds[fd].nk_fd)
 		                                    : 0;
 		if (err > 0) {
-			g_fds[fd].conn_inflight = 0;
+			g_fds[fd].conn_state = NK_CONNECT_NONE;
 			ep_latch_so_error_force(fd, err);
 			errno = err;
 			return -1;
 		}
 		int r = g_abi->ready(g_fds[fd].nk_fd);
 		if (r & NK_FFM_READY_WRITABLE) {
-			g_fds[fd].conn_inflight = 0;
+			g_fds[fd].conn_state = NK_CONNECT_DONE;
 			return 0;
 		}
 		if (!blocking) {
@@ -1110,8 +1118,18 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 			return -1;
 		}
 		int nb = g_fds[fd].is_nonblock;
-		int first = g_fds[fd].conn_inflight;
-		int rc = connect_finish_locked(fd, first && !nb, first);
+		if (g_fds[fd].conn_state == NK_CONNECT_DONE) {
+			/* Already connected: Linux reports EISCONN on a blocking
+			 * fd and EALREADY on a non-blocking one. */
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = nb ? EALREADY : EISCONN;
+			return -1;
+		}
+		int inflight = g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT;
+		/* A repeat call never owns the handshake, so it never reports
+		 * EINPROGRESS: a running handshake is EALREADY here. */
+		int rc = connect_finish_locked(fd, inflight && !nb, 0);
 		pthread_mutex_unlock(&g_nk_mu);
 		g_in_preload = 0;
 		return rc;
@@ -1155,7 +1173,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	g_fds[fd].nk_fd = nk_fd;
 	g_fds[fd].peer_ip_be = dst_be;
 	g_fds[fd].peer_port = dst_port;
-	g_fds[fd].conn_inflight = (rc == -115) ? 1 : 0;
+	g_fds[fd].conn_state = (rc == -115) ? NK_CONNECT_IN_FLIGHT : NK_CONNECT_DONE;
 	/* A handshake in flight wants EPOLLOUT: writable readiness follows
 	 * completion, like a non-blocking kernel socket. */
 	if (rc == -115) {
@@ -1245,6 +1263,9 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 			g_fds[pfd].so_reuseaddr = g_fds[fd].so_reuseaddr;
 			g_fds[pfd].peer_ip_be = pip;
 			g_fds[pfd].peer_port = (uint16_t)pport;
+			/* The child arrives connected: a connect() on it reports
+			 * EISCONN or EALREADY, like a kernel accepted socket. */
+			g_fds[pfd].conn_state = NK_CONNECT_DONE;
 			if (nk_cfd >= 0 && nk_cfd < NK_MAX_NK_FDS) {
 				g_nk_to_pfd[nk_cfd] = pfd + 1;
 				g_nk_refcnt[nk_cfd] = 1;

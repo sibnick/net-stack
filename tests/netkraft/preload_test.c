@@ -316,6 +316,100 @@ static void test_connect_policy(int lfd)
 	}
 }
 
+/* Repeat connect() state fidelity (ticket 200c00b5a2).
+ *
+ * Linux reports the state of the socket, not the state of the call. A
+ * repeat connect() on a non-blocking fd whose handshake still runs
+ * gives EALREADY. A connect() on a connected socket gives EISCONN, or
+ * EALREADY when the fd is non-blocking. The shim used to answer
+ * EINPROGRESS and 0, so a fidelity-sensitive runtime read a running
+ * handshake as a fresh dial and an established socket as newly
+ * connected. Only the connect-policy stage runs these checks: without
+ * NETKRAFT_CONNECT_TARGETS every connect goes to glibc. */
+static int connect_once(int fd, const struct sockaddr_in *dst)
+{
+	if (connect(fd, (const struct sockaddr *)dst, sizeof(*dst)) == 0)
+		return 0;
+	return errno;
+}
+
+/* One address in the stack's own /24 whose ARP nobody answers. The
+ * handshake stays in flight, which is what the EALREADY case needs. */
+static void blackhole_addr(const struct sockaddr_in *lb, struct sockaddr_in *out)
+{
+	*out = *lb;
+	unsigned char *octets = (unsigned char *)&out->sin_addr.s_addr;
+	octets[3] = 233;
+}
+
+static void test_connect_state_errno(int lfd)
+{
+	if (!getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	struct sockaddr_in bh = {0};
+	blackhole_addr(&lb, &bh);
+	bh.sin_port = htons(7);
+
+	/* Handshake in flight, non-blocking fd: EINPROGRESS, then EALREADY
+	 * for every repeat call. */
+	int ifd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(ifd >= 0);
+	assert(connect_once(ifd, &bh) == EINPROGRESS);
+	assert(connect_once(ifd, &bh) == EALREADY);
+	assert(connect_once(ifd, &bh) == EALREADY);
+	assert(close(ifd) == 0);
+
+	/* Connected, blocking fd: EISCONN. */
+	int bfd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(bfd >= 0);
+	assert(connect_once(bfd, &lb) == 0);
+	assert(connect_once(bfd, &lb) == EISCONN);
+	assert(close(bfd) == 0);
+
+	/* Connected, non-blocking fd: EALREADY. The call that finds the
+	 * handshake finished still reports success; the next one sees a
+	 * connected socket. */
+	int nfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(nfd >= 0);
+	assert(connect_once(nfd, &lb) == EINPROGRESS);
+	struct pollfd pf = { .fd = nfd, .events = POLLOUT };
+	assert(poll(&pf, 1, 2000) == 1
+	       && (pf.revents & (POLLOUT | POLLERR | POLLHUP)) != 0);
+	int soerr = EINPROGRESS;
+	socklen_t slen = sizeof(soerr);
+	assert(getsockopt(nfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0);
+	assert(connect_once(nfd, &lb) == 0);
+	assert(connect_once(nfd, &lb) == EALREADY);
+	assert(close(nfd) == 0);
+
+	/* An accepted child is connected too: connect() to its own peer
+	 * reports EISCONN. */
+	int afd = -1;
+	for (int i = 0; i < 100 && afd < 0; i++) {
+		afd = accept(lfd, NULL, NULL);
+		if (afd < 0)
+			usleep(2000);
+	}
+	assert(afd >= 0);
+	struct sockaddr_in peer = {0};
+	socklen_t plen = sizeof(peer);
+	assert(getpeername(afd, (struct sockaddr *)&peer, &plen) == 0);
+	assert(connect_once(afd, &peer) == EISCONN);
+	assert(close(afd) == 0);
+
+	/* Drain the backlog children as test_connect_policy does. */
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
 int main(void)
 {
 	test_exact_bind_accept();
@@ -348,6 +442,9 @@ int main(void)
 
 	/* Connect policy, lifecycle, and pass-through checks. */
 	test_connect_policy(lfd);
+
+	/* Repeat connect() errno fidelity for each socket state. */
+	test_connect_state_errno(lfd);
 
 	int opt = 0;
 	socklen_t olen = sizeof(opt);
