@@ -359,6 +359,74 @@ unittest
     assert(e.tbl.connect(cli, e.localIp, 9998, 53, txBuf[], txLen) == SocketError.invalid); // descriptor spent on the error
 }
 
+@("TCP: dead-port answer carries the ack the SYN,ACK would have used")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] f, r;
+    uint seq, ack;
+    ubyte flags;
+
+    // A bare SYN at the closed port draws RST,ACK. Its ACK field
+    // acknowledges the SYN, so a kernel peer in SYN-SENT accepts the
+    // answer and fails fast (RFC 793 Section 3.4, ticket a88e963834).
+    // The old bare seq-0 answer failed that check and burned the SYN
+    // retransmit schedule.
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30000,
+            8099, 50000, 0, TCP_SYN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 60, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == 0);
+    assert(ack == 50001);
+
+    // A bare FIN also occupies one sequence number.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30001, 8099,
+            65534, 0, TCP_FIN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 61, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == 0);
+    assert(ack == 65535);
+
+    // Payload counts too: a SYN plus two octets ends at SEQ+3.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30002, 8099,
+            1000, 0, TCP_SYN, 16384, cast(const(ubyte)[]) "xy", f[]);
+    assert(e.tbl.ingest(f[0 .. n], 62, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == 0);
+    assert(ack == 1003);
+
+    // An ACK-bearing input keeps its rule: echo into the seq field,
+    // bare RST, no ACK.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30003, 8099,
+            60000, 12345, TCP_ACK, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 63, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == TCP_RST);
+    assert(seq == 12345);
+    assert(ack == 0);
+
+    // The listener arm applies the same rule.
+    int srv = listenSrv(e);
+    assert(srv >= 0);
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30004, 80, 1,
+            7, TCP_ACK, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 64, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == TCP_RST);
+    assert(seq == 7);
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30005, 80, 1,
+            0, TCP_FIN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 65, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK));
+    assert(seq == 0);
+    assert(ack == 2);
+}
+
 @("TCP: backlog queues children in order; the overflow SYN times out")
 unittest
 {
@@ -3671,8 +3739,8 @@ unittest
         ushort port = e.tbl.localPortOf(cli);
         assert(e.tbl.shutdownWrite(cli, t0 + 20, txBuf[], txLen) == SocketError.ok);
         assert(txLen > 0);
-        size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
-                8099, port, 40001, iss + 2, TCP_FIN | TCP_ACK, 16384, null, frame[]);
+        size_t flen = makeTcpFrame(e.localMac, e.localMac, e.localIp,
+                e.localIp, 8099, port, 40001, iss + 2, TCP_FIN | TCP_ACK, 16384, null, frame[]);
         assert(flen > 0);
         assert(e.tbl.ingest(frame[0 .. flen], t0 + 30, txBuf[]) > 0);
         assert(e.tbl.isOpen(cli));
@@ -4060,13 +4128,13 @@ unittest
     uint iss;
     handshakePeer(e, cli, 1000, 0, iss); // zero peer window defers send
     ushort port = e.tbl.localPortOf(cli);
-    assert(e.tbl.send(cli, cast(const(ubyte)[]) "hello", 1020, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "hello", 1020, txBuf[], wrote,
+            txLen) == SocketError.ok);
     assert(wrote == 5);
     assert(e.tbl.close(cli, 1030, txBuf[], txLen) == SocketError.ok);
     assert(e.tbl.activeRingsCount() == 1);
     size_t dlen = makeTcpFrame(e.localMac, e.localMac, e.localIp, e.localIp,
-            8099, port, 40001, iss + 1, TCP_PSH | TCP_ACK, 0,
-            cast(const(ubyte)[]) "late", frame[]);
+            8099, port, 40001, iss + 1, TCP_PSH | TCP_ACK, 0, cast(const(ubyte)[]) "late", frame[]);
     assert(e.tbl.ingest(frame[0 .. dlen], 1040, txBuf[]) > 0);
     uint seq, ack;
     ubyte flags;
@@ -4089,7 +4157,8 @@ unittest
     uint iss;
     handshakePeer(e, cli, 1000, 16384, iss);
     e.stack.arp.markIncomplete(e.localIp, 1020);
-    assert(e.tbl.send(cli, cast(const(ubyte)[]) "payload", 1030, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "payload", 1030, txBuf[], wrote,
+            txLen) == SocketError.ok);
     assert(wrote == 7);
     ulong ms = 1030 + POSIX_TX_RETRY_MS;
     foreach (_; 0 .. POSIX_FIN_PUMP_PROBES_MAX)
@@ -4131,7 +4200,8 @@ unittest
     e.tbl.ingest(frame[0 .. dlen], 1020, txBuf[]);
     assert(e.tbl.recvFrom(cli, rxBuf[], rxLen, srcIp, srcPort) == SocketError.ok);
     assert(rxLen == 0);
-    assert(e.tbl.send(cli, cast(const(ubyte)[]) "ok", 1030, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(e.tbl.send(cli, cast(const(ubyte)[]) "ok", 1030, txBuf[], wrote, txLen) == SocketError
+            .ok);
     assert(wrote == 2 && txLen > 0);
     assert(e.tbl.close(cli, 1040, txBuf[], txLen) == SocketError.ok);
 }
@@ -4157,8 +4227,9 @@ unittest
         foreach (k; 0 .. 4)
         {
             ushort sport = cast(ushort)(46000 + batch * 10 + k);
-            size_t synLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
-                    sport, 80, 3000 + cast(uint)(batch * 10 + k), 0, TCP_SYN, 16384, null, frame[]);
+            size_t synLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp,
+                    e.localIp, sport, 80, 3000 + cast(uint)(batch * 10 + k), 0,
+                    TCP_SYN, 16384, null, frame[]);
             assert(e.tbl.ingest(frame[0 .. synLen], now, txBuf[]) > 0);
         }
         assert(e.tbl.activeRingsCount() == 4);
@@ -4167,7 +4238,9 @@ unittest
         {
             now += 64_000;
             reseed(e, now);
-            while (e.tbl.tickTimers(now, txBuf[], txLen) > 0) {}
+            while (e.tbl.tickTimers(now, txBuf[], txLen) > 0)
+            {
+            }
         }
         int dummy;
         if (batch % 2 == 0)
@@ -4268,8 +4341,8 @@ unittest
     assert(saAck == peerIsn + 1);
 
     // Shifted bare SYN (seq == irs + 1, as passt can send) gets a challenge ACK, not SYN,ACK.
-    size_t badSynLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp,
-            47002, 80, peerIsn + 1, 0, TCP_SYN, 16384, null, frame[]);
+    size_t badSynLen = makeTcpFrame(e.localMac, e.localMac, e.peerIp,
+            e.localIp, 47002, 80, peerIsn + 1, 0, TCP_SYN, 16384, null, frame[]);
     size_t chLen = e.tbl.ingest(frame[0 .. badSynLen], 1020, txBuf[]);
     assert(chLen > 0);
     uint chSeq, chAck;
@@ -4400,7 +4473,8 @@ unittest
 
     ubyte[1514] txBuf;
     size_t wrote, txLen;
-    assert(e1.tbl.send(cli, cast(const(ubyte)[]) "wedged", 1010, txBuf[], wrote, txLen) == SocketError.ok);
+    assert(e1.tbl.send(cli, cast(const(ubyte)[]) "wedged", 1010, txBuf[], wrote,
+            txLen) == SocketError.ok);
     assert(e1.tbl.close(cli, 1010, txBuf[], txLen) == SocketError.ok);
     assert(e1.tbl.activeRingsCount() == 1);
 
@@ -4421,8 +4495,8 @@ unittest
     assert(e2.tbl.bind(srv, e2.localIp, 80) == SocketError.ok);
     assert(e2.tbl.listen(srv, 4) == SocketError.ok);
     ubyte[1514] frame;
-    size_t synLen = makeTcpFrame(e2.localMac, e2.localMac, e2.peerIp, e2.localIp,
-            47010, 80, 90000, 0, TCP_SYN, 16384, null, frame[]);
+    size_t synLen = makeTcpFrame(e2.localMac, e2.localMac, e2.peerIp,
+            e2.localIp, 47010, 80, 90000, 0, TCP_SYN, 16384, null, frame[]);
     assert(e2.tbl.ingest(frame[0 .. synLen], 1000, txBuf[]) > 0);
     afterCloseSinkCalls = 0;
     afterCloseSinkBusy = true;
