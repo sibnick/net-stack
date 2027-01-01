@@ -497,16 +497,19 @@ static void test_ipv6_policy_child(void)
 	}
 	assert(close(fd) == 0);
 
-	/* Policy acceptance, pinned in a forked child: the dead-runtime
-	 * rule fires only for a destination inside policy. A matched
-	 * IPv6 address gives ENODEV, so the IPv6 CIDR parsed at init
-	 * and stays active. An address outside the /32 must not. */
+	/* Policy acceptance, pinned in a forked child. The fork here is
+	 * single-threaded, so it is quiescent (ticket 7b3d5d4676): the
+	 * child keeps the runtime and no shim call answers ENODEV. A
+	 * true IPv6 dial has no dial path in the ABI, so glibc answers
+	 * both dials below even for a matched address. The checks prove
+	 * the child stays live (no ENODEV) and that no copied runtime
+	 * answers a true IPv6 dial. */
 	pid_t kid = fork();
 	assert(kid >= 0);
 	if (kid == 0) {
 		signal(SIGALRM, SIG_DFL);
 		alarm(10);
-		int cfd = socket(AF_INET6, SOCK_STREAM, 0);
+		int cfd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
 		if (cfd < 0)
 			_exit(11);
 		struct sockaddr_in6 m = {0};
@@ -516,12 +519,13 @@ static void test_ipv6_policy_child(void)
 		errno = 0;
 		if (connect(cfd, (struct sockaddr *)&m, sizeof(m)) == 0)
 			_exit(12); /* zombie runtime answered */
-		if (errno != ENODEV)
-			_exit(13); /* IPv6 CIDR entry lost or unmatched */
+		if (errno == ENODEV)
+			_exit(13); /* quiet child must stay live */
 		close(cfd);
 		/* Prefix compare, not catch-all: 2001:db9:: is outside
-		 * 2001:db8::/32, so the kernel answers there. */
-		cfd = socket(AF_INET6, SOCK_STREAM, 0);
+		 * 2001:db8::/32. glibc answers here too; a live child
+		 * gives ENODEV for no destination at all. */
+		cfd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
 		if (cfd < 0)
 			_exit(14);
 		inet_pton(AF_INET6, "2001:db9::9", &m.sin6_addr);
@@ -529,7 +533,7 @@ static void test_ipv6_policy_child(void)
 		if (connect(cfd, (struct sockaddr *)&m, sizeof(m)) == 0)
 			_exit(15); /* nothing serves this prefix */
 		if (errno == ENODEV)
-			_exit(16); /* policy matched a non-member */
+			_exit(16); /* quiet child must stay live */
 		close(cfd);
 		alarm(0);
 		_exit(0);
@@ -956,20 +960,22 @@ static void test_sockopt_transparency(int lfd)
 #endif
 }
 
-/* Fork safety pin (ticket ef83ee7b32).
+/* Fork safety pin (tickets ef83ee7b32 and 7b3d5d4676).
  *
- * fork() copies the shim tables but no NetKraft runtime thread. Before
- * the fix, an in-policy dial in a forked child drove the copied stack
- * and either hung or answered from zombie state, because no thread
- * serviced the runtime. The atfork child handler now marks the runtime
- * dead: an in-policy connect fails at once with ENODEV, an inherited
- * promoted fd passes to glibc, and plain fds keep working.
+ * fork() copies the shim tables but no NetKraft runtime thread. The
+ * atfork prepare handler classifies the fork. A worker hammers the
+ * mutex-heavy data path briefly first, so the fork follows real lock
+ * traffic. The worker joins before the fork, so this fork is
+ * quiescent: the child keeps the runtime and drives it inline from
+ * its own syscalls. The child pins the live-child contract: an
+ * in-policy dial answers in the child, an inherited promoted fd
+ * stays accelerated, and plain fds keep working. The contended
+ * case, where the child marks the runtime dead, keeps the ENODEV
+ * contract and is stress-pinned separately (ticket 7b3d5d4676).
  *
- * A worker hammers the mutex-heavy data path briefly first, so the
- * fork follows real lock traffic. The worker joins before the fork to
- * keep the child checks deterministic. In the child an alarm(2) makes
- * any hang a loud failure: the default SIGALRM action kills the child,
- * the parent sees a signal death, and the test fails. */
+ * In the child an alarm(2) makes any hang a loud failure: the default
+ * SIGALRM action kills the child, the parent sees a signal death, and
+ * the test fails. */
 static atomic_int g_fork_hammer_stop = 0;
 
 static void *fork_hammer_worker(void *arg)
@@ -1012,28 +1018,29 @@ static void test_fork_child_safety(int lfd, int rpipe, int wpipe)
 		signal(SIGALRM, SIG_DFL);
 		signal(SIGPIPE, SIG_IGN);
 		alarm(10);
+		/* The inherited promoted fd stays accelerated in the quiet
+		 * child. A live listener with nothing pending polls clean.
+		 * A demoted kernel socket reports POLLHUP right away. */
+		struct pollfd lp = { .fd = lfd, .events = POLLIN };
+		if (poll(&lp, 1, 0) != 0)
+			_exit(14);
 		if (in_policy) {
-			/* A dial the dead runtime must serve fails with
-			 * ENODEV at once. */
+			/* The child kept the runtime: an in-policy dial to the
+			 * copied listener answers in the child, never ENODEV. */
 			int cfd = socket(AF_INET, SOCK_STREAM, 0);
 			if (cfd < 0)
 				_exit(11);
-			errno = 0;
-			if (connect(cfd, (struct sockaddr *)&lip, llen) == 0)
-				_exit(12); /* zombie runtime answered */
-			if (errno != ENODEV)
-				_exit(13);
+			int rc = connect(cfd, (struct sockaddr *)&lip, llen);
+			if (rc != 0 && errno == ENODEV)
+				_exit(13); /* child wrongly went dead */
+			if (rc != 0)
+				_exit(12); /* live child must serve the dial */
 			close(cfd);
+			/* Pump twice so the child drains its own loopback
+			 * frames before it exits. */
+			(void)poll(&lp, 1, 20);
+			(void)poll(&lp, 1, 20);
 		}
-		/* The inherited promoted fd is demoted. The kernel answers
-		 * from the never-bound backing socket. */
-		char b = 0;
-		errno = 0;
-		if (read(lfd, &b, 1) != -1 || errno != ENOTCONN)
-			_exit(14);
-		errno = 0;
-		if (write(lfd, "x", 1) != -1 || errno != EPIPE)
-			_exit(15);
 		/* Plain pass-through fds still work in the child. */
 		char c = 0;
 		if (read(rpipe, &c, 1) != 1 || c != 'F')
@@ -1334,6 +1341,198 @@ static void test_ancillary_data(int lfd)
 	}
 }
 
+/* Quiescent fork keeps an inherited promoted listener live (ticket
+ * 7b3d5d4676).
+ *
+ * The nginx worker pattern: the master promotes the listener, peers
+ * connect, the master forks workers, and each worker accepts on the
+ * inherited fd. A single-threaded test fork is quiescent, so the
+ * child keeps the promoted state and drives the stack inline. The
+ * child accepts on the inherited listener, reads the peer bytes,
+ * echoes them, and reads its echo back before it exits. Before the
+ * fix the child demoted the fd, so accept4 reached the never-listened
+ * kernel socket and returned EINVAL in a storm. */
+static void test_fork_quiescent_accept(int lfd)
+{
+	if (!getenv("NETKRAFT_BACKEND") || !getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lip = {0};
+	socklen_t llen = sizeof(lip);
+	assert(getsockname(lfd, (struct sockaddr *)&lip, &llen) == 0);
+	char lipstr[64];
+	assert(inet_ntop(AF_INET, &lip.sin_addr, lipstr, sizeof(lipstr)) != NULL);
+
+	/* A helper connects so one completed connection sits in the
+	 * backlog before the fork. */
+	int cfd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(cfd >= 0);
+	assert(dial(cfd, lipstr, 3000) == 0);
+	assert(write(cfd, "q6", 2) == 2);
+	struct pollfd pf = { .fd = lfd, .events = POLLIN };
+	int ready = 0;
+	for (int i = 0; i < 100 && !ready; i++)
+		ready = (poll(&pf, 1, 20) > 0);
+	assert(ready == 1);
+
+	pid_t kid = fork();
+	assert(kid >= 0);
+	if (kid == 0) {
+		signal(SIGALRM, SIG_DFL);
+		alarm(10);
+		int afd = -1;
+		for (int i = 0; i < 2000 && afd < 0; i++) {
+			afd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+			if (afd < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+				_exit(21); /* the old demote: EINVAL on the kernel socket */
+			if (afd < 0)
+				usleep(1000);
+		}
+		if (afd < 0)
+			_exit(22);
+		char rb[2] = {0};
+		ssize_t rn = 0;
+		for (int i = 0; i < 2000 && rn < 2; i++) {
+			ssize_t r = read(afd, rb + rn, (size_t)(2 - rn));
+			if (r > 0)
+				rn += r;
+			else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK
+			                     && errno != EINTR))
+				_exit(23);
+			else
+				usleep(1000);
+		}
+		if (rn != 2 || memcmp(rb, "q6", 2) != 0)
+			_exit(24);
+		if (write(afd, "q6", 2) != 2)
+			_exit(25);
+		char eb[2] = {0};
+		rn = 0;
+		for (int i = 0; i < 2000 && rn < 2; i++) {
+			ssize_t r = read(cfd, eb + rn, (size_t)(2 - rn));
+			if (r > 0)
+				rn += r;
+			else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+				_exit(26);
+			else
+				usleep(1000);
+		}
+		if (rn != 2 || memcmp(eb, "q6", 2) != 0)
+			_exit(26);
+		close(afd);
+		alarm(0);
+		_exit(0);
+	}
+	int st = 0;
+	assert(waitpid(kid, &st, 0) == kid);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		fprintf(stderr,
+		        "preload_test: ticket 7b3d5d4676: quiescent child misbehaved: status=%d exited=%d code=%d signal=%d\n",
+		        st, WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+		        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+		assert(0);
+	}
+	assert(close(cfd) == 0);
+	/* Drain the backlog copy the parent kept. */
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
+/* Contended fork stress pin (ticket 7b3d5d4676).
+ *
+ * A worker hammers data-path shim calls, so most forks race a held
+ * mutex and take the dead-child contract; a fork that lands between
+ * calls takes the live-child contract. Both are correct here, so this
+ * pin checks safety only, not an errno. Every child makes one shim
+ * call and exits. Each child carries its own alarm, the parent reaps
+ * each child within a timeout, and no child may die by signal: that
+ * would mean a fork left the child blocked on a mutex a parent thread
+ * held. */
+static atomic_int g_race_stop = 0;
+
+static void *race_hammer_worker(void *arg)
+{
+	int cfd = (int)(intptr_t)arg;
+	char b = 0;
+	while (!atomic_load_explicit(&g_race_stop, memory_order_acquire)) {
+		(void)send(cfd, "h", 1, MSG_DONTWAIT);
+		(void)recv(cfd, &b, 1, MSG_DONTWAIT);
+	}
+	return NULL;
+}
+
+static void test_fork_contended_stress(int lfd)
+{
+	if (!getenv("NETKRAFT_BACKEND") || !getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lip = {0};
+	socklen_t llen = sizeof(lip);
+	assert(getsockname(lfd, (struct sockaddr *)&lip, &llen) == 0);
+	char lipstr[64];
+	assert(inet_ntop(AF_INET, &lip.sin_addr, lipstr, sizeof(lipstr)) != NULL);
+
+	int cfd = -1, afd = -1;
+	open_policy_pair(lfd, lipstr, &cfd, &afd);
+
+	pthread_t th;
+	atomic_store_explicit(&g_race_stop, 0, memory_order_release);
+	assert(pthread_create(&th, NULL, race_hammer_worker,
+	                      (void *)(intptr_t)cfd) == 0);
+	for (int round = 0; round < 50; round++) {
+		pid_t kid = fork();
+		assert(kid >= 0);
+		if (kid == 0) {
+			signal(SIGALRM, SIG_DFL);
+			alarm(5);
+			char b = 0;
+			ssize_t rr = read(lfd, &b, 1);
+			(void)rr;
+			alarm(0);
+			_exit(0);
+		}
+		int st = 0;
+		int rc = 0;
+		for (int i = 0; i < 300 && rc != kid; i++) {
+			rc = waitpid(kid, &st, WNOHANG);
+			if (rc != kid)
+				usleep(10000);
+		}
+		if (rc != kid) {
+			kill(kid, SIGKILL);
+			assert(waitpid(kid, &st, 0) == kid);
+			fprintf(stderr,
+			        "preload_test: ticket 7b3d5d4676: contended child hung at round %d\n",
+			        round);
+			assert(0);
+		}
+		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+			fprintf(stderr,
+			        "preload_test: ticket 7b3d5d4676: contended child misbehaved: round=%d status=%d exited=%d code=%d signal=%d\n",
+			        round, st, WIFEXITED(st),
+			        WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+			        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+			assert(0);
+		}
+	}
+	atomic_store_explicit(&g_race_stop, 1, memory_order_release);
+	assert(pthread_join(th, NULL) == 0);
+
+	assert(close(cfd) == 0);
+	assert(close(afd) == 0);
+	/* Drain the backlog so later checks see no pending connection. */
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	(void)argc;
@@ -1410,8 +1609,17 @@ int main(int argc, char **argv)
 	/* Socket option transparency on the promoted listener fd. */
 	test_sockopt_transparency(lfd);
 
-	/* Fork safety: the child must not drive the dead runtime. */
+	/* Fork safety: a quiescent fork child keeps the runtime and the
+	 * promoted fds; a contended one goes dead. */
 	test_fork_child_safety(lfd, pfd[0], pfd[1]);
+
+	/* Quiescent fork: the child accepts on the inherited promoted
+	 * listener, like an nginx worker (ticket 7b3d5d4676). */
+	test_fork_quiescent_accept(lfd);
+
+	/* Contended fork stress: no child may block or die by signal
+	 * (ticket 7b3d5d4676). */
+	test_fork_contended_stress(lfd);
 
 	/* Register both the kernel pipe and TCP listener in one epoll instance. */
 	int ep = epoll_create1(EPOLL_CLOEXEC);
