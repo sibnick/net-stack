@@ -1749,8 +1749,9 @@ static void nk_close_fd_slot(int fd)
 			if (g_abi != NULL)
 				g_abi->close(old_nk);
 			/* Last holder gone: drop the replica routing entries. The
-			 * replica sockets themselves stay runtime-owned (ticket
-			 * ddc7bebc9c); the shim never ABI-closes them. */
+			 * replica sockets themselves closed with the primary in
+			 * the runtime (ticket f51d0f4df6); the shim only drops
+			 * its routing table entries. */
 			for (uint8_t i = 0; i < old_rep_cnt; i++) {
 				int r = old_reps[i];
 				if (r >= 0 && r < NK_MAX_NK_FDS
