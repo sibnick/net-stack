@@ -985,6 +985,7 @@ CHECKS = {
     "rst_rfc5961_v6": check_rst_rfc5961_v6,
     "closed_port_v6": check_closed_port_v6,
     "listen_rst_stray_ack_v6": check_listen_rst_stray_ack_v6,
+    "listen_rst_flag_mix_v6": check_listen_rst_flag_mix_v6,
     "flag_edges_v6": check_flag_edges_v6,
     "dual_stack_isolation": check_dual_stack_isolation,
     "frag_policy_pin": check_frag_policy_pin,

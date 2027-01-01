@@ -911,6 +911,7 @@ CHECKS = {
     "rst_offwindow_silent": check_rst_offwindow_silent,
     "closed_port_rst": check_closed_port_rst,
     "listen_rst_stray_ack": check_listen_rst_stray_ack,
+    "listen_rst_flag_mix": check_listen_rst_flag_mix,
     "broadcast_no_answer": check_broadcast_no_answer,
     "bad_checksums": check_bad_checksums,
     "malformed_ipv4": check_malformed_ipv4,
