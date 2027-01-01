@@ -874,6 +874,21 @@ private size_t appendUlong(ubyte[] dst, size_t pos, ulong val) pure @safe @nogc 
     return pos;
 }
 
+/// Writes the fixed response header into dst at pos and returns the new
+/// position. contentLength names the body bytes that follow it.
+/// [Ticket f20b7138d2]
+private size_t appendHttpHeader(ubyte[] dst, size_t pos, ulong contentLength, bool closeConn) pure @safe @nogc nothrow
+{
+    pos = appendStr(dst, pos, "HTTP/1.1 200 OK\r\n");
+    pos = appendStr(dst, pos, "Content-Type: text/plain\r\n");
+    pos = appendStr(dst, pos, "Content-Length: ");
+    pos = appendUlong(dst, pos, contentLength);
+    pos = appendStr(dst, pos, "\r\n");
+    pos = appendStr(dst, pos, closeConn ? "Connection: close\r\n" : "Connection: keep-alive\r\n");
+    pos = appendStr(dst, pos, "\r\n");
+    return pos;
+}
+
 private size_t buildHttpResponse(ubyte[] dst, ushort sid, uint cpuId, ushort qid,
         uint connReq, ulong totalServed, bool closeConn, size_t padLen) pure @safe @nogc nothrow
 {
@@ -894,17 +909,23 @@ private size_t buildHttpResponse(ubyte[] dst, ushort sid, uint cpuId, ushort qid
     // EC2 gate reads this marker to confirm the server took the /big
     // branch. [Ticket f68a61f8b4]
     blen = appendStr(bodyBuf[], blen, "\n");
-    if (padLen > 2040 - blen)
-        padLen = 2040 - blen; // one ring write, still multi-segment on the wire
 
-    size_t pos = 0;
-    pos = appendStr(dst, pos, "HTTP/1.1 200 OK\r\n");
-    pos = appendStr(dst, pos, "Content-Type: text/plain\r\n");
-    pos = appendStr(dst, pos, "Content-Length: ");
-    pos = appendUlong(dst, pos, blen + padLen);
-    pos = appendStr(dst, pos, "\r\n");
-    pos = appendStr(dst, pos, closeConn ? "Connection: close\r\n" : "Connection: keep-alive\r\n");
-    pos = appendStr(dst, pos, "\r\n");
+    // The header shares dst with the body and the padding, so the
+    // padding budget is what is left after the header, not a fixed
+    // constant. Measure the header once into scratch, clamp to the real
+    // room, then write it with the length this call really emits.
+    // Content-Length then equals the bytes that follow, so a keep-alive
+    // stream cannot desync. The scratch bound covers every header this
+    // writer can emit: fixed text plus one ulong. [Ticket f20b7138d2]
+    ubyte[160] headBuf;
+    immutable size_t hlen = appendHttpHeader(headBuf[], 0, blen + padLen, closeConn);
+    immutable size_t room = dst.length > hlen ? dst.length - hlen : 0;
+    if (blen > room)
+        blen = room;
+    if (padLen > room - blen)
+        padLen = room - blen; // one ring write, still multi-segment on the wire
+
+    size_t pos = appendHttpHeader(dst, 0, blen + padLen, closeConn);
     foreach (i; 0 .. blen)
     {
         if (pos >= dst.length)

@@ -310,9 +310,10 @@ struct UkNetdevOps
     /// -ENOSYS on first use and the shim keeps per-frame notifies.
     int function(void* dev) txKickFn;
     /// Batch RX pop: one call delivers up to max frame slots and the
-    /// stop status. Null on mock ops; poll paths then use rxOneFn.
-    /// [Ticket 8544104a75]
-    int function(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) rxBurstFn;
+    /// stop status. cap is the real capacity of the slot array behind
+    /// slots; the shim stops at the smaller bound. Null on mock ops;
+    /// poll paths then use rxOneFn. [Ticket 8544104a75, f20b7138d2]
+    int function(void* dev, ushort qid, UkRxSlot* slots, int max, int cap, UkRxEnd* end) rxBurstFn;
     UkNetbuf* function(void* dev, void* allocator, size_t len, ushort headroom, ushort alignment) allocNetbufFn;
     void* function(UkNetbuf* pkt) netbufDataFn;
     ushort function(UkNetbuf* pkt) netbufLengthFn;
@@ -344,7 +345,7 @@ version (Unikraft)
         int netkraft_uk_netdev_tx_one(void* dev, ushort qid, void* pkt);
         int netkraft_uk_netdev_tx_kick(void* dev);
         int netkraft_uk_netdev_rx_burst(void* dev, ushort qid,
-                UkRxSlot* slots, int max, UkRxEnd* end);
+                UkRxSlot* slots, int max, int cap, UkRxEnd* end);
         void* netkraft_uk_netbuf_alloc(void* allocator, size_t len,
                 ushort headroom, ushort alignment);
         void* netkraft_uk_netbuf_data(void* pkt);
@@ -411,9 +412,9 @@ version (Unikraft)
         return netkraft_uk_netdev_tx_kick(dev);
     }
 
-    private int ukRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) @system @nogc nothrow
+    private int ukRxBurst(void* dev, ushort qid, UkRxSlot* slots, int max, int cap, UkRxEnd* end) @system @nogc nothrow
     {
-        return netkraft_uk_netdev_rx_burst(dev, qid, slots, max, end);
+        return netkraft_uk_netdev_rx_burst(dev, qid, slots, max, cap, end);
     }
 
     private UkNetbuf* ukAllocNetbuf(void* dev, void* allocator, size_t len,
@@ -1645,18 +1646,21 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
 
     /// Pulls up to slots.length frames from the device into slots. One
     /// batch call through ops.rxBurstFn when present; otherwise per-packet
-    /// pops with the same status rules. Delivered buffers stay owned by
-    /// the caller until it frees each slot. ioError follows the three-way
-    /// status rule: transient drain ends (empty ring, -EAGAIN, the
-    /// underrun bit) stop the drain silently; hard statuses latch
-    /// ioError. [Ticket 8544104a75, 57287a2053]
-    private size_t pullRx(UkRxSlot[] slots, ref size_t inspected) @trusted
+    /// pops with the same status rules. cap names the real capacity of the
+    /// array behind slots, which may exceed slots.length: the batch path
+    /// hands it to the shim so a burst can never run past that array.
+    /// Delivered buffers stay owned by the caller until it frees each
+    /// slot. ioError follows the three-way status rule: transient drain
+    /// ends (empty ring, -EAGAIN, the underrun bit) stop the drain
+    /// silently; hard statuses latch ioError. [Ticket 8544104a75,
+    /// 57287a2053, f20b7138d2]
+    private size_t pullRx(UkRxSlot[] slots, size_t cap, ref size_t inspected) @trusted
     {
         if (ops.rxBurstFn !is null)
         {
             UkRxEnd end;
             immutable int got = ops.rxBurstFn(ops.devHandle, qid, slots.ptr,
-                    cast(int) slots.length, &end);
+                    cast(int) slots.length, cast(int) cap, &end);
             // Ticket 57287a2053: the underrun report is transient -
             // the driver could not refill its buffers. It ends the
             // drain like an empty ring and never latches ioError.
@@ -1776,7 +1780,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
             if (want == 0)
                 break;
 
-            immutable size_t got = pullRx(slots[0 .. want], inspected);
+            immutable size_t got = pullRx(slots[0 .. want], slots.length, inspected);
             immutable ulong ts = burstTimestamp();
 
             foreach (ref UkRxSlot slot; slots[0 .. got])
@@ -1858,7 +1862,7 @@ struct NetdevQueueT(size_t RingCap = DEFAULT_RING_CAPACITY)
 
         UkRxSlot[DEFAULT_RX_BURST] slots;
         size_t inspected = 0;
-        immutable size_t got = pullRx(slots[0 .. want], inspected);
+        immutable size_t got = pullRx(slots[0 .. want], slots.length, inspected);
         immutable ulong ts = burstTimestamp();
 
         size_t received = 0;
@@ -2983,6 +2987,8 @@ unittest
     {
         PacketRing!16 rxWire;
         size_t burstCalls;
+        int lastMax; /// last burst count the queue asked for
+        int lastCap; /// last slot-array capacity the queue named
         bool started;
     }
 
@@ -3063,16 +3069,22 @@ unittest
         return 0;
     }
 
-    static int bBurst(void* dev, ushort qid, UkRxSlot* slots, int max, UkRxEnd* end) @system @nogc nothrow
+    static int bBurst(void* dev, ushort qid, UkRxSlot* slots, int max, int cap,
+            UkRxEnd* end) @system @nogc nothrow
     {
         auto d = cast(BDev*) dev;
         d.burstCalls += 1;
+        d.lastMax = max;
+        d.lastCap = cap;
         end.pkt = null;
         end.rc = 0;
         end.bad = 0;
         end.underrun = 0;
         int n = 0;
-        while (n < max)
+        // Mirrors the C shim bound: stop at the smaller request. [Ticket
+        // f20b7138d2]
+        immutable int limit = max < cap ? max : cap;
+        while (n < limit)
         {
             UkNetbuf* pkt = null;
             int rc = bRx(dev, qid, &pkt);
