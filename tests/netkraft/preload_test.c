@@ -555,6 +555,59 @@ static void test_connect_budget(int lfd)
 	}
 }
 
+/* Socket option transparency on a promoted fd (ticket 4d13fe9e52).
+ *
+ * The shim used to return 0 for every option on a promoted fd, so an
+ * option the stack cannot apply looked honored. One honored option must
+ * still return 0. An unsupported option must return -1 with
+ * ENOPROTOOPT. getsockopt must answer SO_TYPE and SO_DOMAIN from the
+ * tracked fd state. The kernel honors every option, so these checks
+ * run only when the preload is active.
+ */
+static void test_sockopt_transparency(int lfd)
+{
+	if (!getenv("NETKRAFT_BACKEND"))
+		return;
+
+	/* An honored option keeps working on a promoted fd. */
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes)) == 0);
+	int opt = 0;
+	socklen_t olen = sizeof(opt);
+	assert(getsockopt(lfd, SOL_SOCKET, SO_KEEPALIVE, &opt, &olen) == 0);
+	assert(opt == 1);
+
+	/* SOL_SOCKET options the shim does not honor must report
+	 * ENOPROTOOPT instead of a silent success. */
+	struct linger lin = { .l_onoff = 1, .l_linger = 2 };
+	errno = 0;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_LINGER, &lin, sizeof(lin)) == -1);
+	assert(errno == ENOPROTOOPT);
+
+	/* Same for IPPROTO_TCP options beyond TCP_NODELAY. */
+	int mss = 1400;
+	errno = 0;
+	assert(setsockopt(lfd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss)) == -1);
+	assert(errno == ENOPROTOOPT);
+
+	/* Same for IPPROTO_IPV6 options: the shim stores none of them. */
+	errno = 0;
+	assert(setsockopt(lfd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) == -1);
+	assert(errno == ENOPROTOOPT);
+
+	/* getsockopt answers SO_TYPE and SO_DOMAIN from tracked state. */
+	opt = -1;
+	olen = sizeof(opt);
+	assert(getsockopt(lfd, SOL_SOCKET, SO_TYPE, &opt, &olen) == 0);
+	assert(opt == SOCK_STREAM);
+#ifdef SO_DOMAIN
+	opt = -1;
+	olen = sizeof(opt);
+	assert(getsockopt(lfd, SOL_SOCKET, SO_DOMAIN, &opt, &olen) == 0);
+	assert(opt == AF_INET);
+#endif
+}
+
 int main(void)
 {
 	test_exact_bind_accept();
@@ -601,6 +654,9 @@ int main(void)
 	socklen_t olen = sizeof(opt);
 	assert(getsockopt(lfd, IPPROTO_TCP, TCP_NODELAY, &opt, &olen) == 0);
 	assert(opt == 1);
+
+	/* Socket option transparency on the promoted listener fd. */
+	test_sockopt_transparency(lfd);
 
 	/* Register both the kernel pipe and TCP listener in one epoll instance. */
 	int ep = epoll_create1(EPOLL_CLOEXEC);
