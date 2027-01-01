@@ -523,11 +523,18 @@ unittest
     e.tbl.attachPolicy(&pol);
 
     // A bare SYN still rides the cookie path: one SYN,ACK, one send.
-    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30024, 80,
-            400, 0, TCP_SYN, 16384, null, f[]);
+    // Ticket 305218a85d twin pin: the SYN offers MSS 1460 through the
+    // option, and the cookie answer carries the v4 MSS option back,
+    // proving the option area survives the cookie send path.
+    static immutable ubyte[4] SYN_OPTS = [2, 4, 0x05, 0xB4];
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30024,
+            80, 400, 0, TCP_SYN, 16384, SYN_OPTS[], null, f[]);
     assert(e.tbl.ingest(f[0 .. n], 84, r[]) > 0);
     tcpOf(r[], seq, ack, flags);
     assert(flags == (TCP_SYN | TCP_ACK) && pol.stats.synCookieSent == 1);
+    assert(r[54] == 2 && r[55] == 4); // MSS option
+    immutable ushort ansMss = cast(ushort)((r[56] << 8) | r[57]);
+    assert(ansMss == 1460);
 
     // A bogus bare ACK carries no verifiable cookie. The defense keeps
     // it silent: the listener never answers unproven completion ACKs.
