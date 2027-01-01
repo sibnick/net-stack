@@ -104,7 +104,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared preload test-preload test-preload-tsan test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test-raw-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite test-curl-suite host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release clean
+.PHONY: all shared preload test-preload test-preload-tsan test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test-raw-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite test-curl-suite host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release pgo-train pgo-build pgo-store clean
 
 all: $(LIB_TARGET)
 
@@ -613,3 +613,118 @@ e2e-release:
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# ---------------------------------------------------------------------------
+# PGO host profile (ticket 2ae9d02089)
+#
+# Instrumentation-based PGO for the Linux host build, as an opt-in
+# release profile. The default make paths stay unchanged and produce
+# no profile artifacts. Wiki: PGO-Build-Plan.
+#
+# Usage:
+#   make pgo-train    Build the deterministic gate harnesses with
+#                     -fprofile-instr-generate, run them, and merge the
+#                     .profraw files into build/netkraft.profdata.
+#   make pgo-build    Rebuild the host targets with -O3
+#                     -fprofile-instr-use=build/netkraft.profdata.
+#   make PGO=1 all    Apply the profile directly to any target
+#   make PGO=1 test   (shared, preload, host, host-xdp, test, ...).
+#
+# The profile is LLVM-version specific. Rerun make pgo-train after every
+# LDC version bump and after hot-path changes. CHECKED_INT stays on for
+# training runs, which is the source default.
+#
+# make does not track compiler flag changes. Switching between a default
+# build and a PGO=1 build in the same build dir requires deleting the
+# stale artifacts first, for example make clean. The pgo-build target
+# removes the library and host artifacts itself.
+# ---------------------------------------------------------------------------
+PGO_DIR        := $(BUILD_DIR)/pgo
+PGO_RAW_DIR    := $(PGO_DIR)/raw
+PGO_TRAIN_DIR  := $(PGO_DIR)/train
+PGO_PROFDATA   := $(BUILD_DIR)/netkraft.profdata
+# ldc-profdata ships next to ldc2 in the pinned LDC bundle. Fall back to PATH.
+LDC_PROFDATA   ?= $(if $(wildcard $(dir $(LDC2))ldc-profdata),$(dir $(LDC2))ldc-profdata,ldc-profdata)
+# Instrumentation build for the training corpus. -O2 matches the shipped
+# optimization level, so measured branch counts describe the real hot paths.
+PGO_INSTR_DFLAGS := -O2 -fprofile-instr-generate
+
+ifeq ($(PGO),1)
+PGO_USE_DFLAGS := -O3 -fprofile-instr-use=$(PGO_PROFDATA)
+DFLAGS         += $(PGO_USE_DFLAGS)
+TEST_DFLAGS    += $(PGO_USE_DFLAGS)
+TAPNET_DFLAGS  += $(PGO_USE_DFLAGS)
+# A use build needs the merged profile before any object compiles. The
+# parse-time guard stops make with the pgo-train guidance instead of a
+# raw compiler error after make clean. GNU make 4.3 cannot attach extra
+# prerequisites to pattern rules, so no rule-level dependency is used.
+ifeq ($(filter pgo-train pgo-store clean,$(MAKECMDGOALS)),)
+$(if $(wildcard $(PGO_PROFDATA)),,$(error PGO=1 needs $(PGO_PROFDATA). Run make pgo-train first))
+endif
+# The training harnesses run through -main, so the merged profile
+# carries the generated unittest runner entry for _Dmain. The sample
+# server owns a real main whose control-flow hash cannot match that
+# runner entry. LDC ignores the stale record and can print a warning
+# when the sample main compiles. Ticket 2ae9d02089 allows profile-use
+# warnings, so these two targets compile without -w under PGO=1. The
+# warning stays visible. Every other target keeps -w.
+$(HOST_BIN) $(HOST_XDP_BIN): TAPNET_DFLAGS := $(filter-out -w,$(TAPNET_DFLAGS))
+endif
+
+# Profile file guard: no rule regenerates the profile implicitly. A
+# missing profile stops the use build with guidance instead of a raw
+# compiler error.
+$(PGO_PROFDATA):
+	@echo "Missing $(PGO_PROFDATA). Run make pgo-train first."; exit 1
+
+# Train: build the hermetic deterministic gate harnesses with
+# instrumentation and run them as the training corpus. Every harness
+# links the complete src tree, so the profile covers the -betterC
+# library code paths that ship in the host artifacts. The sample http
+# responder functions join the corpus through the unit-test binary,
+# which links samples/host/micro_httpd.d. The tapnet runner and the
+# host server binary stay out: the runner needs the harness container,
+# and only the AF_XDP mode of the server handles SIGTERM, so a rootless
+# training run cannot flush its profile on exit. The unit-test binary
+# adds the posix loopback TCP path and the host smoke loop.
+pgo-train:
+	@rm -rf $(PGO_RAW_DIR)
+	@mkdir -p $(PGO_RAW_DIR) $(PGO_TRAIN_DIR)
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/trace_replay.d -of=$(PGO_TRAIN_DIR)/netsem_replay
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/packet_replay.d -of=$(PGO_TRAIN_DIR)/packet_replay
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/posix_shims.d tests/netkraft/smoke.d -of=$(PGO_TRAIN_DIR)/rfc_vectors
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/ipv6_conformance.d -of=$(PGO_TRAIN_DIR)/ipv6
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/flow_sharding.d -of=$(PGO_TRAIN_DIR)/sharding
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/host_ffm_linux.d -of=$(PGO_TRAIN_DIR)/host_ffm
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/csum_offload.d -of=$(PGO_TRAIN_DIR)/offload
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/ddos_flood.d -of=$(PGO_TRAIN_DIR)/ddos_flood
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) tests/netkraft/flat_synth.d -of=$(PGO_TRAIN_DIR)/flat_synth
+	$(LDC2) $(TEST_DFLAGS) $(PGO_INSTR_DFLAGS) -main $(SRCS) samples/host/micro_httpd.d $(TESTS) -of=$(PGO_TRAIN_DIR)/unittests
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/netsem_replay.%p.%m.profraw $(PGO_TRAIN_DIR)/netsem_replay
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/packet_replay.%p.%m.profraw $(PGO_TRAIN_DIR)/packet_replay
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/rfc_vectors.%p.%m.profraw $(PGO_TRAIN_DIR)/rfc_vectors
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/ipv6.%p.%m.profraw $(PGO_TRAIN_DIR)/ipv6
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/sharding.%p.%m.profraw $(PGO_TRAIN_DIR)/sharding
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/host_ffm.%p.%m.profraw $(PGO_TRAIN_DIR)/host_ffm
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/offload.%p.%m.profraw $(PGO_TRAIN_DIR)/offload
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/ddos_flood.%p.%m.profraw $(PGO_TRAIN_DIR)/ddos_flood
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/flat_synth.%p.%m.profraw $(PGO_TRAIN_DIR)/flat_synth
+	LLVM_PROFILE_FILE=$(PGO_RAW_DIR)/unittests.%p.%m.profraw $(PGO_TRAIN_DIR)/unittests
+	$(LDC_PROFDATA) merge -output=$(PGO_PROFDATA) $(PGO_RAW_DIR)/*.profraw
+	@ls -l $(PGO_PROFDATA)
+	@$(MAKE) --no-print-directory pgo-store
+
+# Store the durable profile copy in the unversioned store. Best effort:
+# an offline machine keeps the profile in build/ and loses the gate.
+pgo-store: $(PGO_PROFDATA)
+	@fossil uv add $(PGO_PROFDATA) --as reports/pgo/netkraft.profdata \
+		|| echo "pgo-store: fossil uv add failed. Keep $(PGO_PROFDATA) on disk."
+
+# Use: rebuild the host targets against the merged profile. The stale
+# object purge makes the profile-use codegen real, not a no-op relink.
+# Recursive make carries the PGO=1 switch into every flag set.
+pgo-build:
+	@test -f $(PGO_PROFDATA) || { echo "pgo-build: missing $(PGO_PROFDATA). Run make pgo-train first."; exit 1; }
+	@rm -rf $(BUILD_DIR)/obj $(BUILD_DIR)/pic
+	@rm -f $(LIB_TARGET) $(SHARED_TARGET) $(PRELOAD_TARGET) $(HOST_BIN) $(HOST_XDP_BIN)
+	$(MAKE) --no-print-directory PGO=1 all shared preload host host-xdp
