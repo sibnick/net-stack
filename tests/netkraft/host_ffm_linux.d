@@ -690,3 +690,58 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(hdr[0] == 0xD4 && hdr[1] == 0xC3 && hdr[2] == 0xB2 && hdr[3] == 0xA1);
     assert(hdr[20] == 1 && hdr[21] == 0 && hdr[22] == 0 && hdr[23] == 0);
 }
+
+@("HostShardRuntime: FFM v5 connect budget reports ETIMEDOUT through soError")
+@trusted unittest
+{
+    // Ticket f77768f0d1: the establishment timeout path needs a direct
+    // pin. The pinned model default of tt_conn_est is 75 s, so the test
+    // shortens it with the NETKRAFT_CONNECT_TIMEOUT_MS budget from
+    // ticket d54f7295cf. The path under test stays the real one: the
+    // timer expires in the shard clock and dropTimedOut latches the
+    // sticky timeout that the ABI soError slot reports.
+    netkraft_host_shutdown();
+    setenv("NETKRAFT_CONNECT_TIMEOUT_MS", "300", 1);
+    scope (exit)
+    {
+        netkraft_host_shutdown();
+        unsetenv("NETKRAFT_CONNECT_TIMEOUT_MS");
+    }
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 1;
+    cfg.spin_us = 10;
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.soError !is null);
+
+    // One address in the stack's own /24 whose ARP nobody answers.
+    // Nobody can answer the handshake, so only the timer can end it.
+    static immutable ubyte[4] deadIp = [10, 88, 0, 237];
+    immutable int cfd = abi.socketTcp();
+    assert(cfd >= 0);
+    assert(abi.connect(cfd, ipv4ToBe(deadIp), 7) == -115); // -EINPROGRESS
+    assert(abi.soError(cfd) == 0);
+
+    int[16] ev;
+    long soerr = 0;
+    immutable ulong t0Ns = monotonicNs();
+    foreach (_; 0 .. 5000)
+    {
+        abi.pollEventsShard(0, ev.ptr, 8);
+        soerr = abi.soError(cfd);
+        if (soerr != 0)
+            break;
+        sleepMs(1);
+    }
+    immutable ulong spentMs = (monotonicNs() - t0Ns) / 1_000_000UL;
+    assert(soerr == 110); // ETIMEDOUT, mapped by the ABI error table
+    // The budget ended the dial. A miss on the knob waits the full
+    // 75000 ms default, which the loop cap cannot reach.
+    assert(spentMs >= 250 && spentMs <= 5000);
+    assert(abi.ready(cfd) & 4); // ERROR set
+    assert(abi.ready(cfd) & 1); // readable: drain the error
+    assert(abi.close(cfd) == 0);
+}
