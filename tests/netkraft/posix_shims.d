@@ -4680,3 +4680,58 @@ unittest
     // The caller can still close the descriptor cleanly.
     assert(e.tbl.close(cli, 1252, txBuf[], txLen) == SocketError.ok);
 }
+
+@("TCP: a repeat connect after a consumed error restarts the handshake [ticket a442a57094]")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    // A short budget keeps the timed-out leg quick.
+    e.tbl.setConnectTimeoutMs(250);
+
+    // A dial whose handshake nobody answers ends with a sticky timeout.
+    static immutable ubyte[4] deadIp = [10, 0, 2, 97];
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    assert(e.tbl.connect(cli, deadIp, 7, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    e.tbl.tickTimers(1250, txBuf[], txLen);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
+
+    // Old code: the descriptor was spent, so the repeat dial stayed
+    // invalid forever (ticket a442a57094). New code: the same endpoint
+    // restarts the handshake, like Linux. The time is past the ARP
+    // retry interval, so the fresh request goes out.
+    assert(e.tbl.connect(cli, deadIp, 7, 2500, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(e.tbl.softError(cli) == SocketError.ok); // the old error is gone
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.SYN_SENT);
+
+    // The restarted dial reaches its own terminal state: a reset
+    // refuses it with a fresh sticky error.
+    immutable ushort cliPort = e.tbl.localPortOf(cli);
+    assert(cliPort > 0);
+    ubyte[1514] frame;
+    size_t n = makeTcpFrame(e.localMac, e.localMac, deadIp, e.localIp, 7,
+            cliPort, 0, 0, TCP_RST, 0, null, frame[]);
+    e.tbl.ingest(frame[0 .. n], 2600, txBuf[]);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.CLOSED);
+    assert(e.tbl.softError(cli) == SocketError.connRefused);
+
+    // A different endpoint stays invalid: the descriptor spent its dial
+    // for a new address, like Linux.
+    assert(e.tbl.connect(cli, e.localIp, 9, 2700, txBuf[], txLen) == SocketError.invalid);
+
+    // The same endpoint restarts again after the refused error too.
+    assert(e.tbl.connect(cli, deadIp, 7, 3600, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.SYN_SENT);
+
+    // Only a terminal slot restarts: a repeat dial while the restarted
+    // handshake runs is invalid, as before.
+    assert(e.tbl.connect(cli, deadIp, 7, 3700, txBuf[], txLen) == SocketError.invalid);
+
+    assert(e.tbl.close(cli, 3750, txBuf[], txLen) == SocketError.ok);
+}

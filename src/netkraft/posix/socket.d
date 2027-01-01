@@ -1635,7 +1635,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.invalid;
         markEvent(FD_TCP_BASE + tidx); // state and error move on connect
         TcpSlot* s = &tslots[tidx];
-        if (s.state != TcpState.CLOSED || s.hasPeer)
+        if (s.state == TcpState.CLOSED && s.hasPeer && !s.finSent
+                && !s.rstPending && !s.peerIsIpv6 && s.peerIp == ip && s.peerPort == port)
+        {
+            // Repeat connect() on the endpoint of a finished dial
+            // restarts the handshake, like Linux (ticket a442a57094).
+            // Clear the spent dial's bookkeeping so the init below
+            // sends a fresh SYN under a fresh establishment budget.
+            // A different endpoint stays invalid: the descriptor is
+            // spent for a new dial.
+            resetSpentDial(tidx);
+        }
+        else if (s.state != TcpState.CLOSED || s.hasPeer)
             return SocketError.invalid;
         if (s.localPort == 0)
         {
@@ -3156,6 +3167,39 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.finPending = false;
         s.rxWindowDirty = false;
         syncTimerBit(tidx);
+    }
+
+    /// Clear the terminal bookkeeping of a finished dial so a repeat
+    /// connect() on the same endpoint starts a fresh handshake, like
+    /// Linux (ticket a442a57094). The slot keeps its descriptor, its
+    /// ring, and its local port, like the kernel socket keeps its
+    /// source port across a connect retry. The connect init re-arms
+    /// the sequence space, the retransmit clock, and the active-open
+    /// budget. Caller holds a CLOSED slot whose dial ended in a sticky
+    /// error (a refused or timed-out active open).
+    private void resetSpentDial(int tidx)
+    {
+        TcpSlot* s = &tslots[tidx];
+        detachWireConn(tidx); // defensive: drop any stale map entry
+        s.hasPeer = false;
+        s.softError = SocketError.ok;
+        s.synAcked = false;
+        s.eofSeen = false;
+        s.closeWaitSend = false;
+        s.rstPending = false;
+        s.rstTimeoutClose = false;
+        s.rstRetries = 0;
+        s.listenerChildCloseRst = false;
+        s.keepProbes = 0;
+        s.finPumpProbes = 0;
+        s.txRetryProbes = 0;
+        s.persistIntvlMs = 0;
+        s.rxHead = 0;
+        s.rxCount = 0;
+        s.txHead = 0;
+        s.txCount = 0;
+        s.txSent = 0;
+        clearSlotTimers(tidx);
     }
 
     private void releaseSlot(int tidx)

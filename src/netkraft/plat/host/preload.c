@@ -1380,7 +1380,12 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		    && g_abi != NULL && g_abi->connect != NULL) {
 			/* bind() on a target port promotes the fd before it has a
 			 * peer (ticket d54f7295cf). A client that binds first dials
-			 * on that promoted fd, so the handshake starts here. */
+			 * on that promoted fd, so the handshake starts here. A
+			 * repeat call on a finished dial restarts the handshake
+			 * here too, like Linux (ticket a442a57094): drop the old
+			 * latched errno first, so the fresh dial reports its own
+			 * outcome instead of the consumed one. */
+			__atomic_store_n(&g_fds[fd].so_error, 0, __ATOMIC_RELEASE);
 			int rc = g_abi->connect(g_fds[fd].nk_fd, dst_be, (int)dst_port);
 			if (rc != 0 && rc != -115) {
 				pthread_mutex_unlock(&g_nk_mu);

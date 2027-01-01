@@ -783,6 +783,85 @@ static void test_connect_budget(int lfd)
 	}
 }
 
+/* Repeat connect after a consumed connect error (ticket a442a57094).
+ *
+ * Linux restarts the handshake when connect() runs again on a socket
+ * whose earlier dial failed and whose SO_ERROR was read. The shim
+ * must re-enter the handshake, not spin and not report EINVAL. The
+ * restarted dial must reach its own defined terminal state: dialing
+ * the stack's own dead port refuses again. The section runs with a
+ * watchdog alarm, so a regression that spins fails the gate instead
+ * of hanging it. Only the connect-policy stage runs it: without
+ * NETKRAFT_CONNECT_TARGETS every connect goes to glibc. */
+#define NK_RESTART_DEAD_PORT 4199
+#define NK_RESTART_WATCHDOG_S 20
+
+static void test_connect_restart_after_error(int lfd)
+{
+	if (!getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	struct sockaddr_in dead = lb;
+	dead.sin_port = htons(NK_RESTART_DEAD_PORT);
+	int soerr = 0;
+	socklen_t slen = sizeof(soerr);
+
+	alarm(NK_RESTART_WATCHDOG_S);
+
+	/* Blocking dial of the dead port: connect() reports ECONNREFUSED
+	 * and getsockopt(SO_ERROR) keeps it readable once more. Consume
+	 * the latch, exactly like the ticket reproduction does before its
+	 * repeat connect. */
+	int bfd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(bfd >= 0);
+	assert(connect_once(bfd, &dead) == ECONNREFUSED);
+	assert(getsockopt(bfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	assert(soerr == ECONNREFUSED);
+
+	/* Repeat connect on the same fd and endpoint: a fresh handshake
+	 * that reaches its own terminal state. EINVAL (a spent slot that
+	 * cannot restart) is the ticket a442a57094 defect. */
+	assert(connect_once(bfd, &dead) == ECONNREFUSED);
+	assert(getsockopt(bfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	assert(soerr == ECONNREFUSED);
+	assert(close(bfd) == 0);
+
+	/* Non-blocking shape: EINPROGRESS, refusal through poll, consume.
+	 * The next repeat call may first report the earlier error once
+	 * more, then must restart the dial with EINPROGRESS and refuse
+	 * again. No call may report EINVAL and the section may not spin. */
+	int nfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(nfd >= 0);
+	assert(connect_once(nfd, &dead) == EINPROGRESS);
+	struct pollfd pf = { .fd = nfd, .events = POLLOUT | POLLERR | POLLHUP };
+	assert(poll(&pf, 1, 5000) == 1
+	       && (pf.revents & (POLLOUT | POLLERR | POLLHUP)) != 0);
+	assert(getsockopt(nfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	assert(soerr == ECONNREFUSED);
+	int restarted = 0;
+	for (int i = 0; i < 3 && !restarted; i++) {
+		int e = connect_once(nfd, &dead);
+		assert(e != EINVAL);
+		if (e == EINPROGRESS) {
+			restarted = 1;
+			break;
+		}
+		assert(e == ECONNREFUSED || e == EAGAIN || e == 0);
+		(void)getsockopt(nfd, SOL_SOCKET, SO_ERROR, &soerr, &slen);
+	}
+	assert(restarted == 1);
+	assert(poll(&pf, 1, 5000) == 1
+	       && (pf.revents & (POLLOUT | POLLERR | POLLHUP)) != 0);
+	assert(getsockopt(nfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	assert(soerr == ECONNREFUSED);
+	assert(close(nfd) == 0);
+
+	alarm(0);
+}
+
 /* Socket option transparency on a promoted fd (ticket 4d13fe9e52).
  *
  * The shim used to return 0 for every option on a promoted fd, so an
@@ -1263,6 +1342,9 @@ int main(int argc, char **argv)
 
 	/* Repeat connect() errno fidelity for each socket state. */
 	test_connect_state_errno(lfd);
+
+	/* Repeat connect after a consumed error restarts the dial. */
+	test_connect_restart_after_error(lfd);
 
 	/* Close cancels a handshake in flight. */
 	test_connect_cancel_on_close(lfd);
