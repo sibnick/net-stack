@@ -20,7 +20,7 @@ import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.time : nanosleep, timespec;
 import core.sys.posix.unistd : close, ftruncate, getpid, read, unlink, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC,
-    NK_FFM_V5_SIZE, NK_FFM_VERSION_5, beToIpv4, ipv4ToBe;
+    NK_FFM_V6_SIZE, NK_FFM_VERSION_6, beToIpv4, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
 import netkraft.meta.config : CongestionAlgo, ScaleLimits, ServeLimits, SocketLimits;
@@ -597,6 +597,21 @@ private extern (C) @trusted @nogc nothrow
         if (s < 0)
             return 0;
         return HostFfmOps.ready(g_rt.shards[s], fd);
+    }
+
+    /// Reports the pending receive-queue byte count for fd (FFM v6
+    /// slot 28), the count ioctl(FIONREAD) answers with on Linux. TCP
+    /// reports the bytes staged in its receive ring. UDP reports 0.
+    /// Returns -22 when the runtime is down or the fd names no shard.
+    /// The query never consumes data.
+    long host_ffm_pending_bytes(int fd)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.pendingBytes(g_rt.shards[s], fd);
     }
 
     /// Starts an active open on fd toward big-endian ipBe and host-order
@@ -1452,8 +1467,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
 
     FfmAbiTable ops;
     ops.magic = NK_FFM_MAGIC;
-    ops.version_ = NK_FFM_VERSION_5;
-    ops.structSize = cast(uint) NK_FFM_V5_SIZE;
+    ops.version_ = NK_FFM_VERSION_6;
+    ops.structSize = cast(uint) NK_FFM_V6_SIZE;
     ops.ping = &host_ffm_ping;
     ops.sumBytes = &host_ffm_sum_bytes;
     ops.clockMs = &host_ffm_clock_ms;
@@ -1481,6 +1496,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     ops.soError = &host_ffm_so_error;
     ops.localAddr = &host_ffm_local_addr;
     ops.setReuse = &host_ffm_set_reuse;
+    ops.pendingBytes = &host_ffm_pending_bytes;
 
     if (netkraft_ffm_register(&ops) != 0)
     {

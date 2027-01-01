@@ -20,7 +20,8 @@ extern "C" {
 #define NK_FFM_VERSION_3       3u
 #define NK_FFM_VERSION_4       4u
 #define NK_FFM_VERSION_5       5u
-#define NK_FFM_VERSION         NK_FFM_VERSION_5
+#define NK_FFM_VERSION_6       6u
+#define NK_FFM_VERSION         NK_FFM_VERSION_6
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 #define NK_FFM_READY_READABLE  1
@@ -35,6 +36,7 @@ extern "C" {
  * v4 (208 bytes): v3 + flush_tx_shard/shutdown_wr slots 22..23 (16B).
  * v5 (240 bytes): v4 + connect/so_error/local_addr/set_reuse
  * slots 24..27 (32B).
+ * v6 (248 bytes): v5 + pending_bytes slot 28 (8B).
  */
 struct netkraft_ffm_abi {
 	uint64_t magic;
@@ -97,6 +99,12 @@ struct netkraft_ffm_abi {
 	/* set_reuse marks SO_REUSEADDR (v5): a later bind passes a port
 	 * whose only holders are TIME_WAIT records. */
 	int (*set_reuse)(int fd, int on);
+	/* pending_bytes (v6 slot 28) reports the bytes the stack holds
+	 * for one fd: the TCP receive-queue length. ioctl(FIONREAD)
+	 * answers peek-buffer bytes plus this count, like Linux. A UDP
+	 * socket reports 0. An unknown descriptor reports -22
+	 * (-EINVAL). The call never consumes data. */
+	int64_t (*pending_bytes)(int fd);
 };
 
 /* Registers the caller's FFM callback table inside libnetkraft.

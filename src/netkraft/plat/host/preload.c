@@ -2350,12 +2350,27 @@ int ioctl(int fd, unsigned long request, ...)
 			errno = EBADF;
 			return -1;
 		}
-		if (g_fds[fd].peek_buf && g_fds[fd].peek_off < g_fds[fd].peek_len) {
-			size_t avail = g_fds[fd].peek_len - g_fds[fd].peek_off;
+		size_t peek_avail = 0;
+		if (g_fds[fd].peek_buf && g_fds[fd].peek_off < g_fds[fd].peek_len)
+			peek_avail = g_fds[fd].peek_len - g_fds[fd].peek_off;
+		if (g_abi != NULL && g_abi->pending_bytes != NULL) {
+			/* v6: answer the exact readable byte count, like Linux:
+			 * peeked bytes in the shim plus queued bytes in the
+			 * stack. A negative queue report carries no bytes. */
+			int64_t q = g_abi->pending_bytes(g_fds[fd].nk_fd);
 			pthread_mutex_unlock(&g_nk_mu);
-			*(int *)argp = (avail > 0x7FFFFFFFU) ? 0x7FFFFFFF : (int)avail;
+			int64_t total = (q > 0) ? (int64_t)peek_avail + q
+			                        : (int64_t)peek_avail;
+			*(int *)argp = (total > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)total;
 			return 0;
 		}
+		if (peek_avail > 0) {
+			pthread_mutex_unlock(&g_nk_mu);
+			*(int *)argp = (peek_avail > 0x7FFFFFFFU) ? 0x7FFFFFFF : (int)peek_avail;
+			return 0;
+		}
+		/* Older table without pending_bytes: fall back to the flag
+		 * answer. Readable reports 1, else 0. */
 		int r = (g_abi != NULL) ? g_abi->ready(g_fds[fd].nk_fd) : 0;
 		pthread_mutex_unlock(&g_nk_mu);
 		*(int *)argp = (r & NK_FFM_READY_READABLE) ? 1 : 0;

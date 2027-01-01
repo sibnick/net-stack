@@ -20,7 +20,8 @@ enum uint NK_FFM_VERSION_2 = 2u;
 enum uint NK_FFM_VERSION_3 = 3u;
 enum uint NK_FFM_VERSION_4 = 4u;
 enum uint NK_FFM_VERSION_5 = 5u;
-enum uint NK_FFM_VERSION = NK_FFM_VERSION_5;
+enum uint NK_FFM_VERSION_6 = 6u;
+enum uint NK_FFM_VERSION = NK_FFM_VERSION_6;
 
 /// Expected struct sizes in bytes on 64-bit targets.
 enum size_t NK_FFM_V1_SIZE = 16 + 16 * (void*).sizeof;
@@ -28,6 +29,7 @@ enum size_t NK_FFM_V2_SIZE = 16 + 20 * (void*).sizeof;
 enum size_t NK_FFM_V3_SIZE = 16 + 22 * (void*).sizeof;
 enum size_t NK_FFM_V4_SIZE = 16 + 24 * (void*).sizeof;
 enum size_t NK_FFM_V5_SIZE = 16 + 28 * (void*).sizeof;
+enum size_t NK_FFM_V6_SIZE = 16 + 29 * (void*).sizeof;
 
 /// Readiness bitmask constants shared with Java NetKraftFfm.
 enum int NK_FFM_READY_READABLE = 1;
@@ -73,9 +75,10 @@ extern (C) struct FfmAbiTable
     extern (C) int function(int) @nogc nothrow soError;
     extern (C) int function(int, uint*, int*) @nogc nothrow localAddr;
     extern (C) int function(int, int) @nogc nothrow setReuse;
+    extern (C) long function(int) @nogc nothrow pendingBytes;
 }
 
-static assert(FfmAbiTable.sizeof == NK_FFM_V5_SIZE,
+static assert(FfmAbiTable.sizeof == NK_FFM_V6_SIZE,
         "FfmAbiTable size must match struct netkraft_ffm_abi in ffm_abi.h");
 static assert(FfmAbiTable.magic.offsetof == 0);
 static assert(FfmAbiTable.version_.offsetof == 8);
@@ -90,6 +93,7 @@ static assert(FfmAbiTable.connect.offsetof == 16 + 24 * (void*).sizeof);
 static assert(FfmAbiTable.soError.offsetof == 16 + 25 * (void*).sizeof);
 static assert(FfmAbiTable.localAddr.offsetof == 16 + 26 * (void*).sizeof);
 static assert(FfmAbiTable.setReuse.offsetof == 16 + 27 * (void*).sizeof);
+static assert(FfmAbiTable.pendingBytes.offsetof == 16 + 28 * (void*).sizeof);
 
 /// Maps a NetKraft SocketError to a negative Linux errno code.
 int mapFfmSocketError(SocketError err) pure
@@ -292,6 +296,17 @@ struct FfmShardOpsT(SocketLimits L)
     static int ready(ref SocketShardT!L shard, int fd)
     {
         return cast(int) shard.table.ready(fd);
+    }
+
+    /// Reports the pending receive-queue byte count for fd (v6 slot
+    /// 28), the value FIONREAD answers with on Linux. TCP reports the
+    /// bytes staged in its receive ring. UDP reports 0: the ABI
+    /// exposes no UDP socket. Returns -EINVAL for a closed or unknown
+    /// descriptor. The query never consumes data.
+    static long pendingBytes(ref SocketShardT!L shard, int fd)
+    {
+        immutable long n = shard.table.rxPending(fd);
+        return n < 0 ? -22 : n;
     }
 
     /// Starts an active open (v5). TCP maps the in-progress handshake to

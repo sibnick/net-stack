@@ -8,7 +8,8 @@ module netkraft.ffm.registry;
 import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
 import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V1_SIZE,
     NK_FFM_V2_SIZE, NK_FFM_V3_SIZE, NK_FFM_V4_SIZE, NK_FFM_V5_SIZE,
-    NK_FFM_VERSION_1, NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5;
+    NK_FFM_V6_SIZE, NK_FFM_VERSION_1, NK_FFM_VERSION_2,
+    NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5, NK_FFM_VERSION_6;
 
 @safe @nogc nothrow:
 
@@ -82,10 +83,15 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
             copySize = NK_FFM_V4_SIZE;
             effVersion = NK_FFM_VERSION_4;
         }
-        else if (ops.version_ == 0 || ops.version_ == NK_FFM_VERSION_5)
+        else if (ops.version_ == NK_FFM_VERSION_5)
         {
             copySize = NK_FFM_V5_SIZE;
             effVersion = NK_FFM_VERSION_5;
+        }
+        else if (ops.version_ == 0 || ops.version_ == NK_FFM_VERSION_6)
+        {
+            copySize = NK_FFM_V6_SIZE;
+            effVersion = NK_FFM_VERSION_6;
         }
         else
         {
@@ -110,6 +116,8 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
             effVersion = NK_FFM_VERSION_4;
         else if (ops.structSize == NK_FFM_V5_SIZE)
             effVersion = NK_FFM_VERSION_5;
+        else if (ops.structSize == NK_FFM_V6_SIZE)
+            effVersion = NK_FFM_VERSION_6;
         else
         {
             atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
@@ -238,6 +246,11 @@ version (unittest)
         return 7;
     }
 
+    extern (C) private long testFakePending(int fd) @trusted @nogc nothrow
+    {
+        return -cast(long) fd;
+    }
+
     @("FFM registry: version validation, double register, activate hook, env publish")
     @trusted unittest
     {
@@ -293,15 +306,16 @@ version (unittest)
         assert(netkraft_ffm_register(&v3) == 0);
         assert(netkraft_ffm_get_abi().structSize == NK_FFM_V3_SIZE);
 
-        // Verify v5 default activate invokes custom hook and publish_env matches.
+        // Verify the v6 default table stamps the newest size, invokes the
+        // custom activate hook, and matches publish_env.
         resetFfmRegistryForTest();
         g_testHookCalls = 0;
         netkraft_ffm_set_activate_hook(&testActivateHook);
-        FfmAbiTable v5;
-        assert(netkraft_ffm_register(&v5) == 0);
+        FfmAbiTable v6;
+        assert(netkraft_ffm_register(&v6) == 0);
         got = netkraft_ffm_get_abi();
-        assert(got.version_ == NK_FFM_VERSION_5);
-        assert(got.structSize == NK_FFM_V5_SIZE);
+        assert(got.version_ == NK_FFM_VERSION_6);
+        assert(got.structSize == NK_FFM_V6_SIZE);
 
         assert(netkraft_ffm_format_addr(smallBuf.ptr, 3) == -1);
         immutable int len = netkraft_ffm_format_addr(smallBuf.ptr, smallBuf.length);
@@ -331,6 +345,19 @@ version (unittest)
         assert(netkraft_ffm_register(&v4Pin) == 0);
         assert(netkraft_ffm_get_abi().version_ == NK_FFM_VERSION_4);
         assert(netkraft_ffm_get_abi().structSize == NK_FFM_V4_SIZE);
+
+        // A v5 table with an explicit 240-byte stamp keeps negotiating as
+        // v5. The registry zeroes the tail, so the older consumer never
+        // sees the v6 pending_bytes slot.
+        resetFfmRegistryForTest();
+        FfmAbiTable v5Pin;
+        v5Pin.version_ = NK_FFM_VERSION_5;
+        v5Pin.structSize = cast(uint) NK_FFM_V5_SIZE;
+        v5Pin.pendingBytes = &testFakePending;
+        assert(netkraft_ffm_register(&v5Pin) == 0);
+        assert(netkraft_ffm_get_abi().version_ == NK_FFM_VERSION_5);
+        assert(netkraft_ffm_get_abi().structSize == NK_FFM_V5_SIZE);
+        assert(netkraft_ffm_get_abi().pendingBytes is null);
 
         // Caller-supplied activate overrides the default implementation.
         resetFfmRegistryForTest();

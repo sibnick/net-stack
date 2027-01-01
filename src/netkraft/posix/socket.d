@@ -2242,6 +2242,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return bits;
     }
 
+    /// Pending receive-queue byte count for fd (FFM v6 pending_bytes).
+    /// TCP reports the bytes staged in its receive ring, the count
+    /// FIONREAD answers with on Linux. UDP reports 0: the FFM ABI
+    /// exposes no UDP socket. A closed or unknown descriptor reports
+    /// -1. The query never consumes data.
+    long rxPending(int fd) const
+    {
+        int uidx;
+        if (resolveUdp(fd, uidx))
+            return 0;
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return -1;
+        return cast(long) tslots[tidx].rxCount;
+    }
+
     /// Consume the unobserved readiness dips of one descriptor
     /// (ticket 1289ad1f34). send sets the TX dip when the ring sits at
     /// its bound. recv sets the RX dip when it drains the data. A

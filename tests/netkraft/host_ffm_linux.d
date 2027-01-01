@@ -9,7 +9,7 @@ import core.atomic : MemoryOrder, atomicLoad, atomicStore;
 import core.sys.posix.stdlib : setenv, unsetenv;
 import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
 import core.sys.posix.time : nanosleep, timespec;
-import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V5_SIZE, NK_FFM_VERSION_5, ipv4ToBe;
+import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V6_SIZE, NK_FFM_VERSION_6, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_is_active;
 import netkraft.plat.host.shard_runtime : HostFfmOps, NK_HOST_BACKEND_LOOPBACK,
     NetkraftHostConfig, netkraft_host_init, netkraft_host_init_from_env, netkraft_host_shutdown;
@@ -67,8 +67,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
     assert(abi !is null);
     assert(abi.magic == NK_FFM_MAGIC);
-    assert(abi.version_ == NK_FFM_VERSION_5);
-    assert(abi.structSize == NK_FFM_V5_SIZE);
+    assert(abi.version_ == NK_FFM_VERSION_6);
+    assert(abi.structSize == NK_FFM_V6_SIZE);
 
     // Double init refused while running.
     assert(netkraft_host_init(&cfg) is null);
@@ -268,7 +268,19 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     }
     assert(got == 8);
     assert(rx == msg);
+    assert(abi.pendingBytes(afd) == 0); // drained (v6 slot 28)
+    assert(abi.pendingBytes(999999) == -22); // unknown fd
     assert(abi.send(afd, msg.ptr, 1, 1) == 1);
+    long pend = 0;
+    foreach (nLoop; 0 .. 2000)
+    {
+        abi.pollEventsShard(0, ev.ptr, 8);
+        pend = abi.pendingBytes(cfd);
+        if (pend == 1)
+            break;
+        sleepMs(1);
+    }
+    assert(pend == 1); // queued byte count for the reply
     got = -1;
     foreach (nLoop; 0 .. 2000)
     {
@@ -279,6 +291,7 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
         sleepMs(1);
     }
     assert(got == 1);
+    assert(abi.pendingBytes(cfd) == 0); // drain clears the count
 
     // Refused: no listener owns the port, the stack answers the
     // looped SYN with RST, and soError reports ECONNREFUSED (111).

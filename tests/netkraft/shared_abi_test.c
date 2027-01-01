@@ -1,4 +1,4 @@
-/* Smoke test for build/libnetkraft.so C headers and FFM v5 registry ABI. */
+/* Smoke test for build/libnetkraft.so C headers and FFM v6 registry ABI. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stddef.h>
@@ -28,7 +28,7 @@ int main(void)
 	int addr_len;
 
 	/* Verify binary layout invariants across both C headers. */
-	assert(sizeof(struct netkraft_ffm_abi) == 240u);
+	assert(sizeof(struct netkraft_ffm_abi) == 248u);
 	assert(sizeof(struct netkraft_host_config) == 80u);
 	assert(sizeof(struct netkraft_shard_stats) == 80u);
 	assert(offsetof(struct netkraft_shard_stats, xdp_tx_invalid_descs) == 72u);
@@ -46,7 +46,7 @@ int main(void)
 	assert(netkraft_ffm_get_abi() == NULL);
 	assert(netkraft_ffm_is_active() == 0);
 
-	/* Register a v5 table and verify magic, version, and struct size stamps. */
+	/* Register a v6 table and verify magic, version, and struct size stamps. */
 	netkraft_ffm_set_activate_hook(test_activate_hook);
 	assert(netkraft_ffm_register(&ops) == 0);
 	assert(netkraft_ffm_register(&ops) == -1);
@@ -54,8 +54,8 @@ int main(void)
 	abi = netkraft_ffm_get_abi();
 	assert(abi != NULL);
 	assert(abi->magic == NK_FFM_MAGIC);
-	assert(abi->version == NK_FFM_VERSION_5);
-	assert(abi->struct_size == 240u);
+	assert(abi->version == NK_FFM_VERSION_6);
+	assert(abi->struct_size == 248u);
 	assert(abi->activate != NULL);
 
 	/* Format and publish NETKRAFT_FFM_TABLE and verify roundtrip pointer match. */
@@ -77,6 +77,19 @@ int main(void)
 	assert(netkraft_ffm_get_abi() == NULL);
 	assert(netkraft_ffm_is_active() == 0);
 
+	/* An older v5 consumer keeps working: its explicit 240-byte stamp
+	 * still negotiates, and it does not see the v6 pending_bytes slot. */
+	struct netkraft_ffm_abi ops5 = {0};
+	ops5.version = NK_FFM_VERSION_5;
+	ops5.struct_size = 240u;
+	assert(netkraft_ffm_register(&ops5) == 0);
+	abi = netkraft_ffm_get_abi();
+	assert(abi->version == NK_FFM_VERSION_5);
+	assert(abi->struct_size == 240u);
+	assert(abi->pending_bytes == NULL);
+	netkraft_ffm_unregister();
+	assert(netkraft_ffm_get_abi() == NULL);
+
 	hcfg.queues = 2u;
 	hcfg.spin_us = 10u;
 	hcfg.ring_bytes = 262144u;
@@ -84,7 +97,7 @@ int main(void)
 	assert(setenv("NETKRAFT_STATS_PATH", stats_path, 1) == 0);
 	abi = netkraft_host_init(&hcfg);
 	assert(abi != NULL);
-	assert(abi->version == NK_FFM_VERSION_5);
+	assert(abi->version == NK_FFM_VERSION_6);
 	assert(abi->shard_count() == 2);
 	assert(abi->fd_stride() == 16448);
 
@@ -144,6 +157,10 @@ int main(void)
 	assert(abi->set_reuse(999999, 1) == -22);
 	assert(abi->set_reuse(lfd, 1) == 0);
 
+	/* FFM v6 slot 28 smoke checks: argument and fd validation. */
+	assert(abi->pending_bytes(999999) == -22);
+	assert(abi->pending_bytes(lfd) == 0);
+
 	assert(netkraft_host_shutdown() == 0);
 	assert(access(stats_path, F_OK) != 0);
 	unsetenv("NETKRAFT_STATS_PATH");
@@ -161,6 +178,6 @@ int main(void)
 	assert(netkraft_host_shutdown() == 0);
 
 	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard v2+v1 host runtime ok)\n",
-	       env_val, NK_FFM_VERSION_5, (unsigned)sizeof(struct netkraft_ffm_abi));
+	       env_val, NK_FFM_VERSION_6, (unsigned)sizeof(struct netkraft_ffm_abi));
 	return 0;
 }
