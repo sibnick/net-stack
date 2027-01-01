@@ -4489,3 +4489,46 @@ unittest
     assert(e.tbl.activeRingsCount() == 0);
     assert(e.tbl.activeTimersCount() == 0);
 }
+
+@("TCP: close during SYN_SENT cancels the handshake when the abort RST cannot leave [ticket d54f7295cf]")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    // A sink is installed, so a close-time reset that could leave would
+    // flow through it. The peer never answers ARP, so it cannot.
+    afterCloseSinkCalls = 0;
+    afterCloseSinkBusy = false;
+    e.tbl.setEmitSink(&afterCloseSink);
+    scope (exit)
+        e.tbl.setEmitSink(null);
+
+    // Dial an on-link address whose ARP nobody answers: the SYN stays
+    // ARP-pending and the handshake sits in SYN_SENT.
+    static immutable ubyte[4] deadIp = [10, 0, 2, 99];
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    assert(e.tbl.connect(cli, deadIp, 7, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(e.tbl.activeRingsCount() == 1);
+    immutable ushort cliPort = e.tbl.localPortOf(cli);
+    assert(cliPort > 0);
+
+    // Close cancels the handshake (ticket d54f7295cf). The abort reset
+    // cannot leave through the same unresolved ARP, so retrying it only
+    // held the slot, its local port, and its ARP traffic for
+    // POSIX_RST_RETRY_MAX ticks. The slot and the port free right now.
+    assert(e.tbl.close(cli, 1010, txBuf[], txLen) == SocketError.ok);
+    assert(afterCloseSinkCalls == 0); // no frame reached the sink
+    assert(e.tbl.activeRingsCount() == 0);
+    assert(e.tbl.activeTimersCount() == 0);
+    TcpState st;
+    assert(!e.tbl.stateOf(cli, st));
+
+    // The local port carries a fresh dial right away.
+    int cli2 = e.tbl.socket(SocketType.stream);
+    assert(cli2 >= 0);
+    assert(e.tbl.bind(cli2, e.localIp, cliPort) == SocketError.ok);
+}

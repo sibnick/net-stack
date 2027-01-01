@@ -451,8 +451,18 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(PRELOAD_TEST_BIN)
 	$(PRELOAD_TEST_BIN)
-	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 \
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001,3005 \
 		NETKRAFT_CONNECT_TARGETS=10.88.0.0/24 $(PRELOAD_TEST_BIN)
+	# Connect budget regression (ticket d54f7295cf). A 1500 ms
+	# NETKRAFT_CONNECT_TIMEOUT_MS must end a blackholed dial with
+	# ETIMEDOUT at connect() and at getsockopt(SO_ERROR), and must
+	# still let a live handshake finish. The budget sits above the
+	# 1 s SYN retransmit floor: a dial whose first ARP is pending
+	# holds its SYN to the first retransmit, so a shorter budget
+	# would time out handshakes that a live peer would answer.
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001,3005 \
+		NETKRAFT_CONNECT_TARGETS=10.88.0.0/24 NETKRAFT_CONNECT_TIMEOUT_MS=1500 \
+		$(PRELOAD_TEST_BIN)
 	# Exact-bind regression (ticket ae330a9019). The preload binds the
 	# exact address 10.88.0.2 on the NetKraft side of a veth pair. The
 	# kernel peer 10.88.0.1 dials it over ARP and TCP. A byte-reversed
