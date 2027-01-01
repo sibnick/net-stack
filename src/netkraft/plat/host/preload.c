@@ -8,6 +8,16 @@
  * the same epoll or poll instance.
  *
  * When NETKRAFT_BACKEND is unset or empty, all calls pass straight to glibc.
+ *
+ * Fork safety (ticket ef83ee7b32): a pthread_atfork child handler runs in
+ * every forked child. The NetKraft runtime threads do not exist there. The
+ * handler marks the runtime dead, resets both shim mutexes, and demotes
+ * every inherited fd so data-path calls pass to glibc and the kernel
+ * backing fd. A call that truly needs the dead runtime, for example a
+ * connect to a destination inside NETKRAFT_CONNECT_TARGETS or a bind on a
+ * target port, fails at once with ENODEV. ENODEV is the errno the shim
+ * already uses for an unavailable runtime. Plain pass-through fds keep
+ * working in the child.
  */
 #define _GNU_SOURCE
 #undef _FORTIFY_SOURCE
@@ -167,6 +177,7 @@ static uint32_t g_target_ip[NK_MAX_TARGETS];   /* host order */
 static uint32_t g_target_len[NK_MAX_TARGETS];  /* CIDR prefix bits */
 static size_t g_target_count = 0;
 static const struct netkraft_ffm_abi *g_abi = NULL;
+static int g_runtime_dead = 0; /* 1 in a forked child: never call or restart */
 static int g_null_fd = -1;
 
 static struct nk_fd_info g_fds[NK_MAX_FDS];
@@ -269,6 +280,8 @@ static int target_matches_ip(uint32_t ip_host)
 	return 0;
 }
 
+static void atfork_child(void);
+
 static void resolve_syms(void)
 {
 	g_in_preload = 1;
@@ -336,6 +349,9 @@ static void resolve_syms(void)
 		parse_connect_targets(getenv("NETKRAFT_CONNECT_TARGETS"));
 		g_enabled = (g_port_count > 0 || g_target_count > 0) ? 1 : 0;
 	}
+	/* Reset shim state in a child forked after this init. Forks
+	 * before init carry no shim state to reset. */
+	pthread_atfork(NULL, NULL, atfork_child);
 	g_in_preload = 0;
 }
 
@@ -346,6 +362,8 @@ static inline void ensure_init(void)
 
 static int ensure_runtime_locked(void)
 {
+	if (g_runtime_dead)
+		return -1;
 	if (g_abi != NULL)
 		return 0;
 	if (g_null_fd < 0)
@@ -354,6 +372,47 @@ static int ensure_runtime_locked(void)
 	if (g_abi == NULL)
 		return -1;
 	return 0;
+}
+
+/* pthread_atfork child handler (ticket ef83ee7b32). fork() copies the
+ * shim tables but no NetKraft runtime thread. A mutex that another
+ * thread held at fork time stays locked in the child forever, and an
+ * interposed call would drive runtime memory no thread services. This
+ * handler runs in the child alone. It uses no malloc and no ABI call. */
+static void atfork_child(void)
+{
+	/* Only one thread exists here. Start both mutexes fresh and
+	 * unlocked so the child cannot block on a lock from the parent. */
+	pthread_mutex_init(&g_nk_mu, NULL);
+	pthread_mutex_init(&g_ep_mu, NULL);
+	g_in_preload = 0;
+	/* The runtime died with the parent's threads. Do not call it and
+	 * do not start a new one in the child. */
+	g_runtime_dead = 1;
+	g_abi = NULL;
+	/* Demote every inherited fd. Data-path calls then pass to glibc
+	 * and the kernel backing fd, which the child owns. */
+	memset(g_is_nk, 0, sizeof(g_is_nk));
+	memset(g_nk_to_pfd, 0, sizeof(g_nk_to_pfd));
+	memset(g_nk_refcnt, 0, sizeof(g_nk_refcnt));
+	memset(g_nk_rd_shutdown, 0, sizeof(g_nk_rd_shutdown));
+	g_max_nk_pfd = -1;
+	int max_fd = __atomic_load_n(&g_max_tracked_fd, __ATOMIC_RELAXED);
+	if (max_fd >= NK_MAX_FDS)
+		max_fd = NK_MAX_FDS - 1;
+	if (max_fd >= 0)
+		memset(g_fds, 0, (size_t)(max_fd + 1) * sizeof(g_fds[0]));
+	/* Kernel epoll instances survive the fork. Drop only the shim's
+	 * NetKraft bookkeeping so waits take the glibc path. */
+	for (int i = 0; i <= g_max_ep_idx && i < NK_MAX_EPOLLS; i++) {
+		struct nk_ep_table *t = &g_epolls[i];
+		if (!t->used)
+			continue;
+		t->nk_fds = 0;
+		t->ready_head = 0;
+		t->ready_tail = 0;
+		t->ready_count = 0;
+	}
 }
 
 __attribute__((destructor))
@@ -1148,6 +1207,15 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	pthread_mutex_unlock(&g_nk_mu);
 	if (!stream)
 		return real_connect(fd, addr, addrlen);
+
+	/* A forked child lost the runtime. A dial inside the connect
+	 * policy has no path left. Fail at once with ENODEV, the errno
+	 * of an unavailable runtime, instead of driving dead state or
+	 * silently switching to glibc. */
+	if (g_runtime_dead && target_matches_ip(dst_be)) {
+		errno = ENODEV;
+		return -1;
+	}
 
 	/* Policy: only destinations inside NETKRAFT_CONNECT_TARGETS reach
 	 * NetKraft. Everything else passes to glibc, like AF_UNIX does. */
