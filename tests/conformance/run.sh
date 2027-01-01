@@ -13,6 +13,15 @@
 # Usage: run.sh <command> [args...]
 # Set IMAGE_KEY to another tools.lock pin to run in a derived image.
 # The QEMU tap target uses IMAGE_KEY=qemu_image_name.
+#
+# Memory cap (ticket 4d1faadafc): a runaway test worker must die inside
+# its container, not as a host OOM pick. At check-in a0f6428314 a
+# Test::Nginx worker buffered a flooded error log to 28 GB and the
+# kernel killed it only after the host had exhausted memory and swap.
+# The default is 8 GiB. Every honest arm stays far below it. Set
+# NK_TEST_MEMORY to change it. --memory-swap equals --memory, so a
+# capped container cannot push pressure onto host swap. The kernel
+# kills the worker inside the container, and the suite reports FAIL.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +32,11 @@ image_name="$(lock "${IMAGE_KEY:-image_name}")"
 artifacts="${repo}/build/conformance/artifacts"
 mkdir -p "${artifacts}"
 
+mem_limit="${NK_TEST_MEMORY:-8g}"
+
 exec podman run --rm -i \
+    --memory "${mem_limit}" \
+    --memory-swap "${mem_limit}" \
     --network=none \
     --device /dev/net/tun \
     --cap-add=NET_ADMIN \

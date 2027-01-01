@@ -141,6 +141,11 @@ eight SKIP lines. The fuzzer and the QEMU tap gate stay out of the
 umbrella on purpose: the fuzzer is a long run, and the guest gate is a
 release run.
 
+Every container run goes through `tests/conformance/run.sh`, which caps
+the container at 8 GiB (swap equal to memory). `NK_TEST_MEMORY=<size>`
+changes the cap. A runaway worker then dies inside its container and
+its group reports FAIL. It cannot push the host into a global OOM.
+
 ## Umbrella groups and runtime
 
 The umbrella runs these groups, in order, one at a time behind the
