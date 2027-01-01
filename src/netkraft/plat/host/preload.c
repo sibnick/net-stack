@@ -2097,14 +2097,29 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 	int val = (optval && optlen >= sizeof(int)) ? *(const int *)optval : 0;
 	pthread_mutex_lock(&g_nk_mu);
 	if (g_fds[fd].is_candidate || g_fds[fd].is_nk) {
+		/* On a promoted fd the stack owns the socket. Options the shim
+		 * does not track cannot take effect there, so refuse them with
+		 * ENOPROTOOPT instead of hiding them behind a false success
+		 * (ticket 4d13fe9e52). Candidate fds stay kernel-backed and
+		 * keep their pass-through answer. */
+		int refused = 0;
 		if (level == SOL_SOCKET) {
 			if (optname == SO_REUSEADDR) g_fds[fd].so_reuseaddr = val;
 			else if (optname == SO_REUSEPORT) g_fds[fd].so_reuseport = val;
 			else if (optname == SO_KEEPALIVE) g_fds[fd].so_keepalive = val;
 			else if (optname == SO_RCVBUF) g_fds[fd].so_rcvbuf = val;
 			else if (optname == SO_SNDBUF) g_fds[fd].so_sndbuf = val;
-		} else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
-			g_fds[fd].tcp_nodelay = val;
+			else if (g_fds[fd].is_nk) refused = 1;
+		} else if (level == IPPROTO_TCP) {
+			if (optname == TCP_NODELAY) g_fds[fd].tcp_nodelay = val;
+			else if (g_fds[fd].is_nk) refused = 1;
+		} else if (level == IPPROTO_IPV6 && g_fds[fd].is_nk) {
+			refused = 1;
+		}
+		if (refused) {
+			pthread_mutex_unlock(&g_nk_mu);
+			errno = ENOPROTOOPT;
+			return -1;
 		}
 		if (g_fds[fd].is_nk) {
 			pthread_mutex_unlock(&g_nk_mu);
