@@ -24,8 +24,27 @@ command -v podman >/dev/null 2>&1 || skip "podman is not installed"
 [ -w /dev/net/tun ] || skip "/dev/net/tun is not writable for this user (kernel.tun group access)"
 
 image_name="$(lock "${image_key}")"
-podman image exists "${image_name}" 2>/dev/null \
-    || skip "harness image not built; run: bash tests/conformance/setup.sh"
+if ! podman image exists "${image_name}" 2>/dev/null; then
+    # Derived images (qemu, nginx, curl variants) sit on top of the
+    # harness image. When one is missing, the harness is usually fine,
+    # so name the image that is actually absent and point at the script
+    # that builds it. The suite scripts build their own variant; the
+    # umbrella setup.sh builds the QEMU variant.
+    case "${image_key}" in
+        nginx_image_name)
+            skip "${image_name} not built; run: bash tests/conformance/nginx/build-image.sh"
+            ;;
+        curl_image_name)
+            skip "${image_name} not built; run: bash tests/conformance/curl/build-image.sh"
+            ;;
+        qemu_image_name)
+            skip "${image_name} not built; run: bash tests/conformance/setup.sh"
+            ;;
+        *)
+            skip "harness image not built; run: bash tests/conformance/setup.sh"
+            ;;
+    esac
+fi
 
 # The QEMU variant has to carry the emulator: an image built before
 # qemu/Containerfile landed is stale, so report it instead of failing
