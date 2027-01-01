@@ -10,8 +10,9 @@ passed.
 
 Run it with `make test-nginx-suite`. The target prints
 `SKIP test-nginx-suite: <reason>` and exits 0 when podman,
-`/dev/net/tun`, or the image is missing. It is not in the
-`conformance-external` umbrella yet; see [Promotion](#promotion) below.
+`/dev/net/tun`, or the image is missing. The group also runs inside
+the `conformance-external` umbrella; see [Promotion](#promotion)
+below.
 
 ## Pins
 
@@ -123,11 +124,22 @@ manifest header.
 
 ## Promotion
 
-`external.sh` does not list this group yet. Once repeated runs show a
-clean delta on the dev host, add `nginx-testnginx` to the `groups`
-array in `tests/conformance/external.sh`. The `tools/e2e_run.py`
-registry already carries the suite in the full and release tiers; the
-runner SKIPs it wherever `probe.sh` says the harness cannot run.
+The suite is promoted (ticket b22102463f). `external.sh` lists
+`nginx-testnginx` in its `groups` array, so `make
+conformance-external` runs this group in the derived image behind the
+shared tap lock. The umbrella builds the image on demand on a machine
+that has podman but no image, then probes it. A failed probe reports
+`SKIP nginx-testnginx: <reason>` and the umbrella still exits 0. The
+standalone `make test-nginx-suite` target stays unchanged. The
+`tools/e2e_run.py` registry carries the suite in the full and release
+tiers; the runner SKIPs it wherever `probe.sh` says the harness cannot
+run.
+
+To demote the group, remove `nginx-testnginx` from the `groups` array
+in `tests/conformance/external.sh`. That is the only edit the demotion
+needs. To re-skip one run without editing anything, keep the image
+absent: the on-demand build fails or the probe reports SKIP, and the
+group prints its SKIP line.
 
 ## Triage
 

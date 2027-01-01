@@ -7,7 +7,7 @@ peer tools, so traffic never leaves the container namespace. The plan
 lives in the Fossil wiki page `Phase-7-Plan`.
 
 The external gates are not hermetic. `make conformance` stays hermetic:
-it never starts a container. `make conformance-external` runs the four
+it never starts a container. `make conformance-external` runs the eight
 external groups and prints PASS, FAIL, or SKIP per group.
 
 ## Layout
@@ -18,7 +18,7 @@ external groups and prints PASS, FAIL, or SKIP per group.
 | `Containerfile` | Builds the harness image from the pins |
 | `qemu/Containerfile` | Adds `qemu-system-x86` to the harness image for the guest gate |
 | `nginx/Containerfile` | Adds the pinned nginx, perl, and Test::Nginx tree for the nginx suite |
-| `setup.sh` | Builds and verifies all three images (`make tapnet-setup`) |
+| `setup.sh` | Builds and verifies all four images (`make tapnet-setup`) |
 | `probe.sh` | Prints `SKIP <target>: <reason>` when the machine cannot run the harness |
 | `run.sh` | Runs one command in the harness container with the fixed flag set |
 | `suite.sh` | Shared gate body for `test-packetdrill`, `test-tcpreq`, `test-scapy`, `test-fuzz` |
@@ -36,7 +36,7 @@ One command. It needs network access and podman, and no sudo.
 make tapnet-setup          # same as: bash tests/conformance/setup.sh
 ```
 
-`setup.sh` reads every pin from `tools.lock` and builds three images:
+`setup.sh` reads every pin from `tools.lock` and builds four images:
 
 1. `netkraft-tapnet:phase7` from `Containerfile`. It carries iproute2,
    nftables, ethtool, and tcpdump, plus packetdrill and tcpreq at their
@@ -75,6 +75,7 @@ then exits 0.
 | the container can open `/dev/net/tun` | Enable unprivileged user namespaces. |
 | `test-qemu-tap` only: the QEMU image carries `qemu-system-x86_64` | Rebuild it with `make tapnet-setup`. |
 | `test-nginx-suite` only: the nginx image carries `nginx`, `prove`, and the test tree | Rebuild it with: `bash tests/conformance/nginx/build-image.sh`. |
+| `test-curl-suite` only: the curl image carries the built curl, its sw servers, and the harness Perl modules | Rebuild it with: `bash tests/conformance/curl/build-image.sh`. |
 
 No gate uses sudo. Inside the container the harness is root in its own
 user and network namespace, so `NET_ADMIN` and `NET_RAW` are namespaced
@@ -123,7 +124,7 @@ ride on top of their pin and are verified inside the image:
 | --- | --- | --- |
 | `make test` | hermetic unit, CTFE, replay, and mediator self-test | runs |
 | `make conformance` | hermetic conformance gate, seven groups | runs |
-| `make conformance-external` | umbrella: tapnet, packetdrill, tcpreq, scapy | `SKIP <group>: <reason>`, exit 0 |
+| `make conformance-external` | umbrella: 8 groups, tapnet through curl-sw (see below) | `SKIP <group>: <reason>`, exit 0 |
 | `make test-tapnet` | ARP plus TCP echo smoke over one TAP | `SKIP test-tapnet: <reason>`, exit 0 |
 | `make test-packetdrill` | scripted handshake, window, timer, and close cases | SKIP, exit 0 |
 | `make test-tcpreq` | RFC 9293 MUST probes through the container firewall | SKIP, exit 0 |
@@ -135,9 +136,52 @@ ride on top of their pin and are verified inside the image:
 | `make tapnet-setup` | build both images | fails without podman |
 
 `make conformance-external` fails only on a FAIL. A SKIP is a report,
-not a failure, so a laptop with no podman passes the umbrella with four
-SKIP lines. The fuzzer and the QEMU tap gate stay out of the umbrella on
-purpose: the fuzzer is a long run, and the guest gate is a release run.
+not a failure, so a laptop with no podman passes the umbrella with
+eight SKIP lines. The fuzzer and the QEMU tap gate stay out of the
+umbrella on purpose: the fuzzer is a long run, and the guest gate is a
+release run.
+
+## Umbrella groups and runtime
+
+The umbrella runs these groups, in order, one at a time behind the
+shared tap lock:
+
+1. `tapnet`: ARP plus echo smoke, the same body as `make test-tapnet`.
+2. `packetdrill`, `tcpreq`, `scapy`, `scapy-v6`, `packetdrill-v6`: the
+   harness-image suites, run through `suite.sh`.
+3. `nginx-testnginx` and `curl-sw`: the promoted application suites
+   (ticket b22102463f). They run in their derived images, not the
+   harness image. The umbrella builds a missing derived image on
+   demand, probes it with the group's image key, then runs the suite
+   driver in it. A suite's own `gate.sh` cannot run here: it takes the
+   tap lock a second time and would wait for the umbrella forever.
+
+Runtime on the dev host, full 8-group run, images already built
+(recorded 2027-01-01, ticket b22102463f):
+
+| Group | Wall time |
+| --- | --- |
+| tapnet | 1 s |
+| packetdrill | 23 s |
+| tcpreq | 12 min 04 s |
+| scapy | 2 min 24 s |
+| scapy-v6 | 1 min 53 s |
+| packetdrill-v6 | 8 s |
+| nginx-testnginx | 32 s |
+| curl-sw | 24 s |
+| total | 17 min 50 s |
+
+`tcpreq` dominates with its protocol waits. The two promoted groups
+add about one minute to a run that was already close to 17 minutes,
+so the promotion does not change the umbrella's cost tier. A fresh
+machine pays two extra image builds on its first umbrella run:
+`nginx/build-image.sh` and `curl/build-image.sh`, minutes each. The
+full umbrella fits a nightly run, not a per-commit hook. CI keeps only
+the hermetic `make conformance` gate. `tools/e2e_run.py` keeps both
+suites in the full and release tiers. Promotion into the umbrella is
+the chosen tier placement (ticket b22102463f): the suite owners run
+the umbrella nightly or by hand, and nothing in the per-commit path
+waits on it.
 
 ## How a run works
 
