@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -676,6 +678,102 @@ static void test_sockopt_transparency(int lfd)
 #endif
 }
 
+/* Fork safety pin (ticket ef83ee7b32).
+ *
+ * fork() copies the shim tables but no NetKraft runtime thread. Before
+ * the fix, an in-policy dial in a forked child drove the copied stack
+ * and either hung or answered from zombie state, because no thread
+ * serviced the runtime. The atfork child handler now marks the runtime
+ * dead: an in-policy connect fails at once with ENODEV, an inherited
+ * promoted fd passes to glibc, and plain fds keep working.
+ *
+ * A worker hammers the mutex-heavy data path briefly first, so the
+ * fork follows real lock traffic. The worker joins before the fork to
+ * keep the child checks deterministic. In the child an alarm(2) makes
+ * any hang a loud failure: the default SIGALRM action kills the child,
+ * the parent sees a signal death, and the test fails. */
+static atomic_int g_fork_hammer_stop = 0;
+
+static void *fork_hammer_worker(void *arg)
+{
+	int lfd = (int)(intptr_t)arg;
+	struct pollfd pf = { .fd = lfd, .events = POLLIN };
+	/* poll() on a promoted fd takes g_nk_mu and pumps the shard on
+	 * every pass. It leaves no latched state behind, unlike recv(). */
+	while (!atomic_load_explicit(&g_fork_hammer_stop, memory_order_acquire))
+		(void)poll(&pf, 1, 1);
+	return NULL;
+}
+
+static void test_fork_child_safety(int lfd, int rpipe, int wpipe)
+{
+	if (!getenv("NETKRAFT_BACKEND"))
+		return;
+
+	/* Capture the stack address while the parent runtime is alive.
+	 * The listener binds port 3000, an in-policy destination when
+	 * NETKRAFT_CONNECT_TARGETS covers the loopback backend network. */
+	struct sockaddr_in lip = {0};
+	socklen_t llen = sizeof(lip);
+	assert(getsockname(lfd, (struct sockaddr *)&lip, &llen) == 0);
+	const int in_policy = getenv("NETKRAFT_CONNECT_TARGETS") != NULL;
+
+	pthread_t th;
+	atomic_store_explicit(&g_fork_hammer_stop, 0, memory_order_release);
+	assert(pthread_create(&th, NULL, fork_hammer_worker,
+	                      (void *)(intptr_t)lfd) == 0);
+	usleep(30000);
+	atomic_store_explicit(&g_fork_hammer_stop, 1, memory_order_release);
+	assert(pthread_join(th, NULL) == 0);
+
+	assert(write(wpipe, "F", 1) == 1);
+
+	pid_t kid = fork();
+	assert(kid >= 0);
+	if (kid == 0) {
+		signal(SIGALRM, SIG_DFL);
+		signal(SIGPIPE, SIG_IGN);
+		alarm(10);
+		if (in_policy) {
+			/* A dial the dead runtime must serve fails with
+			 * ENODEV at once. */
+			int cfd = socket(AF_INET, SOCK_STREAM, 0);
+			if (cfd < 0)
+				_exit(11);
+			errno = 0;
+			if (connect(cfd, (struct sockaddr *)&lip, llen) == 0)
+				_exit(12); /* zombie runtime answered */
+			if (errno != ENODEV)
+				_exit(13);
+			close(cfd);
+		}
+		/* The inherited promoted fd is demoted. The kernel answers
+		 * from the never-bound backing socket. */
+		char b = 0;
+		errno = 0;
+		if (read(lfd, &b, 1) != -1 || errno != ENOTCONN)
+			_exit(14);
+		errno = 0;
+		if (write(lfd, "x", 1) != -1 || errno != EPIPE)
+			_exit(15);
+		/* Plain pass-through fds still work in the child. */
+		char c = 0;
+		if (read(rpipe, &c, 1) != 1 || c != 'F')
+			_exit(16);
+		alarm(0);
+		_exit(0);
+	}
+	int st = 0;
+	assert(waitpid(kid, &st, 0) == kid);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		fprintf(stderr,
+		        "preload_test: ticket ef83ee7b32: forked child misbehaved: status=%d exited=%d code=%d signal=%d\n",
+		        st, WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+		        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+		assert(0);
+	}
+}
+
 int main(void)
 {
 	test_exact_bind_accept();
@@ -726,6 +824,9 @@ int main(void)
 
 	/* Socket option transparency on the promoted listener fd. */
 	test_sockopt_transparency(lfd);
+
+	/* Fork safety: the child must not drive the dead runtime. */
+	test_fork_child_safety(lfd, pfd[0], pfd[1]);
 
 	/* Register both the kernel pipe and TCP listener in one epoll instance. */
 	int ep = epoll_create1(EPOLL_CLOEXEC);
