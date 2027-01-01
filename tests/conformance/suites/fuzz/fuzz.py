@@ -762,7 +762,9 @@ def b_ipv6_exthdr(rng, w):
         new_nh = 43
     else:
         frag_off = rng.choice([0, 8, 0x1FFF])
-        ext = bytearray([orig_nh, 0, (frag_off >> 8) & 0xFF, frag_off & 0xFF, 0, 0, 0, 1])
+        ext = bytearray(
+            [orig_nh, 0, (frag_off >> 8) & 0xFF, frag_off & 0xFF, 0, 0, 0, 1]
+        )
         new_nh = 44
     if len(w) + len(ext) > MAX_WIRE:
         return False
@@ -784,6 +786,71 @@ def b_ipv6_icmp_type(rng, w):
     w[l4] = rng.choice([1, 2, 3, 4, 128, 129, 133, 134, 135, 136, 137, 255])
     w[l4 + 1] = rng.choice([0, 1, 2, 4])
     return True
+
+
+def b_icmp_quote(rng, w):
+    """Rewrite the frame as an ICMP error carrying a quoted TCP
+    header. The quote names random tuples and sequences, the RFC 5927
+    validation dimension. The branch repairs the outer ICMP checksum
+    itself: repair() covers transports but not IPv4 ICMP."""
+    if ip_present(w) and (w[14] >> 4) == 4 and len(w) >= 34:
+        inner = bytearray(40)
+        inner[0] = 0x45
+        put16(inner, 2, 40)
+        put16(inner, 4, rng.randrange(1 << 16))
+        inner[8] = rng.choice([0, 1, 64, 255])
+        inner[9] = 6
+        src, dst = bytes(w[26:30]), bytes(w[30:34])
+        if rng.random() < 0.5:
+            src, dst = dst, src
+        inner[12:16] = src
+        inner[16:20] = dst
+        put16(inner, 20, rng.randrange(1 << 16))
+        put16(inner, 22, rng.randrange(1 << 16))
+        put32(inner, 24, rng.randrange(1 << 32))
+        body = bytearray(8 + 40)
+        body[0] = 3
+        body[1] = rng.choice([0, 1, 2, 3, 4, 15])
+        put16(body, 6, rng.choice([0, 68, 576, 1280, 1400, 1500, 65535]))
+        body[8:] = inner
+        put16(body, 2, 0)
+        put16(body, 2, ones_sum(bytes(body)))
+        new = bytearray(w[:34])
+        new[14] = 0x45
+        put16(new, 16, 20 + len(body))
+        put16(new, 18, 0)
+        new[22] = 64
+        new[23] = 1
+        put16(new, 24, 0)
+        new += body
+        ip_cksum(new)
+        w[:] = new[:MAX_WIRE]
+        return True
+    if ipv6_present(w) and (w[14] >> 4) == 6 and len(w) >= 54:
+        inner = bytearray(48)
+        inner[0] = 0x60
+        put16(inner, 4, 8)
+        inner[6] = 6
+        inner[7] = rng.choice([0, 1, 64, 255])
+        inner[8:24] = bytes(w[22:38])
+        inner[24:40] = bytes(w[38:54])
+        put16(inner, 40, rng.randrange(1 << 16))
+        put16(inner, 42, rng.randrange(1 << 16))
+        put32(inner, 44, rng.randrange(1 << 32))
+        body = bytearray(8 + 48)
+        body[0] = 2
+        put32(body, 4, rng.choice([0, 68, 576, 1024, 1280, 1400, 1500, 0xFFFFFFFF]))
+        body[8:] = inner
+        put16(body, 2, 0)
+        pseudo = bytes(w[22:54]) + len(body).to_bytes(4, "big") + bytes([0, 0, 0, 58])
+        put16(body, 2, ones_sum(pseudo + bytes(body)))
+        new = bytearray(w[:54])
+        new[20] = 58
+        put16(new, 18, len(body))
+        new += body
+        w[:] = new[:MAX_WIRE]
+        return True
+    return False
 
 
 # Mutation branches, the second coverage dimension. Names are stable:
@@ -820,6 +887,7 @@ BRANCHES = [
     ("tcp.payload", b_tcp_payload),
     ("frag.first", b_frag_first),
     ("frag.nonfirst", b_frag_nonfirst),
+    ("icmp.quote", b_icmp_quote),
 ]
 BRANCH_NAMES = [name for name, _ in BRANCHES] + [
     "chk.repair",
@@ -1270,13 +1338,17 @@ def scapy_phase(net, seeds, seen):
     mark = net.mark()
     net.build6(TCP(sport=50141, dport=ECHO_PORT, flags="S", seq=SYN_SEQ))
     sa6 = net.wait_stack(
-        lambda r: (lambda t: t is not None and (int(t.flags) & 0x12) == 0x12)(tcp_of(r)),
+        lambda r: (lambda t: t is not None and (int(t.flags) & 0x12) == 0x12)(
+            tcp_of(r)
+        ),
         PROBE_WAIT,
     )
     if sa6 is not None:
         iss6 = int(tcp_of(sa6).seq)
         ack6 = (iss6 + 1) & 0xFFFFFFFF
-        net.build6(TCP(sport=50141, dport=ECHO_PORT, flags="A", seq=SYN_SEQ + 1, ack=ack6))
+        net.build6(
+            TCP(sport=50141, dport=ECHO_PORT, flags="A", seq=SYN_SEQ + 1, ack=ack6)
+        )
         time.sleep(0.15)
         net.build6(
             TCP(sport=50141, dport=ECHO_PORT, flags="PA", seq=SYN_SEQ + 1, ack=ack6)
@@ -1311,8 +1383,7 @@ def scapy_phase(net, seeds, seen):
         / ICMPv6EchoRequest(id=1, seq=1, data=b"rh0")
     )
     icmp_opt = bytes(
-        IPv6(src=PEER_IP6, dst=STACK_IP6)
-        / ICMPv6EchoRequest(id=1, seq=2, data=b"opt")
+        IPv6(src=PEER_IP6, dst=STACK_IP6) / ICMPv6EchoRequest(id=1, seq=2, data=b"opt")
     )[40:]
     dstopts_pkt = (
         Ether(dst=STACK_MAC, src=net.my_mac, type=0x86DD)
@@ -1638,7 +1709,11 @@ def session(args):
                         sport_off = loc4[1]
                     else:
                         loc6 = ipv6_l4_offsets(w_mut)
-                        if loc6 is not None and loc6[0] == 6 and loc6[2] >= loc6[1] + 20:
+                        if (
+                            loc6 is not None
+                            and loc6[0] == 6
+                            and loc6[2] >= loc6[1] + 20
+                        ):
                             sport_off = loc6[1]
                 if sport_off is not None:
                     # Fresh source port per SYN, so half-open children

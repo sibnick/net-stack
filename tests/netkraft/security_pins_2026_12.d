@@ -3,28 +3,35 @@
 // RFC 1948 keyed ISN (3d4afcaed1), RFC 5927 PMTU quote validation
 // (3610db37d5), RFC 6864 zero TX Identification (f8518e704f), ICMP
 // and ICMPv6 echo reply budgets (3294993c24), and RFC 5961
-// per-connection challenge-ACK throttling (b95ce8f8d8).
+// per-connection challenge-ACK throttling (b95ce8f8d8). The final
+// section carries the pattern pins of ticket d9a3da2cd1: ICMP
+// redirects, ghost ACK range, deep ext-header chains, IPv4 options,
+// cookie replay, fragment policy, URG policy, and the SACK shape.
 module netkraft.security_pins_2026_12;
 
 import netkraft.net.classify : PolicyState, SYN_COOKIE_EPOCH_MS, computeKeyedIsn;
 import netkraft.net.flow_table : FlowTuple;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4RxEvent, Ipv4Stack;
-import netkraft.net.ipv4.icmp : ICMP_CODE_FRAG_NEEDED;
+import netkraft.net.ipv4.icmp : ICMP_CODE_FRAG_NEEDED, ICMP_CODE_PORT_UNREACH;
 import netkraft.net.ipv4.pmtu : IPV4_MIN_MTU;
 import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6RxEvent, Ipv6Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
+import netkraft.net.tcp.options : MAX_SACK_BLOCKS;
+import netkraft.net.tcp.sack : SackScoreboard;
 import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.net.wire.checksum : icmpv6Checksum, internetChecksum,
     ipv6TransportChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE, writeU32BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, ETH_P_IPV6, EthHeader, ICMP_DEST_UNREACH, ICMP_ECHO_REPLY,
     ICMP_ECHO_REQUEST, IPPROTO_ICMP, IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP,
-    Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_PSH, TCP_RST,
-    TCP_SYN, TcpHeader, parseIpv4Header, parseTcpHeader, writeEthHeader,
-    writeIpv4Header, writeTcpHeader;
-import netkraft.net.wire.ipv6 : ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST,
-    ICMPV6_PACKET_TOO_BIG, IPPROTO_ICMPV6, IPV6_HLEN, IPV6_MIN_MTU,
-    Ipv6Header, writeIpv6Header;
+    Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_PSH,
+    TCP_RST, TCP_SYN, TCP_URG, TcpHeader, parseIpv4Header, parseTcpHeader,
+    writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.ipv6 : ExtHdrVerdict, ICMPV6_DEST_UNREACH, ICMPV6_ECHO_REPLY,
+    ICMPV6_ECHO_REQUEST, ICMPV6_PACKET_TOO_BIG, ICMPV6_PARAM_PROBLEM,
+    ICMPV6_PP_UNKNOWN_OPT, IPPROTO_DSTOPTS, IPPROTO_FRAGMENT,
+    IPPROTO_ICMPV6, IPV6_HLEN, IPV6_MAX_EXT_HEADERS, IPV6_MIN_MTU, Ipv6Header,
+    walkIpv6ExtHeaders, writeIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.posix.socket;
 
@@ -886,8 +893,8 @@ private size_t makeEchoFrame6(ubyte[] frame)
     writeU16BE(frame[io + 6 .. io + 8], 1); // echo seq
     static immutable ubyte[4] echoPayload6 = [10, 11, 12, 13];
     frame[io + 8 .. io + 12] = echoPayload6[];
-    writeU16BE(frame[io + 2 .. io + 4],
-            icmpv6Checksum(PEER_IP6, LOCAL_IP6, frame[io .. io + icmpLen]));
+    writeU16BE(frame[io + 2 .. io + 4], icmpv6Checksum(PEER_IP6, LOCAL_IP6,
+            frame[io .. io + icmpLen]));
     return frameLen;
 }
 
@@ -1164,4 +1171,748 @@ unittest
     }
     assert(acks == 2);
     assert(ackSeen == 6005);
+}
+
+// ---------------------------------------------------------------------------
+// Ticket d9a3da2cd1: wire-pattern pins from the 2026-12 evaluation
+// (wiki Security-Vuln-Eval-2026-12). Items covered here: ICMP and
+// ICMPv6 Redirect (3, 10), ghost ACK range (4), deep extension-header
+// chains (5), IPv4 options (6), SYN-cookie replay bounds (7), fragment
+// policy (9), forged-ICMP-never-reaches-a-socket, URG receive policy,
+// and the adversarial SACK shape (16). Items 1, 2, 13, 14, and 15 are
+// pinned by the sections above. The scapy suites add the wire halves.
+// ---------------------------------------------------------------------------
+
+enum ubyte ICMP_REDIRECT = 5; // RFC 792: host redirect
+enum ubyte ICMPV6_REDIRECT = 137; // RFC 4861 4.2
+
+/// Builds one Ethernet/IPv4/TCP frame with IPv4 header options, TCP
+/// options, payload, and an urgent pointer. Only used fields are set.
+private size_t makeTcpOptFrame(const ref ubyte[4] srcIp, ushort srcPort,
+        const ref ubyte[4] dstIp, ushort dstPort, uint seq, uint ack, ubyte flags,
+        ushort window, const(ubyte)[] payload, const(ubyte)[] ipOptions,
+        const(ubyte)[] tcpOptions, ushort urp, ubyte[] frame)
+{
+    immutable size_t ihlBytes = IPV4_HLEN_MIN + ipOptions.length;
+    immutable size_t tcpLen = TCP_HLEN_MIN + tcpOptions.length + payload.length;
+    immutable size_t frameLen = ETH_HLEN + ihlBytes + tcpLen;
+    if (frame.length < frameLen)
+        return 0;
+    frame[0 .. frameLen] = 0;
+
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IP);
+    Ipv4Header ip;
+    ip.setVersionIhl(4, cast(ubyte)(ihlBytes / 4));
+    ip.totalLength(cast(ushort)(ihlBytes + tcpLen));
+    ip.ttl = 64;
+    ip.protocol = IPPROTO_TCP;
+    ip.srcAddr = srcIp;
+    ip.dstAddr = dstIp;
+    auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV4_HLEN_MIN]);
+    assert(writeEthHeader(fs, eth) && writeIpv4Header(fs, ip));
+    frame[ETH_HLEN + IPV4_HLEN_MIN .. ETH_HLEN + ihlBytes] = ipOptions[];
+
+    immutable size_t off = ETH_HLEN + ihlBytes;
+    TcpHeader th;
+    th.srcPort(srcPort);
+    th.dstPort(dstPort);
+    th.seqNum(seq);
+    th.ackNum(ack);
+    th.setDataOffset(cast(ubyte)((TCP_HLEN_MIN + tcpOptions.length) / 4));
+    th.flags = flags;
+    th.window(window);
+    th.urgentPtr(urp);
+    th.checksum(0);
+    auto ts = MutPacketSlice(frame[off .. off + TCP_HLEN_MIN]);
+    assert(writeTcpHeader(ts, th));
+    frame[off + TCP_HLEN_MIN .. off + TCP_HLEN_MIN + tcpOptions.length] = tcpOptions[];
+    frame[off + TCP_HLEN_MIN + tcpOptions.length .. off + tcpLen] = payload[];
+    writeU16BE(frame[off + 16 .. off + 18], tcpChecksum(srcIp, dstIp, frame[off .. off + tcpLen]));
+    writeU16BE(frame[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(frame[ETH_HLEN .. ETH_HLEN + ihlBytes]));
+    return frameLen;
+}
+
+/// Builds one Ethernet/IPv6/TCP data frame with a correct checksum.
+private size_t makeTcp6DataFrame(ushort srcPort, ushort dstPort, uint seq,
+        uint ack, ubyte flags, ushort window, const(ubyte)[] payload, ubyte[] frame)
+{
+    immutable size_t tcpLen = TCP_HLEN_MIN + payload.length;
+    immutable size_t frameLen = ETH_HLEN + IPV6_HLEN + tcpLen;
+    if (frame.length < frameLen)
+        return 0;
+    frame[0 .. frameLen] = 0;
+
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IPV6);
+    Ipv6Header ip6;
+    ip6.setVerTcFlow(6, 0, 0);
+    ip6.payloadLength = cast(ushort) tcpLen;
+    ip6.nextHeader = IPPROTO_TCP;
+    ip6.hopLimit = 64;
+    ip6.srcAddr = PEER_IP6;
+    ip6.dstAddr = LOCAL_IP6;
+    TcpHeader th;
+    th.srcPort(srcPort);
+    th.dstPort(dstPort);
+    th.seqNum(seq);
+    th.ackNum(ack);
+    th.setDataOffset(5);
+    th.flags = flags;
+    th.window(window);
+    th.checksum(0);
+    auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN]);
+    assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+    immutable size_t off = ETH_HLEN + IPV6_HLEN;
+    auto ts = MutPacketSlice(frame[off .. off + TCP_HLEN_MIN]);
+    assert(writeTcpHeader(ts, th));
+    frame[off + TCP_HLEN_MIN .. off + tcpLen] = payload[];
+    writeU16BE(frame[off + 16 .. off + 18], ipv6TransportChecksum(PEER_IP6,
+            LOCAL_IP6, IPPROTO_TCP, frame[off .. off + tcpLen]));
+    return frameLen;
+}
+
+/// Sets the IPv4 flags and fragment-offset field on a built frame and
+/// repairs the header checksum. Bit 0x2000 is the MF flag.
+private void setIpv4Frag(ubyte[] frame, ushort flagsAndOffset)
+{
+    writeU16BE(frame[ETH_HLEN + 6 .. ETH_HLEN + 8], flagsAndOffset);
+    writeU16BE(frame[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(frame[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
+}
+
+@("Redirect: an IPv4 ICMP Redirect gets no reply and changes no state")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(false, false));
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+
+    // Host redirect (type 5 code 1) naming the peer as new gateway.
+    immutable size_t frameLen = ETH_HLEN + 56; // 20 IP + 8 + 12 + 16 quoted
+    rx[0 .. frameLen] = 0;
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IP);
+    Ipv4Header ip;
+    ip.setVersionIhl(4, 5);
+    ip.totalLength(56); // 20 IP + 36 ICMP body
+    ip.ttl = 64;
+    ip.protocol = IPPROTO_ICMP;
+    ip.srcAddr = PEER_IP;
+    ip.dstAddr = LOCAL_IP;
+    auto fs = MutPacketSlice(rx[0 .. ETH_HLEN + IPV4_HLEN_MIN]);
+    assert(writeEthHeader(fs, eth) && writeIpv4Header(fs, ip));
+    immutable size_t io = ETH_HLEN + IPV4_HLEN_MIN;
+    rx[io] = ICMP_REDIRECT;
+    rx[io + 1] = 1;
+    rx[io + 4 .. io + 8] = PEER_IP[]; // new gateway
+    rx[io + 8 .. io + 12] = PEER_IP[]; // destination host
+    static immutable ubyte[4] netmask = [255, 255, 255, 0];
+    rx[io + 12 .. io + 16] = netmask[]; // netmask
+    rx[io + 16] = 0x45; // quoted header start (RFC 792 §4)
+    writeU16BE(rx[io + 2 .. io + 4], internetChecksum(rx[io .. io + 36]));
+    writeU16BE(rx[ETH_HLEN + 10 .. ETH_HLEN + 12],
+            internetChecksum(rx[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
+
+    auto r = e.stack.receiveFrame(rx[0 .. frameLen], 4000, tx[]);
+    assert(r.event == Ipv4RxEvent.dropped);
+    assert(r.txLen == 0);
+    // No PMTU entry and no ARP change: the redirect is inert.
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 4000) == 1500);
+    ubyte[6] mac;
+    assert(e.stack.arp.lookup(PEER_IP, 4001, mac));
+    assert(mac == PEER_MAC);
+}
+
+@("Redirect: an ICMPv6 Redirect type 137 is ignored without a reply")
+unittest
+{
+    auto stack = makeStack6();
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable size_t icmpLen = 24; // 8 fixed bytes + 16-byte target
+    immutable size_t frameLen = ETH_HLEN + IPV6_HLEN + icmpLen;
+    rx[0 .. frameLen] = 0;
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IPV6);
+    Ipv6Header ip6;
+    ip6.setVerTcFlow(6, 0, 0);
+    ip6.payloadLength = cast(ushort) icmpLen;
+    ip6.nextHeader = IPPROTO_ICMPV6;
+    ip6.hopLimit = 64;
+    ip6.srcAddr = PEER_IP6;
+    ip6.dstAddr = LOCAL_IP6;
+    auto fs = MutPacketSlice(rx[0 .. ETH_HLEN + IPV6_HLEN]);
+    assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+    immutable size_t io = ETH_HLEN + IPV6_HLEN;
+    rx[io] = ICMPV6_REDIRECT;
+    rx[io + 8 .. io + 24] = PEER_IP6[]; // target address
+    writeU16BE(rx[io + 2 .. io + 4], icmpv6Checksum(PEER_IP6, LOCAL_IP6, rx[io .. io + icmpLen]));
+
+    auto r = stack.receiveFrame(rx[0 .. frameLen], 4000, tx[]);
+    assert(r.event == Ipv6RxEvent.dropped);
+    assert(r.txLen == 0);
+    assert(stack.pmtu.getMtu(PEER_IP6, 1500, 4000) == 1500);
+}
+
+@("Ghost ACK: an ACK below SND.UNA or above SND.NXT never moves SND.UNA")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 47500, 1000, 500, tx[]);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    static immutable ubyte[4] data4 = [1, 2, 3, 4];
+
+    uint iss0, una, nxt, rcv;
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(una == iss + 1 && nxt == iss + 1 && rcv == 1001);
+
+    // Data with an ACK far below SND.UNA: the data is in window and
+    // delivered, but the stale ACK cannot rewind SND.UNA.
+    size_t n = makeTcpDataFrame(PEER_IP, 47500, LOCAL_IP, 8080, 1001,
+            iss - 5000, TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    assert(n > 0);
+    assert(e.tbl.ingest(rx[0 .. n], 510, tx[]) == 0);
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(una == iss + 1);
+    assert(rcv == 1005);
+    ubyte[16] buf;
+    size_t rlen;
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.ok);
+    assert(rlen == 4 && buf[0 .. 4] == data4[]);
+
+    // A pure ACK far above SND.NXT: ignored, no reply, no state move.
+    n = makeTcpDataFrame(PEER_IP, 47500, LOCAL_IP, 8080, 1005, nxt + 100000,
+            TCP_ACK, 16384, null, rx[]);
+    assert(n > 0);
+    assert(e.tbl.ingest(rx[0 .. n], 511, tx[]) == 0);
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(una == iss + 1 && nxt == iss + 1);
+
+    // An ACK equal to SND.UNA also cannot change anything (RFC 5961
+    // validation uses strict greater-than).
+    n = makeTcpDataFrame(PEER_IP, 47500, LOCAL_IP, 8080, 1005, una,
+            TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 512, tx[]);
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(una == iss + 1 && rcv == 1009);
+}
+
+@("IPv4 options: a SYN with record-route and timestamp gets an IHL 5 SYN,ACK")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+
+    // 24 option bytes push IHL to 11: record route, timestamp, NOPs.
+    static immutable ubyte[24] ipOpts = [
+        0x07, 0x0C, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // record route
+        0x06, 0x0A, 0x04, 0x00,
+        0, 0, 0, 1, // timestamp
+        0x01,
+        0x01 // NOP padding
+    ];
+    size_t n = makeTcpOptFrame(PEER_IP, 47600, LOCAL_IP, 8080, 8000, 0,
+            TCP_SYN, 16384, null, ipOpts[], null, 0, rx[]);
+    assert(n > 0);
+    size_t txLen = e.tbl.ingest(rx[0 .. n], 1200, tx[]);
+    assert(txLen > 0);
+    // The reply never echoes the options: its header is the minimum.
+    assert(parseTxIpv4(tx[0 .. txLen]).ihl() == 5);
+    assert(txLen == ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN + 4);
+
+    // The connection still works: options were skipped, not stored.
+    TcpHeader sa = parseTxTcp(tx[0 .. txLen]);
+    immutable uint iss = sa.seqNum();
+    n = makeTcpFrame(PEER_IP, 47600, LOCAL_IP, 8080, 8001, iss + 1, TCP_ACK, 16384, rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 1201, tx[]) == 0);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    static immutable ubyte[4] data4 = [7, 8, 9, 10];
+    n = makeTcpDataFrame(PEER_IP, 47600, LOCAL_IP, 8080, 8001, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 1202, tx[]) == 0);
+    ubyte[16] buf;
+    size_t rlen;
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.ok);
+    assert(rlen == 4 && buf[0 .. 4] == data4[]);
+}
+
+@("SYN cookie: a replayed ACK respawns a child only after the child is gone")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    e.policy.synCookieEnabled = true;
+    e.policy.setLoadLevel(3);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+
+    // Cookie handshake on port 60010: the SYN,ACK number is the cookie.
+    size_t n = makeTcpFrame(PEER_IP, 60010, LOCAL_IP, 8080, 4000, 0, TCP_SYN, 16384, rx[]);
+    assert(n > 0);
+    assert(e.tbl.ingest(rx[0 .. n], 1000, tx[]) > 0);
+    immutable uint cookie = parseTxTcp(tx[0 .. 64]).seqNum();
+    n = makeTcpFrame(PEER_IP, 60010, LOCAL_IP, 8080, 4001, cookie + 1, TCP_ACK, 16384, rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 1001, tx[]) == 0);
+    assert(e.policy.stats.synCookieValid == 1);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+
+    // Replay while the child slot lives: it routes to the child, so no
+    // second child spawns and the valid counter stays put.
+    assert(e.tbl.ingest(rx[0 .. n], 1002, tx[]) == 0);
+    assert(e.policy.stats.synCookieValid == 1);
+    ubyte[16] buf;
+    size_t rlen;
+    int cfdDup;
+    assert(e.tbl.accept(e.listenFd, cfdDup, peerOut, peerPort) == SocketError.wouldBlock);
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.wouldBlock);
+
+    // An edge RST removes the child. The next valid ACK now finds the
+    // listener and respawns exactly one child inside the epoch window.
+    n = makeTcpFrame(PEER_IP, 60010, LOCAL_IP, 8080, 4001, cookie + 1,
+            TCP_RST | TCP_ACK, 16384, rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 1003, tx[]) == 0);
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.connReset);
+    n = makeTcpFrame(PEER_IP, 60010, LOCAL_IP, 8080, 4001, cookie + 1, TCP_ACK, 16384, rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 1004, tx[]) == 0);
+    assert(e.policy.stats.synCookieValid == 2);
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+}
+
+@("SYN cookie: an ACK replay past the epoch window is rejected and never spawns")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    e.policy.synCookieEnabled = true;
+    e.policy.setLoadLevel(3);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+
+    size_t n = makeTcpFrame(PEER_IP, 60011, LOCAL_IP, 8080, 5000, 0, TCP_SYN, 16384, rx[]);
+    assert(n > 0);
+    assert(e.tbl.ingest(rx[0 .. n], 1000, tx[]) > 0);
+    immutable uint cookie = parseTxTcp(tx[0 .. 64]).seqNum();
+
+    // Three epochs later the cookie epoch bits no longer match.
+    n = makeTcpFrame(PEER_IP, 60011, LOCAL_IP, 8080, 5001, cookie + 1, TCP_ACK, 16384, rx[]);
+    e.tbl.ingest(rx[0 .. n], 1000 + 3 * SYN_COOKIE_EPOCH_MS, tx[]);
+    assert(e.policy.stats.synCookieInvalid == 1);
+    assert(e.policy.stats.synCookieValid == 0);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.wouldBlock);
+
+    // A fresh handshake inside the window still completes.
+    n = makeTcpFrame(PEER_IP, 60012, LOCAL_IP, 8080, 6000, 0, TCP_SYN, 16384, rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 1001, tx[]) > 0);
+    immutable uint cookie2 = parseTxTcp(tx[0 .. 64]).seqNum();
+    n = makeTcpFrame(PEER_IP, 60012, LOCAL_IP, 8080, 6001, cookie2 + 1, TCP_ACK, 16384, rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 1002, tx[]) == 0);
+    assert(e.policy.stats.synCookieValid == 1);
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+}
+
+@("Forged ICMP: ICMP errors never reach socket state or the read queue")
+unittest
+{
+    // v4: a valid in-window quote clamps PMTU only. The live socket
+    // keeps its sequence state and still delivers later data.
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 47700, 1000, 500, tx[]);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    static immutable ubyte[4] data4 = [1, 2, 3, 4];
+    // Put four bytes in flight so the send window is non-empty and a
+    // quoted sequence can be checked against it.
+    size_t written, segLen;
+    assert(e.tbl.send(cfd, data4[], 505, tx[], written, segLen) == SocketError.ok);
+    size_t n = makeFragNeededFrame(PEER_IP, 1400, IPPROTO_TCP, LOCAL_IP, 8080,
+            PEER_IP, peerPort, iss + 1, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 510, tx[]);
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 510) == 1400);
+    uint iss0, una, nxt, rcv;
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(una == iss + 1 && nxt == iss + 5 && rcv == 1001);
+    ubyte[16] buf;
+    size_t rlen;
+    n = makeTcpDataFrame(PEER_IP, 47700, LOCAL_IP, 8080, 1001, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 511, tx[]) == 0);
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.ok);
+    assert(rlen == 4 && buf[0 .. 4] == data4[]);
+
+    // Cross-family: a v4 quote naming the ports of a live v6
+    // connection matches nothing, because v6 slots live in the v6
+    // tuple domain only.
+    SecEnv6 e6;
+    assert(e6.setup());
+    assert(e6.listenLocal6() >= 0);
+    immutable uint iss6 = handshakeIss6(e6.tbl, 47800, 2000, 500, tx[]);
+    int cfd6;
+    ubyte[16] peerOut6;
+    assert(e6.tbl.acceptV6(e6.listenFd6, cfd6, peerOut6, peerPort) == SocketError.ok);
+    n = makeFragNeededFrame(PEER_IP, 1400, IPPROTO_TCP, LOCAL_IP, 443, PEER_IP, 47800, 2001, rx[]);
+    assert(n > 0);
+    e6.tbl.ingest(rx[0 .. n], 512, tx[]);
+    assert(e6.stack4.pmtu.getMtu(PEER_IP, 1500, 512) == 1500);
+    assert(e6.stack6.pmtu.getMtu(PEER_IP6, 1500, 512) == 1500);
+    assert(e6.tbl.seqOf(cfd6, iss0, una, nxt, rcv));
+    assert(una == iss6 + 1 && nxt == iss6 + 1 && rcv == 2001);
+    n = makeTcp6DataFrame(47800, 443, 2001, iss6 + 1, TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    assert(e6.tbl.ingest(rx[0 .. n], 513, tx[]) == 0);
+    assert(e6.tbl.recv(cfd6, buf[], rlen) == SocketError.ok);
+    assert(rlen == 4 && buf[0 .. 4] == data4[]);
+}
+
+@("Fragments: IPv4 fragments never reach transport handling")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 47900, 1000, 500, tx[]);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    static immutable ubyte[4] data4 = [1, 2, 3, 4];
+
+    // A SYN carrying MF must not create a second child.
+    size_t n = makeTcpFrame(PEER_IP, 47910, LOCAL_IP, 8080, 3000, 0, TCP_SYN, 16384, rx[]);
+    assert(n > 0);
+    setIpv4Frag(rx[0 .. n], 0x2000); // MF set, offset 0
+    assert(e.tbl.ingest(rx[0 .. n], 510, tx[]) == 0);
+    int cfdFrag;
+    assert(e.tbl.accept(e.listenFd, cfdFrag, peerOut, peerPort) == SocketError.wouldBlock);
+
+    // Data with MF set or a nonzero offset is dropped silently on the
+    // live connection; receive-buffer state cannot move.
+    uint iss0, una, nxt, rcv;
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    n = makeTcpDataFrame(PEER_IP, 47900, LOCAL_IP, 8080, 1001, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    assert(n > 0);
+    setIpv4Frag(rx[0 .. n], 0x2000);
+    assert(e.tbl.ingest(rx[0 .. n], 511, tx[]) == 0);
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(rcv == 1001);
+    n = makeTcpDataFrame(PEER_IP, 47900, LOCAL_IP, 8080, 1001, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    setIpv4Frag(rx[0 .. n], 1); // offset 8 bytes, MF clear
+    assert(e.tbl.ingest(rx[0 .. n], 512, tx[]) == 0);
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(rcv == 1001);
+
+    // A tiny 8-byte tail fragment is dropped at the IPv4 layer.
+    n = makeTcpDataFrame(PEER_IP, 47900, LOCAL_IP, 8080, 1005, iss + 1, TCP_ACK,
+            16384, data4[0 .. 2], rx[]);
+    assert(n > 0);
+    setIpv4Frag(rx[0 .. n], 0x0001); // offset 8, last fragment
+    assert(e.tbl.ingest(rx[0 .. n], 513, tx[]) == 0);
+
+    // Unfragmented data still flows: the connection stayed intact.
+    n = makeTcpDataFrame(PEER_IP, 47900, LOCAL_IP, 8080, 1001, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 514, tx[]) == 0);
+    ubyte[16] buf;
+    size_t rlen;
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.ok);
+    assert(rlen == 4 && buf[0 .. 4] == data4[]);
+}
+
+@("Fragments: an IPv6 Fragment Header drops silently end to end")
+unittest
+{
+    auto stack = makeStack6();
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+
+    // Echo request behind an atomic Fragment Header (offset 0, MF 0).
+    immutable size_t icmpLen = 12;
+    immutable size_t frameLen = ETH_HLEN + IPV6_HLEN + 8 + icmpLen;
+    rx[0 .. frameLen] = 0;
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IPV6);
+    Ipv6Header ip6;
+    ip6.setVerTcFlow(6, 0, 0);
+    ip6.payloadLength = cast(ushort)(8 + icmpLen);
+    ip6.nextHeader = IPPROTO_FRAGMENT;
+    ip6.hopLimit = 64;
+    ip6.srcAddr = PEER_IP6;
+    ip6.dstAddr = LOCAL_IP6;
+    auto fs = MutPacketSlice(rx[0 .. ETH_HLEN + IPV6_HLEN]);
+    assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+    immutable size_t fo = ETH_HLEN + IPV6_HLEN;
+    rx[fo] = IPPROTO_ICMPV6; // next header after the fragment header
+    immutable size_t io = fo + 8;
+    rx[io] = ICMPV6_ECHO_REQUEST;
+    writeU16BE(rx[io + 4 .. io + 6], 0x1111);
+    auto r = stack.receiveFrame(rx[0 .. frameLen], 500, tx[]);
+    assert(r.event == Ipv6RxEvent.dropped);
+    assert(r.txLen == 0);
+
+    // A Fragment Header deeper in the chain is a duplicate shape and
+    // drops silently as well at walker level.
+    ip6.nextHeader = IPPROTO_DSTOPTS;
+    static immutable ubyte[16] chain = [
+        IPPROTO_FRAGMENT, 0, 1, 0, 0, 0, 0, 0, // PadN then next FH
+        IPPROTO_TCP, 0, 0, 0, 0, 0, 0,
+        0 // fragment header body
+    ];
+    assert(walkIpv6ExtHeaders(ip6, chain[]).verdict == ExtHdrVerdict.dropSilent);
+}
+
+/// Asserts the stack stayed silent or answered with a pure ACK.
+private void assertAckOrSilent(size_t txLen, const(ubyte)[] tx)
+{
+    if (txLen == 0)
+        return;
+    assert(parseTxTcp(tx[0 .. txLen]).flags == TCP_ACK);
+}
+
+@("URG: urgent data arrives in band and the urgent pointer is ignored")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 48000, 7000, 1100, tx[]);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    static immutable ubyte[4] data4 = [1, 2, 3, 4];
+
+    // A PSH segment with URG and urgent pointer 1: the four bytes are
+    // ordinary in-band data. No out-of-band split exists.
+    size_t n = makeTcpOptFrame(PEER_IP, 48000, LOCAL_IP, 8080, 7001, iss + 1,
+            TCP_ACK | TCP_PSH | TCP_URG, 16384, data4[], null, null, 1, rx[]);
+    assert(n > 0);
+    assert(e.tbl.ingest(rx[0 .. n], 1102, tx[]) == 0);
+    uint iss0, una, nxt, rcv;
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(una == iss + 1 && rcv == 7005);
+    ubyte[16] buf;
+    size_t rlen;
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.ok);
+    assert(rlen == 4 && buf[0 .. 4] == data4[]);
+
+    // Normal flow continues after the urgent segment. The delayed-ACK
+    // rule may flush the pending ACK for the first segment here.
+    n = makeTcpDataFrame(PEER_IP, 48000, LOCAL_IP, 8080, 7005, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, data4[], rx[]);
+    assertAckOrSilent(e.tbl.ingest(rx[0 .. n], 1103, tx[]), tx[]);
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.ok);
+    assert(rlen == 4 && buf[0 .. 4] == data4[]);
+}
+
+@("Ext chain: a Param Problem pointer past byte 255 stays exact")
+unittest
+{
+    // Seven 32-byte Destination Options headers plus one 40-byte
+    // header. Depth 8 equals IPV6_MAX_EXT_HEADERS and must be walked.
+    static assert(IPV6_MAX_EXT_HEADERS == 8);
+    ubyte[272] chain = 0;
+    foreach (i; 0 .. 7)
+    {
+        chain[i * 32 + 0] = IPPROTO_DSTOPTS;
+        chain[i * 32 + 1] = 3; // 32 bytes
+        chain[i * 32 + 2] = 1; // PadN
+        chain[i * 32 + 3] = 28;
+    }
+    chain[7 * 32 + 0] = IPPROTO_ICMPV6;
+    chain[7 * 32 + 1] = 4; // 40 bytes
+    chain[7 * 32 + 2] = 0x85; // unknown option, action bits 10
+    chain[7 * 32 + 3] = 0;
+    chain[7 * 32 + 4] = 1; // PadN fills the header
+    chain[7 * 32 + 5] = cast(ubyte)(7 * 32 + 40 - (7 * 32 + 4));
+
+    Ipv6Header ip6;
+    ip6.setVerTcFlow(6, 0, 0);
+    ip6.hopLimit = 64;
+    ip6.nextHeader = IPPROTO_DSTOPTS;
+    ip6.dstAddr = LOCAL_IP6;
+    auto w = walkIpv6ExtHeaders(ip6, chain[0 .. 264]);
+    assert(w.verdict == ExtHdrVerdict.dropParamProb2);
+    assert(w.paramProblemCode == ICMPV6_PP_UNKNOWN_OPT);
+    // 40 fixed bytes + 224 chain bytes + 2 into the final header.
+    assert(w.paramProblemOffset == 266);
+
+    // One deeper shape (8 headers, 48-byte tail) puts the option at
+    // packet offset 268. A u8 pointer field would report 12 here.
+    ubyte[272] chainB = 0;
+    chainB[0 .. 224] = chain[0 .. 224];
+    chainB[7 * 32 + 0] = IPPROTO_ICMPV6;
+    chainB[7 * 32 + 1] = 5; // 48 bytes
+    chainB[7 * 32 + 2] = 1; // PadN
+    chainB[7 * 32 + 3] = 0;
+    chainB[7 * 32 + 4] = 0x85;
+    chainB[7 * 32 + 5] = 0;
+    chainB[7 * 32 + 6] = 1;
+    chainB[7 * 32 + 7] = cast(ubyte)(272 - (7 * 32 + 6));
+    auto wB = walkIpv6ExtHeaders(ip6, chainB[]);
+    assert(wB.verdict == ExtHdrVerdict.dropParamProb2);
+    assert(wB.paramProblemOffset == 268);
+
+    // End to end: the Param Problem reply carries the exact pointer.
+    auto stack = makeStack6();
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable size_t icmpLen = 12;
+    immutable size_t frameLen = ETH_HLEN + IPV6_HLEN + 264 + icmpLen;
+    rx[0 .. frameLen] = 0;
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IPV6);
+    ip6.payloadLength = cast(ushort)(264 + icmpLen);
+    ip6.srcAddr = PEER_IP6;
+    auto fs = MutPacketSlice(rx[0 .. ETH_HLEN + IPV6_HLEN]);
+    assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+    rx[ETH_HLEN + IPV6_HLEN .. ETH_HLEN + IPV6_HLEN + 264] = chain[0 .. 264];
+    immutable size_t io = ETH_HLEN + IPV6_HLEN + 264;
+    rx[io] = ICMPV6_ECHO_REQUEST;
+    writeU16BE(rx[io + 4 .. io + 6], 0x2222);
+    auto r = stack.receiveFrame(rx[0 .. frameLen], 3000, tx[]);
+    assert(r.event == Ipv6RxEvent.icmpv6ErrorTx);
+    assert(r.txLen > 0);
+    immutable size_t t = ETH_HLEN + IPV6_HLEN;
+    assert(tx[t] == ICMPV6_PARAM_PROBLEM);
+    assert(tx[t + 1] == ICMPV6_PP_UNKNOWN_OPT);
+    immutable uint ptr = (cast(uint) tx[t + 4] << 24) | (
+            cast(uint) tx[t + 5] << 16) | (cast(uint) tx[t + 6] << 8) | tx[t + 7];
+    assert(ptr == 266);
+}
+
+@("SACK: a five-block reversed option cannot break the scoreboard or the connection")
+unittest
+{
+    // Unit level: reversed, empty, and over-full inserts cannot push
+    // the scoreboard past MAX_SACK_BLOCKS blocks.
+    SackScoreboard sb;
+    assert(!sb.insert(200, 100)); // backwards
+    assert(!sb.insert(150, 150)); // empty
+    foreach (k; 0 .. 12)
+    {
+        // Disjoint MSS-48-shaped slivers: the newest four must stay.
+        assert(sb.insert(cast(uint)(1000 + k * 1000), cast(uint)(1048 + k * 1000)));
+    }
+    assert(sb.n == MAX_SACK_BLOCKS);
+    assert(sb.blocks[3].left == 12000); // rightmost block never dropped
+    foreach (k; 0 .. cast(int) sb.n - 1)
+    {
+        assert(sb.blocks[k].left < sb.blocks[k].right);
+        assert(sb.blocks[k].right <= sb.blocks[k + 1].left);
+    }
+    static assert(MAX_SACK_BLOCKS == 4);
+
+    // Socket level: MSS 48 handshake, then a five-block reversed SACK
+    // option and a legal-length reversed block. The oversized option
+    // is ignored by the parser. Either way the connection stays
+    // recoverable and in-window data is delivered.
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    static immutable ubyte[4] mss48 = [2, 4, 0, 48];
+    size_t n = makeTcpOptFrame(PEER_IP, 48100, LOCAL_IP, 8080, 9000, 0,
+            TCP_SYN, 16384, null, null, mss48[], 0, rx[]);
+    assert(n > 0);
+    size_t txLen = e.tbl.ingest(rx[0 .. n], 1300, tx[]);
+    assert(txLen > 0);
+    immutable uint iss = parseTxTcp(tx[0 .. txLen]).seqNum();
+    n = makeTcpFrame(PEER_IP, 48100, LOCAL_IP, 8080, 9001, iss + 1, TCP_ACK, 16384, rx[]);
+    assert(e.tbl.ingest(rx[0 .. n], 1301, tx[]) == 0);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+
+    // A 60-byte TCP header holds only 40 option bytes. The option
+    // claims length 42 with five reversed blocks, so its body runs
+    // past the header: the parser must not read out of bounds.
+    ubyte[40] sack5 = 0;
+    sack5[0] = 4;
+    sack5[1] = 42;
+    foreach (k; 0 .. 5)
+    {
+        immutable size_t o = 2 + k * 8;
+        if (o + 8 > sack5.length)
+            break; // the last block is cut by the header bound
+        writeU32BE(sack5[o .. o + 4], 7000 + k);
+        writeU32BE(sack5[o + 4 .. o + 8], 7000 - k); // reversed
+    }
+    static immutable ubyte[12] sackRev = [4, 10, 0, 0, 2, 0, 0, 0, 1, 124, 1, 1];
+    static immutable ubyte[4] data4 = [1, 2, 3, 4];
+    uint iss0, una, nxt, rcv;
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+
+    n = makeTcpOptFrame(PEER_IP, 48100, LOCAL_IP, 8080, rcv, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, data4[], null, sack5[], 0, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 1302, tx[]);
+
+    n = makeTcpOptFrame(PEER_IP, 48100, LOCAL_IP, 8080, rcv, iss + 1, TCP_ACK,
+            16384, null, null, sackRev[], 0, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 1303, tx[]);
+
+    // Whatever path the options took, the next in-window segment at
+    // the live RCV.NXT is delivered and the socket still works.
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    n = makeTcpOptFrame(PEER_IP, 48100, LOCAL_IP, 8080, rcv, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, data4[], null, null, 0, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 1304, tx[]);
+    ubyte[16] buf;
+    size_t rlen;
+    assert(e.tbl.recv(cfd, buf[], rlen) == SocketError.ok);
+    assert(rlen >= 4 && buf[0 .. 4] == data4[]);
+    assert(e.tbl.seqOf(cfd, iss0, una, nxt, rcv));
+    assert(una == iss + 1);
 }

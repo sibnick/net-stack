@@ -27,7 +27,8 @@ export NK_STACK_MAC="${stack_mac}" NK_PEER_IP="${peer_ip}" NK_PEER_IP6="${peer_i
 
 checks=(ndp_ns_na ndp_bad_hlim_drop icmpv6_echo icmpv6_ptb_floor
         ext_rh0_policy ext_unknown_opt_actions bad_checksums_v6
-        rst_rfc5961_v6 closed_port_v6 flag_edges_v6 dual_stack_isolation)
+        rst_rfc5961_v6 closed_port_v6 flag_edges_v6 dual_stack_isolation
+        frag_policy_pin icmp_redirect_ignore echo_reply_flood)
 
 rm -rf "${art}"
 mkdir -p "${art}"

@@ -31,11 +31,12 @@ always delivers its transmit clone to the recorder.
 
 import os
 import socket
+import struct
 import sys
 import threading
 import time
 
-from scapy.all import ARP, Ether, IP, Raw, TCP, UDP, conf, wrpcap
+from scapy.all import ARP, ICMP, Ether, IP, Raw, TCP, UDP, conf, wrpcap
 
 
 def _env(name, default):
@@ -244,6 +245,28 @@ def echoed(net, wait=SETTLE):
         if TCP in f:
             out += bytes(f[TCP].payload)
     return out
+
+
+def csum16(b):
+    """One's complement of the one's complement 16-bit sum (RFC 1071)."""
+    total = 0
+    for k in range(0, len(b) - 1, 2):
+        total += (b[k] << 8) | b[k + 1]
+    if len(b) % 2:
+        total += b[-1] << 8
+    total = (total >> 16) + (total & 0xFFFF)
+    total += total >> 16
+    return (~total) & 0xFFFF
+
+
+def frag_needed(mtu, inner_bytes):
+    """ICMP Dest Unreach Frag Needed crafted as bytes. This scapy
+    build has no named mtu field on ICMP, so the check writes the
+    next-hop MTU field and the checksum itself."""
+    msg = struct.pack("!BBHHH", 3, 4, 0, 0, mtu) + inner_bytes
+    ck = csum16(msg) or 0xFFFF
+    msg = msg[:2] + struct.pack("!H", ck) + msg[4:]
+    return Raw(load=msg)
 
 
 # ---------------------------------------------------------------------------
@@ -610,6 +633,188 @@ def check_timewait_lost_ack_retrans_fin(net):
     net.expect_one("retransmitted FIN re-ACK", want_ack(irs + 1))
 
 
+def check_pmtu_forged_quote(net):
+    """RFC 5927 4.1: a forged or out-of-window Frag Needed quote must
+    not change PMTU. A 1400-byte echo keeps returning whole."""
+
+    def quote(sport, seq):
+        # Quote a frame the stack would send: ECHO_PORT to the peer.
+        # The Raw builder leaves IP.proto at zero, so the outer header
+        # states proto 1 (ICMP) explicitly.
+        inner = bytes(
+            IP(src=STACK_IP, dst=PEER_IP)
+            / TCP(sport=ECHO_PORT, dport=sport, flags="A", seq=seq)
+        )
+        net.send_l2(
+            Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+            / IP(src=PEER_IP, dst=STACK_IP, proto=1)
+            / frag_needed(576, inner)
+        )
+
+    iss, irs = handshake(net, 50140)
+    big = b"m" * 1400
+    send_data(net, 50140, irs, big)
+    if echoed(net) != big:
+        raise CheckFail("baseline 1400-byte echo did not return whole")
+    irs += len(big)
+    # Ack the echo: an unacked reply retransmits into the probe windows.
+    net.send(net.tcp(50140, ECHO_PORT, "A", irs, iss + 1 + len(big)))
+
+    # Out-of-window quote on the live connection.
+    net.mark_now()
+    quote(50140, iss + 100000)
+    net.expect_silence("out-of-window Frag Needed quote")
+    # Quote of a 4-tuple that names no connection.
+    net.mark_now()
+    quote(50141, 12345)
+    net.expect_silence("quote of a nonexistent connection")
+    # No clamp happened: the same large echo still returns whole.
+    send_data(net, 50140, irs, big)
+    if echoed(net) != big:
+        raise CheckFail("a forged quote lowered the effective MTU")
+
+
+def check_frag_policy_pin(net):
+    """TCP-shaped IPv4 fragments create no connection state and move
+    no live connection."""
+    # A SYN with MF set must not draw a SYN,ACK.
+    net.mark_now()
+    net.send_l2(
+        Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+        / IP(src=PEER_IP, dst=STACK_IP, flags="MF", frag=0)
+        / TCP(sport=50150, dport=ECHO_PORT, flags="S", seq=1000)
+    )
+    net.expect_silence("SYN fragment with MF")
+    # On a live connection, MF data segments and tail fragments drop
+    # silently and cannot move the receive sequence.
+    iss, irs = handshake(net, 50151)
+    net.mark_now()
+    net.send_l2(
+        Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+        / IP(src=PEER_IP, dst=STACK_IP, flags="MF", frag=0)
+        / net.tcp(50151, ECHO_PORT, "PA", irs, iss + 1, b"fragdata")
+    )
+    net.expect_silence("MF data fragment on a live connection")
+    net.mark_now()
+    net.send_l2(
+        Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+        / IP(src=PEER_IP, dst=STACK_IP, frag=1)
+        / Raw(load=b"tail-bytes")
+    )
+    net.expect_silence("tail fragment at offset 8")
+    # The connection and the listener stayed intact.
+    send_data(net, 50151, irs, b"alive")
+    if echoed(net) != b"alive":
+        raise CheckFail("fragment probes damaged the live connection")
+    # Ack the echo so no retransmit leaks into the listener probe.
+    net.send(net.tcp(50151, ECHO_PORT, "A", irs + 5, iss + 6))
+    handshake(net, 50152)
+
+
+def check_icmp_redirect_ignore(net):
+    """ICMP host and network Redirects cause no reply and change no
+    path state."""
+    iss, irs = handshake(net, 50160)
+    send_data(net, 50160, irs, b"before")
+    if echoed(net) != b"before":
+        raise CheckFail("baseline echo failed")
+    # Ack the echo: an unacked reply retransmits into the probe windows.
+    net.send(net.tcp(50160, ECHO_PORT, "A", irs + 6, iss + 7))
+    irs += 6
+    for code in (0, 1, 2, 3):
+        net.mark_now()
+        net.send(
+            ICMP(type=5, code=code, gw=PROBE_IP)
+            / IP(src=PEER_IP, dst=STACK_IP)
+            / TCP(sport=50160, dport=ECHO_PORT, flags="A", seq=irs)
+        )
+        net.expect_silence(f"ICMP Redirect code {code}")
+    # A self-targeted Redirect is inert as well.
+    net.mark_now()
+    net.send(ICMP(type=5, code=1, gw=STACK_IP))
+    net.expect_silence("self-targeted ICMP Redirect")
+    # The path to the echo service did not change.
+    send_data(net, 50160, irs, b"after")
+    if echoed(net) != b"after":
+        raise CheckFail("echo broke after ICMP Redirects")
+
+
+def check_echo_reply_flood(net):
+    """Echo traffic must not amplify. The stack answers Echo Requests
+    at most once each and never answers an Echo Reply."""
+    reqs = 120
+    net.mark_now()
+    for i in range(reqs):
+        net.send_l2(
+            Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+            / IP(src=PEER_IP, dst=STACK_IP)
+            / ICMP(id=i, seq=0)
+        )
+    outs = net.answers(wait=SILENCE + 1.0)
+    reps = [f for f in outs if ICMP in f and f[ICMP].type == 0]
+    if len(reps) > reqs:
+        raise CheckFail(f"amplification: {len(reps)} replies to {reqs} requests")
+    # Echo Replies must reflect nothing back.
+    net.mark_now()
+    for i in range(40):
+        net.send_l2(
+            Ether(dst=STACK_MAC, src=net.my_mac, type=0x800)
+            / IP(src=PEER_IP, dst=STACK_IP)
+            / ICMP(type=0, id=i, seq=0)
+        )
+    net.expect_silence("flood of ICMP Echo Replies", wait=SILENCE)
+
+
+def check_sack_panic_shape(net):
+    """A five-block reversed SACK option inside a 60-byte header must
+    not kill the connection or the service."""
+    iss, irs = handshake(net, 50170)
+    blocks = b"".join(struct.pack(">II", 7000 + k, 7000 - k) for k in range(5))
+    sack5 = (4, blocks)  # kind 4, value 40 bytes: option length 42
+    net.mark_now()
+    net.send(net.tcp(50170, ECHO_PORT, "A", irs, iss + 1, options=[sack5]))
+    outs = net.answers()
+    for f in outs:
+        t = f[TCP] if TCP in f else None
+        if t is None:
+            raise CheckFail(f"unexpected reply {describe(f)}")
+        if "R" in str(t.flags) or len(t.payload) != 0:
+            raise CheckFail(f"SACK shape broke the connection: {describe(f)}")
+    # The option spills past the capped data offset, so the count of
+    # octets it consumed is unknown. A retransmission-shaped probe at
+    # the receive edge must still deliver its new octets: RFC 793bis
+    # 3.9 accepts the part above RCV.NXT.
+    send_data(net, 50170, irs, b"R" * 8)
+    got = echoed(net)
+    if b"R" not in got:
+        raise CheckFail("connection not recoverable after the SACK shape")
+    net.send(net.tcp(50170, ECHO_PORT, "A", irs + 8, iss + 1 + len(got)))
+    # Normal service resumes on the same connection.
+    send_data(net, 50170, irs + 8, b"alive")
+    if echoed(net) != b"alive":
+        raise CheckFail("echo broke after the SACK shape")
+    net.send(net.tcp(50170, ECHO_PORT, "A", irs + 13, iss + 6 + len(got)))
+
+    # A fresh MSS-48 connection survives the same option too.
+    net.mark_now()
+    net.send(net.tcp(50171, ECHO_PORT, "S", 1000, 0, options=[("MSS", 48)]))
+    syn = net.expect_one(
+        "MSS-48 SYN",
+        lambda f: None if "SA" in str(f[TCP].flags) else "want SYN,ACK",
+    )
+    iss2 = syn[TCP].seq
+    net.send(net.tcp(50171, ECHO_PORT, "A", 1001, iss2 + 1))
+    net.send(net.tcp(50171, ECHO_PORT, "A", 1001, iss2 + 1, options=[sack5]))
+    send_data(net, 50171, 1001, b"R" * 8)
+    got2 = echoed(net)
+    if b"R" not in got2:
+        raise CheckFail("MSS-48 connection not recoverable after the SACK shape")
+    net.send(net.tcp(50171, ECHO_PORT, "A", 1009, iss2 + 1 + len(got2)))
+    send_data(net, 50171, 1009, b"ab")
+    if echoed(net) != b"ab":
+        raise CheckFail("MSS-48 echo broke after the SACK shape")
+
+
 CHECKS = {
     "baseline_echo": check_baseline_echo,
     "rst_offedge_challenge": check_rst_offedge_challenge,
@@ -625,6 +830,11 @@ CHECKS = {
     "paws_wrap_accept": check_paws_wrap_accept,
     "syn_flood": check_syn_flood,
     "timewait_lost_ack_retrans_fin": check_timewait_lost_ack_retrans_fin,
+    "pmtu_forged_quote": check_pmtu_forged_quote,
+    "frag_policy_pin": check_frag_policy_pin,
+    "icmp_redirect_ignore": check_icmp_redirect_ignore,
+    "echo_reply_flood": check_echo_reply_flood,
+    "sack_panic_shape": check_sack_panic_shape,
 }
 
 
