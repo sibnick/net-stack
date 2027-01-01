@@ -1079,6 +1079,56 @@ static int connect_finish_locked(int fd, int blocking, int first)
 	}
 }
 
+/* Finish the bookkeeping for a dial this call started, then report the
+ * handshake result like connect(2). Caller holds g_nk_mu. fresh_nk marks
+ * a NetKraft socket this call created: an fd that bind() promoted keeps
+ * the mapping and the reference count it already has. The helper
+ * releases g_nk_mu and clears the reentry flag before it returns. */
+static int connect_started_locked(int fd, int nk_fd, int fresh_nk,
+                                  uint32_t dst_be, uint16_t dst_port, int rc)
+{
+	int nb = g_fds[fd].is_nonblock;
+	g_fds[fd].is_nk = 1;
+	g_fds[fd].nk_fd = nk_fd;
+	g_fds[fd].peer_ip_be = dst_be;
+	g_fds[fd].peer_port = dst_port;
+	g_fds[fd].conn_state = (rc == -115) ? NK_CONNECT_IN_FLIGHT : NK_CONNECT_DONE;
+	/* A handshake in flight wants EPOLLOUT: writable readiness follows
+	 * completion, like a non-blocking kernel socket. */
+	if (rc == -115) {
+		pthread_mutex_lock(&g_ep_mu);
+		for (int i = 0; i <= g_max_ep_idx; i++) {
+			struct nk_ep_table *t = &g_epolls[i];
+			if (!t->used || !t->fd_slot)
+				continue;
+			int slot = t->fd_slot[fd] - 1;
+			if (slot >= 0 && slot < NK_MAX_EP_FDS && t->entries
+			    && t->entries[slot].used)
+				t->entries[slot].events |= EPOLLOUT | EPOLLERR | EPOLLHUP;
+		}
+		pthread_mutex_unlock(&g_ep_mu);
+	}
+	if (fresh_nk && nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS) {
+		g_nk_to_pfd[nk_fd] = fd + 1;
+		g_nk_refcnt[nk_fd] = 1;
+		__atomic_store_n(&g_nk_rd_shutdown[nk_fd], 0, __ATOMIC_RELEASE);
+	}
+	if (fd > g_max_nk_pfd)
+		g_max_nk_pfd = fd;
+	__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
+	note_tracked_fd(fd);
+	pump_nk_locked();
+	if (rc == -115) {
+		int fin = connect_finish_locked(fd, !nb, 1);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		return fin;
+	}
+	pthread_mutex_unlock(&g_nk_mu);
+	g_in_preload = 0;
+	return 0;
+}
+
 int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
 	ensure_init();
@@ -1127,6 +1177,21 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 			return -1;
 		}
 		int inflight = g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT;
+		if (!g_fds[fd].is_listener && !inflight && g_fds[fd].nk_fd >= 0
+		    && g_abi != NULL && g_abi->connect != NULL) {
+			/* bind() on a target port promotes the fd before it has a
+			 * peer (ticket d54f7295cf). A client that binds first dials
+			 * on that promoted fd, so the handshake starts here. */
+			int rc = g_abi->connect(g_fds[fd].nk_fd, dst_be, (int)dst_port);
+			if (rc != 0 && rc != -115) {
+				pthread_mutex_unlock(&g_nk_mu);
+				g_in_preload = 0;
+				errno = -rc;
+				return -1;
+			}
+			return connect_started_locked(fd, g_fds[fd].nk_fd, 0, dst_be,
+			                              dst_port, rc);
+		}
 		/* A repeat call never owns the handshake, so it never reports
 		 * EINPROGRESS: a running handshake is EALREADY here. */
 		int rc = connect_finish_locked(fd, inflight && !nb, 0);
@@ -1160,7 +1225,6 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 			return -1;
 		}
 	}
-	int nb = g_fds[fd].is_nonblock;
 	int rc = g_abi->connect(nk_fd, dst_be, (int)dst_port);
 	if (rc != 0 && rc != -115) { /* -EINPROGRESS is the normal answer */
 		g_abi->close(nk_fd);
@@ -1169,45 +1233,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		errno = -rc;
 		return -1;
 	}
-	g_fds[fd].is_nk = 1;
-	g_fds[fd].nk_fd = nk_fd;
-	g_fds[fd].peer_ip_be = dst_be;
-	g_fds[fd].peer_port = dst_port;
-	g_fds[fd].conn_state = (rc == -115) ? NK_CONNECT_IN_FLIGHT : NK_CONNECT_DONE;
-	/* A handshake in flight wants EPOLLOUT: writable readiness follows
-	 * completion, like a non-blocking kernel socket. */
-	if (rc == -115) {
-		pthread_mutex_lock(&g_ep_mu);
-		for (int i = 0; i <= g_max_ep_idx; i++) {
-			struct nk_ep_table *t = &g_epolls[i];
-			if (!t->used || !t->fd_slot)
-				continue;
-			int slot = t->fd_slot[fd] - 1;
-			if (slot >= 0 && slot < NK_MAX_EP_FDS && t->entries
-			    && t->entries[slot].used)
-				t->entries[slot].events |= EPOLLOUT | EPOLLERR | EPOLLHUP;
-		}
-		pthread_mutex_unlock(&g_ep_mu);
-	}
-	if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS) {
-		g_nk_to_pfd[nk_fd] = fd + 1;
-		g_nk_refcnt[nk_fd] = 1;
-		__atomic_store_n(&g_nk_rd_shutdown[nk_fd], 0, __ATOMIC_RELEASE);
-	}
-	if (fd > g_max_nk_pfd)
-		g_max_nk_pfd = fd;
-	__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
-	note_tracked_fd(fd);
-	pump_nk_locked();
-	if (rc == -115) {
-		int fin = connect_finish_locked(fd, !nb, 1);
-		pthread_mutex_unlock(&g_nk_mu);
-		g_in_preload = 0;
-		return fin;
-	}
-	pthread_mutex_unlock(&g_nk_mu);
-	g_in_preload = 0;
-	return 0;
+	return connect_started_locked(fd, nk_fd, 1, dst_be, dst_port, rc);
 }
 
 static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)

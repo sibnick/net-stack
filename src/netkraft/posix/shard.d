@@ -473,6 +473,15 @@ struct SocketShardT(SocketLimits L = TestLimits)
             table.congestion(algo);
     }
 
+    /// Sets the active-open establishment limit on this shard's table
+    /// in milliseconds (ticket d54f7295cf). A value of 0 keeps the
+    /// pinned model default.
+    void setConnectTimeoutMs(ulong ms) pure
+    {
+        if (initialized)
+            table.setConnectTimeoutMs(ms);
+    }
+
     /// Attaches caller-owned mmap TX and RX ring arenas to this shard's table.
     bool attachRingArenas(ubyte[] txArena, ubyte[] rxArena, size_t ringBytes) @trusted
     {

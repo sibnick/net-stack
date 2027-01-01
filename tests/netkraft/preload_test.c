@@ -334,12 +334,17 @@ static int connect_once(int fd, const struct sockaddr_in *dst)
 }
 
 /* One address in the stack's own /24 whose ARP nobody answers. The
- * handshake stays in flight, which is what the EALREADY case needs. */
-static void blackhole_addr(const struct sockaddr_in *lb, struct sockaddr_in *out)
+ * handshake stays in flight, which is what the in-flight cases need.
+ * Each caller passes a distinct host octet: once the stack sends the
+ * ARP request for one address, that next hop stays incomplete until
+ * the ARP retry interval (1 s), and a dial to it before then fails.
+ * A fresh octet gives each test its own unresolved next hop. */
+static void blackhole_addr(const struct sockaddr_in *lb, int host,
+                           struct sockaddr_in *out)
 {
 	*out = *lb;
 	unsigned char *octets = (unsigned char *)&out->sin_addr.s_addr;
-	octets[3] = 233;
+	octets[3] = (unsigned char) host;
 }
 
 static void test_connect_state_errno(int lfd)
@@ -351,7 +356,7 @@ static void test_connect_state_errno(int lfd)
 	socklen_t lb_len = sizeof(lb);
 	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
 	struct sockaddr_in bh = {0};
-	blackhole_addr(&lb, &bh);
+	blackhole_addr(&lb, 233, &bh);
 	bh.sin_port = htons(7);
 
 	/* Handshake in flight, non-blocking fd: EINPROGRESS, then EALREADY
@@ -410,6 +415,146 @@ static void test_connect_state_errno(int lfd)
 	}
 }
 
+/* Local port the cancel-on-close test claims. The Makefile lists it in
+ * NETKRAFT_PORTS so the preload promotes the client bind. */
+#define NK_CANCEL_PORT 3005
+
+/* Close cancels a handshake in flight (ticket d54f7295cf).
+ *
+ * The first dial pins local port 3005 and dials an address whose ARP
+ * nobody answers. Before the fix, close() kept the stack slot alive to
+ * retry the abort reset. That reset could not leave either, because the
+ * same missing ARP blocked it, so the retry only held the slot, its
+ * local port, and its ARP traffic for ten seconds after the caller was
+ * gone. The rebind below proves the slot and its port are free right
+ * away, and that the port then carries a working dial. */
+static void test_connect_cancel_on_close(int lfd)
+{
+	if (!getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	struct sockaddr_in bh = {0};
+	blackhole_addr(&lb, 234, &bh);
+	bh.sin_port = htons(7);
+	struct sockaddr_in mine = lb;
+	mine.sin_port = htons(NK_CANCEL_PORT);
+	int yes = 1;
+
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(cfd >= 0);
+	assert(setsockopt(cfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	assert(bind(cfd, (struct sockaddr *)&mine, sizeof(mine)) == 0);
+	assert(connect_once(cfd, &bh) == EINPROGRESS);
+	assert(close(cfd) == 0);
+
+	int done = -1;
+	for (int i = 0; i < 100 && done < 0; i++) {
+		int rfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+		assert(rfd >= 0);
+		assert(setsockopt(rfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+		if (bind(rfd, (struct sockaddr *)&mine, sizeof(mine)) == 0) {
+			assert(connect_once(rfd, &lb) == EINPROGRESS);
+			struct pollfd pf = { .fd = rfd, .events = POLLOUT };
+			assert(poll(&pf, 1, 2000) == 1
+			       && (pf.revents & (POLLOUT | POLLERR | POLLHUP)) != 0);
+			int soerr = EINPROGRESS;
+			socklen_t slen = sizeof(soerr);
+			assert(getsockopt(rfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0
+			       && soerr == 0);
+			done = close(rfd);
+		} else {
+			assert(errno == EADDRINUSE);
+			assert(close(rfd) == 0);
+			usleep(10000);
+		}
+	}
+	assert(done == 0);
+
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
+/* NETKRAFT_CONNECT_TIMEOUT_MS bounds a dial (ticket d54f7295cf).
+ *
+ * The Makefile runs one stage with a short budget. A dial whose ARP
+ * never resolves must fail with ETIMEDOUT at connect() and at
+ * getsockopt(SO_ERROR) instead of waiting the 75 s model establishment
+ * timer. A dial that reaches a live listener must still complete under
+ * the same budget, so the knob cannot cut a handshake short. */
+static void test_connect_budget(int lfd)
+{
+	const char *knob = getenv("NETKRAFT_CONNECT_TIMEOUT_MS");
+	if (!knob || !getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+	long budget = strtol(knob, NULL, 10);
+	assert(budget >= 100 && budget <= 60000);
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	struct sockaddr_in bh = {0};
+	blackhole_addr(&lb, 235, &bh);
+	bh.sin_port = htons(7);
+
+	/* Blocking dial of the dead address: connect() reports ETIMEDOUT on
+	 * the budget, not after the 75 s model timer. */
+	struct timespec t0, t1;
+	assert(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+	int bfd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(bfd >= 0);
+	assert(connect_once(bfd, &bh) == ETIMEDOUT);
+	assert(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+	long spent = (t1.tv_sec - t0.tv_sec) * 1000L
+	           + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+	/* The stack clock truncates to ms, so the timer can fire up to
+	 * 100 ms early on the wall clock. The point of the bound: the
+	 * failure arrives on the budget, never on the 75 s model timer,
+	 * and never before the peer had its chance. */
+	if (spent < budget - 100L || spent > budget + 10000L)
+		fprintf(stderr, "preload_test: budget %ld ms, connect spent %ld ms\n",
+		        budget, spent);
+	assert(spent >= budget - 100L && spent <= budget + 10000L);
+	assert(close(bfd) == 0);
+
+	/* Non-blocking dial of a fresh dead address (the blocking dial above
+	 * consumed that ARP next hop): the wait wakes with an error, and
+	 * SO_ERROR carries the same errno. */
+	struct sockaddr_in bh2 = {0};
+	blackhole_addr(&lb, 236, &bh2);
+	bh2.sin_port = htons(7);
+	int nfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(nfd >= 0);
+	assert(connect_once(nfd, &bh2) == EINPROGRESS);
+	struct pollfd pf = { .fd = nfd, .events = POLLOUT };
+	assert(poll(&pf, 1, (int)budget + 5000) == 1
+	       && (pf.revents & (POLLERR | POLLHUP)) != 0);
+	int soerr = 0;
+	socklen_t slen = sizeof(soerr);
+	assert(getsockopt(nfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	assert(soerr == ETIMEDOUT);
+	assert(close(nfd) == 0);
+
+	/* A live dial keeps working under the budget. */
+	int cfd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(cfd >= 0);
+	assert(connect_once(cfd, &lb) == 0);
+	assert(close(cfd) == 0);
+
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
 int main(void)
 {
 	test_exact_bind_accept();
@@ -445,6 +590,12 @@ int main(void)
 
 	/* Repeat connect() errno fidelity for each socket state. */
 	test_connect_state_errno(lfd);
+
+	/* Close cancels a handshake in flight. */
+	test_connect_cancel_on_close(lfd);
+
+	/* NETKRAFT_CONNECT_TIMEOUT_MS bounds a dial when the stage sets it. */
+	test_connect_budget(lfd);
 
 	int opt = 0;
 	socklen_t olen = sizeof(opt);

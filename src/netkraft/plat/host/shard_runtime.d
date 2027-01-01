@@ -47,6 +47,11 @@ enum size_t NK_HOST_CONFIG_V1_SIZE = 64;
 enum uint NK_HOST_DEFAULT_RING_BYTES = 64u * 1024u;
 enum uint NK_HOST_MIN_RING_BYTES = 4u * 1024u;
 enum uint NK_HOST_MAX_RING_BYTES = 4u * 1024u * 1024u;
+
+/// Upper bound for NETKRAFT_CONNECT_TIMEOUT_MS in milliseconds (ticket
+/// d54f7295cf): one day. A larger value is a typo, so the runtime keeps
+/// the pinned model default of 75 s instead.
+enum uint NK_CONNECT_TIMEOUT_MAX_MS = 86_400_000;
 enum ulong NK_HOST_FLAG_ENABLE_IPV6 = 1UL << 0;
 
 /// Runtime stats flag bits matching host_abi.h.
@@ -1077,6 +1082,16 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             reqTxCsum = true;
     }
 
+    // Active-open budget for every shard table (ticket d54f7295cf).
+    // Unset or invalid keeps the pinned model default of 75 s.
+    ulong connEstMs = 0UL;
+    if (const(char)* ctEnv = getenv("NETKRAFT_CONNECT_TIMEOUT_MS"))
+    {
+        uint cv;
+        if (parseEnvUint(ctEnv[0 .. strlen(ctEnv)], cv) && cv > 0 && cv <= NK_CONNECT_TIMEOUT_MAX_MS)
+            connEstMs = cv;
+    }
+
     if (const(char)* ip6Env = getenv("NETKRAFT_IP6"))
     {
         ubyte[16] parsed6;
@@ -1188,6 +1203,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         }
         g_rt.shards[s].attachArpBus(&g_rt.arpBus);
         g_rt.shards[s].setCongestionAlgo(ccAlgo);
+        g_rt.shards[s].setConnectTimeoutMs(connEstMs);
         if (enableIpv6)
         {
             if (!g_rt.shards[s].initV6(icfg6))

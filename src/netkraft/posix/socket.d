@@ -607,6 +607,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private ushort nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
     private uint issCounter = 1000;
     private CongestionAlgo ccAlgo = CongestionAlgo.newReno;
+    /// Active-open establishment limit for tt_conn_est in milliseconds
+    /// (ticket d54f7295cf). connect() arms the timer with this value.
+    /// The default keeps the pinned TCPTV_KEEP_INIT of 75 s, so the
+    /// model schedule stays intact unless a runtime lowers it. link()
+    /// restores it for a zero-initialized table.
+    private ulong connEstMs = TCPTV_KEEP_INIT_TICKS;
     private ulong clockUs;
     private ulong nextPacingDeadlineUs = ulong.max;
     /// True while the last emitted TCP or UDP frame carries a partial
@@ -860,6 +866,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             nextUdpEphemeral = UDP_EPHEMERAL_FIRST;
             issCounter = 1000;
             ccAlgo = CongestionAlgo.newReno;
+            connEstMs = TCPTV_KEEP_INIT_TICKS;
             if (shardCount_ == 0)
                 shardCount_ = 1;
             if (steerSeed_ == 0)
@@ -1201,6 +1208,25 @@ struct SocketTableT(SocketLimits L = TestLimits)
     CongestionAlgo congestionAlgo() const
     {
         return ccAlgo;
+    }
+
+    /// Sets the active-open establishment limit in milliseconds
+    /// (ticket d54f7295cf). connect() arms tt_conn_est with this value,
+    /// so a runtime can map a caller budget onto the model timer
+    /// instead of waiting the pinned 75 s. A value of 0 changes
+    /// nothing, so a caller with no budget leaves the default.
+    /// Later connects use the new limit; an armed connect keeps its
+    /// own deadline.
+    void setConnectTimeoutMs(ulong ms) pure @nogc nothrow
+    {
+        if (ms != 0)
+            connEstMs = ms;
+    }
+
+    /// The active-open establishment limit in milliseconds.
+    ulong connectTimeoutMs() const pure @nogc nothrow
+    {
+        return connEstMs;
     }
 
     /// Sets the optional microsecond clock for sub-ms BBR pacing.
@@ -1653,7 +1679,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         tcpConnMap.insert(connKey(s.localIp, s.localPort, s.peerIp, s.peerPort), tidx);
         // The SYN is outstanding: connect_1 arms both the retransmit
-        // timer and the 75 s connection-establishment timer.
+        // timer and the connection-establishment timer. The limit is
+        // the table's active-open budget (ticket d54f7295cf), which is
+        // TCPTV_KEEP_INIT unless a runtime shortened it.
         armShimRexmt(s.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
         noteDeadline(s.tt_rexmt.deadline);
         if (r == SegSend.sinkBusy)
@@ -1661,7 +1689,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             s.synBusyRetry = true;
             armTxBusyRetry(*s, nowMs);
         }
-        s.tt_conn_est.arm(nowMs + TCPTV_KEEP_INIT_TICKS);
+        s.tt_conn_est.arm(nowMs + connEstMs);
         noteDeadline(s.tt_conn_est.deadline);
         syncTimerBit(tidx);
         return SocketError.wouldBlock; // EINPROGRESS: poll writable
@@ -2108,7 +2136,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 immutable SegSend rstRes = sendSlotSegment(*s, TCP_RST,
                         s.sndNxt.raw, 0, false, null, nowMs, txFrameBuf, flen);
-                if (emitSink !is null && rstRes != SegSend.sent)
+                // Ticket d54f7295cf: a close during the handshake must
+                // cancel it. Only a busy sink can still deliver the
+                // abort reset, so only that case keeps the slot alive to
+                // retry. An ARP or route failure means the frame cannot
+                // leave: the SYN never reached the peer either, so no
+                // peer holds state the reset would clear. Retrying it
+                // kept the slot, its local port, and its ARP traffic
+                // alive for POSIX_RST_RETRY_MAX retries after close.
+                if (emitSink !is null && rstRes == SegSend.sinkBusy)
                 {
                     deferCloseRst(tidx, TCP_RST, s.sndNxt.raw, 0, rstRes, nowMs);
                     return SocketError.ok;
