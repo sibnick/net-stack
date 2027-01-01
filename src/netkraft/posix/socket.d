@@ -5050,8 +5050,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Opens an ESTABLISHED child descriptor directly from a verified stateless SYN cookie ACK.
+    /// Ticket 305218a85d: takes the v6 addresses so a cookie child
+    /// opened on a v6 listener carries the real quad and routes
+    /// follow-up frames through the v6 map key.
     private size_t spawnCookieChild(int listenIdx, const ref Ipv4Header ipHdr,
-            const ref TcpHeader th, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf)
+            const ref TcpHeader th, const(ubyte)[] data, ulong nowMs,
+            ubyte[] txFrameBuf, bool isV6 = false, ubyte[16] localIp6 = (ubyte[16])
+            .init, ubyte[16] peerIp6 = (ubyte[16]).init)
     {
         TcpSlot* s = &tslots[listenIdx];
         if (s.blCount >= s.backlogLimit)
@@ -5078,6 +5083,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         c.peerIp = ipHdr.srcAddr;
         c.peerPort = th.srcPort();
         c.hasPeer = true;
+        if (isV6)
+        {
+            c.isIpv6 = true;
+            c.peerIsIpv6 = true;
+            c.localIp6 = localIp6;
+            c.peerIp6 = peerIp6;
+        }
         c.iss = th.ackNum() - 1U;
         c.sndUna = SeqLocal(th.ackNum());
         c.sndNxt = SeqLocal(th.ackNum());
@@ -5090,8 +5102,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         c.sndWlValid = true;
         c.sinceMs = nowMs;
         addPortRef(c.localPort);
-        tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
-
+        if (isV6)
+            tcpConnMap.insert(connKey6(c.localIp6, c.localPort, c.peerIp6, c.peerPort), childIdx);
+        else
+            tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
         ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) childIdx);
         if (rb !is null)
             rb.reset(c.rcvNxt);
@@ -5256,7 +5270,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (policy_ !is null && policy_.synCookieEnabled
                     && policy_.loadLevel >= 2 && !(th.isSyn() && th.isAck()))
             {
-                auto synTuple = connKey(ipHdr.dstAddr, th.dstPort(), ipHdr.srcAddr, th.srcPort());
+                // Ticket 305218a85d: the cookie tuple is dual-stack.
+                // The old v4-only tuple came from the synthetic IPv4
+                // header, so every v6 client hashed to one colliding
+                // key. The v6 tuple carries the real addresses, and
+                // computeSynCookieIsn already domain-separates v6
+                // inputs ("NK6C").
+                auto synTuple = isV6 ? connKey6(v6Local, th.dstPort(), v6Peer, th.srcPort()) : connKey(ipHdr.dstAddr,
+                        th.dstPort(), ipHdr.srcAddr, th.srcPort());
                 if (th.isAck() && !th.isSyn() && !th.isFin())
                 {
                     ushort cookieMss;
@@ -5264,7 +5285,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                             th.ackNum() - 1U, nowMs, cookieMss))
                     {
                         policy_.stats.synCookieValid += 1;
-                        return spawnCookieChild(idx, ipHdr, th, data, nowMs, txFrameBuf);
+                        return spawnCookieChild(idx, ipHdr, th, data, nowMs,
+                                txFrameBuf, isV6, v6Local, v6Peer);
                     }
                     policy_.stats.synCookieInvalid += 1;
                     return 0;
@@ -5276,10 +5298,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     if (generateSynCookie(*policy_, synTuple, th.seqNum(),
                             synMss, nowMs, cookieIsn))
                     {
+                        // Ticket 305218a85d: the answer must match the
+                        // input family. The old builder emitted an
+                        // IPv4 frame for a v6 SYN; the IPv4 route
+                        // failed on the v6 peer and the frame never
+                        // reached the wire, so the v6 listener
+                        // black-holed every new connection under
+                        // cookie load while the counter still counted
+                        // a send.
                         size_t flen;
-                        buildTcpSegment(ipHdr.dstAddr, ipHdr.srcAddr, th.dstPort(),
-                                th.srcPort(), cookieIsn, th.seqNum() + 1U, TCP_SYN | TCP_ACK,
-                                65_535, true, null, 0, nowMs, txFrameBuf, flen);
+                        if (isV6)
+                            buildTcpSegmentV6(v6Local, v6Peer, th.dstPort(), th.srcPort(),
+                                    cookieIsn, th.seqNum() + 1U, TCP_SYN | TCP_ACK,
+                                    65_535, true, null, nowMs, txFrameBuf, flen);
+                        else
+                            buildTcpSegment(ipHdr.dstAddr, ipHdr.srcAddr, th.dstPort(),
+                                    th.srcPort(), cookieIsn, th.seqNum() + 1U, TCP_SYN | TCP_ACK,
+                                    65_535, true, null, 0, nowMs, txFrameBuf, flen);
                         policy_.stats.synCookieSent += 1;
                         return flen;
                     }

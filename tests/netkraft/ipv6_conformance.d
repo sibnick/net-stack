@@ -23,9 +23,10 @@ import netkraft.net.ipv6.ndp : NDP_DELAY_FIRST_PROBE_MS, NDP_REACHABLE_TIME_MS,
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.net.wire.addr : IpAddr, linkLocalFromMac;
-import netkraft.net.wire.checksum : icmpv6Checksum;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, IPPROTO_TCP,
-    IPPROTO_UDP, UDP_HLEN, writeEthHeader;
+import netkraft.net.wire.checksum : icmpv6Checksum, ipv6TransportChecksum;
+import netkraft.net.wire.endian : writeU16BE;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, IPPROTO_TCP, IPPROTO_UDP, TCP_ACK,
+    TCP_HLEN_MIN, TCP_RST, TCP_SYN, TcpHeader, UDP_HLEN, writeEthHeader, writeTcpHeader;
 import netkraft.net.wire.ipv6 : ExtHdrVerdict, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST,
     ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_PACKET_TOO_BIG, ICMPV6_PARAM_PROBLEM,
     ICMPV6_PP_ERRONEOUS_HDR, ICMPV6_PP_UNKNOWN_NEXT_HDR, ICMPV6_PP_UNKNOWN_OPT,
@@ -34,7 +35,7 @@ import netkraft.net.wire.ipv6 : ExtHdrVerdict, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_RE
 import netkraft.net.wire.slice : MutPacketSlice;
 import netkraft.plat.host.device : NetDevice, openLoopback;
 import netkraft.plat.host.runtime : HostRuntime;
-import netkraft.posix.socket : SocketError, SocketTable, SocketType;
+import netkraft.posix.socket : POSIX_TCP6_MSS, SocketError, SocketTable, SocketType;
 
 @safe @nogc nothrow:
 
@@ -629,7 +630,8 @@ unittest
     // Section 3.10.7.2 step 2 demands <SEQ=SEG.ACK><CTL=RST> for the
     // ACK-bearing mix. SYN+FIN never reaches a listener arm: the
     // pre-lookup drop (ticket ae42848824) answers it in silence in
-    // both modes. The v6 cookie send path is outside this ticket.
+    // both modes. The v6 cookie send path is pinned by its own test
+    // below (ticket 305218a85d).
     import netkraft.net.classify : PolicyState;
     import netkraft.net.wire.checksum : ipv6TransportChecksum;
     import netkraft.net.wire.endian : writeU16BE;
@@ -770,4 +772,165 @@ unittest
     tbl.attachPolicy(null);
     assert(probe(52128, 700, 0, TCP_SYN, 1080));
     assert(ans.isSyn() && ans.isAck() && !ans.isRst());
+}
+
+@("IPv6 TCP: the SYN-cookie send path serves v6 listeners under cookie load")
+@trusted unittest
+{
+    // Ticket 305218a85d: the cookie gate once emitted the SYN,ACK
+    // through the IPv4 builder for every family. A v6 listener under
+    // cookie load answered with an unroutable v4 frame, so the frame
+    // never reached the wire and every new v6 connection was
+    // black-holed while synCookieSent still counted a send. The gate
+    // now builds the answer in the input family and the cookie tuple
+    // carries the real v6 quad.
+    import netkraft.net.wire.headers : parseTcpHeader;
+    import netkraft.net.wire.slice : PacketSlice;
+
+    static immutable ubyte[6] LOCAL_MAC = [0x02, 0, 0, 0, 0, 0x02];
+    static immutable ubyte[6] PEER_MAC = [0x02, 0, 0, 0, 0, 0x01];
+    static immutable ubyte[16] LOCAL_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4
+    ];
+    static immutable ubyte[16] PEER_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3
+    ];
+
+    // Builds a v6 TCP frame. An empty opts area gives data offset 5.
+    size_t makeTcp6(ushort srcPort, uint seq, uint ack, ubyte flags,
+            const(ubyte)[] opts, const(ubyte)[] payload, ubyte[] frame)
+    {
+        immutable size_t tcpLen = TCP_HLEN_MIN + opts.length + payload.length;
+        EthHeader eth;
+        eth.dstMac = LOCAL_MAC;
+        eth.srcMac = PEER_MAC;
+        eth.etherType = ETH_P_IPV6;
+        Ipv6Header ip6;
+        ip6.setVerTcFlow(6, 0, 0);
+        ip6.payloadLength = cast(ushort) tcpLen;
+        ip6.nextHeader = IPPROTO_TCP;
+        ip6.hopLimit = 64;
+        ip6.srcAddr = PEER_IP6;
+        ip6.dstAddr = LOCAL_IP6;
+        TcpHeader th;
+        th.srcPort = srcPort;
+        th.dstPort = 443;
+        th.seqNum = seq;
+        th.ackNum = ack;
+        th.setDataOffset(cast(ubyte)((TCP_HLEN_MIN + opts.length) / 4));
+        th.flags = flags;
+        th.window = 16384;
+        th.checksum = 0;
+        th.urgentPtr = 0;
+        auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN + tcpLen]);
+        assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+        immutable size_t off = ETH_HLEN + IPV6_HLEN;
+        auto ts = MutPacketSlice(frame[off .. off + tcpLen]);
+        assert(writeTcpHeader(ts, th));
+        ts.writeBytes(opts);
+        ts.writeBytes(payload);
+        writeU16BE(frame[off + 16 .. off + 18], ipv6TransportChecksum(PEER_IP6,
+                LOCAL_IP6, IPPROTO_TCP, frame[off .. off + tcpLen]));
+        return off + tcpLen;
+    }
+
+    // A client SYN offering MSS 1460: the option fixes the cookie MSS
+    // index the answer must echo back.
+    static immutable ubyte[4] SYN_OPTS = [2, 4, 0x05, 0xB4];
+
+    static Ipv4Stack st4;
+    static Ipv6Stack st6;
+    static UdpEndpoint udp;
+    static TcpEndpoint tcp;
+    static SocketTable tbl;
+    static PolicyState pol;
+
+    Ipv4Config c4;
+    c4.localIp = [10, 88, 0, 4];
+    c4.netmask = [255, 255, 255, 0];
+    c4.localMac = LOCAL_MAC;
+    assert(st4.init(c4));
+
+    Ipv6Config c6;
+    c6.localIp = LOCAL_IP6;
+    c6.localMac = LOCAL_MAC;
+    assert(st6.init(c6));
+    st6.ndp.insertStatic(PEER_IP6, PEER_MAC, 100);
+    assert(tbl.link(&st4, &udp, &tcp));
+    assert(tbl.linkV6(&st6));
+
+    immutable ubyte[16] key = [
+        0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18, 0x29, 0x3A, 0x4B, 0x5C,
+        0x6D, 0x7E, 0x8F, 0x90
+    ];
+    pol.installKey(4, key);
+    pol.synCookieEnabled = true;
+    pol.setLoadLevel(3);
+    tbl.attachPolicy(&pol);
+
+    ubyte[16] anyIp6;
+    int srv = tbl.socketV6(SocketType.stream);
+    assert(srv >= 0);
+    assert(tbl.bindV6(srv, anyIp6, 443) == SocketError.ok);
+    assert(tbl.listen(srv, 4) == SocketError.ok);
+
+    ubyte[256] rx, tx;
+    TcpHeader ans;
+
+    // One probe per call. Returns false when the stack stays silent.
+    bool probe(ushort sport, uint seq, uint ack, ubyte flags, const(ubyte)[] opts,
+            const(ubyte)[] payload, ulong nowMs)
+    {
+        size_t m = makeTcp6(sport, seq, ack, flags, opts, payload, rx[]);
+        size_t outLen = tbl.ingest(rx[0 .. m], nowMs, tx[]);
+        if (outLen == 0)
+            return false;
+        auto ps = PacketSlice(tx[ETH_HLEN + IPV6_HLEN .. outLen]);
+        return parseTcpHeader(ps, ans);
+    }
+
+    // A bare v6 SYN rides the cookie path and the answer reaches the
+    // wire as an IPv6 frame. Pre-fix the builder emitted a v4 frame
+    // for the v6 peer, the route failed, and ingest returned 0.
+    assert(probe(52140, 1000, 0, TCP_SYN, SYN_OPTS[], null, 1000));
+    assert(ans.isSyn() && ans.isAck() && !ans.isRst());
+    assert(ans.ackNum() == 1001);
+    assert(pol.stats.synCookieSent == 1);
+    // The answer is v6-shaped and carries the v6 MSS option (1440).
+    assert(tx[12] == 0x86 && tx[13] == 0xDD);
+    immutable size_t ansOff = ETH_HLEN + IPV6_HLEN;
+    assert(ans.dataOffset() * 4 > TCP_HLEN_MIN);
+    assert(tx[ansOff + 20] == 2 && tx[ansOff + 21] == 4);
+    immutable ushort optMss = cast(ushort)((tx[ansOff + 22] << 8) | tx[ansOff + 23]);
+    assert(optMss == POSIX_TCP6_MSS);
+    uint cookie = ans.seqNum();
+
+    // An unproven completion ACK stays silent and counts invalid, now
+    // that the real v6 tuple drives verification. The old v4 tuple
+    // came from the synthetic header, so a v6 completion ACK hashed a
+    // colliding key and the listener answered it with the shared RST.
+    assert(!probe(52141, 2000, 424242, TCP_ACK, null, null, 1010));
+    assert(pol.stats.synCookieInvalid == 1);
+
+    // The full cookie handshake completes: the verified ACK opens one
+    // ESTABLISHED child onto the backlog in silence.
+    assert(!probe(52140, 1001, cookie + 1, TCP_ACK, null, null, 1020));
+    assert(pol.stats.synCookieValid == 1);
+    assert(tbl.backlogWaiting(srv) == 1);
+
+    // The child owns the real v6 quad. The next in-order byte routes
+    // to the child, not the listener. The delayed-ACK rule holds the
+    // answer to the first segment, so silence here is the child's
+    // normal choice. Pre-fix this frame matched no v6 connection and
+    // the listener answered it with a reset.
+    static immutable ubyte[1] DATA = [0x41];
+    assert(!probe(52140, 1001, cookie + 1, TCP_ACK, null, DATA[], 1030));
+    assert(!ans.isRst());
+
+    // The second in-order segment reaches its every-second-segment
+    // ACK, proving the frame rode the child slot: the answer is an
+    // IPv6 ACK for 1003, never a reset.
+    assert(probe(52140, 1002, cookie + 1, TCP_ACK, null, DATA[], 1031));
+    assert(ans.isAck() && !ans.isRst() && !ans.isSyn());
+    assert(ans.ackNum() == 1003);
 }
