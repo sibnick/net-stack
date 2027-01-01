@@ -29,6 +29,7 @@ Python 3.12; the container note on the ticket records the Python 3.13
 | `rst_offwindow_silent` | RFC 5961 3.2: an off-window RST drops silently |
 | `closed_port_rst` | a probe to a closed port answers RST on the exact four-tuple |
 | `listen_rst_stray_ack` | RFC 9293 3.10.7.2: a stray SYN,ACK at the live listener answers a bare RST whose seq is the input ack |
+| `listen_rst_flag_mix` | ticket 81d20a4f14: FIN-only, no-flag, and ACK+FIN inputs at the live listener answer the same reset fields as the closed-port rule; SYN+FIN stays silent |
 | `broadcast_no_answer` | broadcast and multicast probes never pull an answer out |
 | `bad_checksums` | bad TCP, UDP, and IPv4 checksums drop silently; UDP zero checksum echoes (RFC 768 policy) |
 | `malformed_ipv4` | bad version, short IHL, total-length mismatch, overlapping and tiny fragments drop silently |

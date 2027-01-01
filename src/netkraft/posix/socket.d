@@ -5285,14 +5285,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     }
                     return 0;
                 }
-                return 0;
+                // Ticket 81d20a4f14: a no-flag, FIN-only, or ACK+FIN
+                // input is neither a cookie request nor a cookie
+                // completion. It falls to the shared RST rule below.
+                // Cookie load then answers the same fields the same
+                // listener answers without it. A silent drop here
+                // would black-hole the sender exactly when the server
+                // is busiest.
             }
 
             // Every listener input that bears no SYN, or that bears the
             // ACK flag, matches no connection here. rstAnswerFields
             // derives the answer: RFC 9293 Section 3.10.7.2 answers any
             // ACK-bearing input in LISTEN with <SEQ=SEG.ACK><CTL=RST>.
-            // A bare SYN goes to the model path below.
+            // Its second step reads: "Any acknowledgment is bad if it
+            // arrives on a connection still in the LISTEN state. An
+            // acceptable reset segment should be formed for any
+            // arriving ACK-bearing segment." A bare SYN goes to the
+            // model path below.
             // Model divergence note (ticket 7b37cd9e5b): the pinned
             // model covers a bad SYN/ACK flag mix at LISTEN in
             // deliver_in_1b (TCP1_hostLTS.lem 14876). Its dropwithreset
@@ -5303,8 +5313,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
             // lost connection. No TCB exists at a listener answer, so
             // the model never sees these inputs and no pinned rule
             // emits this reset. The SYN-cookie gate above keeps cookie
-            // requests and completions on their own path and routes a
-            // SYN,ACK down to this rule.
+            // requests and completions on their own path. It routes a
+            // SYN,ACK down to this rule (ticket 7b37cd9e5b), and every
+            // mix it does not consume (no flags, FIN-only, ACK+FIN)
+            // falls here too (ticket 81d20a4f14). The pinned
+            // deliver_in_1b guard accepts those no-ACK mixes as well,
+            // but its reset arm needs ACK, so the pinned rule drops
+            // them in silence. This path keeps answering them with the
+            // reset the closed-port rule established (RFC 793
+            // Section 3.4, group 1), under cookie load and without.
             if (!th.isSyn() || th.isAck())
             {
                 uint rstSeq, rstAck;

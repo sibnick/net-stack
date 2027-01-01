@@ -9,6 +9,7 @@ module netkraft.posix_shims;
 import netkraft.net.ipv4.arp : buildArpRequest;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.meta.config : CongestionAlgo, RuntimeLimits, SocketLimits, TestLimits;
+import netkraft.net.classify : PolicyState;
 import netkraft.net.tcp.endpoint : TcpEndpoint, TcpEndpointT;
 import netkraft.net.tcp.tcb : TCPTV_2MSL_TICKS, TCPTV_KEEP_INIT_TICKS;
 import netkraft.net.udp.endpoint : UdpEndpoint, UdpEndpointT, UDP_MAX_DATAGRAM, UDP_RX_QUEUE_LEN;
@@ -460,6 +461,119 @@ unittest
     assert(e.tbl.ingest(f[0 .. n], 71, r[]) > 0);
     tcpOf(r[], seq, ack, flags);
     assert(flags == (TCP_SYN | TCP_ACK));
+}
+
+@("TCP: listener flag mixes answer the same reset with and without cookie load")
+unittest
+{
+    // Ticket 81d20a4f14 decision: a LISTEN socket answers one way with
+    // or without cookie load. The cookie gate consumes only bare SYNs
+    // and cookie completion ACKs. Every other mix falls to the shared
+    // rstAnswerFields rule. RFC 9293 Section 3.10.7.2 step 2 demands
+    // the ACK-bearing answer <SEQ=SEG.ACK><CTL=RST>. SYN+FIN reaches
+    // no listener arm at all: the pre-lookup drop (ticket ae42848824)
+    // answers it in silence in both modes.
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] f, r;
+    uint seq, ack;
+    ubyte flags;
+    int srv = listenSrv(e);
+    assert(srv >= 0);
+
+    // Plain arm. A no-flag input occupies no sequence space, so the
+    // answer is <SEQ=0><ACK=SEG.SEQ><CTL=RST,ACK>.
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30020,
+            80, 300, 0, 0, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 80, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK) && seq == 0 && ack == 300);
+
+    // A FIN-only input occupies one octet: the answer acknowledges
+    // SEG.SEQ+1.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30021, 80,
+            301, 0, TCP_FIN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 81, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK) && seq == 0 && ack == 302);
+
+    // ACK+FIN bears the ACK flag: <SEQ=SEG.ACK><CTL=RST>, no ACK.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30022, 80,
+            303, 7777, TCP_ACK | TCP_FIN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 82, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == TCP_RST && seq == 7777 && ack == 0);
+
+    // SYN+FIN dies before the socket lookup: silence.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30023, 80,
+            304, 0, TCP_SYN | TCP_FIN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 83, r[]) == 0);
+
+    // Now the cookie arm on the same listener: policy attached,
+    // cookies on, load level 3.
+    static PolicyState pol;
+    immutable ubyte[16] key = [
+        0x9E, 0x37, 0x79, 0xB9, 0x7F, 0x4A, 0x7C, 0x15, 0x89, 0xE5, 0xBD, 0x78,
+        0x0B, 0x1B, 0x0B, 0x1A
+    ];
+    pol = PolicyState.init;
+    pol.installKey(1, key);
+    pol.synCookieEnabled = true;
+    pol.setLoadLevel(3);
+    e.tbl.attachPolicy(&pol);
+
+    // A bare SYN still rides the cookie path: one SYN,ACK, one send.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30024, 80,
+            400, 0, TCP_SYN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 84, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK) && pol.stats.synCookieSent == 1);
+
+    // A bogus bare ACK carries no verifiable cookie. The defense keeps
+    // it silent: the listener never answers unproven completion ACKs.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30025, 80,
+            4001, 424242, TCP_ACK, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 85, r[]) == 0);
+    assert(pol.stats.synCookieInvalid == 1);
+
+    // The mixes the cookie gate does not consume answer exactly what
+    // the plain arm answered above.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30026, 80,
+            500, 0, 0, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 86, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK) && seq == 0 && ack == 500);
+
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30027, 80,
+            501, 0, TCP_FIN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 87, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_RST | TCP_ACK) && seq == 0 && ack == 502);
+
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30028, 80,
+            503, 8888, TCP_ACK | TCP_FIN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 88, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == TCP_RST && seq == 8888 && ack == 0);
+
+    // SYN+FIN stays silent under cookie load too.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30029, 80,
+            504, 0, TCP_SYN | TCP_FIN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 89, r[]) == 0);
+
+    // The cookie path still serves: a full cookie handshake spawns one
+    // child onto the backlog.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30030, 80,
+            600, 0, TCP_SYN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 90, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK));
+    uint cookie = seq;
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30030, 80,
+            601, cookie + 1, TCP_ACK, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 91, r[]) == 0);
+    assert(pol.stats.synCookieValid == 1);
+    assert(e.tbl.backlogWaiting(srv) == 1);
 }
 
 @("TCP: backlog queues children in order; the overflow SYN times out")

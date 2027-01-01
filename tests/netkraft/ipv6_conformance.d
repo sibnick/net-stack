@@ -619,3 +619,155 @@ unittest
     assert(parseTcpHeader(ps, ans));
     assert(ans.isSyn() && ans.isAck() && !ans.isRst());
 }
+
+@("IPv6 TCP: listener flag mixes answer the same reset with and without cookie load")
+@trusted unittest
+{
+    // Ticket 81d20a4f14: the shared rstAnswerFields rule answers every
+    // listener flag mix, and the SYN-cookie gate now falls through to
+    // it. One input, one answer, with or without cookie load. RFC 9293
+    // Section 3.10.7.2 step 2 demands <SEQ=SEG.ACK><CTL=RST> for the
+    // ACK-bearing mix. SYN+FIN never reaches a listener arm: the
+    // pre-lookup drop (ticket ae42848824) answers it in silence in
+    // both modes. The v6 cookie send path is outside this ticket.
+    import netkraft.net.classify : PolicyState;
+    import netkraft.net.wire.checksum : ipv6TransportChecksum;
+    import netkraft.net.wire.endian : writeU16BE;
+    import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_HLEN_MIN, TCP_RST,
+        TCP_SYN, TcpHeader, parseTcpHeader, writeTcpHeader;
+    import netkraft.net.wire.slice : PacketSlice;
+
+    static immutable ubyte[6] LOCAL_MAC = [0x02, 0, 0, 0, 0, 0x02];
+    static immutable ubyte[6] PEER_MAC = [0x02, 0, 0, 0, 0, 0x01];
+    static immutable ubyte[16] LOCAL_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+    ];
+    static immutable ubyte[16] PEER_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    ];
+
+    size_t makeTcp6Frame(ushort srcPort, ushort dstPort, uint seq, uint ack,
+            ubyte flags, ushort win, ubyte[] frame)
+    {
+        EthHeader eth;
+        eth.dstMac = LOCAL_MAC;
+        eth.srcMac = PEER_MAC;
+        eth.etherType = ETH_P_IPV6;
+        Ipv6Header ip6;
+        ip6.setVerTcFlow(6, 0, 0);
+        ip6.payloadLength = TCP_HLEN_MIN;
+        ip6.nextHeader = IPPROTO_TCP;
+        ip6.hopLimit = 64;
+        ip6.srcAddr = PEER_IP6;
+        ip6.dstAddr = LOCAL_IP6;
+        TcpHeader th;
+        th.srcPort = srcPort;
+        th.dstPort = dstPort;
+        th.seqNum = seq;
+        th.ackNum = ack;
+        th.setDataOffset(5);
+        th.flags = flags;
+        th.window = win;
+        th.checksum = 0;
+        th.urgentPtr = 0;
+        auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN]);
+        assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+        immutable size_t off = ETH_HLEN + IPV6_HLEN;
+        auto ts = MutPacketSlice(frame[off .. off + TCP_HLEN_MIN]);
+        assert(writeTcpHeader(ts, th));
+        writeU16BE(frame[off + 16 .. off + 18], ipv6TransportChecksum(PEER_IP6,
+                LOCAL_IP6, IPPROTO_TCP, frame[off .. off + TCP_HLEN_MIN]));
+        return off + TCP_HLEN_MIN;
+    }
+
+    static Ipv4Stack st4;
+    static Ipv6Stack st6;
+    static UdpEndpoint udp;
+    static TcpEndpoint tcp;
+    static SocketTable tbl;
+    static PolicyState pol;
+
+    Ipv4Config c4;
+    c4.localIp = [10, 88, 0, 2];
+    c4.netmask = [255, 255, 255, 0];
+    c4.localMac = LOCAL_MAC;
+    assert(st4.init(c4));
+
+    Ipv6Config c6;
+    c6.localIp = LOCAL_IP6;
+    c6.localMac = LOCAL_MAC;
+    assert(st6.init(c6));
+    st6.ndp.insertStatic(PEER_IP6, PEER_MAC, 100);
+    assert(tbl.link(&st4, &udp, &tcp));
+    assert(tbl.linkV6(&st6));
+
+    ubyte[16] anyIp6;
+    int srv = tbl.socketV6(SocketType.stream);
+    assert(srv >= 0);
+    assert(tbl.bindV6(srv, anyIp6, 443) == SocketError.ok);
+    assert(tbl.listen(srv, 4) == SocketError.ok);
+
+    ubyte[256] rx, tx;
+    TcpHeader ans;
+
+    // One probe per call. Returns false when the stack stays silent.
+    bool probe(ushort sport, uint seq, uint ack, ubyte flags, ulong nowMs)
+    {
+        size_t m = makeTcp6Frame(sport, 443, seq, ack, flags, 16384, rx[]);
+        size_t outLen = tbl.ingest(rx[0 .. m], nowMs, tx[]);
+        if (outLen == 0)
+            return false;
+        auto ps = PacketSlice(tx[ETH_HLEN + IPV6_HLEN .. outLen]);
+        return parseTcpHeader(ps, ans);
+    }
+
+    // Plain arm. No flags: <SEQ=0><ACK=SEG.SEQ><CTL=RST,ACK>.
+    assert(probe(52120, 300, 0, 0, 1000));
+    assert(ans.isRst() && ans.isAck());
+    assert(ans.seqNum() == 0 && ans.ackNum() == 300);
+
+    // FIN-only: the answer acknowledges SEG.SEQ+1.
+    assert(probe(52121, 301, 0, TCP_FIN, 1010));
+    assert(ans.isRst() && ans.isAck());
+    assert(ans.seqNum() == 0 && ans.ackNum() == 302);
+
+    // ACK+FIN: <SEQ=SEG.ACK><CTL=RST>, no ACK flag.
+    assert(probe(52122, 303, 7777, TCP_ACK | TCP_FIN, 1020));
+    assert(ans.isRst() && !ans.isAck());
+    assert(ans.seqNum() == 7777 && ans.ackNum() == 0);
+
+    // SYN+FIN dies before the socket lookup: silence.
+    assert(!probe(52123, 304, 0, TCP_SYN | TCP_FIN, 1030));
+
+    // Now the cookie arm on the same listener.
+    immutable ubyte[16] key = [
+        0x2D, 0x3D, 0xB9, 0x1F, 0x4E, 0x5F, 0x6A, 0x7B, 0x8C, 0x9D, 0xAE, 0xBF,
+        0xC0, 0xD1, 0xE2, 0xF3
+    ];
+    pol.installKey(2, key);
+    pol.synCookieEnabled = true;
+    pol.setLoadLevel(3);
+    tbl.attachPolicy(&pol);
+
+    // The same three answers, field for field, under cookie load.
+    assert(probe(52124, 500, 0, 0, 1040));
+    assert(ans.isRst() && ans.isAck());
+    assert(ans.seqNum() == 0 && ans.ackNum() == 500);
+
+    assert(probe(52125, 501, 0, TCP_FIN, 1050));
+    assert(ans.isRst() && ans.isAck());
+    assert(ans.seqNum() == 0 && ans.ackNum() == 502);
+
+    assert(probe(52126, 503, 8888, TCP_ACK | TCP_FIN, 1060));
+    assert(ans.isRst() && !ans.isAck());
+    assert(ans.seqNum() == 8888 && ans.ackNum() == 0);
+
+    // SYN+FIN stays silent under cookie load too.
+    assert(!probe(52127, 504, 0, TCP_SYN | TCP_FIN, 1070));
+
+    // Detach the policy and confirm the listener is alive: a plain
+    // SYN on the model path draws a SYN,ACK.
+    tbl.attachPolicy(null);
+    assert(probe(52128, 700, 0, TCP_SYN, 1080));
+    assert(ans.isSyn() && ans.isAck() && !ans.isRst());
+}

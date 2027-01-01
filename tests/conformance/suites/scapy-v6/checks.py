@@ -755,6 +755,72 @@ def check_listen_rst_stray_ack_v6(net):
     handshake6(net, 50181)
 
 
+def check_listen_rst_flag_mix_v6(net):
+    """Ticket 81d20a4f14: FIN-only, no-flag, and ACK+FIN inputs at a
+    live IPv6 listener answer the same reset fields the non-cookie
+    listener rule and the closed-port rule answer. RFC 9293 3.10.7.2
+    step 2 demands <SEQ=SEG.ACK><CTL=RST> for ACK-bearing inputs.
+    SYN+FIN drops in silence before the socket lookup (ticket
+    ae42848824). Cookie load is not reachable here: the tapnet runner
+    attaches no PolicyState, so the cookie arm is pinned at unit level
+    instead (tests/netkraft/ipv6_conformance.d)."""
+    prime_ndp(net)
+
+    def want_rst_ack(probe, ack):
+        def check(f):
+            why = want_rst6(probe)(f)
+            if why:
+                return why
+            if "A" not in str(f[TCP].flags):
+                return f"want RST,ACK, got flags={f[TCP].flags}"
+            if f[TCP].seq != 0:
+                return f"want seq=0, got seq={f[TCP].seq}"
+            if f[TCP].ack != ack:
+                return f"want ack={ack}, got ack={f[TCP].ack}"
+            return None
+
+        return check
+
+    # FIN-only occupies one octet: the answer acknowledges SEG.SEQ+1.
+    probe = {"sport": 50182, "dport": ECHO_PORT}
+    net.mark_now()
+    net.send6(net.tcp(50182, ECHO_PORT, "F", 7000, 0))
+    net.expect_one6("FIN-only6 to the listener", want_rst_ack(probe, 7001))
+
+    # A no-flag segment occupies no sequence space: ack is SEG.SEQ.
+    probe = {"sport": 50183, "dport": ECHO_PORT}
+    net.mark_now()
+    net.send6(net.tcp(50183, ECHO_PORT, "", 7100, 0))
+    net.expect_one6("no-flags segment6 to the listener", want_rst_ack(probe, 7100))
+
+    # ACK+FIN is ACK-bearing: <SEQ=SEG.ACK><CTL=RST>, no ACK flag.
+    probe = {"sport": 50184, "dport": ECHO_PORT}
+    net.mark_now()
+    net.send6(net.tcp(50184, ECHO_PORT, "FA", 7200, 7333))
+
+    def want_bare_rst(f):
+        why = want_rst6(probe)(f)
+        if why:
+            return why
+        if str(f[TCP].flags) != "R":
+            return f"want bare RST, got flags={f[TCP].flags}"
+        if f[TCP].seq != 7333:
+            return f"want seq=7333 (the input ack), got seq={f[TCP].seq}"
+        if f[TCP].ack != 0:
+            return f"want ack=0, got ack={f[TCP].ack}"
+        return None
+
+    net.expect_one6("ACK+FIN6 to the listener", want_bare_rst)
+
+    # SYN+FIN dies before the socket lookup: silence.
+    net.mark_now()
+    net.send6(net.tcp(50185, ECHO_PORT, "SF", 7300, 0))
+    net.expect_silence6("SYN+FIN6 to the listener")
+
+    # The listener is still live: a normal handshake completes.
+    handshake6(net, 50186)
+
+
 def check_flag_edges_v6(net):
     """Multicast SYN, SYN+FIN, SYN+RST, bare ACK, and reserved bits over IPv6."""
     prime_ndp(net)
