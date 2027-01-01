@@ -26,15 +26,22 @@
  * matches the policy, the shim passes the connect to glibc and
  * never promotes the fd, until a future ABI op can dial IPv6.
  *
- * Fork safety (ticket ef83ee7b32): a pthread_atfork child handler runs in
- * every forked child. The NetKraft runtime threads do not exist there. The
- * handler marks the runtime dead, resets both shim mutexes, and demotes
- * every inherited fd so data-path calls pass to glibc and the kernel
- * backing fd. A call that truly needs the dead runtime, for example a
- * connect to a destination inside NETKRAFT_CONNECT_TARGETS or a bind on a
- * target port, fails at once with ENODEV. ENODEV is the errno the shim
- * already uses for an unavailable runtime. Plain pass-through fds keep
- * working in the child.
+ * Fork safety (tickets ef83ee7b32 and 7b3d5d4676): the shim installs
+ * pthread_atfork prepare, parent, and child handlers. The prepare
+ * handler tries both shim mutexes. When both lock, no shim call is in
+ * flight: the fork is quiescent. The child then keeps the runtime, the
+ * fd tables, the epoll tables, and every inherited fd. It drives the
+ * stack inline from its own syscalls, so a multi-process server such
+ * as an nginx worker keeps the accelerated listener its master
+ * promoted. When a trylock fails, the fork raced an in-flight shim
+ * call. The child then marks the runtime dead, resets both shim
+ * mutexes, and demotes every inherited fd so data-path calls pass to
+ * glibc and the kernel backing fd. A call that truly needs the dead
+ * runtime, for example a connect to a destination inside
+ * NETKRAFT_CONNECT_TARGETS or a bind on a target port, fails at once
+ * with ENODEV. ENODEV is the errno the shim already uses for an
+ * unavailable runtime. Plain pass-through fds keep working in both
+ * cases.
  *
  * Ancillary data rule (ticket 390d75d0bc): the shim carries stream
  * bytes only. It has no control-message channel. On a NetKraft fd,
@@ -215,7 +222,7 @@ static struct in6_addr g_target6[NK_MAX_TARGETS]; /* IPv6 policy entries */
 static uint32_t g_target6_len[NK_MAX_TARGETS];    /* CIDR prefix bits */
 static size_t g_target6_count = 0;
 static const struct netkraft_ffm_abi *g_abi = NULL;
-static int g_runtime_dead = 0; /* 1 in a forked child: never call or restart */
+static int g_runtime_dead = 0; /* 1 in a contended fork child: never call or restart */
 static int g_null_fd = -1;
 
 static struct nk_fd_info g_fds[NK_MAX_FDS];
@@ -357,6 +364,8 @@ static int target_matches_ip6(const struct in6_addr *a6)
 	return 0;
 }
 
+static void atfork_prepare(void);
+static void atfork_parent(void);
 static void atfork_child(void);
 
 static void resolve_syms(void)
@@ -433,9 +442,9 @@ static void resolve_syms(void)
 			fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
 			      stderr);
 	}
-	/* Reset shim state in a child forked after this init. Forks
-	 * before init carry no shim state to reset. */
-	pthread_atfork(NULL, NULL, atfork_child);
+	/* Track fork state in a child forked after this init. Forks
+	 * before init carry no shim state to track. */
+	pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
 	g_in_preload = 0;
 }
 
@@ -458,18 +467,55 @@ static int ensure_runtime_locked(void)
 	return 0;
 }
 
-/* pthread_atfork child handler (ticket ef83ee7b32). fork() copies the
- * shim tables but no NetKraft runtime thread. A mutex that another
- * thread held at fork time stays locked in the child forever, and an
- * interposed call would drive runtime memory no thread services. This
- * handler runs in the child alone. It uses no malloc and no ABI call. */
+/* pthread_atfork handlers (tickets ef83ee7b32 and 7b3d5d4676). fork()
+ * copies the shim tables but no NetKraft runtime thread. The prepare
+ * handler runs in the forking thread before the copy. It tries both
+ * mutexes without blocking, so it can never deadlock against a stuck
+ * thread. Both free means no shim call is in flight: the fork is
+ * quiescent and the child may keep the state. A failed trylock means
+ * the fork raced an in-flight call. Handlers use no malloc and no ABI
+ * call. */
+static int g_fork_quiet = 0; /* 1 between handlers when both locks were taken */
+
+static void atfork_prepare(void)
+{
+	int nk = (pthread_mutex_trylock(&g_nk_mu) == 0);
+	int ep = 0;
+	if (nk) {
+		ep = (pthread_mutex_trylock(&g_ep_mu) == 0);
+		if (!ep)
+			pthread_mutex_unlock(&g_nk_mu);
+	}
+	g_fork_quiet = (nk && ep) ? 1 : 0;
+}
+
+static void atfork_parent(void)
+{
+	if (g_fork_quiet) {
+		pthread_mutex_unlock(&g_nk_mu);
+		pthread_mutex_unlock(&g_ep_mu);
+	}
+	g_fork_quiet = 0;
+}
+
+/* Runs in the child alone. */
 static void atfork_child(void)
 {
+	int quiet = g_fork_quiet;
+	g_fork_quiet = 0;
 	/* Only one thread exists here. Start both mutexes fresh and
 	 * unlocked so the child cannot block on a lock from the parent. */
 	pthread_mutex_init(&g_nk_mu, NULL);
 	pthread_mutex_init(&g_ep_mu, NULL);
 	g_in_preload = 0;
+	if (quiet) {
+		/* Quiescent fork: keep g_abi, the fd tables, and the epoll
+		 * tables. The runtime memory is intact in this copy. The
+		 * child drives the stack inline from its own syscalls, so
+		 * an inherited promoted listener keeps accepting, like an
+		 * nginx worker on the listener its master promoted. */
+		return;
+	}
 	/* The runtime died with the parent's threads. Do not call it and
 	 * do not start a new one in the child. */
 	g_runtime_dead = 1;
@@ -1342,10 +1388,10 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	int in_policy = v6_true ? target_matches_ip6(&v6_dst)
 	                   : target_matches_ip(dst_be);
 
-	/* A forked child lost the runtime. A dial inside the connect
-	 * policy has no path left. Fail at once with ENODEV, the errno
-	 * of an unavailable runtime, instead of driving dead state or
-	 * silently switching to glibc. */
+	/* A contended fork child lost the runtime. A dial inside the
+	 * connect policy has no path left. Fail at once with ENODEV, the
+	 * errno of an unavailable runtime, instead of driving dead state
+	 * or silently switching to glibc. */
 	if (g_runtime_dead && in_policy) {
 		errno = ENODEV;
 		return -1;
