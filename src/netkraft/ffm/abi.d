@@ -19,13 +19,15 @@ enum uint NK_FFM_VERSION_1 = 1u;
 enum uint NK_FFM_VERSION_2 = 2u;
 enum uint NK_FFM_VERSION_3 = 3u;
 enum uint NK_FFM_VERSION_4 = 4u;
-enum uint NK_FFM_VERSION = NK_FFM_VERSION_4;
+enum uint NK_FFM_VERSION_5 = 5u;
+enum uint NK_FFM_VERSION = NK_FFM_VERSION_5;
 
 /// Expected struct sizes in bytes on 64-bit targets.
 enum size_t NK_FFM_V1_SIZE = 16 + 16 * (void*).sizeof;
 enum size_t NK_FFM_V2_SIZE = 16 + 20 * (void*).sizeof;
 enum size_t NK_FFM_V3_SIZE = 16 + 22 * (void*).sizeof;
 enum size_t NK_FFM_V4_SIZE = 16 + 24 * (void*).sizeof;
+enum size_t NK_FFM_V5_SIZE = 16 + 26 * (void*).sizeof;
 
 /// Readiness bitmask constants shared with Java NetKraftFfm.
 enum int NK_FFM_READY_READABLE = 1;
@@ -63,9 +65,11 @@ extern (C) struct FfmAbiTable
     extern (C) int function(int) @nogc nothrow wakeupShard;
     extern (C) int function(int) @nogc nothrow flushTxShard;
     extern (C) int function(int) @nogc nothrow shutdownWr;
+    extern (C) int function(int, uint, int) @nogc nothrow connect;
+    extern (C) int function(int) @nogc nothrow soError;
 }
 
-static assert(FfmAbiTable.sizeof == NK_FFM_V4_SIZE,
+static assert(FfmAbiTable.sizeof == NK_FFM_V5_SIZE,
         "FfmAbiTable size must match struct netkraft_ffm_abi in ffm_abi.h");
 static assert(FfmAbiTable.magic.offsetof == 0);
 static assert(FfmAbiTable.version_.offsetof == 8);
@@ -76,51 +80,49 @@ static assert(FfmAbiTable.waitShard.offsetof == 16 + 20 * (void*).sizeof);
 static assert(FfmAbiTable.wakeupShard.offsetof == 16 + 21 * (void*).sizeof);
 static assert(FfmAbiTable.flushTxShard.offsetof == 16 + 22 * (void*).sizeof);
 static assert(FfmAbiTable.shutdownWr.offsetof == 16 + 23 * (void*).sizeof);
+static assert(FfmAbiTable.connect.offsetof == 16 + 24 * (void*).sizeof);
+static assert(FfmAbiTable.soError.offsetof == 16 + 25 * (void*).sizeof);
 
 /// Maps a NetKraft SocketError to a negative Linux errno code.
 int mapFfmSocketError(SocketError err) pure
 {
     final switch (err)
     {
-        case SocketError.ok:
-            return 0;
-        case SocketError.wouldBlock:
-            return -11; // -EAGAIN
-        case SocketError.closed:
-            return -32; // -EPIPE
-        case SocketError.connRefused:
-            return -111; // -ECONNREFUSED
-        case SocketError.timeout:
-            return -110; // -ETIMEDOUT
-        case SocketError.invalid:
-            return -22; // -EINVAL
-        case SocketError.full:
-            return -12; // -ENOMEM
-        case SocketError.messageTooBig:
-            return -90; // -EMSGSIZE
-        case SocketError.addrInUse:
-            return -98; // -EADDRINUSE
-        case SocketError.connReset:
-            return -104; // -ECONNRESET
+    case SocketError.ok:
+        return 0;
+    case SocketError.wouldBlock:
+        return -11; // -EAGAIN
+    case SocketError.closed:
+        return -32; // -EPIPE
+    case SocketError.connRefused:
+        return -111; // -ECONNREFUSED
+    case SocketError.timeout:
+        return -110; // -ETIMEDOUT
+    case SocketError.invalid:
+        return -22; // -EINVAL
+    case SocketError.full:
+        return -12; // -ENOMEM
+    case SocketError.messageTooBig:
+        return -90; // -EMSGSIZE
+    case SocketError.addrInUse:
+        return -98; // -EADDRINUSE
+    case SocketError.connReset:
+        return -104; // -ECONNRESET
     }
 }
 
 /// Converts a 4-byte IPv4 address into a big-endian uint.
 uint ipv4ToBe(const ref ubyte[4] ip) pure
 {
-    return (cast(uint) ip[0] << 24)
-        | (cast(uint) ip[1] << 16)
-        | (cast(uint) ip[2] << 8)
-        | cast(uint) ip[3];
+    return (cast(uint) ip[0] << 24) | (cast(uint) ip[1] << 16) | (
+            cast(uint) ip[2] << 8) | cast(uint) ip[3];
 }
 
 /// Converts a big-endian uint into a 4-byte IPv4 address.
 ubyte[4] beToIpv4(uint ipBe) pure
 {
     return [
-        cast(ubyte)(ipBe >> 24),
-        cast(ubyte)(ipBe >> 16),
-        cast(ubyte)(ipBe >> 8),
+        cast(ubyte)(ipBe >> 24), cast(ubyte)(ipBe >> 16), cast(ubyte)(ipBe >> 8),
         cast(ubyte) ipBe,
     ];
 }
@@ -282,6 +284,51 @@ struct FfmShardOpsT(SocketLimits L)
     static int ready(ref SocketShardT!L shard, int fd)
     {
         return cast(int) shard.table.ready(fd);
+    }
+
+    /// Starts an active open (v5). TCP maps the in-progress handshake to
+    /// -EINPROGRESS (-115), like connect(2) on a non-blocking socket. UDP
+    /// records the default peer and returns 0. The SYN goes out through
+    /// queue; later SYN retransmits, the establishment deadline, and the
+    /// handshake answer flow through the normal shard pump. On completion
+    /// ready() reports WRITABLE; on failure it reports READABLE | ERROR
+    /// and soError() carries the errno.
+    static int connect(Q)(ref SocketShardT!L shard, ref Q queue, int fd,
+            uint peerIpBe, int port, ulong nowMs, int flushNow) @trusted
+    {
+        if (port < 0 || port > 65535)
+            return -22;
+        if (shard.txHoldLen > 0)
+        {
+            queue.flushAllTx();
+            if (!shard.retryHeldTx(queue))
+                return -11;
+        }
+        immutable ubyte[4] ip = beToIpv4(peerIpBe);
+        size_t txLen = 0;
+        immutable SocketError err = shard.table.connect(fd, ip,
+                cast(ushort) port, nowMs, shard.txBuf[], txLen);
+        if (txLen > 0)
+            shard.stageTxOrHold(queue, txLen);
+        if ((flushNow != 0 && queue.txPending() > 0) || queue.txPending() >= 16)
+            queue.flushAllTx();
+        if (err == SocketError.ok)
+            return 0;
+        if (err == SocketError.wouldBlock)
+            return -115; // -EINPROGRESS: connect_1 armed
+        return mapFfmSocketError(err);
+    }
+
+    /// Returns the sticky per-fd connect or send error as a positive
+    /// errno (v5), 0 when none. Reports ECONNREFUSED for a RST answer,
+    /// ETIMEDOUT for an expired handshake, and ECONNRESET for a reset
+    /// on an established socket. Returns -EINVAL for a non-socket fd.
+    static int soError(ref SocketShardT!L shard, int fd)
+    {
+        if (!shard.table.isOpen(fd))
+            return -22;
+        immutable int e = mapFfmSocketError(shard.table.softError(fd));
+        return e < 0 ? -e : 0;
     }
 
     /// Drains dirty readiness wake events from shard into outPairs (fd, mask).

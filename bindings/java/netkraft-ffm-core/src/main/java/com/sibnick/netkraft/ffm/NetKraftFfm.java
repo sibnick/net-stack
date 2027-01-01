@@ -14,8 +14,9 @@ import java.lang.invoke.MethodHandle;
  * NetKraft socket operations without POSIX syscalls or epoll.
  *
  * <p>Supports ABI v1 (144 bytes, 16 function slots, single shard) through
- * ABI v4 (208 bytes, 24 function slots, shard-aware with {@code waitShard},
- * {@code wakeupShard}, {@code flushTxShard}, and {@code shutdownWr}).
+ * ABI v5 (224 bytes, 26 function slots, adding {@code connect} and
+ * {@code soError} to the v4 set: {@code waitShard}, {@code wakeupShard},
+ * {@code flushTxShard}, and {@code shutdownWr}).
  */
 public final class NetKraftFfm {
     public static final long MAGIC = 0x4E4B46464D303031L;
@@ -23,15 +24,18 @@ public final class NetKraftFfm {
     public static final int VERSION_2 = 2;
     public static final int VERSION_3 = 3;
     public static final int VERSION_4 = 4;
+    public static final int VERSION_5 = 5;
     public static final int HEADER_BYTES = 16;
     public static final int V1_FN_COUNT = 16;
     public static final int V2_FN_COUNT = 20;
     public static final int V3_FN_COUNT = 22;
     public static final int V4_FN_COUNT = 24;
+    public static final int V5_FN_COUNT = 26;
     public static final int V1_STRUCT_SIZE = HEADER_BYTES + V1_FN_COUNT * 8;
     public static final int V2_STRUCT_SIZE = HEADER_BYTES + V2_FN_COUNT * 8;
     public static final int V3_STRUCT_SIZE = HEADER_BYTES + V3_FN_COUNT * 8;
     public static final int V4_STRUCT_SIZE = HEADER_BYTES + V4_FN_COUNT * 8;
+    public static final int V5_STRUCT_SIZE = HEADER_BYTES + V5_FN_COUNT * 8;
 
     public static final int EAGAIN = -11;
     public static final int READY_READABLE = 1;
@@ -64,6 +68,8 @@ public final class NetKraftFfm {
     private static final MethodHandle WAKEUP_SHARD;
     private static final MethodHandle FLUSH_TX_SHARD;
     private static final MethodHandle SHUTDOWN_WR;
+    private static final MethodHandle CONNECT;
+    private static final MethodHandle SO_ERROR;
 
     private NetKraftFfm() {}
 
@@ -101,6 +107,7 @@ public final class NetKraftFfm {
         MethodHandle shardListenFd = null, pollEventsShard = null;
         MethodHandle waitShard = null, wakeupShard = null;
         MethodHandle flushTxShard = null, shutdownWr = null;
+        MethodHandle connect = null, soError = null;
 
         try {
             String env = System.getenv("NETKRAFT_FFM_TABLE");
@@ -129,6 +136,8 @@ public final class NetKraftFfm {
                 fnCount = V3_FN_COUNT;
             } else if (magic == MAGIC && version == VERSION_4 && size == V4_STRUCT_SIZE) {
                 fnCount = V4_FN_COUNT;
+            } else if (magic == MAGIC && version == VERSION_5 && size == V5_STRUCT_SIZE) {
+                fnCount = V5_FN_COUNT;
             } else {
                 throw new IllegalStateException("Invalid NetKraft FFM table header: magic=0x"
                         + Long.toHexString(magic) + " version=" + version + " size=" + size);
@@ -197,6 +206,13 @@ public final class NetKraftFfm {
                 shutdownWr = bindNormal(linker, fns[23],
                         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             }
+            if (version >= VERSION_5) {
+                connect = bindNormal(linker, fns[24],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                soError = bindCritical(linker, fns[25],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            }
             abiVer = version;
         } catch (Throwable t) {
             cause = t;
@@ -227,6 +243,8 @@ public final class NetKraftFfm {
         WAKEUP_SHARD = wakeupShard;
         FLUSH_TX_SHARD = flushTxShard;
         SHUTDOWN_WR = shutdownWr;
+        CONNECT = connect;
+        SO_ERROR = soError;
     }
 
     public static boolean isAvailable() { return UNAVAILABILITY_CAUSE == null; }
@@ -321,6 +339,20 @@ public final class NetKraftFfm {
     }
 
     public static boolean hasShutdownWr() { return SHUTDOWN_WR != null; }
+
+    public static boolean hasConnect() { return CONNECT != null; }
+
+    public static int connect(int fd, int ipBe, int port) {
+        if (CONNECT == null) return -38; // -ENOSYS
+        try { return (int) CONNECT.invokeExact(fd, ipBe, port); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static int soError(int fd) {
+        if (SO_ERROR == null) return -38; // -ENOSYS
+        try { return (int) SO_ERROR.invokeExact(fd); }
+        catch (Throwable t) { throw propagate(t); }
+    }
 
     public static int shutdownWr(int fd) {
         if (SHUTDOWN_WR == null) return -38; // -ENOSYS
