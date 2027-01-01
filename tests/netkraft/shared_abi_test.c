@@ -28,7 +28,7 @@ int main(void)
 	int addr_len;
 
 	/* Verify binary layout invariants across both C headers. */
-	assert(sizeof(struct netkraft_ffm_abi) == 224u);
+	assert(sizeof(struct netkraft_ffm_abi) == 240u);
 	assert(sizeof(struct netkraft_host_config) == 80u);
 	assert(sizeof(struct netkraft_shard_stats) == 80u);
 	assert(offsetof(struct netkraft_shard_stats, xdp_tx_invalid_descs) == 72u);
@@ -55,7 +55,7 @@ int main(void)
 	assert(abi != NULL);
 	assert(abi->magic == NK_FFM_MAGIC);
 	assert(abi->version == NK_FFM_VERSION_5);
-	assert(abi->struct_size == 224u);
+	assert(abi->struct_size == 240u);
 	assert(abi->activate != NULL);
 
 	/* Format and publish NETKRAFT_FFM_TABLE and verify roundtrip pointer match. */
@@ -136,6 +136,13 @@ int main(void)
 	assert(abi->connect(999999, 0x0A580002u, 7000) == -22);
 	assert(abi->so_error(999999) == -22);
 	assert(abi->so_error(lfd) == 0);
+	uint32_t la_ip = 0;
+	int la_port = 0;
+	assert(abi->local_addr(999999, &la_ip, &la_port) == -22);
+	assert(abi->local_addr(lfd, &la_ip, &la_port) == 0);
+	assert(la_port == 3000);
+	assert(abi->set_reuse(999999, 1) == -22);
+	assert(abi->set_reuse(lfd, 1) == 0);
 
 	assert(netkraft_host_shutdown() == 0);
 	assert(access(stats_path, F_OK) != 0);

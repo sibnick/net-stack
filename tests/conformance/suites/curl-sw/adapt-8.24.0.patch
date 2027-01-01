@@ -1,7 +1,13 @@
 Adapt the upstream curl 8.24.0 test harness for the NetKraft curl-sw
-suite. Two edits in one file:
+suite. Three edits in one file:
 
-1. tests/servers.pm runhttpserver(): bind sws to a fixed port when
+1. tests/servers.pm: read $HOSTIP and $CLIENTIP from NK_HOSTIP and
+   NK_CLIENTIP when set. The data files address the server through
+   %HOSTIP, so the suite steers every curl dial to the NetKraft tap
+   address without touching one data file. Arm A leaves the variables
+   unset and keeps 127.0.0.1.
+
+2. tests/servers.pm runhttpserver(): bind sws to a fixed port when
    NK_HTTP_PORT is set. Upstream passes `--port 0`, so sws picks a
    random port. The NetKraft preload library only intercepts binds on
    ports listed in NETKRAFT_PORTS, so the suite fixes the port
@@ -9,15 +15,28 @@ suite. Two edits in one file:
    log/http/ports, so the harness reports stay consistent.
    Arm A leaves NK_HTTP_PORT unset and keeps upstream behavior.
 
-2. tests/servers.pm runhttpserver(): prepend NK_SERVER_PREFIX to the
-   server command line. The suite sets it to
-   `env LD_PRELOAD=/netkraft/build/libnetkraft_preload.so`. An
-   explicit env prefix keeps interception independent of how the
-   harness shells out to start the server. Arm A leaves the variable
-   empty.
+3. tests/servers.pm runhttpserver(): prepend NK_SERVER_PREFIX to the
+   server command line. The suite sets it to an `env` chain that
+   starts the server under LD_PRELOAD on its own tap device and drops
+   NETKRAFT_CONNECT_TARGETS, so a server never takes the connect
+   path. Arm A leaves the variable empty.
 
 --- a/tests/servers.pm
 +++ b/tests/servers.pm
+@@ -126,11 +126,11 @@
+ my $server_response_maxtime = 13;
+ my %run;           # running server
+ my %runcert;       # cert file currently in use by an SSL running server
+-my $CLIENTIP = "127.0.0.1";  # address which curl uses for incoming connections
++my $CLIENTIP = $ENV{NK_CLIENTIP} // "127.0.0.1"; # address which curl uses for incoming connections
+ my $CLIENT6IP = "[::1]";     # address which curl uses for incoming connections
+ my $posix_pwd = build_sys_abs_path($pwd);  # current working directory in POSIX format
+ my $h2cver = "h2c";          # this version is decided by the nghttp2 lib being used
+-my $HOSTIP = "127.0.0.1";    # address on which the test server listens
++my $HOSTIP = $ENV{NK_HOSTIP} // "127.0.0.1"; # address on which the test server listens
+ my $HOST6IP = "[::1]";       # address on which the test server listens
+ my $HTTPUNIXPATH;            # HTTP server Unix domain socket path
+ my $SOCKSUNIXPATH;           # socks server Unix domain socket path
 @@ -980,14 +980,14 @@
          $flags .= "--unix-socket '$port_or_path' ";
      }

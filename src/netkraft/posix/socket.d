@@ -414,6 +414,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         uint rstAck;
         TcpState state;
         bool didBind; // an explicit bind already named the local quad
+        bool reuseAddr; // SO_REUSEADDR: bind may pass a TIME_WAIT holder
         ubyte[4] localIp; // all-zero is the wildcard (ANY) address
         ushort localPort;
         ubyte[4] peerIp;
@@ -1413,6 +1414,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return fdBase_ + FD_TCP_BASE + i;
     }
 
+    /// Records the SO_REUSEADDR preference for a descriptor (POSIX
+    /// setsockopt(SOL_SOCKET, SO_REUSEADDR)). A later bind then passes
+    /// a port whose only holders are TIME_WAIT records.
+    SocketError setReuseAddr(int fd, bool on)
+    {
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+        {
+            int uidx;
+            if (!resolveUdp(fd, uidx))
+                return SocketError.invalid;
+            return SocketError.ok; // UDP binds allow reuse in this release
+        }
+        tslots[tidx].reuseAddr = on;
+        return SocketError.ok;
+    }
+
     /// bind(2). UDP delegates to the endpoint bind table (a port in
     /// use or a full table reports full). TCP records the local quad
     /// on the descriptor; port 0 picks an ephemeral port. Rebinding a
@@ -1436,7 +1454,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
                     return SocketError.full;
             }
             else if (tcpPortTaken(chosen))
-                return SocketError.addrInUse;
+            {
+                // SO_REUSEADDR: a TIME_WAIT holder alone does not block
+                // the bind, matching bind(2) on Linux. A live listener
+                // or connection reference still reports EADDRINUSE.
+                bool twOnly = s.reuseAddr;
+                if (twOnly)
+                {
+                    uint refs;
+                    portRefMap.lookup(portKey(chosen), refs);
+                    uint twRefs;
+                    foreach (ref const tw; timeWaits)
+                        if (tw.active && !tw.isIpv6 && tw.localPort == chosen)
+                            twRefs += 1;
+                    twOnly = refs == twRefs && twRefs > 0;
+                }
+                if (!twOnly)
+                    return SocketError.addrInUse;
+            }
             s.localIp = ip;
             s.localPort = chosen;
             s.didBind = true;

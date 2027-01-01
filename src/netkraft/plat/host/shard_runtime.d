@@ -608,6 +608,30 @@ private extern (C) @trusted @nogc nothrow
         return HostFfmOps.soError(g_rt.shards[s], fd);
     }
 
+    /// Records the SO_REUSEADDR preference (FFM v5 slot 27). Returns
+    /// -22 for a non-socket fd.
+    int host_ffm_set_reuse(int fd, int on)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.setReuse(g_rt.shards[s], fd, on);
+    }
+
+    /// Writes the socket's local endpoint (FFM v5 slot 26): big-endian
+    /// numeric IPv4 and host-order port. Returns -22 for a non-socket fd.
+    int host_ffm_local_addr(int fd, uint* ipBe, int* port)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.localAddr(g_rt.shards[s], fd, ipBe, port);
+    }
+
     int host_ffm_flush_tx()
     {
         return host_ffm_flush_tx_shard(0);
@@ -1317,6 +1341,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     ops.shutdownWr = &host_ffm_shutdown_wr;
     ops.connect = &host_ffm_connect;
     ops.soError = &host_ffm_so_error;
+    ops.localAddr = &host_ffm_local_addr;
+    ops.setReuse = &host_ffm_set_reuse;
 
     if (netkraft_ffm_register(&ops) != 0)
     {
