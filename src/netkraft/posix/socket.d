@@ -224,6 +224,29 @@ enum : ubyte
 
 /// One UDP descriptor: the UdpEndpoint slot (or -1 before bind) plus
 /// the connected peer and an opaque OS socket handle.
+/// Maximum held UDP datagrams per shard waiting on ARP/NDP resolution.
+enum size_t UDP_PENDING_TX_CAP = 32;
+/// Maximum age (ms) of a held UDP datagram before timer expiry drops it.
+enum ulong UDP_PENDING_TX_TTL_MS = 2000;
+
+/// One UDP datagram held while its next-hop neighbor resolves. [Ticket 8ed5a0d3cc]
+private struct UdpPendingTx
+{
+@safe @nogc nothrow:
+    bool active;
+    bool isIpv6;
+    bool bypassPmtu;
+    ubyte tos;
+    ubyte ttl;
+    int endpointSlot;
+    ushort dstPort;
+    ubyte[4] dstIp;
+    ubyte[16] dstIp6;
+    ulong queuedMs;
+    size_t length;
+    ubyte[UDP_MAX_DATAGRAM] data;
+}
+
 private struct UdpSlot
 {
 @safe @nogc nothrow:
@@ -235,6 +258,8 @@ private struct UdpSlot
     ubyte[4] peerIp;
     ushort peerPort;
     bool hasPeer;
+    bool reusePort;
+    SocketError softError; // latched ICMP error on connected UDP [Ticket 8ed5a0d3cc]
     bool wakeDipRx; // recv drained the queue since the last wake pass
     void* osSockHandle;
     bool isIpv6;
@@ -539,6 +564,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private UdpEndpointT!L* udp_;
     private TcpEndpointT!L* tcp_;
     private UdpSlot[MAX_UDP_SOCKETS] uslots;
+    private UdpPendingTx[UDP_PENDING_TX_CAP] udpPendingTx;
+    private size_t udpPendingCount;
+    private bool udpPendingReady;
     private TcpSlot[MAX_TCP_SOCKETS] tslots;
     private TimeWaitEntry[MAX_TIME_WAIT] timeWaits;
     static if (!L.externalRings)
@@ -1101,10 +1129,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
             uslots[idx].endpointSlot = ep;
             uslots[idx].localPort = udp_.localPortAt(ep);
         }
+        if (data.length > UDP_MAX_DATAGRAM - 20)
+            return SocketError.messageTooBig;
         bool ndpPending;
         if (!udp_.sendV6(*stack6_, uslots[idx].endpointSlot, dstIp6, dstPort,
                 data, nowMs, txFrameBuf, txLen, ndpPending))
-            return ndpPending ? SocketError.wouldBlock : SocketError.invalid;
+        {
+            if (ndpPending)
+            {
+                ubyte[4] zero4;
+                if (queueUdpPending(true, uslots[idx].endpointSlot, zero4, dstIp6,
+                        dstPort, data, nowMs))
+                    return SocketError.ok;
+                return SocketError.wouldBlock;
+            }
+            return SocketError.messageTooBig;
+        }
+        if (stack6_.config.txChecksumOffload)
+            txSeedPending = true;
         return SocketError.ok;
     }
 
@@ -1480,6 +1522,18 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return fdBase_ + FD_TCP_BASE + i;
     }
 
+    /// Records the SO_REUSEPORT preference for a UDP descriptor.
+    SocketError setReusePort(int fd, bool on)
+    {
+        int uidx;
+        if (!resolveUdp(fd, uidx))
+            return SocketError.invalid;
+        uslots[uidx].reusePort = on;
+        if (uslots[uidx].endpointSlot >= 0)
+            udp_.setReusePort(uslots[uidx].endpointSlot, on);
+        return SocketError.ok;
+    }
+
     /// Records the SO_REUSEADDR preference for a descriptor (POSIX
     /// setsockopt(SOL_SOCKET, SO_REUSEADDR)). A later bind then passes
     /// a port whose only holders are TIME_WAIT records.
@@ -1547,9 +1601,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         UdpSlot* u = &uslots[idx];
         if (u.hasPeer)
             return SocketError.invalid;
-        int fresh = udp_.bind(port); // port 0 picks an ephemeral port
+        int fresh = udp_.bind(port, u.reusePort); // port 0 picks an ephemeral port
         if (fresh < 0)
-            return SocketError.full;
+            return udp_.isPortInUse(port, u.reusePort)
+                ? SocketError.addrInUse : SocketError.full;
         if (u.endpointSlot >= 0)
             udp_.close(u.endpointSlot); // replace the implicit bind
         u.endpointSlot = fresh;
@@ -1623,11 +1678,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (resolveUdp(fd, uidx))
         {
             UdpSlot* u = &uslots[uidx];
+            // connect(AF_UNSPEC): clear remote peer association.
+            if (ip == [0, 0, 0, 0] && port == 0)
+            {
+                u.hasPeer = false;
+                u.peerIp = [0, 0, 0, 0];
+                u.peerPort = 0;
+                if (u.endpointSlot >= 0)
+                    udp_.clearPeer(u.endpointSlot);
+                return SocketError.ok;
+            }
             if (u.endpointSlot < 0 && bindUdpImplicit(*u, ip, port) < 0)
                 return SocketError.full;
             u.peerIp = ip;
             u.peerPort = port;
             u.hasPeer = true;
+            udp_.setPeer(u.endpointSlot, ip, port);
             return SocketError.ok;
         }
         int tidx;
@@ -1843,7 +1909,27 @@ struct SocketTableT(SocketLimits L = TestLimits)
             bool arpPending;
             if (!udp_.send(*stack_, u.endpointSlot, ip, port, data, nowMs,
                     txFrameBuf, txLen, arpPending))
+            {
+                if (arpPending)
+                {
+                    ubyte[16] zero16;
+                    if (queueUdpPending(false, u.endpointSlot, ip, zero16,
+                            port, data, nowMs))
+                    {
+                        written = data.length;
+                        return SocketError.ok;
+                    }
+                    return SocketError.wouldBlock;
+                }
+                auto rt = stack_.routes.lookup(ip);
+                if (rt.found)
+                {
+                    immutable ushort effMtu = stack_.pmtu.getMtu(ip, rt.mtu, nowMs);
+                    if (20 + 8 + data.length > effMtu)
+                        return SocketError.messageTooBig;
+                }
                 return SocketError.wouldBlock; // frame not consumed
+            }
             written = data.length;
             if (stack_.config.txChecksumOffload)
                 txSeedPending = true; // datagram carries a checksum seed
@@ -1906,6 +1992,34 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte[4] ip;
         ushort port;
         return recvFrom(fd, buf, n, ip, port);
+    }
+
+    /// Receives one UDP datagram with its full queue entry (source,
+    /// destination, TOS, TTL). Works for AF_INET and AF_INET6 slots.
+    /// `truncated` reports that the datagram exceeded buf. [Ticket 8ed5a0d3cc]
+    SocketError recvPacket(int fd, ubyte[] buf, out size_t n, out UdpPacket pkt,
+            out ushort localPort, out bool truncated)
+    {
+        n = 0;
+        localPort = 0;
+        truncated = false;
+        int uidx;
+        if (!resolveUdp(fd, uidx))
+            return SocketError.invalid;
+        markEvent(FD_UDP_BASE + uidx);
+        UdpSlot* u = &uslots[uidx];
+        if (u.endpointSlot < 0 || !udp_.pop(u.endpointSlot, pkt))
+            return SocketError.wouldBlock;
+        if (!pkt.isIpv6 && u.isIpv6 && u.v6Only)
+            return SocketError.wouldBlock;
+        immutable size_t m = pkt.length < buf.length ? pkt.length : buf.length;
+        buf[0 .. m] = pkt.data[0 .. m];
+        n = m;
+        truncated = pkt.length > buf.length;
+        localPort = u.localPort;
+        if (udp_.queued(u.endpointSlot) == 0)
+            u.wakeDipRx = true;
+        return SocketError.ok;
     }
 
     /// recvfrom(2). The source address applies to UDP (truncated to
@@ -1986,7 +2100,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             UdpSlot* u = &uslots[uidx];
             if (u.endpointSlot >= 0)
+            {
+                cancelUdpPending(u.endpointSlot);
                 udp_.close(u.endpointSlot);
+            }
             *u = UdpSlot.init;
             udpFree.release(uidx);
             fdGen[FD_UDP_BASE + uidx] += 1;
@@ -2262,7 +2379,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
     {
         int uidx;
         if (resolveUdp(fd, uidx))
-            return 0;
+        {
+            if (uslots[uidx].endpointSlot < 0)
+                return 0;
+            return cast(long) udp_.peekLength(uslots[uidx].endpointSlot);
+        }
         int tidx;
         if (!resolveTcp(fd, tidx))
             return -1;
@@ -2381,6 +2502,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int tidx;
         if (resolveTcp(fd, tidx))
             return tslots[tidx].softError;
+        int uidx;
+        if (resolveUdp(fd, uidx))
+            return uslots[uidx].softError;
         return SocketError.ok;
     }
 
@@ -2392,6 +2516,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             immutable SocketError e = tslots[tidx].softError;
             tslots[tidx].softError = SocketError.ok;
+            return e;
+        }
+        int uidx;
+        if (resolveUdp(fd, uidx))
+        {
+            immutable SocketError e = uslots[uidx].softError;
+            uslots[uidx].softError = SocketError.ok;
             return e;
         }
         return SocketError.ok;
@@ -2731,6 +2862,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         immutable ulong nextTwExpireMs = twHead < 0 ? ulong.max : timeWaits[twHead].expireMs;
         if (nowMs >= nextTwExpireMs)
             sweepTimeWait(nowMs);
+        if (udpPendingCount > 0)
+            expireUdpPending(nowMs);
         if (stack6_ !is null)
         {
             size_t v6Len = stack6_.tickTimers(nowMs, txFrameBuf);
@@ -2803,7 +2936,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (stack6_ !is null && rxFrame.length >= ETH_HLEN
                 && rxFrame[12] == 0x86 && rxFrame[13] == 0xDD)
         {
+            immutable uint ndpGen0 = stack6_.ndp.generation();
             Ipv6DispatchResult d6 = stack6_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
+            if (stack6_.ndp.generation() != ndpGen0 && udpPendingCount > 0)
+                udpPendingReady = true;
             if (d6.event == Ipv6RxEvent.deliverUdp)
             {
                 auto r6 = udp_.receiveV6(*stack6_, d6, rxFrame, nowMs, txFrameBuf);
@@ -2813,6 +2949,33 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             if (d6.event == Ipv6RxEvent.deliverTcp)
                 return handleTcpV6(d6, nowMs, txFrameBuf);
+            if ((d6.event == Ipv6RxEvent.icmpv6ErrorRecv || d6.event == Ipv6RxEvent.pmtuUpdated)
+                    && d6.icmpResult.origProtocol == IPPROTO_UDP)
+            {
+                immutable int ep = udp_.findConnectedV6(d6.icmpResult.origSrcPort,
+                        d6.icmpResult.origDstIp, d6.icmpResult.origDstPort);
+                if (ep >= 0)
+                {
+                    SocketError err = SocketError.ok;
+                    if (d6.event == Ipv6RxEvent.pmtuUpdated
+                            || (d6.icmpResult.errorType == 2 && d6.icmpResult.errorCode == 0))
+                        err = SocketError.messageTooBig;
+                    else if (d6.icmpResult.errorType == 1 && d6.icmpResult.errorCode == 4)
+                        err = SocketError.connRefused;
+                    if (err != SocketError.ok)
+                    {
+                        foreach (i, ref u; uslots)
+                        {
+                            if (u.used && u.endpointSlot == ep)
+                            {
+                                u.softError = err;
+                                markEvent(FD_UDP_BASE + cast(int) i);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             return d6.txLen;
         }
         // Ticket caf8f79b52: this frame can resolve a neighbor that a
@@ -2822,7 +2985,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         immutable uint arpGen0 = stack_.arp.generation();
         Ipv4DispatchResult dres = stack_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
         if (stack_.arp.generation() != arpGen0)
+        {
             armResolvedOpens(nowMs);
+            if (udpPendingCount > 0)
+                udpPendingReady = true;
+        }
         if (dres.event == Ipv4RxEvent.deliverUdp)
         {
             auto r = udp_.receive(*stack_, rxFrame, dres, nowMs, txFrameBuf);
@@ -2832,6 +2999,33 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         if (dres.event == Ipv4RxEvent.deliverTcp)
             return handleTcp(dres, nowMs, txFrameBuf);
+        if ((dres.event == Ipv4RxEvent.icmpErrorRecv || dres.event == Ipv4RxEvent.pmtuUpdated)
+                && dres.icmpResult.origProtocol == IPPROTO_UDP)
+        {
+            immutable int ep = udp_.findConnected(dres.icmpResult.origSrcPort,
+                    dres.icmpResult.origDstIp, dres.icmpResult.origDstPort);
+            if (ep >= 0)
+            {
+                SocketError err = SocketError.ok;
+                if (dres.event == Ipv4RxEvent.pmtuUpdated
+                        || (dres.icmpResult.errorType == 3 && dres.icmpResult.errorCode == 4))
+                    err = SocketError.messageTooBig;
+                else if (dres.icmpResult.errorType == 3 && dres.icmpResult.errorCode == 3)
+                    err = SocketError.connRefused;
+                if (err != SocketError.ok)
+                {
+                    foreach (i, ref u; uslots)
+                    {
+                        if (u.used && u.endpointSlot == ep)
+                        {
+                            u.softError = err;
+                            markEvent(FD_UDP_BASE + cast(int) i);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         return dres.txLen;
     }
 
@@ -3237,6 +3431,134 @@ struct SocketTableT(SocketLimits L = TestLimits)
             noteDeadline(next);
             syncTimerBit(tidx);
         }
+    }
+
+    /// Number of UDP datagrams currently held waiting on ARP/NDP.
+    size_t udpPendingTxCount() const pure
+    {
+        return udpPendingCount;
+    }
+
+    /// True when ARP or NDP moved and held UDP datagrams should be retried.
+    bool hasUdpPendingReady() const pure
+    {
+        return udpPendingReady && udpPendingCount > 0;
+    }
+
+    /// Queues one UDP datagram for replay once its neighbor resolves.
+    private bool queueUdpPending(bool isIpv6, int endpointSlot,
+            const ref ubyte[4] dstIp, const ref ubyte[16] dstIp6,
+            ushort dstPort, const(ubyte)[] data, ulong nowMs,
+            ubyte tos = 0, ubyte ttl = 0, bool bypassPmtu = false)
+    {
+        if (endpointSlot < 0 || data.length > UDP_MAX_DATAGRAM)
+            return false;
+        foreach (ref e; udpPendingTx)
+        {
+            if (e.active)
+                continue;
+            e.active = true;
+            e.isIpv6 = isIpv6;
+            e.bypassPmtu = bypassPmtu;
+            e.tos = tos;
+            e.ttl = ttl;
+            e.endpointSlot = endpointSlot;
+            e.dstPort = dstPort;
+            e.dstIp = dstIp;
+            e.dstIp6 = dstIp6;
+            e.queuedMs = nowMs;
+            e.length = data.length;
+            if (data.length > 0)
+                e.data[0 .. data.length] = data[];
+            udpPendingCount += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// Cancels all held UDP datagrams belonging to `endpointSlot`.
+    private void cancelUdpPending(int endpointSlot)
+    {
+        if (udpPendingCount == 0 || endpointSlot < 0)
+            return;
+        foreach (ref e; udpPendingTx)
+        {
+            if (e.active && e.endpointSlot == endpointSlot)
+            {
+                e.active = false;
+                udpPendingCount -= 1;
+            }
+        }
+    }
+
+    /// Expires held UDP datagrams older than UDP_PENDING_TX_TTL_MS.
+    private void expireUdpPending(ulong nowMs)
+    {
+        foreach (ref e; udpPendingTx)
+        {
+            if (e.active && nowMs >= e.queuedMs && (nowMs - e.queuedMs) >= UDP_PENDING_TX_TTL_MS)
+            {
+                e.active = false;
+                udpPendingCount -= 1;
+            }
+        }
+        if (udpPendingCount == 0)
+            udpPendingReady = false;
+    }
+
+    /// Replays one held UDP datagram whose neighbor has resolved. Returns
+    /// true when a frame was written to `txFrameBuf`. [Ticket 8ed5a0d3cc]
+    bool flushOneUdpPending(ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        if (udpPendingCount == 0)
+        {
+            udpPendingReady = false;
+            return false;
+        }
+        expireUdpPending(nowMs);
+        foreach (ref e; udpPendingTx)
+        {
+            if (!e.active)
+                continue;
+            bool pending = false;
+            bool ok = false;
+            size_t flen = 0;
+            if (e.isIpv6)
+            {
+                if (stack6_ !is null)
+                    ok = udp_.sendV6(*stack6_, e.endpointSlot, e.dstIp6, e.dstPort,
+                            e.data[0 .. e.length], nowMs, txFrameBuf, flen, pending,
+                            e.tos, e.ttl, e.bypassPmtu);
+            }
+            else if (stack_ !is null)
+            {
+                ok = udp_.send(*stack_, e.endpointSlot, e.dstIp, e.dstPort,
+                        e.data[0 .. e.length], nowMs, txFrameBuf, flen, pending,
+                        e.tos, e.ttl, e.bypassPmtu);
+            }
+            if (ok && flen > 0)
+            {
+                e.active = false;
+                udpPendingCount -= 1;
+                if (udpPendingCount == 0)
+                    udpPendingReady = false;
+                txLen = flen;
+                txSeedPending = e.isIpv6
+                    ? (stack6_ !is null && stack6_.config.txChecksumOffload)
+                    : (stack_ !is null && stack_.config.txChecksumOffload);
+                return true;
+            }
+            if (!pending)
+            {
+                // Permanent failure (e.g. route removed or over PMTU): drop it.
+                e.active = false;
+                udpPendingCount -= 1;
+            }
+        }
+        // No held datagram could send yet; wait for the next ARP/NDP update.
+        udpPendingReady = false;
+        return false;
     }
 
     private void releaseSlot(int tidx)

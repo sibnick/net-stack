@@ -845,6 +845,16 @@ struct SocketShardT(SocketLimits L = TestLimits)
         while (sent < maxSegs && txHoldLen == 0)
         {
             size_t txLen = 0;
+            if (table.hasUdpPendingReady())
+            {
+                if (table.flushOneUdpPending(nowMs, txBuf[], txLen) && txLen > 0)
+                {
+                    sent += 1;
+                    if (!stageTxOrHold(queue, txLen))
+                        break;
+                    continue;
+                }
+            }
             if (!table.flushOnePendingTx(nowMs, txBuf[], txLen) || txLen == 0)
                 break;
             sent += 1;

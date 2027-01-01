@@ -9,12 +9,12 @@ import core.atomic : MemoryOrder, atomicLoad, atomicStore;
 import core.sys.posix.stdlib : setenv, unsetenv;
 import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
 import core.sys.posix.time : nanosleep, timespec;
-import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V6_SIZE, NK_FFM_VERSION_6, ipv4ToBe;
+import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V7_SIZE, NK_FFM_VERSION_7, FfmUdpMeta, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_is_active;
 import netkraft.plat.host.shard_runtime : HostFfmOps, NK_HOST_BACKEND_LOOPBACK,
     NetkraftHostConfig, NetkraftHostConfigPolicy, netkraft_host_config_policy,
     netkraft_host_init, netkraft_host_init_from_env, netkraft_host_listen_replica,
-    netkraft_host_shutdown, netkraft_host_test_socket_on_shard;
+    netkraft_host_shutdown, netkraft_host_test_socket_on_shard, netkraft_host_udp_replica;
 import netkraft.plat.host.time : monotonicNs;
 
 private struct WaitArg
@@ -69,8 +69,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
     assert(abi !is null);
     assert(abi.magic == NK_FFM_MAGIC);
-    assert(abi.version_ == NK_FFM_VERSION_6);
-    assert(abi.structSize == NK_FFM_V6_SIZE);
+    assert(abi.version_ == NK_FFM_VERSION_7);
+    assert(abi.structSize == NK_FFM_V7_SIZE);
 
     // Double init refused while running.
     assert(netkraft_host_init(&cfg) is null);
@@ -250,6 +250,125 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(fclose(f) == 0);
     assert(netkraft_host_init_from_env() is null);
     assert(netkraft_host_config_policy() is null);
+}
+
+@("HostShardRuntime: FFM v7 UDP slots on loopback")
+@trusted unittest
+{
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 1;
+    cfg.spin_us = 10;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.version_ == NK_FFM_VERSION_7);
+    assert(abi.socketUdp !is null && abi.bindAddr !is null && abi.connectAddr !is null);
+    assert(abi.sendtoMeta !is null && abi.recvfromMeta !is null);
+    assert(abi.setSockopt !is null && abi.getMtu !is null);
+
+    ubyte[16] self;
+    self[0 .. 4] = [10, 88, 0, 2];
+
+    immutable int srv = abi.socketUdp(0);
+    immutable int cli = abi.socketUdp(0);
+    assert(srv >= 0 && cli >= 0);
+    assert(abi.bindAddr(srv, self.ptr, 0, 5300) == 0);
+    assert(abi.bindAddr(999999, self.ptr, 0, 5301) == -22);
+    assert(abi.bindAddr(cli, self.ptr, 0, 70000) == -22);
+    assert(abi.connectAddr(cli, self.ptr, 1, 5300) == -97);
+    assert(abi.getMtu(srv) == 1500);
+    assert(abi.getMtu(999999) == -22);
+    int reuse = 1;
+    assert(abi.setSockopt(srv, 1, 2, &reuse, reuse.sizeof) == 0);
+    assert(abi.setSockopt(srv, 1, 15, &reuse, reuse.sizeof) == 0); // SO_REUSEPORT
+    assert(abi.setSockopt(srv, 1, 99, &reuse, reuse.sizeof) == -92); // unsupported opt
+    assert(abi.setSockopt(999999, 1, 2, &reuse, reuse.sizeof) == -22);
+
+    // Empty queue reports EAGAIN.
+    ubyte[64] rx;
+    FfmUdpMeta rm;
+    assert(abi.recvfromMeta(srv, rx.ptr, rx.length, &rm) == -11);
+
+    // tos/ttl on send are not supported yet.
+    static immutable ubyte[5] payload = [1, 2, 3, 4, 5];
+    FfmUdpMeta sm;
+    sm.peerIp[0 .. 4] = self[0 .. 4];
+    sm.peerPort = 5300;
+    sm.tos = 8;
+    assert(abi.sendtoMeta(cli, payload.ptr, payload.length, &sm) == -95);
+    sm.tos = 0;
+
+    long sent = -1;
+    foreach (nLoop; 0 .. 2000)
+    {
+        sent = abi.sendtoMeta(cli, payload.ptr, payload.length, &sm);
+        if (sent != -11)
+            break;
+        int[16] ev;
+        abi.pollEventsShard(0, ev.ptr, 8);
+        sleepMs(1);
+    }
+    assert(sent == 5);
+
+    long got = -1;
+    foreach (nLoop; 0 .. 2000)
+    {
+        int[16] ev;
+        abi.pollEventsShard(0, ev.ptr, 8);
+        got = abi.recvfromMeta(srv, rx.ptr, rx.length, &rm);
+        if (got != -11)
+            break;
+        sleepMs(1);
+    }
+    assert(got == 5);
+    assert(rx[0 .. 5] == payload[]);
+    assert(rm.isIpv6 == 0 && rm.origLen == 5 && rm.flags == 0);
+    assert(rm.peerIp[0 .. 4] == self[0 .. 4]);
+    assert(rm.localIp[0 .. 4] == self[0 .. 4]);
+    assert(rm.localPort == 5300);
+    assert(rm.peerPort >= 49152);
+    assert(rm.ttl != 0);
+    assert(abi.close(srv) == 0);
+    assert(abi.close(cli) == 0);
+}
+
+@("HostShardRuntime: multi-shard UDP bind replication and netkraft_host_udp_replica")
+@trusted unittest
+{
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 4;
+    cfg.spin_us = 10;
+    cfg.udp_ring_pkts = 64;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+
+    ubyte[16] self;
+    self[0 .. 4] = [10, 88, 0, 2];
+    immutable int ufd = abi.socketUdp(0);
+    assert(ufd >= 0);
+    assert(abi.bindAddr(ufd, self.ptr, 0, 4433) == 0);
+    foreach (int s; 1 .. 4)
+    {
+        immutable int rfd = netkraft_host_udp_replica(ufd, s);
+        assert(rfd >= s * HostFfmOps.FD_STRIDE);
+        assert(rfd < (s + 1) * HostFfmOps.FD_STRIDE);
+    }
+    assert(netkraft_host_udp_replica(ufd, 0) == -1);
+    assert(netkraft_host_udp_replica(ufd, 4) == -1);
+    assert(netkraft_host_udp_replica(999999, 1) == -1);
 }
 
 @("HostShardRuntime: FFM v5 connect lifecycle on loopback")

@@ -182,7 +182,8 @@ struct Ipv4Stack
     /// frame. [Ticket 81e97e63fb]
     bool sendPacket(const ref ubyte[4] dstIp, ubyte protocol,
             const(ubyte)[] payload, ulong nowMs, ubyte[] txFrameBuf,
-            out size_t txLen, out bool arpPending, const bool gso = false)
+            out size_t txLen, out bool arpPending, const bool gso = false,
+            const ubyte tos = 0, const ubyte ttl = 0, const bool bypassPmtu = false)
     {
         txLen = 0;
         arpPending = false;
@@ -191,7 +192,7 @@ struct Ipv4Stack
         if (!route.found)
             return false;
 
-        ushort effMtu = pmtu.getMtu(dstIp, route.mtu, nowMs);
+        ushort effMtu = bypassPmtu ? route.mtu : pmtu.getMtu(dstIp, route.mtu, nowMs);
         if ((!gso || !config.txSegmentOffload) && IPV4_HLEN_MIN + payload.length > effMtu)
             return false;
 
@@ -218,7 +219,7 @@ struct Ipv4Stack
             return false;
         }
 
-        return buildIpv4Frame(dstMac, dstIp, protocol, payload, true, txFrameBuf, txLen);
+        return buildIpv4Frame(dstMac, dstIp, protocol, payload, true, txFrameBuf, txLen, tos, ttl);
     }
 
     /// Resolves the L2 next hop for dstIp and the time its ARP entry
@@ -541,7 +542,7 @@ struct Ipv4Stack
 
     private bool buildIpv4Frame(const ref ubyte[6] dstMac, const ref ubyte[4] dstIp,
             ubyte protocol, const(ubyte)[] payload, bool setDontFragment,
-            ubyte[] txFrameBuf, out size_t txLen)
+            ubyte[] txFrameBuf, out size_t txLen, const ubyte tos = 0, const ubyte ttl = 0)
     {
         txLen = 0;
         size_t ipTotalLen = IPV4_HLEN_MIN + payload.length;
@@ -556,7 +557,7 @@ struct Ipv4Stack
 
         Ipv4Header ip;
         ip.setVersionIhl(4, 5);
-        ip.dscpEcn = 0;
+        ip.dscpEcn = tos;
         ip.totalLength(cast(ushort) ipTotalLen);
         // RFC 6864 section 4: all callers build atomic datagrams and the
         // stack never reassembles, so Identification is not in use. Send
@@ -564,7 +565,7 @@ struct Ipv4Stack
         // channel. [Ticket f8518e704f]
         ip.identification(0);
         ip.setFlagsFragOffset(setDontFragment ? IPV4_FLAG_DF : 0, 0);
-        ip.ttl = config.defaultTtl;
+        ip.ttl = ttl == 0 ? config.defaultTtl : ttl;
         ip.protocol = protocol;
         ip.checksum(0);
         ip.srcAddr = config.localIp;

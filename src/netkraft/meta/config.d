@@ -78,25 +78,28 @@ struct SocketLimits
     uint rxRingBytes = 2048;
     uint maxTimeWait = 16;
     bool externalRings = false;
+    /// UDP receive queue depth per socket. With externalRings this is the
+    /// upper bound of the runtime depth (NETKRAFT_UDP_RING_PKTS).
+    uint udpRxQueueLen = 4;
 }
 
 /// Small limits profile for stack-allocated tests and packet replay.
 enum SocketLimits TestLimits = SocketLimits(8, 8, 4, 2048, 2048, 16);
 
 /// Larger runtime limits profile for Unikraft guests and samples.
-enum SocketLimits RuntimeLimits = SocketLimits(32, 64, 32, 16384, 16384, 256);
+enum SocketLimits RuntimeLimits = SocketLimits(32, 64, 32, 16384, 16384, 256, false, 32);
 
 /// Serve profile for HTTP workloads: listener and children together
 /// hold 2048 TCP descriptors, one listener queues a backlog of 1024,
 /// and the 2MSL table recycles 2048 connections. Rings carry 4 KiB,
 /// which fits twelve 327 B responses plus ACK slack. The static data
 /// image grows by about 40 MiB with this profile. [Ticket a7cd39829e]
-enum SocketLimits ServeLimits = SocketLimits(32, 2048, 1024, 4096, 4096, 2048);
+enum SocketLimits ServeLimits = SocketLimits(32, 2048, 1024, 4096, 4096, 2048, false, 32);
 
 /// High-scale Linux host profile: 16,384 TCP slots per shard (65,536 across
 /// 4 shards), 4096 listen backlog, 16,384 2MSL records, and external mmap
 /// TX/RX ring arenas sized at runtime (64 KiB default, up to 4 MiB).
-enum SocketLimits ScaleLimits = SocketLimits(64, 16384, 4096, 65536, 65536, 16384, true);
+enum SocketLimits ScaleLimits = SocketLimits(64, 16384, 4096, 65536, 65536, 16384, true, 4096);
 
 /// Profile an app instantiates. The default is RuntimeLimits. Build
 /// with -d-version=NETKRAFT_SERVE_LIMITS for the serve profile, or
@@ -129,6 +132,10 @@ bool isValidSocketLimits(SocketLimits limits)
     if ((limits.listenBacklog & (limits.listenBacklog - 1)) != 0)
         return false;
     if (limits.maxTimeWait == 0)
+        return false;
+    if (limits.udpRxQueueLen == 0 || limits.udpRxQueueLen > 4096)
+        return false;
+    if (limits.externalRings && (limits.udpRxQueueLen & (limits.udpRxQueueLen - 1)) != 0)
         return false;
     return true;
 }

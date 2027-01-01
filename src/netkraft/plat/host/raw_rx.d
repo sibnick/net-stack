@@ -22,23 +22,27 @@
 /// classifier drops it.
 module netkraft.plat.host.raw_rx;
 
-import netkraft.net.wire.checksum : checksumFold, pseudoHeaderSum, transportChecksum;
+import netkraft.net.wire.checksum : checksumFold, ipv6PseudoHeaderSum,
+    ipv6TransportChecksum, pseudoHeaderSum, transportChecksum;
 import netkraft.util.checked : toExact;
 
 @safe @nogc nothrow:
 
 private enum size_t ETH_HLEN = 14;
+private enum size_t IPV6_HLEN = 40;
 private enum ubyte IPPROTO_TCP = 6;
 private enum ubyte IPPROTO_UDP = 17;
 
 /// Repairs one inbound raw-device Ethernet frame in place. Returns true
-/// only when the frame changed. Frames that are not IPv4 TCP or UDP,
-/// that verify, that are fragmented, or that carry any other bad
+/// only when the frame changed. Handles IPv4 and IPv6 TCP or UDP frames.
+/// Frames that verify, that are fragmented, or that carry any other bad
 /// checksum come back untouched.
 bool repairDeferredChecksum(ubyte[] frame)
 {
     if (frame.length < ETH_HLEN + 20)
         return false;
+    if (frame[12] == 0x86 && frame[13] == 0xDD)
+        return repairDeferredChecksumV6(frame);
     if (frame[12] != 0x08 || frame[13] != 0x00) // IPv4 only, no VLAN
         return false;
     immutable size_t ihl = cast(size_t)(frame[14] & 0x0F) * 4;
@@ -78,6 +82,40 @@ bool repairDeferredChecksum(ubyte[] frame)
     l4[csumOff] = 0;
     l4[csumOff + 1] = 0;
     immutable ushort full = transportChecksum(srcIp, dstIp, proto, l4);
+    l4[csumOff] = cast(ubyte)(full >> 8);
+    l4[csumOff + 1] = cast(ubyte)(full & 0xFF);
+    return true;
+}
+
+/// Repairs one inbound IPv6 TCP or UDP frame whose checksum field holds
+/// only the unfilled IPv6 pseudo-header sum. [Ticket 8ed5a0d3cc]
+private bool repairDeferredChecksumV6(ubyte[] frame)
+{
+    if (frame.length < ETH_HLEN + IPV6_HLEN + 8)
+        return false;
+    immutable ubyte nextHdr = frame[ETH_HLEN + 6];
+    if (nextHdr != IPPROTO_TCP && nextHdr != IPPROTO_UDP)
+        return false;
+    immutable ushort payloadLen = cast(ushort)(
+        frame[ETH_HLEN + 4] << 8 | frame[ETH_HLEN + 5]);
+    if (payloadLen < 8 || ETH_HLEN + IPV6_HLEN + payloadLen > frame.length)
+        return false;
+    ubyte[16] srcIp = cast(ubyte[16]) frame[ETH_HLEN + 8 .. ETH_HLEN + 24];
+    ubyte[16] dstIp = cast(ubyte[16]) frame[ETH_HLEN + 24 .. ETH_HLEN + 40];
+    ubyte[] l4 = frame[ETH_HLEN + IPV6_HLEN .. ETH_HLEN + IPV6_HLEN + payloadLen];
+    immutable size_t csumOff = nextHdr == IPPROTO_TCP ? 16 : 6;
+    if (l4.length < csumOff + 2)
+        return false;
+    if (ipv6TransportChecksum(srcIp, dstIp, nextHdr, l4) == 0)
+        return false;
+    immutable ushort deferred = cast(ushort)~checksumFold(
+        ipv6PseudoHeaderSum(srcIp, dstIp, nextHdr, cast(uint) l4.length));
+    immutable ushort field = cast(ushort)(l4[csumOff] << 8 | l4[csumOff + 1]);
+    if (field != deferred)
+        return false;
+    l4[csumOff] = 0;
+    l4[csumOff + 1] = 0;
+    immutable ushort full = ipv6TransportChecksum(srcIp, dstIp, nextHdr, l4);
     l4[csumOff] = cast(ubyte)(full >> 8);
     l4[csumOff + 1] = cast(ubyte)(full & 0xFF);
     return true;
@@ -213,4 +251,55 @@ unittest
     ubyte[64] okSaved = ok;
     assert(!repairDeferredChecksum(ok[]));
     assert(ok == okSaved);
+}
+
+@("repair: IPv6 TCP and UDP frames with deferred checksums verify after repair")
+unittest
+{
+    static ubyte[96] buildFrameV6(ubyte nextHdr, size_t l4Len)
+    {
+        ubyte[96] f = 0;
+        f[12] = 0x86;
+        f[13] = 0xDD;
+        f[ETH_HLEN] = 0x60;
+        f[ETH_HLEN + 4] = cast(ubyte)(l4Len >> 8);
+        f[ETH_HLEN + 5] = cast(ubyte)(l4Len & 0xFF);
+        f[ETH_HLEN + 6] = nextHdr;
+        f[ETH_HLEN + 7] = 64;
+        // 2001:db8::1 -> 2001:db8::2
+        static immutable ubyte[4] pfx = [0x20, 0x01, 0x0d, 0xb8];
+        f[ETH_HLEN + 8 .. ETH_HLEN + 12] = pfx[];
+        f[ETH_HLEN + 23] = 1;
+        f[ETH_HLEN + 24 .. ETH_HLEN + 28] = pfx[];
+        f[ETH_HLEN + 39] = 2;
+        return f;
+    }
+
+    ubyte[96] tcp6 = buildFrameV6(IPPROTO_TCP, 20);
+    tcp6[ETH_HLEN + IPV6_HLEN + 12] = 0x50;
+    tcp6[ETH_HLEN + IPV6_HLEN + 13] = 0x02;
+    ubyte[16] src6 = cast(ubyte[16]) tcp6[ETH_HLEN + 8 .. ETH_HLEN + 24];
+    ubyte[16] dst6 = cast(ubyte[16]) tcp6[ETH_HLEN + 24 .. ETH_HLEN + 40];
+    immutable ushort tcpDef = cast(ushort)~checksumFold(
+        ipv6PseudoHeaderSum(src6, dst6, IPPROTO_TCP, 20));
+    tcp6[ETH_HLEN + IPV6_HLEN + 16] = cast(ubyte)(tcpDef >> 8);
+    tcp6[ETH_HLEN + IPV6_HLEN + 17] = cast(ubyte)(tcpDef & 0xFF);
+    assert(repairDeferredChecksum(tcp6[0 .. ETH_HLEN + IPV6_HLEN + 20]));
+    assert(ipv6TransportChecksum(src6, dst6, IPPROTO_TCP,
+            tcp6[ETH_HLEN + IPV6_HLEN .. ETH_HLEN + IPV6_HLEN + 20]) == 0);
+    assert(!repairDeferredChecksum(tcp6[0 .. ETH_HLEN + IPV6_HLEN + 20]));
+
+    ubyte[96] udp6 = buildFrameV6(IPPROTO_UDP, 12);
+    udp6[ETH_HLEN + IPV6_HLEN + 3] = 7;
+    udp6[ETH_HLEN + IPV6_HLEN + 5] = 12;
+    udp6[ETH_HLEN + IPV6_HLEN + 6] = 0;
+    udp6[ETH_HLEN + IPV6_HLEN + 8] = 'o';
+    udp6[ETH_HLEN + IPV6_HLEN + 9] = 'k';
+    immutable ushort udpDef = cast(ushort)~checksumFold(
+        ipv6PseudoHeaderSum(src6, dst6, IPPROTO_UDP, 12));
+    udp6[ETH_HLEN + IPV6_HLEN + 6] = cast(ubyte)(udpDef >> 8);
+    udp6[ETH_HLEN + IPV6_HLEN + 7] = cast(ubyte)(udpDef & 0xFF);
+    assert(repairDeferredChecksum(udp6[0 .. ETH_HLEN + IPV6_HLEN + 12]));
+    assert(ipv6TransportChecksum(src6, dst6, IPPROTO_UDP,
+            udp6[ETH_HLEN + IPV6_HLEN .. ETH_HLEN + IPV6_HLEN + 12]) == 0);
 }
