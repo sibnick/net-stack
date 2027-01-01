@@ -130,8 +130,14 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
         assert(abi.pollEventsShard(s, ev.ptr, 16) >= 0);
     assert(abi.idleYield() == 0);
 
-    foreach (int s; 0 .. 4)
-        assert(abi.close(abi.shardListenFd(s)) == 0);
+    // Ticket f51d0f4df6: closing the listener propagates to the
+    // replicas. Closing the shard-0 socket closes the secondary
+    // replicas and clears the registry, so shard 1..3 report -1 and
+    // a second close of the dead primary slot is a clean -EINVAL.
+    assert(abi.close(abi.shardListenFd(0)) == 0);
+    foreach (int s; 1 .. 4)
+        assert(abi.shardListenFd(s) == -1);
+    assert(abi.close(abi.shardListenFd(0)) == -22);
 
     // Idempotent shutdown.
     assert(netkraft_host_shutdown() == 0);

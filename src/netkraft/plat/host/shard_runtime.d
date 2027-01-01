@@ -584,6 +584,11 @@ private extern (C) @trusted @nogc nothrow
         if (s < 0)
             return -22;
         immutable ulong nowMs = rtClockMs();
+        // Ticket f51d0f4df6: closing a listener propagates to its
+        // replicas before the primary slot dies, so the endpoint
+        // match can still read the primary's local address.
+        if (s == 0)
+            closeListenReplicas(fd);
         if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
             return HostFfmOps.close(g_rt.shards[s], g_rt.xdpQueues[s], fd, nowMs);
         return HostFfmOps.close(g_rt.shards[s], g_rt.fdQueues[s], fd, nowMs);
@@ -1124,6 +1129,111 @@ private void closeCreatedReplicas(ref int[HOST_MAX_SHARDS] created) @trusted @no
             created[s] = -1;
         }
     }
+}
+
+/// Propagates the close of a shard-0 listener to its per-shard replicas
+/// (ticket f51d0f4df6). listenExtra replicates every listener onto
+/// shards 1..activeShards-1, and until now only the failed-listen paths
+/// closed those replicas. A closed listener left its replicas LISTEN:
+/// the port stayed owned by the runtime replica slots, and listener
+/// churn accumulated LISTEN sockets with their backlog memory.
+/// A shard holds one LISTEN socket per local port, the same invariant
+/// netkraft_host_listen_replica relies on. So the replica of a
+/// listener is the secondary-shard LISTEN socket whose local endpoint
+/// matches: the tracked listenFds entry when it names that socket,
+/// otherwise the single endpoint match in the shard table. The helper
+/// runs before the primary slot closes, so the match can read the
+/// primary's endpoint. A non-listener fd returns first and pays only
+/// the stateOf query. Closing the first listener also clears the
+/// listenFds registry, so shard_listen_fd and the re-listen backlog
+/// update stop naming a dead socket.
+private void closeListenReplicas(int fd) @trusted
+{
+    TcpState st;
+    if (!g_rt.shards[0].table.stateOf(fd, st) || st != TcpState.LISTEN)
+        return;
+    immutable bool first = fd == g_rt.listenFds[0];
+
+    ubyte[4] lip;
+    ubyte[16] lip6;
+    ushort lport = 0;
+    bool hasV6Local = false;
+    bool useV6Any = false;
+    if (g_rt.ipv6Active && g_rt.shards[0].table.localOfV6(fd, lip6, lport))
+    {
+        hasV6Local = true;
+        useV6Any = isZeroIp6(lip6);
+    }
+    else
+    {
+        g_rt.shards[0].table.localOf(fd, lip, lport);
+    }
+
+    for (int s = 1; s < cast(int) g_rt.activeShards; s++)
+    {
+        int target = -1;
+        immutable int tracked = g_rt.listenFds[s];
+        if (tracked >= 0)
+        {
+            ubyte[4] tlip;
+            ubyte[16] tlip6;
+            ushort tport = 0;
+            bool tMatch = false;
+            if (hasV6Local)
+            {
+                if (g_rt.shards[s].table.localOfV6(tracked, tlip6, tport))
+                    tMatch = tport == lport && (useV6Any || tlip6[] == lip6[]);
+            }
+            else
+            {
+                if (g_rt.shards[s].table.localOf(tracked, tlip, tport))
+                    tMatch = tport == lport && tlip[] == lip[];
+            }
+            if (tMatch)
+                target = tracked;
+        }
+        if (target < 0 && lport != 0)
+        {
+            // The replica is the single LISTEN socket with this local
+            // endpoint, exactly as netkraft_host_listen_replica finds it.
+            immutable int base = s * HostFfmOps.FD_STRIDE;
+            foreach (int idx; 0 .. HostFfmOps.FD_STRIDE)
+            {
+                immutable int rfd = base + idx;
+                TcpState rst;
+                if (!g_rt.shards[s].table.stateOf(rfd, rst) || rst != TcpState.LISTEN)
+                    continue;
+                bool match = false;
+                if (hasV6Local)
+                {
+                    ubyte[16] r6;
+                    ushort rp = 0;
+                    if (g_rt.shards[s].table.localOfV6(rfd, r6, rp))
+                        match = rp == lport && (useV6Any || r6[] == lip6[]);
+                }
+                else
+                {
+                    ubyte[4] r4;
+                    ushort rp = 0;
+                    if (g_rt.shards[s].table.localOf(rfd, r4, rp))
+                        match = rp == lport && r4[] == lip[];
+                }
+                if (match)
+                {
+                    target = rfd;
+                    break;
+                }
+            }
+        }
+        if (target >= 0)
+        {
+            closeFdOnShard(s, target);
+            if (g_rt.listenFds[s] == target)
+                g_rt.listenFds[s] = -1;
+        }
+    }
+    if (first)
+        g_rt.listenFds[0] = -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,4 +2275,119 @@ private bool parseEnvPorts(const(char)[] s, ushort[] outPorts, out uint count) p
     assert(g_rt.shards[1].table.localOfV6(s1Fd, gotIp6, gotPort));
     assert(gotIp6 == exactIp6);
     assert(gotPort == 4000);
+}
+
+/// Counts the LISTEN slots on one shard that own a local port.
+private int listenSlotsOnPort(int shard, ushort port) @trusted
+{
+    int n = 0;
+    immutable int base = shard * HostFfmOps.FD_STRIDE;
+    foreach (int idx; 0 .. HostFfmOps.FD_STRIDE)
+    {
+        TcpState st;
+        immutable int fd = base + idx;
+        if (g_rt.shards[shard].table.stateOf(fd, st) && st == TcpState.LISTEN
+                && g_rt.shards[shard].table.localPortOf(fd) == port)
+            n += 1;
+    }
+    return n;
+}
+
+@("HostShardRuntime: closing a listener closes its replicas and frees the port")
+@trusted unittest
+{
+    // Ticket f51d0f4df6: the replica LISTEN sockets an open listener
+    // gained on the secondary shards used to outlive it. The closed
+    // listener's port stayed owned, and listener churn accumulated
+    // LISTEN slots with their backlog memory. Close now propagates.
+    netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 2;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    scope (exit)
+        netkraft_host_shutdown();
+
+    immutable int lfdA = abi.socketTcp();
+    assert(lfdA >= 0);
+    assert(abi.bind(lfdA, 0, 4212) == 0);
+    assert(abi.listen(lfdA, 16) == 0);
+    immutable int replicaA = g_rt.listenFds[1];
+    assert(replicaA >= HostFfmOps.FD_STRIDE);
+    assert(listenSlotsOnPort(1, 4212) == 1);
+
+    // Closing the first listener closes its tracked replica, clears
+    // the registry, and frees the port everywhere.
+    assert(abi.close(lfdA) == 0);
+    TcpState st;
+    assert(!g_rt.shards[1].table.stateOf(replicaA, st) || st != TcpState.LISTEN);
+    assert(listenSlotsOnPort(1, 4212) == 0);
+    assert(g_rt.listenFds[0] == -1 && g_rt.listenFds[1] == -1);
+    assert(abi.shardListenFd(0) == -1);
+
+    // The port is free: a fresh listener on it opens and replicates.
+    // The registry stays empty: shardsReady marks the runtime as
+    // post-first-listen, so this socket joins on the untracked
+    // listenExtra path (ticket ddc7bebc9c).
+    immutable int lfdC = abi.socketTcp();
+    assert(lfdC >= 0);
+    assert(abi.bind(lfdC, 0, 4212) == 0);
+    assert(abi.listen(lfdC, 16) == 0);
+    assert(listenSlotsOnPort(1, 4212) == 1);
+
+    // A second untracked listener replicates too (ticket ddc7bebc9c).
+    immutable int lfdD = abi.socketTcp();
+    assert(lfdD >= 0);
+    assert(abi.bind(lfdD, 0, 4213) == 0);
+    assert(abi.listen(lfdD, 16) == 0);
+    assert(listenSlotsOnPort(1, 4213) == 1);
+
+    // Closing it finds its replica by the endpoint match, closes it,
+    // and leaves the other listener's replica alone.
+    assert(abi.close(lfdD) == 0);
+    assert(listenSlotsOnPort(1, 4213) == 0);
+    assert(listenSlotsOnPort(1, 4212) == 1);
+
+    // Rebind after close works on the freed port with the replica gone.
+    immutable int lfdE = abi.socketTcp();
+    assert(lfdE >= 0);
+    assert(abi.bind(lfdE, 0, 4213) == 0);
+    assert(abi.listen(lfdE, 16) == 0);
+    assert(listenSlotsOnPort(1, 4213) == 1);
+}
+
+@("HostShardRuntime: closing a first listener with no replicas leaves the runtime usable")
+@trusted unittest
+{
+    // The single-queue runtime has no replicas. The propagation must
+    // be a no-op there, and the registry must still clear.
+    netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 1;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    scope (exit)
+        netkraft_host_shutdown();
+
+    immutable int lfd = abi.socketTcp();
+    assert(lfd >= 0);
+    assert(abi.bind(lfd, 0, 4214) == 0);
+    assert(abi.listen(lfd, 16) == 0);
+    assert(g_rt.listenFds[0] == lfd);
+
+    assert(abi.close(lfd) == 0);
+    assert(g_rt.listenFds[0] == -1);
+
+    immutable int again = abi.socketTcp();
+    assert(again >= 0);
+    assert(abi.bind(again, 0, 4214) == 0);
+    assert(abi.listen(again, 16) == 0);
 }
