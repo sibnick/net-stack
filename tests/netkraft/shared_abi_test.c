@@ -37,6 +37,12 @@ static int64_t test_pending_bytes(int fd)
 	return 0;
 }
 
+static int test_socket_udp(int is_ipv6)
+{
+	(void)is_ipv6;
+	return 0;
+}
+
 int main(void)
 {
 	struct netkraft_ffm_abi ops = {0};
@@ -134,12 +140,13 @@ int main(void)
 	ops7.version = NK_FFM_VERSION_7;
 	ops7.struct_size = 304u;
 	ops7.pending_bytes = test_pending_bytes;
+	ops7.socket_udp = test_socket_udp;
 	assert(netkraft_ffm_register(&ops7) == 0);
 	abi = netkraft_ffm_get_abi();
 	assert(abi->version == NK_FFM_VERSION_7);
 	assert(abi->struct_size == 304u);
 	assert(abi->pending_bytes == test_pending_bytes); /* slot 28 is inside v7 */
-	assert(abi->socket_udp == NULL); /* slot 29 is outside the copied range */
+	assert(abi->socket_udp == test_socket_udp); /* slot 29 is inside v7 */
 	assert(abi->connect6 == NULL); /* slot 36 is outside the copied range */
 	netkraft_ffm_unregister();
 	assert(netkraft_ffm_get_abi() == NULL);
