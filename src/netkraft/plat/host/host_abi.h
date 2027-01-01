@@ -64,6 +64,15 @@ const struct netkraft_ffm_abi *netkraft_host_init_from_env(void);
  * Returns 0 on success. */
 int netkraft_host_shutdown(void);
 
+/* Reports the listener replica that a secondary shard holds for the port
+ * of listen_fd. listen_fd must name a LISTEN socket that shard 0 opened
+ * through listen. Returns the replica descriptor on shard, or -1 when the
+ * runtime is not active, shard is not a secondary shard, listen_fd is not
+ * a shard-0 listener, or no LISTEN socket on that shard owns the port.
+ * Added for ticket 81b723273a. This host lifecycle export is additive: it
+ * does not change struct netkraft_ffm_abi or any FFM slot. */
+int netkraft_host_listen_replica(int listen_fd, int shard);
+
 /* Runtime telemetry ABI (seqlock-guarded shared-memory compatible). */
 #define NK_HOST_STATS_MAGIC      0x4E4B535441543031ULL /* "NKSTAT01" */
 #define NK_HOST_STATS_VERSION    1u

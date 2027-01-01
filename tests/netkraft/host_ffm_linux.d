@@ -12,7 +12,8 @@ import core.sys.posix.time : nanosleep, timespec;
 import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V6_SIZE, NK_FFM_VERSION_6, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_is_active;
 import netkraft.plat.host.shard_runtime : HostFfmOps, NK_HOST_BACKEND_LOOPBACK,
-    NetkraftHostConfig, netkraft_host_init, netkraft_host_init_from_env, netkraft_host_shutdown;
+    NetkraftHostConfig, netkraft_host_init, netkraft_host_init_from_env,
+    netkraft_host_listen_replica, netkraft_host_shutdown, netkraft_host_test_socket_on_shard;
 import netkraft.plat.host.time : monotonicNs;
 
 private struct WaitArg
@@ -431,6 +432,148 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
         assert(abi.close(afd) == 0);
     }
 
+    assert(abi.close(lfdA) == 0);
+    assert(abi.close(lfdB) == 0);
+}
+
+// Ticket 81b723273a: the preload shim pumps every registered shard.
+// Loopback keeps a self-dial on the client socket's shard, so a public
+// ABI client (always shard 0) cannot reach a secondary shard here. The
+// test-only seam opens the client socket on shard 3 instead. The whole
+// flow then lives on shard 3: handshake, replica backlog, wake events,
+// and echo. The pump below loops all shards exactly like the fixed
+// shim, and accept runs on the replica fd that poll_events_shard
+// reports. netkraft_host_listen_replica is the export the shim uses to
+// map each listener to its replicas.
+@("HostShardRuntime: pump-all path surfaces a secondary-shard accept on shard 3")
+@trusted unittest
+{
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 4;
+    cfg.spin_us = 10;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.shardCount() == 4);
+
+    immutable int lfdA = abi.socketTcp();
+    assert(lfdA >= 0);
+    assert(abi.bind(lfdA, 0, 4320) == 0);
+    assert(abi.listen(lfdA, 16) == 0);
+    immutable int lfdB = abi.socketTcp();
+    assert(lfdB >= 0);
+    assert(abi.bind(lfdB, 0, 4321) == 0);
+    assert(abi.listen(lfdB, 16) == 0);
+
+    // Replica lookup: every secondary shard owns exactly one LISTEN
+    // replica per listener. The first listener's replica matches the
+    // v5 shard_listen_fd slot; a later listener keeps its own replica.
+    foreach (int s; 1 .. 4)
+    {
+        immutable int rA = netkraft_host_listen_replica(lfdA, s);
+        assert(rA >= s * HostFfmOps.FD_STRIDE && rA < (s + 1) * HostFfmOps.FD_STRIDE);
+        assert(abi.shardListenFd(s) == rA);
+        immutable int rB = netkraft_host_listen_replica(lfdB, s);
+        assert(rB >= s * HostFfmOps.FD_STRIDE && rB < (s + 1) * HostFfmOps.FD_STRIDE);
+        assert(rB != rA);
+        uint lip;
+        int lport;
+        assert(abi.localAddr(rB, &lip, &lport) == 0);
+        assert(lport == 4321);
+    }
+    // Bad arguments answer -1 without touching state.
+    assert(netkraft_host_listen_replica(lfdA, 0) == -1);
+    assert(netkraft_host_listen_replica(lfdA, 4) == -1);
+    assert(netkraft_host_listen_replica(lfdA, -1) == -1);
+    assert(netkraft_host_listen_replica(999999, 1) == -1);
+    immutable int cfdProbe = abi.socketTcp();
+    assert(cfdProbe >= 0);
+    assert(netkraft_host_listen_replica(cfdProbe, 1) == -1); // not a LISTEN
+
+    // The client lives on shard 3, so its SYN completes the handshake
+    // in the shard-3 replica of port 4320.
+    static immutable ubyte[4] selfIp = [10, 88, 0, 2];
+    immutable uint selfBe = ipv4ToBe(selfIp);
+    immutable int replica3 = netkraft_host_listen_replica(lfdA, 3);
+    assert(replica3 >= 3 * HostFfmOps.FD_STRIDE && replica3 < 4 * HostFfmOps.FD_STRIDE);
+
+    immutable int cfd = netkraft_host_test_socket_on_shard(3);
+    assert(cfd >= 3 * HostFfmOps.FD_STRIDE && cfd < 4 * HostFfmOps.FD_STRIDE);
+    assert(abi.connect(cfd, selfBe, 4320) == -115); // -EINPROGRESS
+
+    // Pump every shard, the way the fixed preload shim does. The client
+    // reports writable and the shard-3 replica reports a queued accept.
+    bool clientOk = false;
+    bool replicaReady = false;
+    int[16] ev;
+    foreach (nLoop; 0 .. 5000)
+    {
+        foreach (int s; 0 .. 4)
+        {
+            immutable int n = abi.pollEventsShard(s, ev.ptr, 8);
+            assert(n >= 0);
+            foreach (int k; 0 .. n)
+            {
+                immutable int fd = ev[k * 2];
+                immutable int mask = ev[k * 2 + 1];
+                if (fd == cfd && (mask & 2) != 0)
+                    clientOk = true;
+                if (fd == replica3 && (mask & 1) != 0)
+                    replicaReady = true;
+            }
+        }
+        if (clientOk && replicaReady)
+            break;
+        sleepMs(1);
+    }
+    assert(clientOk);
+    assert(replicaReady);
+
+    immutable int afd = abi.accept(replica3, null, null);
+    assert(afd >= 3 * HostFfmOps.FD_STRIDE && afd < 4 * HostFfmOps.FD_STRIDE);
+    // No other shard holds a connection for port 4320: the flow stayed
+    // on shard 3 from SYN to established.
+    assert(abi.accept(lfdA, null, null) == -11);
+    assert(abi.accept(netkraft_host_listen_replica(lfdA, 2), null, null) == -11);
+
+    // The connection serves bytes inside the shard-3 session.
+    ubyte[8] payload = [9, 8, 7, 6, 5, 4, 3, 2];
+    assert(abi.send(cfd, payload.ptr, payload.length, 1) == 8);
+    long got = -1;
+    ubyte[8] rx;
+    foreach (nLoop; 0 .. 5000)
+    {
+        foreach (int s; 0 .. 4)
+            abi.pollEventsShard(s, ev.ptr, 8);
+        got = abi.recv(afd, rx.ptr, rx.length);
+        if (got == 8)
+            break;
+        sleepMs(1);
+    }
+    assert(got == 8);
+    assert(rx == payload);
+    assert(abi.send(afd, payload.ptr, 1, 1) == 1);
+    got = -1;
+    foreach (nLoop; 0 .. 5000)
+    {
+        foreach (int s; 0 .. 4)
+            abi.pollEventsShard(s, ev.ptr, 8);
+        got = abi.recv(cfd, rx.ptr, rx.length);
+        if (got == 1)
+            break;
+        sleepMs(1);
+    }
+    assert(got == 1);
+
+    assert(abi.close(cfd) == 0);
+    assert(abi.close(afd) == 0);
+    assert(abi.close(cfdProbe) == 0);
     assert(abi.close(lfdA) == 0);
     assert(abi.close(lfdB) == 0);
 }

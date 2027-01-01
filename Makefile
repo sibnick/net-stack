@@ -50,6 +50,7 @@ SHARED_TEST_BIN := $(BUILD_DIR)/netkraft_shared_test
 PRELOAD_SRC := src/netkraft/plat/host/preload.c
 PRELOAD_TARGET := $(BUILD_DIR)/libnetkraft_preload.so
 PRELOAD_TEST_BIN := $(BUILD_DIR)/netkraft_preload_test
+PRELOAD_MQ_ECHO_BIN := $(BUILD_DIR)/netkraft_preload_mq_echo
 AF_XDP_VETH_BIN := $(BUILD_DIR)/netkraft_af_xdp_veth
 XDP_BPF_SRC := src/netkraft/plat/host/xdp_port_steer.bpf.c
 XDP_BPF_OBJ := $(BUILD_DIR)/xdp_port_steer.bpf.o
@@ -466,6 +467,14 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001,3005 \
 		NETKRAFT_CONNECT_TARGETS=10.88.0.0/24 NETKRAFT_CONNECT_TIMEOUT_MS=1500 \
 		$(PRELOAD_TEST_BIN)
+	# Multi-queue pin (ticket 81b723273a). A four-shard loopback runtime
+	# exercises the shim's shard-aware paths: the pump loops all shards,
+	# and listen() registers every listener replica. The multishard
+	# stage asserts registration through diagnostic exports; the suite
+	# around it re-verifies all shim flows on a multi-shard runtime.
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_QUEUES=4 \
+		NETKRAFT_PORTS=3000,3001,3005,3006 NETKRAFT_CONNECT_TARGETS=10.88.0.0/24 \
+		NETKRAFT_TEST_MQ=1 $(PRELOAD_TEST_BIN)
 	# Exact-bind regression (ticket ae330a9019). The preload binds the
 	# exact address 10.88.0.2 on the NetKraft side of a veth pair. The
 	# kernel peer 10.88.0.1 dials it over ARP and TCP. A byte-reversed
@@ -513,9 +522,14 @@ $(XDP_STEER_VETH_BIN): $(SRCS) tests/netkraft/xdp_steer_veth.d
 	@mkdir -p $(dir $@)
 	$(LDC2) $(TAPNET_DFLAGS) $(SRCS) tests/netkraft/xdp_steer_veth.d -of=$@
 
+# Multi-queue echo server for the shim live pin (ticket 81b723273a).
+$(PRELOAD_MQ_ECHO_BIN): tests/netkraft/preload_mq_echo.c src/netkraft/plat/host/host_abi.h
+	@mkdir -p $(dir $@)
+	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -Isrc tests/netkraft/preload_mq_echo.c -o $@ -ldl
+
 # Unprivileged runs verify discoverHostIf and libbpf.so.1 ELF/BTF/map inspection.
 # Root/CAP_BPF runs also verify simultaneous port 2222 + 3000 traffic and SIGKILL detach.
-test-xdp-steer: $(XDP_BPF_OBJ) $(XDP_STEER_VETH_BIN)
+test-xdp-steer: $(XDP_BPF_OBJ) $(XDP_STEER_VETH_BIN) $(PRELOAD_TARGET) $(PRELOAD_MQ_ECHO_BIN) tests/netkraft/preload_mq_live.sh
 	@if unshare -Urn true 2>/dev/null; then \
 		unshare -Urn bash -c 'ip link add nkxs0 type veth peer name nkxs1 && ip addr add 10.91.0.2/24 dev nkxs0 && ip addr add 10.91.0.1/24 dev nkxs1 && ip link set nkxs0 up && ip link set nkxs1 up && ip route add default via 10.91.0.1 dev nkxs0 && $(CURDIR)/$(XDP_STEER_VETH_BIN) --if nkxs0 --bpf $(CURDIR)/$(XDP_BPF_OBJ)'; \
 	else \
@@ -525,6 +539,18 @@ test-xdp-steer: $(XDP_BPF_OBJ) $(XDP_STEER_VETH_BIN)
 		unshare -n bash -c 'set -euo pipefail; ip link add nkxs0 type veth peer name nkxs1; ip addr add 10.91.0.2/24 dev nkxs0; ip addr add 10.91.0.1/24 dev nkxs1; ip link set nkxs0 up; ip link set nkxs1 up; ip route add default via 10.91.0.1 dev nkxs0; python3 -c "import socket,threading; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"10.91.0.2\",2222)); s.listen(4); c,_=s.accept(); d=c.recv(64); c.sendall(d); c.close(); s.close()" & PY_PID=$$!; $(CURDIR)/$(XDP_STEER_VETH_BIN) --if nkxs0 --bpf $(CURDIR)/$(XDP_BPF_OBJ) --live-port 3000 > /tmp/nk_xdp_ready.log & NK_PID=$$!; for i in $$(seq 1 50); do grep -q READY /tmp/nk_xdp_ready.log && break; sleep 0.1; done; grep -q READY /tmp/nk_xdp_ready.log; python3 -c "import socket; s1=socket.create_connection((\"10.91.0.2\",2222),2); s1.sendall(b\"K\"); assert s1.recv(1)==b\"K\"; s1.close(); s2=socket.create_connection((\"10.91.0.2\",3000),2); s2.sendall(b\"X\"); assert s2.recv(1)==b\"X\"; s2.close()"; kill -9 $$NK_PID; wait $$NK_PID 2>/dev/null || true; wait $$PY_PID 2>/dev/null || true; ! ip link show nkxs0 | grep -q xdp; rm -f /tmp/nk_xdp_ready.log; echo "xdp_steer_live: PASS"'; \
 	else \
 		echo "SKIP test-xdp-steer live attach (requires root/CAP_BPF)"; \
+	fi
+	# Multi-queue preload shim pin (ticket 81b723273a). Two veth queues,
+	# a two-shard AF_XDP runtime under LD_PRELOAD, and kernel clients on
+	# fixed source ports. The steer BPF lands flows on both queues, so
+	# shard-1 handshakes must reach the app. Root only; the script
+	# self-skips when the environment cannot host the runtime.
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		unshare -n bash tests/netkraft/preload_mq_live.sh \
+			'$(abspath $(PRELOAD_TARGET))' '$(abspath $(PRELOAD_MQ_ECHO_BIN))' \
+			'$(abspath $(XDP_BPF_OBJ))'; \
+	else \
+		echo "SKIP test-xdp-steer preload multi-queue live stage (requires root)"; \
 	fi
 
 # Raw (--dev) datapath regression [Ticket 5e6d6ed0e7]: the stack faces
