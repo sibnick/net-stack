@@ -331,6 +331,30 @@ def check_closed_port_rst(net):
     net.expect_one("ACK to closed port", want_rst_of(probe))
 
 
+def check_listen_rst_stray_ack(net):
+    """RFC 9293 3.10.7.2 (ticket 7b37cd9e5b): a stray SYN,ACK at a
+    live listener answers a bare RST whose seq is the input ack."""
+    probe = {"sport": 50180, "dport": ECHO_PORT}
+    net.mark_now()
+    net.send(net.tcp(50180, ECHO_PORT, "SA", 1000, 2000))
+
+    def want_rst_seq(f):
+        why = want_rst_of(probe)(f)
+        if why:
+            return why
+        if str(f[TCP].flags) != "R":
+            return f"want bare RST, got flags={f[TCP].flags}"
+        if f[TCP].seq != 2000:
+            return f"want seq=2000 (the input ack), got seq={f[TCP].seq}"
+        if f[TCP].ack != 0:
+            return f"want ack=0, got ack={f[TCP].ack}"
+        return None
+
+    net.expect_one("stray SYN,ACK to the listener", want_rst_seq)
+    # The listener is still live: a normal handshake completes.
+    handshake(net, 50181)
+
+
 def check_broadcast_no_answer(net):
     """Broadcast and multicast probes never pull an answer out."""
     net.mark_now()
@@ -821,6 +845,7 @@ CHECKS = {
     "rst_edge_reset": check_rst_edge_reset,
     "rst_offwindow_silent": check_rst_offwindow_silent,
     "closed_port_rst": check_closed_port_rst,
+    "listen_rst_stray_ack": check_listen_rst_stray_ack,
     "broadcast_no_answer": check_broadcast_no_answer,
     "bad_checksums": check_bad_checksums,
     "malformed_ipv4": check_malformed_ipv4,

@@ -427,6 +427,40 @@ unittest
     assert(ack == 2);
 }
 
+@("TCP: stray SYN,ACK at a live listener answers the RFC 9293 reset")
+unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] f, r;
+    uint seq, ack;
+    ubyte flags;
+    int srv = listenSrv(e);
+    assert(srv >= 0);
+
+    // A stray SYN,ACK (seq 1000, ack 2000) from a lost connection
+    // matches no connection. RFC 9293 Section 3.10.7.2 answers any
+    // ACK-bearing input in LISTEN <SEQ=SEG.ACK><CTL=RST>, so the seq
+    // field carries the input ack and the answer is a bare RST
+    // (ticket 7b37cd9e5b). The old build dropped it in silence and
+    // the peer dialed a half-open socket until its own timers fired.
+    size_t n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30010,
+            80, 1000, 2000, TCP_SYN | TCP_ACK, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 70, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == TCP_RST);
+    assert(seq == 2000);
+    assert(ack == 0);
+
+    // The listener stays live: a plain SYN still spawns a child and
+    // draws a SYN,ACK.
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30011, 80,
+            500, 0, TCP_SYN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 71, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK));
+}
+
 @("TCP: backlog queues children in order; the overflow SYN times out")
 unittest
 {
@@ -4564,7 +4598,8 @@ unittest
     assert(e.tbl.activeTimersCount() == 0);
 }
 
-@("TCP: close during SYN_SENT cancels the handshake when the abort RST cannot leave [ticket d54f7295cf]")
+@(
+        "TCP: close during SYN_SENT cancels the handshake when the abort RST cannot leave [ticket d54f7295cf]")
 @trusted unittest
 {
     static ShimEnv e;

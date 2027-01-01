@@ -28,6 +28,7 @@ Python 3.12; the container note on the ticket records the Python 3.13
 | `rst_edge_reset` | RFC 5961 3.2: a RST at the exact next octet resets the connection |
 | `rst_offwindow_silent` | RFC 5961 3.2: an off-window RST drops silently |
 | `closed_port_rst` | a probe to a closed port answers RST on the exact four-tuple |
+| `listen_rst_stray_ack` | RFC 9293 3.10.7.2: a stray SYN,ACK at the live listener answers a bare RST whose seq is the input ack |
 | `broadcast_no_answer` | broadcast and multicast probes never pull an answer out |
 | `bad_checksums` | bad TCP, UDP, and IPv4 checksums drop silently; UDP zero checksum echoes (RFC 768 policy) |
 | `malformed_ipv4` | bad version, short IHL, total-length mismatch, overlapping and tiny fragments drop silently |

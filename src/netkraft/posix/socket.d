@@ -5022,8 +5022,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Picks the seq, ack, and flags fields for the reset that answers
-    /// a segment that matches no connection, or a non-SYN at a listener
-    /// (ticket a88e963834). RFC 793 Section 3.4 group 1 and RFC 9293
+    /// a segment that matches no connection, or a non-SYN or
+    /// ACK-bearing input at a listener (tickets a88e963834 and
+    /// 7b37cd9e5b). RFC 793 Section 3.4 group 1 and RFC 9293
     /// Section 3.10.7.1 select these fields to make the reset acceptable
     /// to the sender of the offending segment. An input with the ACK
     /// flag gets <SEQ=SEG.ACK><CTL=RST>. Every other input gets
@@ -5152,7 +5153,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // LISTEN: under loadLevel >= 2 with synCookieEnabled, gate SYNs and cookie ACKs statelessly.
         if (isListener)
         {
-            if (policy_ !is null && policy_.synCookieEnabled && policy_.loadLevel >= 2)
+            // A SYN,ACK is never a cookie request and never a cookie
+            // completion. It leaves the gate to the shared RST rule
+            // below (ticket 7b37cd9e5b).
+            if (policy_ !is null && policy_.synCookieEnabled
+                    && policy_.loadLevel >= 2 && !(th.isSyn() && th.isAck()))
             {
                 auto synTuple = connKey(ipHdr.dstAddr, th.dstPort(), ipHdr.srcAddr, th.srcPort());
                 if (th.isAck() && !th.isSyn() && !th.isFin())
@@ -5186,7 +5191,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 return 0;
             }
 
-            if (!th.isSyn())
+            // Every listener input that bears no SYN, or that bears the
+            // ACK flag, matches no connection here. rstAnswerFields
+            // derives the answer: RFC 9293 Section 3.10.7.2 answers any
+            // ACK-bearing input in LISTEN with <SEQ=SEG.ACK><CTL=RST>.
+            // A bare SYN goes to the model path below.
+            // Model divergence note (ticket 7b37cd9e5b): the pinned
+            // model covers a bad SYN/ACK flag mix at LISTEN in
+            // deliver_in_1b (TCP1_hostLTS.lem 14876). Its dropwithreset
+            // arm fires only when the input has ACK and not SYN
+            // (line 14949), so the pinned rule silently drops a
+            // SYN,ACK. This fast path follows the RFC instead and ends
+            // the sender's half-open socket on a stray SYN,ACK from a
+            // lost connection. No TCB exists at a listener answer, so
+            // the model never sees these inputs and no pinned rule
+            // emits this reset. The SYN-cookie gate above keeps cookie
+            // requests and completions on their own path and routes a
+            // SYN,ACK down to this rule.
+            if (!th.isSyn() || th.isAck())
             {
                 uint rstSeq, rstAck;
                 ubyte rstFlags;
