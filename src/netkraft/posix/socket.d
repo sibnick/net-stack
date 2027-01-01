@@ -2815,7 +2815,14 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 return handleTcpV6(d6, nowMs, txFrameBuf);
             return d6.txLen;
         }
+        // Ticket caf8f79b52: this frame can resolve a neighbor that a
+        // waiting SYN needs (an answer, or a request that teaches the
+        // sender). When the cache moved, pull those handshakes'
+        // retransmit clocks to the next tick.
+        immutable uint arpGen0 = stack_.arp.generation();
         Ipv4DispatchResult dres = stack_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
+        if (stack_.arp.generation() != arpGen0)
+            armResolvedOpens(nowMs);
         if (dres.event == Ipv4RxEvent.deliverUdp)
         {
             auto r = udp_.receive(*stack_, rxFrame, dres, nowMs, txFrameBuf);
@@ -3200,6 +3207,36 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.txCount = 0;
         s.txSent = 0;
         clearSlotTimers(tidx);
+    }
+
+    /// Pull the retransmit clock of every active open forward when the
+    /// ARP cache changed during an ingested frame. An ARP answer (or a
+    /// request from the peer) can resolve the neighbor a SYN waits on;
+    /// Linux re-sends that SYN right away, while the shim clock would
+    /// otherwise hold it to the base retransmit second. The next timer
+    /// pass retransmits the SYN through the normal path. SYN-only by
+    /// design: payload slots resume when their own ACK or persist
+    /// clock fires, and a data retransmit would not fit one frame.
+    /// [Ticket caf8f79b52]
+    private void armResolvedOpens(ulong nowMs)
+    {
+        if (stack_ is null)
+            return;
+        immutable ulong next = nowMs + 1;
+        foreach (tidx; 0 .. MAX_TCP_SOCKETS)
+        {
+            TcpSlot* s = &tslots[tidx];
+            if (!s.used || s.state != TcpState.SYN_SENT || s.peerIsIpv6
+                    || !s.tt_rexmt.armed || s.tt_rexmt.deadline <= next)
+                continue;
+            ubyte[6] mac;
+            ulong untilMs;
+            if (!stack_.nextHopMac(s.peerIp, nowMs, mac, untilMs))
+                continue;
+            s.tt_rexmt.deadline = next;
+            noteDeadline(next);
+            syncTimerBit(tidx);
+        }
     }
 
     private void releaseSlot(int tidx)
