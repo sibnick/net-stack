@@ -1,0 +1,40 @@
+# curl sw-test suite image (ticket 82729597d789). Derived from the
+# Phase 7 harness image, the same pattern as nginx/Containerfile. The
+# NetKraft lib and preload shim are NOT baked in: the host build is
+# bind-mounted from build/ by run.sh, and run.sh compiles the preload
+# shim inside the container at run time, as the nginx suite does.
+#
+# curl builds from the pinned release tarball, verified by sha256, so
+# the sw data files, servers.pm, and the curl binary stay the same
+# release on both arms. TLS stays off: the suite is HTTP-only, and a
+# no-TLS build makes runtests skip every stunnel test by itself.
+
+ARG HARNESS_IMAGE
+
+FROM ${HARNESS_IMAGE}
+
+ARG CURL_VERSION
+ARG CURL_TARBALL_URL
+ARG CURL_TARBALL_SHA256
+ENV DEBIAN_FRONTEND=noninteractive \
+    CURL_SRC=/usr/local/curl-${CURL_VERSION}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl gzip perl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    curl -fsSL "${CURL_TARBALL_URL}" -o /tmp/curl.tar.gz; \
+    echo "${CURL_TARBALL_SHA256}  /tmp/curl.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/curl.tar.gz -C /usr/local; \
+    rm -f /tmp/curl.tar.gz; \
+    test -d "${CURL_SRC}"; \
+    cd "${CURL_SRC}"; \
+    ./configure --disable-dependency-tracking --without-ssl \
+        --without-libpsl --without-libidn2 --without-brotli --without-zstd \
+        --disable-manual --disable-shared; \
+    make -j"$(nproc)"; \
+    make -C tests; \
+    test -x src/curl; \
+    test -x tests/server/servers

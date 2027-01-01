@@ -49,10 +49,15 @@ make tapnet-setup          # same as: bash tests/conformance/setup.sh
    harness image plus the pinned nginx build, perl, and the pinned
    upstream Test::Nginx tree, which the nginx suite gate needs
    (`make test-nginx-suite`, ticket 6bca1e55cab0).
+4. `netkraft-tapnet-curl:phase7` from `curl/Containerfile`. It is the
+   harness image plus the pinned curl build and its sw test servers,
+   which the curl suite gate needs (`make test-curl-suite`, ticket
+   82729597d789).
 
 `setup.sh` then verifies the pins inside the images: both tool binaries,
 the three vendored patch markers, the Scapy version string, the network
-tools, the QEMU emulator, and the nginx plus test-tree pins. A failed
+tools, the QEMU emulator, the nginx plus test-tree pins, and the curl
+version and server pins. A failed
 check stops the setup.
 
 ## Permissions
@@ -126,6 +131,7 @@ ride on top of their pin and are verified inside the image:
 | `make test-fuzz` | frame mutation fuzz. `FUZZ_SECS=<n>` sizes the budget | SKIP, exit 0 |
 | `make test-qemu-tap` | the same thirteen checks against the unikernel guest | SKIP, exit 0 |
 | `make test-nginx-suite` | upstream nginx Test::Nginx tests, native plus `LD_PRELOAD` arms | SKIP, exit 0 |
+| `make test-curl-suite` | upstream curl HTTP sw tests, native plus sws-under-`LD_PRELOAD` arms | SKIP, exit 0 |
 | `make tapnet-setup` | build both images | fails without podman |
 
 `make conformance-external` fails only on a FAIL. A SKIP is a report,
@@ -221,6 +227,7 @@ frames. Then open the matching artifact.
 | qemu tap | `qemu-tap/<check>.pcap`, `qemu-tap/<check>.runner.log` | `suites/scapy/README.md` |
 | fuzz | `fuzz/report.txt`, `fuzz/coverage.json`, frame rings | `suites/fuzz/README.md` |
 | nginx suite | `nginx-testnginx/armA/`, `nginx-testnginx/armB/` prove logs | `suites/nginx-testnginx/README.md` |
+| curl suite | `curl-sw/armA/`, `curl-sw/armB/` testcurl logs and results | `suites/curl-sw/README.md` |
 
 Then work the case:
 

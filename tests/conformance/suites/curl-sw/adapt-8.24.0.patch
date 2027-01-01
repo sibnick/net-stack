@@ -1,0 +1,37 @@
+Adapt the upstream curl 8.24.0 test harness for the NetKraft curl-sw
+suite. Two edits in one file:
+
+1. tests/servers.pm runhttpserver(): bind sws to a fixed port when
+   NK_HTTP_PORT is set. Upstream passes `--port 0`, so sws picks a
+   random port. The NetKraft preload library only intercepts binds on
+   ports listed in NETKRAFT_PORTS, so the suite fixes the port
+   through the environment. sws still writes its bound port to
+   log/http/ports, so the harness reports stay consistent.
+   Arm A leaves NK_HTTP_PORT unset and keeps upstream behavior.
+
+2. tests/servers.pm runhttpserver(): prepend NK_SERVER_PREFIX to the
+   server command line. The suite sets it to
+   `env LD_PRELOAD=/netkraft/build/libnetkraft_preload.so`. An
+   explicit env prefix keeps interception independent of how the
+   harness shells out to start the server. Arm A leaves the variable
+   empty.
+
+--- a/tests/servers.pm
++++ b/tests/servers.pm
+@@ -980,14 +980,14 @@
+         $flags .= "--unix-socket '$port_or_path' ";
+     }
+     else {
+-        $flags .= "--ipv$ipvnum --port 0 ";
++        $flags .= "--ipv$ipvnum --port " . ($ENV{'NK_HTTP_PORT'} || 0) . " ";
+     }
+     $flags .= "--srcdir \"$srcdir\"";
+ 
+     my $cmd = "$exe $flags";
+ 
+     unlink($portfile); # need to see a new one
+-    my ($httppid, $pid2) = startnew($cmd, $pidfile, 15, 0);
++    my ($httppid, $pid2) = startnew("$ENV{'NK_SERVER_PREFIX'} $cmd", $pidfile, 15, 0);
+ 
+     if($httppid <= 0 || !pidexists($httppid)) {
+         # it is NOT alive

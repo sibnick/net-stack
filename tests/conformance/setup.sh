@@ -87,4 +87,9 @@ podman run --rm "${qemu_image_name}" python3 -c \
 # verifies it so make test-nginx-suite can reuse the same steps.
 bash "${here}/nginx/build-image.sh"
 
-echo "SETUP OK: ${image_name}, ${qemu_image_name}, $(lock nginx_image_name)"
+# The curl sw-suite variant (ticket 82729597d789) follows the same
+# pattern: its own script builds and verifies the image so make
+# test-curl-suite can reuse the same steps.
+bash "${here}/curl/build-image.sh"
+
+echo "SETUP OK: ${image_name}, ${qemu_image_name}, $(lock nginx_image_name), $(lock curl_image_name)"
