@@ -172,8 +172,10 @@ struct Ipv4Stack
     }
 
     /// Encapsulates and prepares an IPv4 packet in txFrameBuf.
-    /// Returns false if no route exists, payload exceeds PMTU, or ARP resolution is pending.
-    /// When arpPending is true, txFrameBuf contains an ARP request frame of length txLen.
+    /// Returns false if no route exists, payload exceeds PMTU, or ARP
+    /// resolution is pending. When arpPending is true with txLen > 0,
+    /// txFrameBuf contains an ARP request frame; with txLen 0 the
+    /// next hop stays unresolved and no request was due. [Ticket ba4c2aa9e1]
     /// gso true lets a GSO TCP frame pass the PMTU size test when
     /// txSegmentOffload was negotiated: the device cuts the frame before
     /// it reaches the wire. The check stays in force for every other
@@ -200,15 +202,19 @@ struct Ipv4Stack
         }
         else if (!arp.lookup(route.nextHop, nowMs, dstMac))
         {
+            // Resolution for the next hop is pending, so report that
+            // to the caller even when the request is not due and no
+            // frame leaves now (txLen 0). Callers keep the segment
+            // for a retry instead of failing it, like Linux holds a
+            // connection attempt on an unresolved neighbor.
+            // [Ticket ba4c2aa9e1]
             if (arp.shouldSendRequest(route.nextHop, nowMs))
             {
                 if (buildArpRequest(config.localIp, config.localMac,
                         route.nextHop, txFrameBuf, txLen))
-                {
                     arp.markIncomplete(route.nextHop, nowMs);
-                    arpPending = true;
-                }
             }
+            arpPending = true;
             return false;
         }
 
