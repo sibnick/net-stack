@@ -121,6 +121,17 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.connect(999999, 0x0A580002, 7000) == -22);
     assert(abi.soError(999999) == -22);
     assert(abi.soError(lfd) == 0);
+    // v7 slot 30 on this v4-only runtime: the wildcard listener
+    // answers ::ffff:<stack v4 address>, never the mapped wildcard.
+    // A ::ffff:0.0.0.0 name would hand an app a dial target that
+    // leaves the v4 connect policy (ticket ee381e295a).
+    ubyte[16] wl6;
+    int wlPort = 0;
+    assert(abi.localAddr6(lfd, wl6.ptr, &wlPort) == 0);
+    assert(wlPort == 3000);
+    static immutable ubyte[16] mappedStack =
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 10, 88, 0, 2];
+    assert(wl6 == mappedStack);
     assert(abi.flushTx() >= 0);
     foreach (int s; 0 .. 4)
         assert(abi.flushTxShard(s) >= 0);
@@ -498,6 +509,15 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(la6 == self6);
     assert(laPort != 0);
     assert(abi.localAddr6(999999, la6.ptr, &laPort) == -22);
+
+    // A v6 runtime makes socketTcp dual-stack. The wildcard listener
+    // answers the stack's v6 address, the dual-stack wildcard rule
+    // that predates slot 30 (ticket ee381e295a pin).
+    ubyte[16] wl6;
+    int wlPort = 0;
+    assert(abi.localAddr6(lfd, wl6.ptr, &wlPort) == 0);
+    assert(wl6 == self6);
+    assert(wlPort == 4321);
 
     // Refused: no listener owns the v6 port, the stack answers the
     // looped SYN with RST, and soError reports ECONNREFUSED (111).

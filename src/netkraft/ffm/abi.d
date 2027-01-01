@@ -434,8 +434,11 @@ struct FfmShardOpsT(SocketLimits L)
     /// port into portOut. A v4 socket answers its IPv4-mapped address,
     /// exactly like localOfV6. A dual-stack socket still bound to the
     /// wildcard answers the stack's configured v6 address, the same
-    /// rule the segment builder applies to the wire source. Returns 0
-    /// on success and -EINVAL for a non-socket fd.
+    /// rule the segment builder applies to the wire source. A v4
+    /// socket still bound to the wildcard answers the stack's
+    /// configured v4 address in mapped form, the answer slot 26
+    /// reports for the same slot. Returns 0 on success and -EINVAL
+    /// for a non-socket fd.
     static int localAddr6(ref SocketShardT!L shard, int fd, ubyte* ip6Out, int* portOut) @trusted
     {
         ubyte[16] ip6;
@@ -444,6 +447,20 @@ struct FfmShardOpsT(SocketLimits L)
             return -22;
         if (isZeroIp6(ip6))
             ip6 = shard.stack6.config.localIp;
+        else if (ip6[10] == 0xFF && ip6[11] == 0xFF)
+        {
+            // Mapped wildcard: a v4 slot bound to INADDR_ANY. Answer
+            // the stack's v4 address in mapped form.
+            bool mappedZero = true;
+            foreach (i; 0 .. 10)
+                if (ip6[i] != 0)
+                    mappedZero = false;
+            foreach (i; 12 .. 16)
+                if (ip6[i] != 0)
+                    mappedZero = false;
+            if (mappedZero)
+                ip6[12 .. 16] = shard.stack.config.localIp[];
+        }
         if (ip6Out !is null)
             ip6Out[0 .. 16] = ip6[];
         if (portOut !is null)
