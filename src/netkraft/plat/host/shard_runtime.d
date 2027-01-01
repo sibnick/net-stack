@@ -1130,6 +1130,56 @@ private void closeCreatedReplicas(ref int[HOST_MAX_SHARDS] created) @trusted @no
 // Public C lifecycle API (src/netkraft/plat/host/host_abi.h)
 // ---------------------------------------------------------------------------
 
+// Reports the listener replica that a secondary shard holds for the port
+/// of listen_fd. listen_fd must name a LISTEN socket that shard 0 opened
+/// through listen. Each listener replicates to every shard (ticket
+/// ddc7bebc9c), so every shard s > 0 owns exactly one LISTEN socket with
+/// the same local port. A shim pump uses this reply to route readiness
+/// for that replica back to the app fd that owns the listener, and to
+/// drain that replica's backlog (ticket 81b723273a). Returns the replica
+/// descriptor, or -1 when the runtime is not active, shard is not a
+/// secondary shard, listen_fd is not a shard-0 listener, or no LISTEN
+/// socket on that shard owns the port.
+export extern (C) int netkraft_host_listen_replica(int listen_fd, int shard) @trusted @nogc nothrow
+{
+    if (!g_rt.running || shard <= 0 || shard >= cast(int) g_rt.activeShards)
+        return -1;
+    if (shardOfFd(listen_fd) != 0)
+        return -1;
+    TcpState st;
+    if (!g_rt.shards[0].table.stateOf(listen_fd, st) || st != TcpState.LISTEN)
+        return -1;
+    immutable ushort port = g_rt.shards[0].table.localPortOf(listen_fd);
+    if (port == 0)
+        return -1;
+    immutable int base = shard * HostFfmOps.FD_STRIDE;
+    foreach (int idx; 0 .. HostFfmOps.FD_STRIDE)
+    {
+        immutable int fd = base + idx;
+        TcpState st2;
+        if (g_rt.shards[shard].table.stateOf(fd, st2) && st2 == TcpState.LISTEN
+                && g_rt.shards[shard].table.localPortOf(fd) == port)
+            return fd;
+    }
+    return -1;
+}
+
+version (unittest)
+{
+    /// Test seam: opens a TCP socket on one shard. The public ABI always
+    /// opens on shard 0, so a deterministic test cannot otherwise build a
+    /// client flow that lives on a secondary shard. The symbol exists in
+    /// test builds only; production library builds exclude it.
+    export extern (C) int netkraft_host_test_socket_on_shard(int shard) @trusted @nogc nothrow
+    {
+        if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
+            return -1;
+        if (g_rt.ipv6Active)
+            return HostFfmOps.socketTcpV6(g_rt.shards[shard]);
+        return HostFfmOps.socketTcp(g_rt.shards[shard]);
+    }
+}
+
 /// Returns the compiled NK_HOST_ABI_VERSION value for runtime negotiation.
 export extern (C) uint netkraft_host_abi_version() @safe @nogc nothrow
 {

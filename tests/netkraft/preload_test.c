@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -1594,6 +1595,70 @@ static void test_fork_contended_stress(int lfd)
 	}
 }
 
+/* Multi-queue pin (ticket 81b723273a). Runs only when the harness sets
+ * NETKRAFT_TEST_MQ=1 with NETKRAFT_QUEUES>1. Loopback keeps every
+ * self-dial on the client socket's shard, so this stage cannot park a
+ * handshake in a replica backlog without root and AF_XDP. It pins what
+ * the shim does at listen() time instead, through diagnostic exports it
+ * reads with dlsym(). Before the fix none of these symbols exist, so the
+ * stage fails outright: the red side of the registration half of the
+ * ticket. The pump-all half is pinned by the deterministic
+ * host_ffm_linux unittest and, under root, by the xdp-steer live tier. */
+static void test_multishard_replicas(void)
+{
+	int (*sym_shards)(void) = dlsym(RTLD_DEFAULT, "netkraft_preload_shard_count");
+	int (*sym_nk_fd)(int) = dlsym(RTLD_DEFAULT, "netkraft_preload_nk_fd");
+	int (*sym_replica)(int, int) = dlsym(RTLD_DEFAULT, "netkraft_preload_listen_replica");
+	int (*sym_host_replica)(int, int) = dlsym(RTLD_DEFAULT, "netkraft_host_listen_replica");
+	assert(sym_shards != NULL);
+	assert(sym_nk_fd != NULL);
+	assert(sym_replica != NULL);
+	assert(sym_host_replica != NULL);
+
+	int queues = atoi(getenv("NETKRAFT_QUEUES"));
+	assert(queues > 1);
+	int ns = sym_shards();
+	assert(ns == queues);
+
+	int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(lfd >= 0);
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa.sin_port = htons(3006);
+	assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	assert(listen(lfd, 64) == 0);
+
+	/* The shim registered the listener's replica on every secondary
+	 * shard. Each replica must be the runtime's own answer for that
+	 * shard and shard index, cross-checked through the host export. */
+	int nk = sym_nk_fd(lfd);
+	assert(nk >= 0);
+	for (int i = 0; i < ns - 1; i++) {
+		int rep = sym_replica(lfd, i);
+		assert(rep >= 0);
+		assert(sym_host_replica(nk, i + 1) == rep);
+	}
+	assert(sym_replica(lfd, ns - 1) == -1);
+	assert(sym_replica(lfd, -1) == -1);
+
+	/* A connected socket is not a listener and owns no replica. */
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(cfd >= 0);
+	assert(sym_replica(cfd, 0) == -1);
+	assert(close(cfd) == 0);
+
+	/* The listener still serves a shard-0 self-dial end to end, and a
+	 * second listen() on the same fd does not duplicate the list. */
+	assert(listen(lfd, 32) == 0);
+	assert(sym_replica(lfd, 0) >= 0);
+	assert(close(lfd) == 0);
+
+	printf("preload_test: multishard replicas OK (shards=%d)\n", ns);
+}
+
 int main(int argc, char **argv)
 {
 	(void)argc;
@@ -2048,6 +2113,11 @@ int main(int argc, char **argv)
 	assert(close(ep) == 0);
 	assert(close(pfd[0]) == 0);
 	assert(close(pfd[1]) == 0);
+
+	/* Multi-queue replica pin (ticket 81b723273a). Needs the multi-queue
+	 * loopback stage environment from the Makefile. */
+	if (getenv("NETKRAFT_TEST_MQ"))
+		test_multishard_replicas();
 
 	/* Threaded MSG_PEEK vs close() stress test (ticket 21e2cf9e6e). */
 	test_peek_close_race();

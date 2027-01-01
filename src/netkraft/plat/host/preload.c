@@ -94,6 +94,8 @@
 #define NK_MAX_TARGETS 64
 #define NK_MAX_EPOLLS  128
 #define NK_MAX_EP_FDS  4096
+/* Shard cap matches NK_HOST_STATS_MAX_SHARDS and HOST_MAX_SHARDS. */
+#define NK_MAX_SHARDS  16
 #define NK_MAX_SPIN_US 10000u
 #define NK_PEEK_CAP    4096u
 #define NK_KERN_WORDS  (NK_MAX_FDS / 64)
@@ -175,6 +177,14 @@ struct nk_fd_info {
 	int so_rcvbuf;
 	int so_sndbuf;
 	int epoll_refs;
+	/* Ticket 81b723273a: replica LISTEN descriptors that the runtime
+	 * created on shards 1..N for this listener (ticket ddc7bebc9c).
+	 * A multi-queue runtime completes a handshake on the shard whose
+	 * RSS bucket received the SYN, so the shim tracks the replicas to
+	 * read their readiness and drain their backlogs. NULL for every
+	 * non-listener fd. Owned per pfd; dup() copies the list. */
+	int *replica_fds;
+	uint8_t replica_count;
 	uint8_t *peek_buf;
 	size_t peek_len;
 	size_t peek_off;
@@ -224,6 +234,15 @@ static size_t g_target6_count = 0;
 static const struct netkraft_ffm_abi *g_abi = NULL;
 static int g_runtime_dead = 0; /* 1 in a contended fork child: never call or restart */
 static int g_null_fd = -1;
+/* Shard view of the runtime, cached at init (ABI v2 slots 16..17). */
+static int g_nk_shards = 1;
+static int g_nk_fd_stride = 1;
+/* Replica routing table: g_nk_replica_of[replica nk_fd] stores the
+ * primary listener nk_fd + 1, 0 when the fd is no replica. Wake events
+ * report a replica fd; the pump rewrites it to the primary so the
+ * existing dup-fan-out path updates every app fd of that listener.
+ * Written and read under g_nk_mu (ticket 81b723273a). */
+static int g_nk_replica_of[NK_MAX_NK_FDS];
 
 static struct nk_fd_info g_fds[NK_MAX_FDS];
 static uint8_t g_is_nk[NK_MAX_FDS];
@@ -464,6 +483,16 @@ static int ensure_runtime_locked(void)
 	g_abi = netkraft_host_init_from_env();
 	if (g_abi == NULL)
 		return -1;
+	/* Cache the shard view. pump_nk_locked loops this count, and the
+	 * shutdown path routes its flush through the fd stride. */
+	int ns = (g_abi->shard_count != NULL) ? g_abi->shard_count() : 1;
+	if (ns < 1)
+		ns = 1;
+	if (ns > NK_MAX_SHARDS)
+		ns = NK_MAX_SHARDS;
+	g_nk_shards = ns;
+	int st = (g_abi->fd_stride != NULL) ? g_abi->fd_stride() : 0;
+	g_nk_fd_stride = (st > 0) ? st : 1;
 	return 0;
 }
 
@@ -633,12 +662,25 @@ static short nk_ready_to_poll(int r)
 	return ev;
 }
 
+/* ABI readiness for one tracked fd, ORed with the readiness of its
+ * listener replicas (ticket 81b723273a). On a multi-queue runtime a
+ * completed handshake sits in the backlog of the replica that owns the
+ * flow's shard, while the shard-0 primary stays empty. The caller
+ * holds g_nk_mu. */
+static int nk_ready_any_locked(int fd)
+{
+	int r = g_abi->ready(g_fds[fd].nk_fd);
+	for (uint8_t i = 0; i < g_fds[fd].replica_count; i++)
+		r |= g_abi->ready(g_fds[fd].replica_fds[i]);
+	return r;
+}
+
 /* Readiness for a tracked fd, plus connect() state. A handshake in
  * flight reports nothing until it finishes. A latched connect error
  * adds POLLERR so POLLOUT waiters wake and read SO_ERROR. */
 static int nk_poll_ready(int fd)
 {
-	int r = g_abi->ready(g_fds[fd].nk_fd);
+	int r = nk_ready_any_locked(fd);
 	if (g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT && r == 0)
 		return 0;
 	int ev = nk_ready_to_poll(r);
@@ -650,7 +692,7 @@ static int nk_poll_ready(int fd)
 /* Epoll view of nk_poll_ready. Same connect() state rules. */
 static uint32_t nk_epoll_ready(int fd)
 {
-	int r = g_abi->ready(g_fds[fd].nk_fd);
+	int r = nk_ready_any_locked(fd);
 	if (g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT && r == 0)
 		return 0;
 	uint32_t ev = nk_ready_to_epoll(r);
@@ -771,21 +813,43 @@ static void ep_enqueue_dirty_locked(int nk_fd, int rmask)
 	}
 }
 
-/* Caller holds g_nk_mu and must NOT already hold g_ep_mu. */
+/* Caller holds g_nk_mu and must NOT already hold g_ep_mu.
+ * Pump every registered shard, not only shard 0 (ticket 81b723273a).
+ * On an AF_XDP multi-queue runtime the steer BPF lands a flow on the
+ * RSS-chosen queue s, so shard s completes the handshake and raises
+ * wake events that shard 0 never sees. Readiness for a replica listener
+ * is rewritten to its primary fd, so one fan-out path serves both.
+ * Cost pacing: one pass over the shards per pump call. The callers'
+ * wait loops keep the 200 us sleep between pumps, so idle CPU grows
+ * only by the cheap empty-ring poll per shard, not by new sleep-free
+ * rounds. Extra rounds run only while some shard still fills a full
+ * batch, which is busy-path traffic. */
 static void pump_nk_locked(void)
 {
 	if (g_abi == NULL)
 		return;
 	int pairs[256];
+	int ns = g_nk_shards;
 	for (int round = 0; round < 4; round++) {
-		int n = g_abi->poll_events_shard(0, pairs, 128);
-		if (n <= 0)
-			break;
-		pthread_mutex_lock(&g_ep_mu);
-		for (int k = 0; k < n; k++)
-			ep_enqueue_dirty_locked(pairs[k * 2], pairs[k * 2 + 1]);
-		pthread_mutex_unlock(&g_ep_mu);
-		if (n < 128)
+		int full = 0;
+		for (int s = 0; s < ns; s++) {
+			int n = g_abi->poll_events_shard(s, pairs, 128);
+			if (n <= 0)
+				continue;
+			pthread_mutex_lock(&g_ep_mu);
+			for (int k = 0; k < n; k++) {
+				int efd = pairs[k * 2];
+				int routed = efd;
+				if (efd >= 0 && efd < NK_MAX_NK_FDS
+				    && g_nk_replica_of[efd] > 0)
+					routed = g_nk_replica_of[efd] - 1;
+				ep_enqueue_dirty_locked(routed, pairs[k * 2 + 1]);
+			}
+			pthread_mutex_unlock(&g_ep_mu);
+			if (n >= 128)
+				full = 1;
+		}
+		if (!full)
 			break;
 	}
 }
@@ -1069,7 +1133,7 @@ static int collect_nk_epoll_events(struct nk_ep_table *t, struct epoll_event *ou
 			continue;
 		if ((e->events & EPOLLONESHOT) && !e->oneshot_armed)
 			continue;
-		int rmask = g_abi->ready(g_fds[e->fd].nk_fd);
+		int rmask = nk_ready_any_locked(e->fd);
 		if (rmask & NK_FFM_READY_ERROR) {
 			/* Prefer the real sticky errno over a generic ECONNRESET. */
 			int se = (g_abi->so_error != NULL)
@@ -1228,8 +1292,34 @@ int listen(int fd, int backlog)
 	g_in_preload = 1;
 	pthread_mutex_lock(&g_nk_mu);
 	int rc = g_abi->listen(g_fds[fd].nk_fd, backlog);
-	if (rc == 0)
+	if (rc == 0) {
 		g_fds[fd].is_listener = 1;
+		/* Cache this listener's replica LISTEN fds on shards 1..N
+		 * (ticket ddc7bebc9c replication). The pump rewrites a
+		 * replica wake event to the primary, the readiness helpers
+		 * OR the replica bits, and do_accept drains the replica
+		 * backlogs (ticket 81b723273a). A failed allocation keeps
+		 * the pre-multi-shard behavior: primary-shard only. */
+		if (g_nk_shards > 1 && g_fds[fd].replica_count == 0) {
+			int *rl = (int *) malloc(sizeof(int) * (size_t) (g_nk_shards - 1));
+			if (rl != NULL) {
+				int cnt = 0;
+				for (int s = 1; s < g_nk_shards; s++) {
+					int rfd = netkraft_host_listen_replica(g_fds[fd].nk_fd, s);
+					if (rfd < 0 || rfd >= NK_MAX_NK_FDS)
+						continue;
+					rl[cnt++] = rfd;
+					g_nk_replica_of[rfd] = g_fds[fd].nk_fd + 1;
+				}
+				if (cnt > 0) {
+					g_fds[fd].replica_fds = rl;
+					g_fds[fd].replica_count = (uint8_t) cnt;
+				} else {
+					free(rl);
+				}
+			}
+		}
+	}
 	pthread_mutex_unlock(&g_nk_mu);
 	g_in_preload = 0;
 	if (rc != 0) {
@@ -1518,6 +1608,19 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 		if (!ep_nb)
 			pump_nk_locked();
 		int nk_cfd = g_abi->accept(g_fds[fd].nk_fd, &pip, &pport);
+		if (nk_cfd == -EAGAIN && g_fds[fd].replica_count > 0) {
+			/* Ticket 81b723273a: RSS can land a flow on queue s, and
+			 * shard s completes the handshake into its replica's
+			 * backlog. The primary answers -EAGAIN, so drain the
+			 * replicas too. The accepted child fd carries the shard
+			 * index, so every later per-fd call routes to shard s. */
+			for (uint8_t i = 0; i < g_fds[fd].replica_count; i++) {
+				nk_cfd = g_abi->accept(g_fds[fd].replica_fds[i],
+				                       &pip, &pport);
+				if (nk_cfd >= 0 || nk_cfd != -EAGAIN)
+					break;
+			}
+		}
 		if (nk_cfd >= 0) {
 			if (g_null_fd < 0)
 				g_null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -1633,6 +1736,8 @@ static void nk_close_fd_slot(int fd)
 	pthread_mutex_lock(&g_nk_mu);
 	free(g_fds[fd].peek_buf);
 	int old_nk = g_fds[fd].nk_fd;
+	int *old_reps = g_fds[fd].replica_fds;
+	uint8_t old_rep_cnt = g_fds[fd].replica_count;
 	memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
 	__atomic_store_n(&g_is_nk[fd], 0, __ATOMIC_RELEASE);
 	if (old_nk >= 0 && old_nk < NK_MAX_NK_FDS) {
@@ -1643,6 +1748,15 @@ static void nk_close_fd_slot(int fd)
 			__atomic_store_n(&g_nk_rd_shutdown[old_nk], 0, __ATOMIC_RELEASE);
 			if (g_abi != NULL)
 				g_abi->close(old_nk);
+			/* Last holder gone: drop the replica routing entries. The
+			 * replica sockets themselves stay runtime-owned (ticket
+			 * ddc7bebc9c); the shim never ABI-closes them. */
+			for (uint8_t i = 0; i < old_rep_cnt; i++) {
+				int r = old_reps[i];
+				if (r >= 0 && r < NK_MAX_NK_FDS
+				    && g_nk_replica_of[r] == old_nk + 1)
+					g_nk_replica_of[r] = 0;
+			}
 		} else if (g_nk_to_pfd[old_nk] == fd + 1) {
 			g_nk_to_pfd[old_nk] = 0;
 			int hi = g_max_nk_pfd;
@@ -1656,6 +1770,7 @@ static void nk_close_fd_slot(int fd)
 			}
 		}
 	}
+	free(old_reps);
 	while (g_max_nk_pfd >= 0 && !g_fds[g_max_nk_pfd].is_nk)
 		g_max_nk_pfd--;
 	pthread_mutex_unlock(&g_nk_mu);
@@ -1680,6 +1795,21 @@ static void nk_register_dup(int oldfd, int newfd)
 	g_fds[newfd].peek_buf = NULL;
 	g_fds[newfd].peek_len = 0;
 	g_fds[newfd].peek_off = 0;
+	/* The replica list is owned per pfd, so each holder keeps a copy
+	 * it can free on close (ticket 81b723273a). On allocation failure
+	 * the dup keeps primary-only behavior; the shared routing entries
+	 * stay valid for the other holder. */
+	g_fds[newfd].replica_fds = NULL;
+	g_fds[newfd].replica_count = 0;
+	if (g_fds[oldfd].replica_fds != NULL && g_fds[oldfd].replica_count > 0) {
+		int *cp = (int *) malloc(sizeof(int) * (size_t) g_fds[oldfd].replica_count);
+		if (cp != NULL) {
+			memcpy(cp, g_fds[oldfd].replica_fds,
+			       sizeof(int) * (size_t) g_fds[oldfd].replica_count);
+			g_fds[newfd].replica_fds = cp;
+			g_fds[newfd].replica_count = g_fds[oldfd].replica_count;
+		}
+	}
 	int nk_fd = g_fds[newfd].nk_fd;
 	if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS)
 		g_nk_refcnt[nk_fd]++;
@@ -1878,7 +2008,16 @@ int shutdown(int fd, int how)
 	}
 	if (how == SHUT_WR || how == SHUT_RDWR) {
 		rc = g_abi->shutdown_wr(nk_fd);
-		g_abi->flush_tx_shard(0);
+		/* Route the flush to the fd's shard. On a multi-queue
+		 * runtime the FIN stages on that shard's TX queue, not on
+		 * shard 0 (ticket 81b723273a). */
+		int sh = 0;
+		if (nk_fd >= 0 && g_nk_fd_stride > 0) {
+			sh = nk_fd / g_nk_fd_stride;
+			if (sh < 0 || sh >= g_nk_shards)
+				sh = 0;
+		}
+		g_abi->flush_tx_shard(sh);
 	}
 	pthread_mutex_unlock(&g_nk_mu);
 	g_in_preload = 0;
@@ -3220,3 +3359,48 @@ int pselect(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
 	}
 	return do_select_ns(nfds, rfds, wfds, efds, tns, sigmask);
 }
+
+/* Diagnostic exports for the multi-queue pin in preload_test.c (ticket
+ * 81b723273a). They read shim tables only; they do not call the runtime.
+ * A test reaches them with dlsym(), so preload_test.c keeps its zero
+ * NetKraft-header rule. */
+
+/* Shard count the shim pumps, 0 before the runtime starts. */
+int netkraft_preload_shard_count(void)
+{
+	if (!g_enabled || g_abi == NULL)
+		return 0;
+	return g_nk_shards;
+}
+
+/* NetKraft fd behind a tracked socket fd, or -1. */
+int netkraft_preload_nk_fd(int fd)
+{
+	if (fd < 0 || fd >= NK_MAX_FDS)
+		return -1;
+	if (!g_enabled || g_abi == NULL || !is_nk_fd(fd))
+		return -1;
+	pthread_mutex_lock(&g_nk_mu);
+	int nk = g_fds[fd].nk_fd;
+	pthread_mutex_unlock(&g_nk_mu);
+	return nk;
+}
+
+/* Replica LISTEN fd that the shim registered for shard index+1 of the
+ * listener behind fd, or -1 when fd is not a listener, index is out of
+ * range, or registration is absent. */
+int netkraft_preload_listen_replica(int fd, int index)
+{
+	if (fd < 0 || fd >= NK_MAX_FDS || index < 0)
+		return -1;
+	if (!g_enabled || g_abi == NULL || !is_nk_fd(fd))
+		return -1;
+	pthread_mutex_lock(&g_nk_mu);
+	int r = -1;
+	if (g_fds[fd].is_listener && g_fds[fd].replica_fds != NULL
+	    && (uint8_t) index < g_fds[fd].replica_count)
+		r = g_fds[fd].replica_fds[index];
+	pthread_mutex_unlock(&g_nk_mu);
+	return r;
+}
+
