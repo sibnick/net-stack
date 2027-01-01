@@ -65,7 +65,12 @@ struct netkraft_ffm_abi {
 	int (*poll_events)(int *out_pairs, int max_events);
 	int (*idle_yield)(void);
 
-	/* Slot 16..19 (v2): multi-shard discovery and per-shard polling */
+	/* Slot 16..19 (v2): multi-shard discovery and per-shard polling.
+	 * shard_listen_fd names the per-shard listener socket of the first
+	 * listener only. The host shard path supports many listeners: each
+	 * one replicates to every shard, and replicas of later listeners
+	 * report readiness through poll_events_shard wake events. accept
+	 * routes each reported fd to its own shard. */
 	int (*shard_count)(void);
 	int (*fd_stride)(void);
 	int (*shard_listen_fd)(int shard);

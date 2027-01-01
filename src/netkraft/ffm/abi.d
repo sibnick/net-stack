@@ -59,6 +59,10 @@ extern (C) struct FfmAbiTable
     extern (C) int function() @nogc nothrow idleYield;
     extern (C) int function() @nogc nothrow shardCount;
     extern (C) int function() @nogc nothrow fdStride;
+    /// Per-shard listener socket of the first listener (slot 18). The
+    /// runtime supports many listeners. Each replicates to every shard,
+    /// and replicas of later listeners report readiness through the
+    /// pollEventsShard wake events. accept routes each fd to its shard.
     extern (C) int function(int) @nogc nothrow shardListenFd;
     extern (C) int function(int, int*, int) @nogc nothrow pollEventsShard;
     extern (C) int function(int, long) @nogc nothrow waitShard;

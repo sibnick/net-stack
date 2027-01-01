@@ -80,16 +80,19 @@ the excluded tests and why.
 
 ## Known NetKraft gaps (2026-12-31 runs, not fixed here)
 
-1. `host_ffm_listen()` answers `-EBUSY` after the first successful
-   listen. The inner POSIX table supports re-listen (its unit test
-   covers nginx's exact pattern) and Linux allows any number of
-   listeners, so this is a host-ABI gap. Symptoms: one benign
+1. `host_ffm_listen()` answered `-EBUSY` after the first successful
+   listen. Fixed on 2027-01-01 by ticket `ddc7bebc9c`: re-listen(2) on
+   a listening socket updates the backlog, like Linux, and the shard
+   path now replicates every listener to every shard, so a process can
+   hold any number of listeners. Symptoms before the fix: one benign
    backlog-alert per listener from nginx's configure pass, fatal emerg
-   for a second listen socket. Reproduction: bind and listen twice
-   under `LD_PRELOAD` with two `NETKRAFT_PORTS` entries, or re-listen
-   once on the same descriptor. The suite tolerates only the benign
-   backlog alert through the TODO hook in the adaptation patch, the
-   same mechanism upstream uses for platform alerts.
+   for a second listen socket. Reproduction before the fix: bind and
+   listen twice under `LD_PRELOAD` with two `NETKRAFT_PORTS` entries,
+   or re-listen once on the same descriptor. The suite tolerates only
+   the benign backlog alert through the TODO hook in the adaptation
+   patch, the same mechanism upstream uses for platform alerts. The
+   multi-listener candidates can join the manifest once the two-arm
+   delta re-runs green.
 2. A listener bound to an explicit IPv4 address never matches incoming
    SYNs to that address; only the wildcard key matches. The preload
    passes the raw `sin_addr` uint into an ABI that expects the
