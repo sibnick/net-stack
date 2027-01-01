@@ -27,7 +27,7 @@ enum size_t NK_FFM_V1_SIZE = 16 + 16 * (void*).sizeof;
 enum size_t NK_FFM_V2_SIZE = 16 + 20 * (void*).sizeof;
 enum size_t NK_FFM_V3_SIZE = 16 + 22 * (void*).sizeof;
 enum size_t NK_FFM_V4_SIZE = 16 + 24 * (void*).sizeof;
-enum size_t NK_FFM_V5_SIZE = 16 + 26 * (void*).sizeof;
+enum size_t NK_FFM_V5_SIZE = 16 + 28 * (void*).sizeof;
 
 /// Readiness bitmask constants shared with Java NetKraftFfm.
 enum int NK_FFM_READY_READABLE = 1;
@@ -67,6 +67,8 @@ extern (C) struct FfmAbiTable
     extern (C) int function(int) @nogc nothrow shutdownWr;
     extern (C) int function(int, uint, int) @nogc nothrow connect;
     extern (C) int function(int) @nogc nothrow soError;
+    extern (C) int function(int, uint*, int*) @nogc nothrow localAddr;
+    extern (C) int function(int, int) @nogc nothrow setReuse;
 }
 
 static assert(FfmAbiTable.sizeof == NK_FFM_V5_SIZE,
@@ -82,6 +84,8 @@ static assert(FfmAbiTable.flushTxShard.offsetof == 16 + 22 * (void*).sizeof);
 static assert(FfmAbiTable.shutdownWr.offsetof == 16 + 23 * (void*).sizeof);
 static assert(FfmAbiTable.connect.offsetof == 16 + 24 * (void*).sizeof);
 static assert(FfmAbiTable.soError.offsetof == 16 + 25 * (void*).sizeof);
+static assert(FfmAbiTable.localAddr.offsetof == 16 + 26 * (void*).sizeof);
+static assert(FfmAbiTable.setReuse.offsetof == 16 + 27 * (void*).sizeof);
 
 /// Maps a NetKraft SocketError to a negative Linux errno code.
 int mapFfmSocketError(SocketError err) pure
@@ -329,6 +333,32 @@ struct FfmShardOpsT(SocketLimits L)
             return -22;
         immutable int e = mapFfmSocketError(shard.table.softError(fd));
         return e < 0 ? -e : 0;
+    }
+
+    /// Records the SO_REUSEADDR preference (v5 slot 27). A later bind
+    /// on this descriptor passes a port whose only holders are
+    /// TIME_WAIT records, matching Linux. Returns -EINVAL for a
+    /// non-socket fd.
+    static int setReuse(ref SocketShardT!L shard, int fd, int on)
+    {
+        return mapFfmSocketError(shard.table.setReuseAddr(fd, on != 0));
+    }
+
+    /// Writes the socket's local endpoint (v5): big-endian numeric IPv4
+    /// into *ipBeOut and the host-order port into *portOut. Returns 0 on
+    /// success and -EINVAL for a non-socket fd. A socket with no bound
+    /// local address yet reports ip 0 and port 0.
+    static int localAddr(ref SocketShardT!L shard, int fd, uint* ipBeOut, int* portOut) @trusted
+    {
+        ubyte[4] ip;
+        ushort port = 0;
+        if (!shard.table.localOf(fd, ip, port))
+            return -22;
+        if (ipBeOut !is null)
+            *ipBeOut = ipv4ToBe(ip);
+        if (portOut !is null)
+            *portOut = cast(int) port;
+        return 0;
     }
 
     /// Drains dirty readiness wake events from shard into outPairs (fd, mask).

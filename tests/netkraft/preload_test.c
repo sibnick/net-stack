@@ -190,6 +190,132 @@ static void test_exact_bind_accept(void)
 	assert(close(lfd) == 0);
 }
 
+/* Connect policy and lifecycle test (ticket 8aa97e859e).
+ *
+ * The preload routes connect() to NetKraft only when the destination
+ * matches NETKRAFT_CONNECT_TARGETS. The Makefile sets it to
+ * 10.88.0.0/24 under LD_PRELOAD, the loopback backend's network. This
+ * test dials the in-process NetKraft listener, dials a dead port, and
+ * dials a destination outside the policy. Without the variable it
+ * runs the pass-through check: a kernel loopback connect must still
+ * work.
+ */
+static int dial(int fd, const char *ip, uint16_t port)
+{
+	struct sockaddr_in dst = {0};
+	dst.sin_family = AF_INET;
+	dst.sin_port = htons(port);
+	inet_pton(AF_INET, ip, &dst.sin_addr);
+	int rc = connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+	if (rc == 0)
+		return 0;
+	int err = (errno == EINPROGRESS) ? 0 : errno;
+	if (errno != EINPROGRESS)
+		return errno;
+	struct pollfd pf = { .fd = fd, .events = POLLOUT };
+	int pr = poll(&pf, 1, 2000);
+	assert(pr == 1 && (pf.revents & (POLLOUT | POLLERR | POLLHUP)) != 0);
+	int soerr = 0;
+	socklen_t slen = sizeof(soerr);
+	assert(getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	if (soerr != 0)
+		return soerr;
+	return err;
+}
+
+static void test_connect_policy(int lfd)
+{
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	char lip[64];
+	assert(inet_ntop(AF_INET, &lb.sin_addr, lip, sizeof(lip)) != NULL);
+	const int pre_mode = getenv("NETKRAFT_CONNECT_TARGETS") ? 1 : 0;
+
+	if (!pre_mode) {
+		/* Pass-through: a kernel loopback dial must still work. Run it
+		 * only when the preload is inactive; the raw-veth stage lives
+		 * in a netns whose loopback may be down. */
+		if (getenv("NETKRAFT_BACKEND"))
+			return;
+		int cfd = socket(AF_INET, SOCK_STREAM, 0);
+		assert(cfd >= 0);
+		assert(dial(cfd, "127.0.0.1", 3998) == ECONNREFUSED);
+		assert(close(cfd) == 0);
+		return;
+	}
+
+	/* Dead port: the stack answers with RST and SO_ERROR carries
+	 * ECONNREFUSED, like a refused kernel connect. */
+	int rfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(rfd >= 0);
+	assert(dial(rfd, lip, 4199) == ECONNREFUSED);
+	close(rfd);
+
+	/* In-policy dial of the NetKraft listener: handshake completes,
+	 * the local port is assigned, and echo works both directions. */
+	int cfd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(cfd >= 0);
+	assert(dial(cfd, lip, 3000) == 0);
+	struct sockaddr_in cb = {0};
+	socklen_t cb_len = sizeof(cb);
+	assert(getsockname(cfd, (struct sockaddr *)&cb, &cb_len) == 0);
+	assert(ntohs(cb.sin_port) != 0);
+	assert(write(cfd, "hi", 2) == 2);
+	int afd = -1;
+	for (int i = 0; i < 100 && afd < 0; i++) {
+		afd = accept(lfd, NULL, NULL);
+		if (afd < 0)
+			usleep(2000);
+	}
+	assert(afd >= 0);
+	char rb[8] = {0};
+	ssize_t rn = 0;
+	for (int i = 0; i < 100 && rn < 2; i++) {
+		rn = read(afd, rb + rn, sizeof(rb) - (size_t)rn);
+		if (rn < 0)
+			usleep(2000);
+	}
+	assert(rn == 2 && memcmp(rb, "hi", 2) == 0);
+	assert(write(afd, "yo", 2) == 2);
+	rn = 0;
+	for (int i = 0; i < 100 && rn < 2; i++) {
+		ssize_t r = read(cfd, rb + rn, sizeof(rb) - (size_t)rn);
+		if (r > 0)
+			rn += r;
+		else
+			usleep(2000);
+	}
+	assert(rn == 2 && memcmp(rb, "yo", 2) == 0);
+	close(afd);
+	close(cfd);
+
+	/* Non-blocking connect: EINPROGRESS then writable. */
+	int nfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(nfd >= 0);
+	assert(dial(nfd, lip, 3000) == 0);
+	close(nfd);
+
+	/* Out-of-policy destination: glibc handles it. The loopback
+	 * backend uses 10.88.0.0/24, so 127.0.0.1 stays outside the
+	 * policy. Port 3998 has no kernel listener: refusal proves the
+	 * kernel, not NetKraft, answered. */
+	int kfd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(kfd >= 0);
+	assert(dial(kfd, "127.0.0.1", 3998) == ECONNREFUSED);
+	close(kfd);
+
+	/* Drain every backlog child last: closing them after their peers
+	 * keeps TIME_WAIT off the listener's port 3000, which later tests
+	 * rebind, and keeps the "no connection yet" check honest. */
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
 int main(void)
 {
 	test_exact_bind_accept();
@@ -219,6 +345,9 @@ int main(void)
 
 	int fl = fcntl(lfd, F_GETFL, 0);
 	assert(fl >= 0 && (fl & O_NONBLOCK) != 0);
+
+	/* Connect policy, lifecycle, and pass-through checks. */
+	test_connect_policy(lfd);
 
 	int opt = 0;
 	socklen_t olen = sizeof(opt);

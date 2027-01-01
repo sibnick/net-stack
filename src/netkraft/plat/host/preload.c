@@ -2,8 +2,10 @@
  *
  * Intercepts TCP sockets bound to ports listed in NETKRAFT_PORTS and routes
  * them through HostShardRuntime (AF_XDP, TAP, RAW, or loopback) via
- * libnetkraft.so. All other sockets, pipes, timers, and files pass through
- * transparently to glibc, including inside the same epoll or poll instance.
+ * libnetkraft.so. Outbound connects reach NetKraft only when the
+ * destination matches NETKRAFT_CONNECT_TARGETS. All other sockets, pipes,
+ * timers, and files pass through transparently to glibc, including inside
+ * the same epoll or poll instance.
  *
  * When NETKRAFT_BACKEND is unset or empty, all calls pass straight to glibc.
  */
@@ -37,6 +39,7 @@
 #define NK_MAX_FDS     65536
 #define NK_MAX_NK_FDS  65536
 #define NK_MAX_PORTS   64
+#define NK_MAX_TARGETS 64
 #define NK_MAX_EPOLLS  128
 #define NK_MAX_EP_FDS  4096
 #define NK_MAX_SPIN_US 10000u
@@ -46,6 +49,7 @@
 /* Real glibc entry points resolved once via dlsym(RTLD_NEXT, ...). */
 static int (*real_socket)(int, int, int);
 static int (*real_bind)(int, const struct sockaddr *, socklen_t);
+static int (*real_connect)(int, const struct sockaddr *, socklen_t);
 static int (*real_listen)(int, int);
 static int (*real_accept)(int, struct sockaddr *, socklen_t *);
 static int (*real_accept4)(int, struct sockaddr *, socklen_t *, int);
@@ -94,7 +98,8 @@ struct nk_fd_info {
 	uint8_t is_nonblock;
 	uint8_t is_ipv6;
 	uint8_t rd_shutdown;
-	uint8_t reserved[2];
+	uint8_t conn_inflight; /* connect accepted, handshake not finished */
+	uint8_t reserved[1];
 	int nk_fd;
 	/* local_ip_be and peer_ip_be store IPv4 in FFM ABI numeric form:
 	 * MSB = first octet. Convert with htonl() before writing a sockaddr. */
@@ -150,6 +155,9 @@ static int g_enabled = 0;
 static uint32_t g_spin_us = 50;
 static uint16_t g_ports[NK_MAX_PORTS];
 static size_t g_port_count = 0;
+static uint32_t g_target_ip[NK_MAX_TARGETS];   /* host order */
+static uint32_t g_target_len[NK_MAX_TARGETS];  /* CIDR prefix bits */
+static size_t g_target_count = 0;
 static const struct netkraft_ffm_abi *g_abi = NULL;
 static int g_null_fd = -1;
 
@@ -204,12 +212,62 @@ static int port_is_target(uint16_t port)
 	return 0;
 }
 
+/* Parse NETKRAFT_CONNECT_TARGETS: a comma list of IPv4 CIDRs or plain
+ * dotted addresses, for example "10.88.0.0/16, 10.9.1.5". */
+static void parse_connect_targets(const char *s)
+{
+	g_target_count = 0;
+	if (!s || s[0] == '\0')
+		return;
+	const char *p = s;
+	while (*p && g_target_count < NK_MAX_TARGETS) {
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		if (!*p)
+			break;
+		char item[64];
+		size_t n = 0;
+		while (*p && *p != ',' && n + 1 < sizeof(item))
+			item[n++] = *p++;
+		item[n] = '\0';
+		char *slash = strchr(item, '/');
+		uint32_t len = 32;
+		if (slash) {
+			*slash = '\0';
+			char *end = NULL;
+			unsigned long v = strtoul(slash + 1, &end, 10);
+			if (end == slash + 1 || *end != '\0' || v > 32UL)
+				continue;
+			len = (uint32_t)v;
+		}
+		struct in_addr ia;
+		if (inet_pton(AF_INET, item, &ia) != 1)
+			continue;
+		g_target_ip[g_target_count] = ntohl(ia.s_addr);
+		g_target_len[g_target_count] = len;
+		g_target_count++;
+	}
+}
+
+/* True when the host-order IPv4 destination matches a policy entry. */
+static int target_matches_ip(uint32_t ip_host)
+{
+	for (size_t i = 0; i < g_target_count; i++) {
+		uint32_t mask = (g_target_len[i] == 0)
+		                ? 0u : (0xFFFFFFFFu << (32 - g_target_len[i]));
+		if ((ip_host & mask) == (g_target_ip[i] & mask))
+			return 1;
+	}
+	return 0;
+}
+
 static void resolve_syms(void)
 {
 	g_in_preload = 1;
 #define LOAD_SYM(name) real_##name = dlsym(RTLD_NEXT, #name)
 	LOAD_SYM(socket);
 	LOAD_SYM(bind);
+	LOAD_SYM(connect);
 	LOAD_SYM(listen);
 	LOAD_SYM(accept);
 	LOAD_SYM(accept4);
@@ -267,7 +325,8 @@ static void resolve_syms(void)
 	const char *backend = getenv("NETKRAFT_BACKEND");
 	if (backend && backend[0] != '\0') {
 		parse_target_ports(getenv("NETKRAFT_PORTS"));
-		g_enabled = (g_port_count > 0) ? 1 : 0;
+		parse_connect_targets(getenv("NETKRAFT_CONNECT_TARGETS"));
+		g_enabled = (g_port_count > 0 || g_target_count > 0) ? 1 : 0;
 	}
 	g_in_preload = 0;
 }
@@ -377,6 +436,32 @@ static short nk_ready_to_poll(int r)
 	return ev;
 }
 
+/* Readiness for a tracked fd, plus connect() state. An in-progress
+ * handshake reports nothing until it finishes. A latched connect error
+ * adds POLLERR so POLLOUT waiters wake and read SO_ERROR. */
+static int nk_poll_ready(int fd)
+{
+	int r = g_abi->ready(g_fds[fd].nk_fd);
+	if (g_fds[fd].conn_inflight && r == 0)
+		return 0;
+	int ev = nk_ready_to_poll(r);
+	if (__atomic_load_n(&g_fds[fd].so_error, __ATOMIC_ACQUIRE) != 0)
+		ev |= POLLERR | POLLHUP;
+	return ev;
+}
+
+/* Epoll view of nk_poll_ready. Same connect() state rules. */
+static uint32_t nk_epoll_ready(int fd)
+{
+	int r = g_abi->ready(g_fds[fd].nk_fd);
+	if (g_fds[fd].conn_inflight && r == 0)
+		return 0;
+	uint32_t ev = nk_ready_to_epoll(r);
+	if (__atomic_load_n(&g_fds[fd].so_error, __ATOMIC_ACQUIRE) != 0)
+		ev |= EPOLLERR | EPOLLHUP;
+	return ev;
+}
+
 static void ep_push_ready_locked(struct nk_ep_table *t, int slot)
 {
 	if (!t->ready_q || t->entries[slot].in_ready || t->ready_count >= NK_MAX_EP_FDS)
@@ -434,6 +519,15 @@ static void ep_latch_so_error(int fd, int err)
 	                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
+/* Overwrite the latched errno. connect() uses this so a handshake
+ * failure reports its real cause instead of the pump's ECONNRESET. */
+static void ep_latch_so_error_force(int fd, int err)
+{
+	if (fd < 0 || fd >= NK_MAX_FDS || err <= 0)
+		return;
+	__atomic_store_n(&g_fds[fd].so_error, err, __ATOMIC_RELEASE);
+}
+
 /* Caller holds g_nk_mu and g_ep_mu. */
 static void ep_enqueue_dirty_locked(int nk_fd, int rmask)
 {
@@ -446,8 +540,11 @@ static void ep_enqueue_dirty_locked(int nk_fd, int rmask)
 		if (pfd_p1 <= 0)
 			return;
 		int pfd = pfd_p1 - 1;
-		if (rmask & NK_FFM_READY_ERROR)
-			ep_latch_so_error(pfd, ECONNRESET);
+		if (rmask & NK_FFM_READY_ERROR) {
+			int se = (g_abi != NULL && g_abi->so_error != NULL)
+			          ? g_abi->so_error(nk_fd) : 0;
+			ep_latch_so_error(pfd, se > 0 ? se : ECONNRESET);
+		}
 		for (int i = 0; i <= g_max_ep_idx; i++) {
 			struct nk_ep_table *t = &g_epolls[i];
 			if (!t->used || !t->fd_slot || !t->entries)
@@ -467,8 +564,11 @@ static void ep_enqueue_dirty_locked(int nk_fd, int rmask)
 			struct nk_ep_entry *e = &t->entries[j];
 			if (!e->used || !is_nk_fd(e->fd) || g_fds[e->fd].nk_fd != nk_fd)
 				continue;
-			if (rmask & NK_FFM_READY_ERROR)
-				ep_latch_so_error(e->fd, ECONNRESET);
+			if (rmask & NK_FFM_READY_ERROR) {
+				int se = (g_abi != NULL && g_abi->so_error != NULL)
+			          ? g_abi->so_error(nk_fd) : 0;
+				ep_latch_so_error(e->fd, se > 0 ? se : ECONNRESET);
+			}
 			ep_update_entry_locked(t, j, cur);
 		}
 	}
@@ -688,7 +788,7 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		t->nk_fds++;
 		__atomic_fetch_add(&g_fds[fd].epoll_refs, 1, __ATOMIC_RELEASE);
 		if (g_abi && is_nk_fd(fd)) {
-			uint32_t cur = nk_ready_to_epoll(g_abi->ready(g_fds[fd].nk_fd));
+			uint32_t cur = nk_epoll_ready(fd);
 			if ((cur & t->entries[free_slot].events) != 0)
 				ep_push_ready_locked(t, free_slot);
 		}
@@ -714,7 +814,7 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		t->entries[match].last_ready = 0;
 		t->entries[match].oneshot_armed = 1;
 		if (g_abi && is_nk_fd(fd)) {
-			uint32_t cur = nk_ready_to_epoll(g_abi->ready(g_fds[fd].nk_fd));
+			uint32_t cur = nk_epoll_ready(fd);
 			if ((cur & t->entries[match].events) != 0)
 				ep_push_ready_locked(t, match);
 		}
@@ -773,9 +873,13 @@ static int collect_nk_epoll_events(struct nk_ep_table *t, struct epoll_event *ou
 		if ((e->events & EPOLLONESHOT) && !e->oneshot_armed)
 			continue;
 		int rmask = g_abi->ready(g_fds[e->fd].nk_fd);
-		if (rmask & NK_FFM_READY_ERROR)
-			ep_latch_so_error(e->fd, ECONNRESET);
-		uint32_t cur = nk_ready_to_epoll(rmask);
+		if (rmask & NK_FFM_READY_ERROR) {
+			/* Prefer the real sticky errno over a generic ECONNRESET. */
+			int se = (g_abi->so_error != NULL)
+			         ? g_abi->so_error(g_fds[e->fd].nk_fd) : 0;
+			ep_latch_so_error(e->fd, se > 0 ? se : ECONNRESET);
+		}
+		uint32_t cur = nk_epoll_ready(e->fd);
 		uint32_t want = e->events;
 		uint32_t fire = (want & EPOLLET) ? ((cur & want) & ~e->last_ready) : (cur & want);
 		e->last_ready = cur;
@@ -869,6 +973,8 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		errno = -nk_fd;
 		return -1;
 	}
+	if (g_fds[fd].so_reuseaddr && g_abi->set_reuse != NULL)
+		g_abi->set_reuse(nk_fd, 1);
 	int rc = g_abi->bind(nk_fd, ip_be, (int)port);
 	if (rc != 0) {
 		g_abi->close(nk_fd);
@@ -912,6 +1018,177 @@ int listen(int fd, int backlog)
 		errno = -rc;
 		return -1;
 	}
+	return 0;
+}
+
+/* Finish a NetKraft handshake and report its result like connect(2).
+ * Caller holds g_nk_mu. first=1 marks the original connect() call, so a
+ * still-running handshake reports EINPROGRESS; later calls report
+ * EALREADY, matching Linux. Returns 0, or -1 with errno set. */
+static int connect_finish_locked(int fd, int blocking, int first)
+{
+	for (;;) {
+		/* The pump drains the ABI sticky error first and latches the
+		 * real errno per fd, so read the preload latch, then the ABI. */
+		int latched = __atomic_exchange_n(&g_fds[fd].so_error, 0,
+		                                  __ATOMIC_ACQ_REL);
+		if (latched != 0) {
+			g_fds[fd].conn_inflight = 0;
+			/* connect() failures keep the errno readable once more
+			 * through getsockopt(SO_ERROR), like the kernel. */
+			ep_latch_so_error_force(fd, latched);
+			errno = latched;
+			return -1;
+		}
+		int err = (g_abi->so_error != NULL) ? g_abi->so_error(g_fds[fd].nk_fd)
+		                                    : 0;
+		if (err > 0) {
+			g_fds[fd].conn_inflight = 0;
+			ep_latch_so_error_force(fd, err);
+			errno = err;
+			return -1;
+		}
+		int r = g_abi->ready(g_fds[fd].nk_fd);
+		if (r & NK_FFM_READY_WRITABLE) {
+			g_fds[fd].conn_inflight = 0;
+			return 0;
+		}
+		if (!blocking) {
+			errno = first ? EINPROGRESS : EALREADY;
+			return -1;
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+		if (sleep_us(200) < 0) {
+			errno = EINTR;
+			return -1;
+		}
+		pthread_mutex_lock(&g_nk_mu);
+		if (!g_fds[fd].is_nk) {
+			errno = EBADF;
+			return -1;
+		}
+		pump_nk_locked();
+	}
+}
+
+int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS || !addr)
+		return real_connect(fd, addr, addrlen);
+	if (addr->sa_family != AF_INET || addrlen < sizeof(struct sockaddr_in))
+		return real_connect(fd, addr, addrlen);
+
+	const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+	uint32_t dst_be = ntohl(sin->sin_addr.s_addr);
+	uint16_t dst_port = ntohs(sin->sin_port);
+
+	pthread_mutex_lock(&g_nk_mu);
+	int is_nk = g_fds[fd].is_nk;
+	int is_cand = g_fds[fd].is_candidate;
+	int stream = is_nk || is_cand;
+	pthread_mutex_unlock(&g_nk_mu);
+	if (!stream)
+		return real_connect(fd, addr, addrlen);
+
+	/* Policy: only destinations inside NETKRAFT_CONNECT_TARGETS reach
+	 * NetKraft. Everything else passes to glibc, like AF_UNIX does. */
+	if (!is_nk && (!target_matches_ip(dst_be) || g_abi == NULL
+	              || g_abi->connect == NULL))
+		return real_connect(fd, addr, addrlen);
+
+	g_in_preload = 1;
+	pthread_mutex_lock(&g_nk_mu);
+	if (g_fds[fd].is_nk) {
+		if (g_fds[fd].peer_port != 0 && (g_fds[fd].peer_ip_be != dst_be
+		                                 || g_fds[fd].peer_port != dst_port)) {
+			/* Linux refuses a second connect() on a connected or
+			 * in-progress socket, even to a new endpoint. */
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = EADDRNOTAVAIL;
+			return -1;
+		}
+		int nb = g_fds[fd].is_nonblock;
+		int first = g_fds[fd].conn_inflight;
+		int rc = connect_finish_locked(fd, first && !nb, first);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		return rc;
+	}
+	if (ensure_runtime_locked() != 0) {
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = ENODEV;
+		return -1;
+	}
+	int nk_fd = g_abi->socket_tcp();
+	if (nk_fd < 0) {
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = -nk_fd;
+		return -1;
+	}
+	if (g_fds[fd].local_port != 0) {
+		if (g_fds[fd].so_reuseaddr && g_abi->set_reuse != NULL)
+			g_abi->set_reuse(nk_fd, 1);
+		int rc = g_abi->bind(nk_fd, g_fds[fd].local_ip_be,
+		                     (int)g_fds[fd].local_port);
+		if (rc != 0) {
+			g_abi->close(nk_fd);
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = -rc;
+			return -1;
+		}
+	}
+	int nb = g_fds[fd].is_nonblock;
+	int rc = g_abi->connect(nk_fd, dst_be, (int)dst_port);
+	if (rc != 0 && rc != -115) { /* -EINPROGRESS is the normal answer */
+		g_abi->close(nk_fd);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = -rc;
+		return -1;
+	}
+	g_fds[fd].is_nk = 1;
+	g_fds[fd].nk_fd = nk_fd;
+	g_fds[fd].peer_ip_be = dst_be;
+	g_fds[fd].peer_port = dst_port;
+	g_fds[fd].conn_inflight = (rc == -115) ? 1 : 0;
+	/* A handshake in flight wants EPOLLOUT: writable readiness follows
+	 * completion, like a non-blocking kernel socket. */
+	if (rc == -115) {
+		pthread_mutex_lock(&g_ep_mu);
+		for (int i = 0; i <= g_max_ep_idx; i++) {
+			struct nk_ep_table *t = &g_epolls[i];
+			if (!t->used || !t->fd_slot)
+				continue;
+			int slot = t->fd_slot[fd] - 1;
+			if (slot >= 0 && slot < NK_MAX_EP_FDS && t->entries
+			    && t->entries[slot].used)
+				t->entries[slot].events |= EPOLLOUT | EPOLLERR | EPOLLHUP;
+		}
+		pthread_mutex_unlock(&g_ep_mu);
+	}
+	if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS) {
+		g_nk_to_pfd[nk_fd] = fd + 1;
+		g_nk_refcnt[nk_fd] = 1;
+		__atomic_store_n(&g_nk_rd_shutdown[nk_fd], 0, __ATOMIC_RELEASE);
+	}
+	if (fd > g_max_nk_pfd)
+		g_max_nk_pfd = fd;
+	__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
+	note_tracked_fd(fd);
+	pump_nk_locked();
+	if (rc == -115) {
+		int fin = connect_finish_locked(fd, !nb, 1);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		return fin;
+	}
+	pthread_mutex_unlock(&g_nk_mu);
+	g_in_preload = 0;
 	return 0;
 }
 
@@ -964,6 +1241,8 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 			g_fds[pfd].is_ipv6 = (uint8_t)listener_v6;
 			g_fds[pfd].local_ip_be = g_fds[fd].local_ip_be;
 			g_fds[pfd].local_port = g_fds[fd].local_port;
+			/* Kernel semantics: accepted sockets inherit SO_REUSEADDR. */
+			g_fds[pfd].so_reuseaddr = g_fds[fd].so_reuseaddr;
 			g_fds[pfd].peer_ip_be = pip;
 			g_fds[pfd].peer_port = (uint16_t)pport;
 			if (nk_cfd >= 0 && nk_cfd < NK_MAX_NK_FDS) {
@@ -1893,7 +2172,30 @@ int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_getsockname(fd, addr, addrlen);
-	return fill_sockaddr(&g_fds[fd], 0, addr, addrlen);
+	pthread_mutex_lock(&g_nk_mu);
+	uint32_t ip_be = 0;
+	int port = 0;
+	int rc = (g_abi && g_abi->local_addr)
+	         ? g_abi->local_addr(g_fds[fd].nk_fd, &ip_be, &port) : -22;
+	if (rc == 0) {
+		/* Refresh the cache: an implicit connect bind lands here. */
+		g_fds[fd].local_ip_be = ip_be;
+		g_fds[fd].local_port = (uint16_t)port;
+	}
+	uint32_t shown_ip = g_fds[fd].local_ip_be;
+	if (shown_ip == 0 && g_abi != NULL) {
+		/* A wildcard bind reports the stack address, like the kernel
+		 * reports the chosen source address of a connected socket. */
+		shown_ip = g_abi->local_ip();
+		if (shown_ip != 0)
+			g_fds[fd].local_ip_be = shown_ip;
+	}
+	uint16_t shown_port = g_fds[fd].local_port;
+	pthread_mutex_unlock(&g_nk_mu);
+	struct nk_fd_info view = g_fds[fd];
+	view.local_ip_be = shown_ip;
+	view.local_port = shown_port;
+	return fill_sockaddr(&view, 0, addr, addrlen);
 }
 
 int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen)
@@ -2231,7 +2533,7 @@ static int do_poll_ns(struct pollfd *fds, nfds_t nfds, int64_t timeout_ns,
 		for (nfds_t i = 0; i < nfds; i++) {
 			fds[i].revents = 0;
 			if (is_nk_fd(fds[i].fd)) {
-				short cur = nk_ready_to_poll(g_abi->ready(g_fds[fds[i].fd].nk_fd));
+				short cur = (short) nk_poll_ready(fds[i].fd);
 				short ev = (short)(cur & (fds[i].events | POLLERR | POLLHUP));
 				fds[i].revents = ev;
 				if (ev != 0)

@@ -5,18 +5,16 @@
 #
 # Topology: Arm A runs the upstream curl sw tests natively: sws and
 # curl on kernel TCP over 127.0.0.1, no preload. Arm B runs the same
-# tests with the sws HTTP server under
-# LD_PRELOAD=libnetkraft_preload.so on the tap backend. The driver
-# creates nktap0 and addresses the container kernel as 10.88.0.1. The
-# preload opens the device and NetKraft serves 10.88.0.2. The curl
-# client stays on kernel TCP. The preload interposes bind, listen, and
-# accept for target ports, not connect, so a preloaded client could
-# not start an active open. The server side carries the stack path.
-# The client dials 127.0.0.1 as the data files ask. A curl wrapper
-# passed to runtests with -c and -vc adds --connect-to rules that
-# redirect each 127.0.0.1:PORT dial to 10.88.0.2:PORT. URLs and Host
-# headers stay 127.0.0.1, so sws request verification matches the
-# upstream data files unchanged.
+# tests over NetKraft on a tap bridge. The driver creates nkbr0 with
+# two tap ports and addresses the bridge as 10.0.0.2. The sws server
+# runs under LD_PRELOAD=libnetkraft_preload.so on nktap0, and NetKraft
+# serves 10.0.0.1. The curl client runs under the same preload on
+# nktap1 with NETKRAFT_CONNECT_TARGETS=10.0.0.1: its connect() to the
+# server address leaves through a second NetKraft stack, so the client
+# carries the active-open path and the server carries the passive
+# path. The servers.pm patch makes %HOSTIP render 10.0.0.1, so curl
+# dials the real stack address; no wrapper rewrites URLs or connects.
+# All other sockets in both processes pass to glibc.
 #
 # The gate FAILs when Arm B fails a test that Arm A passed (a stack
 # delta). Arm A failures are baseline environment failures and are
@@ -31,9 +29,16 @@ libdir=/netkraft/build
 curl_src="${CURL_SRC:-/usr/local/curl-8.24.0}"
 art=/artifacts/curl-sw
 work="${art}/work"
+bridge=nkbr0
 device=nktap0
-stack_ip=10.88.0.2
-peer_ip=10.88.0.1
+client_device=nktap1
+# Arm B uses 10.0.0.0/24. The server address ends with .0.0.1 because
+# sws cookie tests suffix-match literal domains like ".0.0.1" against
+# %HOSTIP, exactly as they do against 127.0.0.1 on Arm A. The curl
+# container's own network is 10.0.2.0/24, so nothing collides.
+stack_ip=10.0.0.1
+client_ip=10.0.0.3
+peer_ip=10.0.0.2
 http_port="${NK_HTTP_PORT:-8080}"
 run_timeout="${NK_CURL_RUN_TIMEOUT:-3600}"
 
@@ -158,35 +163,6 @@ if [ "${#tests[@]}" -eq 0 ]; then
 fi
 
 # ---------------------------------------------------------------------
-# Curl wrapper for Arm B: --connect-to redirects each 127.0.0.1 dial
-# to the tap NetKraft IP, once per --next segment.
-# ---------------------------------------------------------------------
-wrapper="${art}/nk-curl-wrapper.sh"
-cat > "${wrapper}" <<WRAP
-#!/usr/bin/env bash
-# curl wrapper for the NetKraft curl-sw gate (Arm B). Adds one
-# --connect-to rule per operation: every dial to port ${http_port}
-# lands on the NetKraft listener ${stack_ip}:${http_port}. An empty
-# host pattern matches every host, so custom host names, --resolve
-# targets, and loopback addresses other than 127.0.0.1 all follow the
-# stack path. URLs and Host headers stay what the data files wrote, so
-# sws request verification needs no data changes. The rule does not
-# rewrite proxy dials; proxy tests stay out of this manifest.
-set -u
-rule=(--connect-to :${http_port}:${stack_ip}:${http_port})
-out=("\${rule[@]}")
-for a in "\$@"; do
-    if [[ "\$a" == "--next" ]]; then
-        out+=(--next "\${rule[@]}")
-        continue
-    fi
-    out+=("\$a")
-done
-exec ${work}/src/curl "\${out[@]}"
-WRAP
-chmod +x "${wrapper}"
-
-# ---------------------------------------------------------------------
 # Result parser: turns one runtests.out into "PASS n" / "FAIL n why".
 # A test passes only when runtests printed its "OK (n out of m" verdict
 # line and the run reached TESTDONE. Tests that never started (no such
@@ -244,19 +220,34 @@ parse_log "${art}/armA/runtests.out" > "${art}/armA/results.txt"
 grep -c '^PASS' "${art}/armA/results.txt" | sed 's/^/arm A: pass=/'
 
 # ---------------------------------------------------------------------
-# Arm B: sws under the preload on the tap backend. The preload opens
-# nktap0 lazily on the first intercepted bind, so pre-create the
-# device and address the kernel end here.
+# Arm B: sws under the preload on nktap0, curl under the preload on
+# nktap1. Both stacks attach to nkbr0, whose kernel end carries
+# 10.88.0.1. The preload opens a device lazily on the first
+# intercepted bind or in-policy connect, so pre-create the bridge and
+# both tap ports here.
 # ---------------------------------------------------------------------
+ip link add "${bridge}" type bridge >/dev/null 2>&1 \
+    || echo "note: ${bridge} already present"
 ip tuntap add dev "${device}" mode tap >/dev/null 2>&1 \
     || echo "note: ${device} already present"
+ip tuntap add dev "${client_device}" mode tap >/dev/null 2>&1 \
+    || echo "note: ${client_device} already present"
+ip link set "${device}" master "${bridge}"
+ip link set "${client_device}" master "${bridge}"
 ip link set "${device}" up
-ip addr add "${peer_ip}/24" dev "${device}" 2>/dev/null || true
+ip link set "${client_device}" up
+ip link set "${bridge}" up
+ip addr add "${peer_ip}/24" dev "${bridge}" 2>/dev/null || true
 
-# Clear the preload environment for this shell: runtests itself and the
-# curl client must stay on kernel TCP. The server command gets the
-# environment through the NK_SERVER_PREFIX env chain in the patch.
-nk_env="env LD_PRELOAD=${preload} \
+# The runtests shell carries the client environment: runtests (perl),
+# its checks, and the curl client inherit it, so every curl connect()
+# to ${stack_ip} leaves through the client stack on ${client_device}.
+# NETKRAFT_CONNECT_TARGETS keeps every other dial on glibc. The
+# server command gets its own env chain through NK_SERVER_PREFIX: it
+# re-points the device to ${device}, adds NETKRAFT_PORTS, and drops
+# NETKRAFT_CONNECT_TARGETS, so a server never takes the connect path.
+nk_env="env -u NETKRAFT_CONNECT_TARGETS \
+LD_PRELOAD=${preload} \
 NETKRAFT_BACKEND=tap \
 NETKRAFT_DEV=${device} \
 NETKRAFT_IP=${stack_ip} \
@@ -265,16 +256,25 @@ NETKRAFT_GW=${peer_ip} \
 NETKRAFT_MAC=02:00:00:00:00:02 \
 NETKRAFT_PORTS=${http_port}"
 
-echo "arm B: sws under LD_PRELOAD on ${device}, NetKraft ${stack_ip}:${http_port}"
+echo "arm B: sws on ${device} ${stack_ip}:${http_port}, curl on ${client_device}," \
+    "connecting to ${stack_ip} through the stack"
 (
     cd "${tests_dir}" || exit 9
-    unset LD_PRELOAD NETKRAFT_BACKEND NETKRAFT_DEV NETKRAFT_IP NETKRAFT_MASK \
-        NETKRAFT_GW NETKRAFT_MAC NETKRAFT_PORTS NETKRAFT_QUEUES
+    unset NETKRAFT_QUEUES
+    export LD_PRELOAD="${preload}"
+    export NETKRAFT_BACKEND=tap
+    export NETKRAFT_DEV="${client_device}"
+    export NETKRAFT_IP="${client_ip}"
+    export NETKRAFT_MASK=255.255.255.0
+    export NETKRAFT_GW="${peer_ip}"
+    export NETKRAFT_MAC=02:00:00:00:00:03
+    export NETKRAFT_CONNECT_TARGETS="${stack_ip}"
     export NK_HTTP_PORT="${http_port}"
     export NK_SERVER_PREFIX="${nk_env}"
+    export NK_HOSTIP="${stack_ip}"
+    export NK_CLIENTIP="${stack_ip}"
     timeout --preserve-status -k 30 "${run_timeout}" \
-        perl ./runtests.pl -a \
-        -c "${wrapper}" -vc "${wrapper}" "${tests[@]}"
+        perl ./runtests.pl -a "${tests[@]}"
 ) > "${art}/armB/runtests.out" 2>&1
 echo "arm B: runtests exit=$?"
 parse_log "${art}/armB/runtests.out" > "${art}/armB/results.txt"

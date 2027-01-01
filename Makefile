@@ -451,7 +451,8 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(PRELOAD_TEST_BIN)
 	$(PRELOAD_TEST_BIN)
-	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 $(PRELOAD_TEST_BIN)
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 \
+		NETKRAFT_CONNECT_TARGETS=10.88.0.0/24 $(PRELOAD_TEST_BIN)
 	# Exact-bind regression (ticket ae330a9019). The preload binds the
 	# exact address 10.88.0.2 on the NetKraft side of a veth pair. The
 	# kernel peer 10.88.0.1 dials it over ARP and TCP. A byte-reversed

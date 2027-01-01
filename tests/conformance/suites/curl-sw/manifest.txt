@@ -28,9 +28,16 @@
 # --- Basic HTTP GET ---
 # 5, 43, 79, 93, 184, 185, 233, 234, 317, 318, 1212, 1250, 1251,
 #     5032 excluded:
-#     proxy tests. curl --connect-to does not rewrite proxy dials, so
-#     the wrapper cannot steer a proxied connection onto the stack.
+#     proxy tests. A proxied curl dials the proxy, not %HOSTIP, so the
+#     connect gate cannot steer a proxied connection onto the stack.
 #     Proxy support is outside the ticket scope.
+# 7 excluded: cookie test with literal domain=127.0.0.1 in the
+#     response and expected output. The connect gate makes %HOSTIP
+#     render 10.88.0.2, so the cookie domain no longer matches the
+#     dial address. The literal cannot be steered by environment.
+# 31 excluded: --resolve pins test31.curl to a literal 127.0.0.1, and
+#     the test needs the local-http feature, which reports false once
+#     %HOSTIP is not the loopback address.
 # 510, 645, 650, 654, 667, 668, 1514 excluded: libtests. runtests
 #     runs a compiled libclient binary for them, not curl. The curl
 #     wrapper cannot steer those binaries, so the run.sh scan drops
@@ -39,7 +46,6 @@
 2
 3
 6
-7
 8
 12
 13
@@ -56,7 +62,6 @@
 
 # --- Headers, conditional requests, HEAD ---
 14
-31
 39
 46
 47

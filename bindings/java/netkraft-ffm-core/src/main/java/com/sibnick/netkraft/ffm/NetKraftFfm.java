@@ -14,9 +14,10 @@ import java.lang.invoke.MethodHandle;
  * NetKraft socket operations without POSIX syscalls or epoll.
  *
  * <p>Supports ABI v1 (144 bytes, 16 function slots, single shard) through
- * ABI v5 (224 bytes, 26 function slots, adding {@code connect} and
- * {@code soError} to the v4 set: {@code waitShard}, {@code wakeupShard},
- * {@code flushTxShard}, and {@code shutdownWr}).
+ * ABI v5 (240 bytes, 28 function slots, adding {@code connect},
+ * {@code soError}, {@code localAddr}, and {@code setReuse} to the v4 set:
+ * {@code waitShard},
+ * {@code wakeupShard}, {@code flushTxShard}, and {@code shutdownWr}).
  */
 public final class NetKraftFfm {
     public static final long MAGIC = 0x4E4B46464D303031L;
@@ -30,7 +31,7 @@ public final class NetKraftFfm {
     public static final int V2_FN_COUNT = 20;
     public static final int V3_FN_COUNT = 22;
     public static final int V4_FN_COUNT = 24;
-    public static final int V5_FN_COUNT = 26;
+    public static final int V5_FN_COUNT = 28;
     public static final int V1_STRUCT_SIZE = HEADER_BYTES + V1_FN_COUNT * 8;
     public static final int V2_STRUCT_SIZE = HEADER_BYTES + V2_FN_COUNT * 8;
     public static final int V3_STRUCT_SIZE = HEADER_BYTES + V3_FN_COUNT * 8;
@@ -70,6 +71,8 @@ public final class NetKraftFfm {
     private static final MethodHandle SHUTDOWN_WR;
     private static final MethodHandle CONNECT;
     private static final MethodHandle SO_ERROR;
+    private static final MethodHandle LOCAL_ADDR;
+    private static final MethodHandle SET_REUSE;
 
     private NetKraftFfm() {}
 
@@ -107,7 +110,7 @@ public final class NetKraftFfm {
         MethodHandle shardListenFd = null, pollEventsShard = null;
         MethodHandle waitShard = null, wakeupShard = null;
         MethodHandle flushTxShard = null, shutdownWr = null;
-        MethodHandle connect = null, soError = null;
+        MethodHandle connect = null, soError = null, localAddr = null, setReuse = null;
 
         try {
             String env = System.getenv("NETKRAFT_FFM_TABLE");
@@ -212,6 +215,12 @@ public final class NetKraftFfm {
                                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
                 soError = bindCritical(linker, fns[25],
                         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                localAddr = bindNormal(linker, fns[26],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+                setReuse = bindNormal(linker, fns[27],
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             }
             abiVer = version;
         } catch (Throwable t) {
@@ -245,6 +254,8 @@ public final class NetKraftFfm {
         SHUTDOWN_WR = shutdownWr;
         CONNECT = connect;
         SO_ERROR = soError;
+        LOCAL_ADDR = localAddr;
+        SET_REUSE = setReuse;
     }
 
     public static boolean isAvailable() { return UNAVAILABILITY_CAUSE == null; }
@@ -351,6 +362,22 @@ public final class NetKraftFfm {
     public static int soError(int fd) {
         if (SO_ERROR == null) return -38; // -ENOSYS
         try { return (int) SO_ERROR.invokeExact(fd); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static boolean hasLocalAddr() { return LOCAL_ADDR != null; }
+    public static boolean hasSetReuse() { return SET_REUSE != null; }
+
+    /** Writes the local endpoint into the two int addresses; returns 0 or -22. */
+    public static int localAddr(int fd, long ipBeAddr, long portAddr) {
+        if (LOCAL_ADDR == null) return -38; // -ENOSYS
+        try { return (int) LOCAL_ADDR.invokeExact(fd, ipBeAddr, portAddr); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static int setReuse(int fd, int on) {
+        if (SET_REUSE == null) return -38; // -ENOSYS
+        try { return (int) SET_REUSE.invokeExact(fd, on); }
         catch (Throwable t) { throw propagate(t); }
     }
 
