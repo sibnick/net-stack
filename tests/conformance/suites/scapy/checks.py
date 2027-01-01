@@ -559,7 +559,7 @@ def check_seq_overlap(net):
 
 def check_flag_edges(net):
     """Flag policy: SYN+FIN discard, SYN+RST discard, bare segments on
-    a listener get RST, reserved bits are ignored."""
+    a listener get RST, high bits 0x40 and 0x80 are ignored."""
     net.mark_now()
     net.send(net.tcp(50090, ECHO_PORT, "SF", 1000, 0))
     net.expect_silence("SYN+FIN to listener")
@@ -588,6 +588,13 @@ def check_flag_edges(net):
     net.send(net.tcp(50094, ECHO_PORT, 0x40 | 0x10 | 0x08, irs, iss + 1, b"res"))
     if echoed(net) != b"res":
         raise CheckFail("reserved-bit data segment was not accepted")
+    # The CWR bit (0x80, the legacy RFC 793 QUICK position) rides a data
+    # segment the same way. This connection negotiated no ECN, so the bit
+    # must be ignored (RFC 3168 5) and the data must echo.
+    net.mark_now()
+    net.send(net.tcp(50094, ECHO_PORT, 0x80 | 0x10 | 0x08, irs + 3, iss + 4, b"cwr"))
+    if echoed(net) != b"cwr":
+        raise CheckFail("CWR-bit data segment was not accepted")
 
 
 def check_paws_old_drop(net):
