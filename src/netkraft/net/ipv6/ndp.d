@@ -120,6 +120,13 @@ struct NdpCache
     ulong retransTimerMs = NDP_RETRANS_TIMER_MS;
     ulong reachableTimeMs = NDP_REACHABLE_TIME_MS;
     ulong delayFirstProbeMs = NDP_DELAY_FIRST_PROBE_MS;
+    private uint generation_;
+
+    /// Monotonic counter incremented when a neighbor address is learned or updated.
+    uint generation() const
+    {
+        return generation_;
+    }
 
     /// Returns true when an entry exists for ip.
     bool hasEntry(const ref ubyte[16] ip) const
@@ -137,6 +144,7 @@ struct NdpCache
         entries[idx].probesLeft = 0;
         entries[idx].timerMs = nowMs + reachableTimeMs;
         entries[idx].lastUsedMs = nowMs;
+        generation_ += 1;
     }
 
     /// Removes an entry for ip. Returns true if removed.
@@ -239,6 +247,7 @@ struct NdpCache
                 e.mac = tllaoMac;
             e.probesLeft = 0;
             e.timerMs = (e.state == NdpState.reachable) ? (nowMs + reachableTimeMs) : 0;
+            generation_ += 1;
         }
         else if (tr.action == NdpAction.updateLlStale)
         {
@@ -246,6 +255,7 @@ struct NdpCache
                 e.mac = tllaoMac;
             e.probesLeft = 0;
             e.timerMs = 0;
+            generation_ += 1;
         }
         else if (tr.action == NdpAction.armReachable)
         {
@@ -269,6 +279,7 @@ struct NdpCache
             entries[slot].mac = sllaoMac;
             entries[slot].state = tr.nextState;
             entries[slot].lastUsedMs = nowMs;
+            generation_ += 1;
             return;
         }
         auto e = &entries[idx];
@@ -280,6 +291,7 @@ struct NdpCache
         e.probesLeft = 0;
         e.timerMs = 0;
         e.lastUsedMs = nowMs;
+        generation_ += 1;
     }
 
     /// Upper-layer forward reachability confirmation (e.g. TCP ACK progress).

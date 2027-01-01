@@ -119,6 +119,12 @@ struct UdpSocketT(size_t QLEN, bool ext = false)
 @safe @nogc nothrow:
     bool bound;
     ushort localPort;
+    bool reusePort;
+    bool hasPeer;
+    bool peerIsIpv6;
+    ubyte[4] peerIp;
+    ubyte[16] peerIp6;
+    ushort peerPort;
     static if (ext)
     {
         UdpPacket* rxQueue;
@@ -147,6 +153,24 @@ struct UdpSocketT(size_t QLEN, bool ext = false)
         rxHead = (rxHead + 1) % rxCap;
         rxCount -= 1;
         return true;
+    }
+
+    /// Reads the oldest queued datagram without removing it (MSG_PEEK).
+    /// Returns false when empty. [Ticket 8ed5a0d3cc]
+    bool peek(out UdpPacket pkt) const @trusted
+    {
+        if (rxCount == 0)
+            return false;
+        pkt = rxQueue[rxHead];
+        return true;
+    }
+
+    /// Returns the length of the oldest queued datagram, or 0 when empty (FIONREAD).
+    size_t peekLength() const @trusted
+    {
+        if (rxCount == 0)
+            return 0;
+        return rxQueue[rxHead].length;
     }
 
     /// Number of datagrams waiting in this slot.
@@ -301,10 +325,27 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         return policy_.banFlow(tup, expiresMs);
     }
 
-    /// Binds `port`. Port 0 picks an ephemeral port. Returns the slot
-    /// index, or -1 when the port is taken, the range is exhausted, or
-    /// the table is full.
-    int bind(ushort port)
+    /// Returns true when `port` is already bound and conflicts with a new
+    /// bind having `reusePort`.
+    bool isPortInUse(ushort port, bool reusePort = false) const
+    {
+        if (port == 0)
+            return false;
+        foreach (ref s; sockets)
+        {
+            if (s.bound && s.localPort == port)
+            {
+                if (!reusePort || !s.reusePort)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// Binds `port`. Port 0 picks an ephemeral port. When `reusePort` is
+    /// true, multiple sockets with `reusePort` may share the same port.
+    /// Returns the slot index, or -1 on conflict or full table.
+    int bind(ushort port, bool reusePort = false)
     {
         int freeIdx = -1;
         foreach (i, ref s; sockets)
@@ -326,13 +367,148 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
             if (chosen == 0)
                 return -1;
         }
-        else if (boundIndexFor(port) >= 0)
+        else if (isPortInUse(port, reusePort))
             return -1;
 
         resetSlot(sockets[freeIdx]);
         sockets[freeIdx].bound = true;
         sockets[freeIdx].localPort = chosen;
+        sockets[freeIdx].reusePort = reusePort;
         return freeIdx;
+    }
+
+    /// Associates a bound slot with a specific IPv4 remote peer.
+    void setPeer(int socketIndex, const ref ubyte[4] peerIp, ushort peerPort)
+    {
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS || !sockets[socketIndex].bound)
+            return;
+        sockets[socketIndex].hasPeer = true;
+        sockets[socketIndex].peerIsIpv6 = false;
+        sockets[socketIndex].peerIp = peerIp;
+        sockets[socketIndex].peerPort = peerPort;
+    }
+
+    /// Associates a bound slot with a specific IPv6 remote peer.
+    void setPeerV6(int socketIndex, const ref ubyte[16] peerIp6, ushort peerPort)
+    {
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS || !sockets[socketIndex].bound)
+            return;
+        sockets[socketIndex].hasPeer = true;
+        sockets[socketIndex].peerIsIpv6 = true;
+        sockets[socketIndex].peerIp6 = peerIp6;
+        sockets[socketIndex].peerPort = peerPort;
+    }
+
+    /// Clears the remote peer association (connect(AF_UNSPEC)).
+    void clearPeer(int socketIndex)
+    {
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS || !sockets[socketIndex].bound)
+            return;
+        sockets[socketIndex].hasPeer = false;
+        sockets[socketIndex].peerIsIpv6 = false;
+        sockets[socketIndex].peerIp = [0, 0, 0, 0];
+        sockets[socketIndex].peerIp6 = ubyte16Zero;
+        sockets[socketIndex].peerPort = 0;
+    }
+
+    /// Updates SO_REUSEPORT on a bound slot.
+    void setReusePort(int socketIndex, bool on)
+    {
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS || !sockets[socketIndex].bound)
+            return;
+        sockets[socketIndex].reusePort = on;
+    }
+
+    /// Returns a bound connected IPv4 slot matching (localPort, peerIp, peerPort),
+    /// or -1 if none matches. Used to latch ICMP errors on connected UDP sockets.
+    int findConnected(ushort localPort, const ref ubyte[4] peerIp, ushort peerPort) const
+    {
+        foreach (i, ref s; sockets)
+        {
+            if (s.bound && s.localPort == localPort && s.hasPeer && !s.peerIsIpv6
+                    && s.peerIp == peerIp && s.peerPort == peerPort)
+                return cast(int) i;
+        }
+        return -1;
+    }
+
+    /// Returns a bound connected IPv6 slot matching (localPort, peerIp6, peerPort),
+    /// or -1 if none matches.
+    int findConnectedV6(ushort localPort, const ref ubyte[16] peerIp6, ushort peerPort) const
+    {
+        foreach (i, ref s; sockets)
+        {
+            if (s.bound && s.localPort == localPort && s.hasPeer && s.peerIsIpv6
+                    && s.peerIp6 == peerIp6 && s.peerPort == peerPort)
+                return cast(int) i;
+        }
+        return -1;
+    }
+
+    /// Selects the receiving slot for an IPv4 datagram: prefers a connected
+    /// 4-tuple match, otherwise hashes across SO_REUSEPORT wildcard slots.
+    int selectSocketForRx(ushort dstPort, const ref ubyte[4] srcIp, ushort srcPort,
+            const ref ubyte[4] dstIp) const pure
+    {
+        int[MAX_SOCKETS] wild;
+        size_t wildCount = 0;
+        foreach (i, ref s; sockets)
+        {
+            if (!s.bound || s.localPort != dstPort)
+                continue;
+            if (s.hasPeer)
+            {
+                if (!s.peerIsIpv6 && s.peerIp == srcIp && s.peerPort == srcPort)
+                    return cast(int) i;
+                continue;
+            }
+            wild[wildCount++] = cast(int) i;
+        }
+        if (wildCount == 0)
+            return -1;
+        if (wildCount == 1)
+            return wild[0];
+        uint h = 2166136261u;
+        foreach (b; srcIp)
+            h = (h ^ b) * 16777619u;
+        foreach (b; dstIp)
+            h = (h ^ b) * 16777619u;
+        h = (h ^ srcPort) * 16777619u;
+        h = (h ^ dstPort) * 16777619u;
+        return wild[h % wildCount];
+    }
+
+    /// Selects the receiving slot for an IPv6 datagram: prefers a connected
+    /// 4-tuple match, otherwise hashes across SO_REUSEPORT wildcard slots.
+    int selectSocketForRxV6(ushort dstPort, const ref ubyte[16] srcIp6, ushort srcPort,
+            const ref ubyte[16] dstIp6) const pure
+    {
+        int[MAX_SOCKETS] wild;
+        size_t wildCount = 0;
+        foreach (i, ref s; sockets)
+        {
+            if (!s.bound || s.localPort != dstPort)
+                continue;
+            if (s.hasPeer)
+            {
+                if (s.peerIsIpv6 && s.peerIp6 == srcIp6 && s.peerPort == srcPort)
+                    return cast(int) i;
+                continue;
+            }
+            wild[wildCount++] = cast(int) i;
+        }
+        if (wildCount == 0)
+            return -1;
+        if (wildCount == 1)
+            return wild[0];
+        uint h = 2166136261u;
+        foreach (b; srcIp6)
+            h = (h ^ b) * 16777619u;
+        foreach (b; dstIp6)
+            h = (h ^ b) * 16777619u;
+        h = (h ^ srcPort) * 16777619u;
+        h = (h ^ dstPort) * 16777619u;
+        return wild[h % wildCount];
     }
 
     /// Unbinds one slot and clears its queue. Returns false for an
@@ -383,6 +559,26 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         return sockets[socketIndex].pop(pkt);
     }
 
+    /// Copies the oldest queued datagram without removing it (MSG_PEEK).
+    bool peek(int socketIndex, out UdpPacket pkt) const
+    {
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS)
+            return false;
+        if (!sockets[socketIndex].bound)
+            return false;
+        return sockets[socketIndex].peek(pkt);
+    }
+
+    /// Length of the next queued datagram on one slot, or 0 when empty (FIONREAD).
+    size_t peekLength(int socketIndex) const
+    {
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS)
+            return 0;
+        if (!sockets[socketIndex].bound)
+            return 0;
+        return sockets[socketIndex].peekLength();
+    }
+
     /// One send from a bound slot. Builds the UDP header, fills the
     /// pseudo-header checksum, and hands the datagram to
     /// Ipv4Stack.sendPacket. Returns false on a bad slot, an oversized
@@ -390,7 +586,8 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
     /// arpPending true while an ARP request was written).
     bool send(ref Ipv4Stack stack, int socketIndex, const ref ubyte[4] dstIp,
             ushort dstPort, const(ubyte)[] payload, ulong nowMs,
-            ubyte[] txFrameBuf, out size_t txLen, out bool arpPending)
+            ubyte[] txFrameBuf, out size_t txLen, out bool arpPending,
+            const ubyte tos = 0, const ubyte ttl = 0, const bool bypassPmtu = false)
     {
         txLen = 0;
         arpPending = false;
@@ -433,7 +630,7 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         }
 
         return stack.sendPacket(dstIp, IPPROTO_UDP, buf[0 .. udpLen], nowMs,
-                txFrameBuf, txLen, arpPending);
+                txFrameBuf, txLen, arpPending, false, tos, ttl, bypassPmtu);
     }
 
     /// Wildcard send: binds a fresh ephemeral slot, then sends. The
@@ -559,7 +756,7 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
             }
         }
 
-        int idx = boundIndexFor(udp.dstPort());
+        int idx = selectSocketForRx(udp.dstPort(), ipHdr.srcAddr, udp.srcPort(), ipHdr.dstAddr);
         if (idx >= 0)
         {
             if (!push(idx, ipHdr.srcAddr, udp.srcPort(), payload, ipHdr.dstAddr, ipHdr.dscpEcn, ipHdr.ttl))
@@ -594,7 +791,8 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
     /// Sends one UDP datagram over IPv6 from a bound slot (`Ticket 697ed8dc39`).
     bool sendV6(ref Ipv6Stack stack, int socketIndex, const ref ubyte[16] dstIp,
             ushort dstPort, const(ubyte)[] payload, ulong nowMs,
-            ubyte[] txFrameBuf, out size_t txLen, out bool ndpPending)
+            ubyte[] txFrameBuf, out size_t txLen, out bool ndpPending,
+            const ubyte tos = 0, const ubyte hopLimit = 0, const bool bypassPmtu = false)
     {
         txLen = 0;
         ndpPending = false;
@@ -626,7 +824,7 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         writeU16BE(udpBuf[6 .. 8], csum);
 
         return stack.sendPacket(dstIp, IPPROTO_UDP, udpBuf[0 .. udpLen], nowMs,
-            txFrameBuf, txLen, ndpPending);
+            txFrameBuf, txLen, ndpPending, false, tos, hopLimit, bypassPmtu);
     }
 
     /// Delivers an IPv6 UDP datagram from `Ipv6Stack.receiveFrame` (`Ticket 697ed8dc39`).
@@ -666,7 +864,8 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
             return res;
         }
 
-        immutable int idx = boundIndexFor(udp.dstPort());
+        immutable int idx = selectSocketForRxV6(udp.dstPort(), disp.ipHdr.srcAddr,
+                udp.srcPort(), disp.ipHdr.dstAddr);
         if (idx >= 0)
         {
             const(ubyte)[] appData = disp.payload[UDP_HLEN .. udpLen];
@@ -708,6 +907,12 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
     {
         s.bound = false;
         s.localPort = 0;
+        s.reusePort = false;
+        s.hasPeer = false;
+        s.peerIsIpv6 = false;
+        s.peerIp = [0, 0, 0, 0];
+        s.peerIp6 = ubyte16Zero;
+        s.peerPort = 0;
         s.rxHead = 0;
         s.rxCount = 0;
     }
@@ -1254,6 +1459,56 @@ unittest
     assert(!scaleUdp.pop(srv, pkt));
     assert(scaleUdp.close(srv));
     scaleUdp.releaseArena();
+}
+
+@("peek and peekLength inspect the head datagram without consuming it")
+unittest
+{
+    UdpTestEnv env;
+    assert(env.setup());
+    int srv = env.udp.bind(7);
+    assert(env.udp.peekLength(srv) == 0);
+    UdpPacket pkt;
+    assert(!env.udp.peek(srv, pkt));
+
+    static immutable ubyte[3] p1 = ['a', 'b', 'c'];
+    ubyte[1514] frame, txBuf;
+    size_t n = makeUdpFrame(env.localMac, env.peerMac, env.peerIp, env.localIp,
+            1234, 7, p1[], true, frame[]);
+    auto dres = env.stack.receiveFrame(frame[0 .. n], 10, txBuf[]);
+    assert(env.udp.receive(env.stack, frame[0 .. n], dres, 10, txBuf[]).action == UdpRxAction.delivered);
+
+    assert(env.udp.peekLength(srv) == 3);
+    assert(env.udp.peek(srv, pkt) && pkt.length == 3 && pkt.data[0 .. 3] == p1[]);
+    assert(env.udp.queued(srv) == 1);
+    assert(env.udp.pop(srv, pkt) && pkt.length == 3 && pkt.data[0 .. 3] == p1[]);
+    assert(env.udp.peekLength(srv) == 0);
+}
+
+@("connected 4-tuple filtering and SO_REUSEPORT demultiplexing")
+unittest
+{
+    UdpTestEnv env;
+    assert(env.setup());
+    int a = env.udp.bind(5353, true);
+    int b = env.udp.bind(5353, true);
+    assert(a >= 0 && b >= 0 && a != b);
+    assert(env.udp.isPortInUse(5353, false));
+    assert(!env.udp.isPortInUse(5353, true));
+    assert(env.udp.bind(5353, false) == -1);
+
+    // Connecting a third socket to one peer captures only that 4-tuple.
+    static immutable ubyte[4] peerA = [10, 0, 2, 2];
+    static immutable ubyte[4] peerB = [10, 0, 2, 99];
+    int c = env.udp.bind(5353, true);
+    assert(c >= 0);
+    env.udp.setPeer(c, peerA, 40000);
+    assert(env.udp.selectSocketForRx(5353, peerA, 40000, env.localIp) == c);
+    immutable int w = env.udp.selectSocketForRx(5353, peerB, 40001, env.localIp);
+    assert(w == a || w == b);
+    assert(env.udp.findConnected(5353, peerA, 40000) == c);
+    env.udp.clearPeer(c);
+    assert(env.udp.findConnected(5353, peerA, 40000) == -1);
 }
 
 @("loopback round trip through Ipv4Stack with an ephemeral client port")

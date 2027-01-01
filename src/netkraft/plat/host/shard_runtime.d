@@ -40,13 +40,16 @@ import netkraft.plat.host.time : monotonicNs;
 import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo,
     XdpAttachBackend, XdpSteer, discoverHostIf;
 import netkraft.posix.shard : ArpPropagationBus, NdpPropagationBus, SocketShardT;
+import netkraft.net.udp.endpoint : isValidUdpRingPkts;
 import netkraft.posix.socket : TcpState;
 
 @safe @nogc nothrow:
 
 /// Host ABI version matching host_abi.h.
-enum uint NK_HOST_ABI_VERSION = 2u;
+enum uint NK_HOST_ABI_VERSION = 3u;
 enum size_t NK_HOST_CONFIG_V1_SIZE = 64;
+enum size_t NK_HOST_CONFIG_V2_SIZE = 80;
+enum size_t NK_HOST_CONFIG_V3_SIZE = 96;
 enum uint NK_HOST_DEFAULT_RING_BYTES = 64u * 1024u;
 enum uint NK_HOST_MIN_RING_BYTES = 4u * 1024u;
 enum uint NK_HOST_MAX_RING_BYTES = 4u * 1024u * 1024u;
@@ -96,7 +99,13 @@ extern (C) struct NetkraftHostConfig
     uint ring_bytes;
     uint max_tcp_per_shard;
     ulong flags;
+    // v3 (96 bytes): UDP steering and arena depth. [Ticket 8ed5a0d3cc]
+    const(ushort)* udp_ports;
+    uint udp_port_count;
+    uint udp_ring_pkts;
 }
+
+static assert(NetkraftHostConfig.sizeof == NK_HOST_CONFIG_V3_SIZE);
 
 /// Runtime telemetry ABI constants matching host_abi.h.
 enum ulong NK_HOST_STATS_MAGIC = 0x4E4B535441543031UL;
@@ -142,7 +151,7 @@ extern (C) struct NetkraftHostStats
 static assert(NetkraftShardStats.sizeof == 80);
 static assert(NetkraftHostStats.sizeof == 64 + 16 * 80);
 
-static assert(NetkraftHostConfig.sizeof == 80);
+static assert(NetkraftHostConfig.sizeof == 96);
 static assert(NetkraftHostConfig.dev_name.offsetof == 8);
 static assert(NetkraftHostConfig.ip_be.offsetof == 16);
 static assert(NetkraftHostConfig.mac.offsetof == 28);
@@ -687,7 +696,30 @@ private extern (C) @trusted @nogc nothrow
         immutable int s = shardOfFd(fd);
         if (s < 0)
             return -22;
-        return HostFfmOps.bindAddr(g_rt.shards[s], fd, ip, isV6, port);
+        immutable int rc = HostFfmOps.bindAddr(g_rt.shards[s], fd, ip, isV6, port);
+        if (rc != 0)
+            return rc;
+        if (s == 0 && port > 0)
+        {
+            ubyte[4] lip;
+            ushort lport = 0;
+            if (g_rt.shards[0].table.localOf(fd, lip, lport) && lport != 0)
+            {
+                foreach (int sec; 1 .. cast(int) g_rt.activeShards)
+                {
+                    immutable int rfd = HostFfmOps.socketUdp(g_rt.shards[sec], isV6);
+                    if (rfd >= 0)
+                    {
+                        if (HostFfmOps.bindAddr(g_rt.shards[sec], rfd, ip, isV6, lport) != 0)
+                            closeFdOnShard(sec, rfd);
+                    }
+                }
+                if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.steer.isAttached())
+                    g_rt.steer.addUdpPort(lport);
+                atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 1u);
+            }
+        }
+        return 0;
     }
 
     int host_ffm_connect_addr(int fd, const(ubyte)* ip, int isV6, int port)
@@ -1376,6 +1408,30 @@ private void closeListenReplicas(int fd) @trusted
 /// descriptor, or -1 when the runtime is not active, shard is not a
 /// secondary shard, listen_fd is not a shard-0 listener, or no LISTEN
 /// socket on that shard owns the port.
+/// Reports the UDP replica descriptor held by secondary `shard` for the
+/// local port of shard-0 UDP socket `udp_fd`. [Ticket 8ed5a0d3cc]
+export extern (C) int netkraft_host_udp_replica(int udp_fd, int shard) @trusted @nogc nothrow
+{
+    if (!g_rt.running || shard <= 0 || shard >= cast(int) g_rt.activeShards)
+        return -1;
+    if (shardOfFd(udp_fd) != 0)
+        return -1;
+    ubyte[4] lip;
+    ushort port = 0;
+    if (!g_rt.shards[0].table.localOf(udp_fd, lip, port) || port == 0)
+        return -1;
+    immutable int base = shard * HostFfmOps.FD_STRIDE;
+    foreach (int idx; 0 .. cast(int) HostShardLimits.maxUdp)
+    {
+        immutable int rfd = base + idx;
+        ubyte[4] rlip;
+        ushort rport = 0;
+        if (g_rt.shards[shard].table.localOf(rfd, rlip, rport) && rport == port)
+            return rfd;
+    }
+    return -1;
+}
+
 export extern (C) int netkraft_host_listen_replica(int listen_fd, int shard) @trusted @nogc nothrow
 {
     if (!g_rt.running || shard <= 0 || shard >= cast(int) g_rt.activeShards)
@@ -1645,6 +1701,13 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         .hardwareTrust() : FlowSteerConfig.defaultSoftware();
 
     immutable size_t arenaLen = cast(size_t) HostShardLimits.maxTcp * cast(size_t) ringBytes;
+    uint udpRingPkts = 0;
+    if (cfg.struct_size >= NK_HOST_CONFIG_V3_SIZE && cfg.udp_ring_pkts != 0)
+    {
+        if (!isValidUdpRingPkts(cfg.udp_ring_pkts))
+            return null;
+        udpRingPkts = cfg.udp_ring_pkts;
+    }
     foreach (ushort s; 0 .. nq)
     {
         if (!g_rt.shards[s].init(s, nq, icfg, steerCfg))
@@ -1652,6 +1715,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             netkraft_host_shutdown();
             return null;
         }
+        if (udpRingPkts != 0)
+            g_rt.shards[s].udp.setRingPkts(udpRingPkts);
         g_rt.txArenas[s] = cast(ubyte*) allocArena(arenaLen, g_rt.txArenaBytes[s], true);
         g_rt.rxArenas[s] = cast(ubyte*) allocArena(arenaLen, g_rt.rxArenaBytes[s], true);
         if (g_rt.txArenas[s] is null || g_rt.rxArenas[s] is null

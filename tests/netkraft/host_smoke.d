@@ -94,6 +94,12 @@ unittest
     foreach (round; 0 .. 400)
     {
         tick(rt, now);
+        if (rt.tbl.hasUdpPendingReady())
+        {
+            size_t ptx;
+            if (rt.tbl.flushOneUdpPending(now, rt.tx[], ptx) && ptx > 0)
+                assert(writeFrame(rt.dev.txFd, rt.tx[0 .. ptx]));
+        }
 
         // Active side: keep asking for the SYN until it reaches the
         // wire, exactly as the harness control connector does.
@@ -186,6 +192,12 @@ unittest
     foreach (round; 0 .. 400)
     {
         tick(rt, now);
+        if (rt.tbl.hasUdpPendingReady())
+        {
+            size_t ptx;
+            if (rt.tbl.flushOneUdpPending(now, rt.tx[], ptx) && ptx > 0)
+                assert(writeFrame(rt.dev.txFd, rt.tx[0 .. ptx]));
+        }
 
         // Retry until the datagram itself (not an ARP round) leaves;
         // wouldBlock keeps the reply queued, like the UDP echo service.

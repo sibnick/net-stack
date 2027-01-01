@@ -15,8 +15,10 @@
 extern "C" {
 #endif
 
-#define NK_HOST_ABI_VERSION 2u
+#define NK_HOST_ABI_VERSION 3u
 #define NK_HOST_CONFIG_V1_SIZE 64u
+#define NK_HOST_CONFIG_V2_SIZE 80u
+#define NK_HOST_CONFIG_V3_SIZE 96u
 #define NK_HOST_FLAG_ENABLE_IPV6 (1ULL << 0)
 
 enum netkraft_host_backend {
@@ -43,6 +45,10 @@ struct netkraft_host_config {
 	uint32_t ring_bytes;       /* per-socket TX/RX ring bytes (0 = 64 KiB, pow2 4 KiB..4 MiB) */
 	uint32_t max_tcp_per_shard;/* informational cap, 0 = default (16384) */
 	uint64_t flags;            /* reserved for P1 feature flags, 0 = default */
+	/* v3 (96 bytes): UDP steering and receive arena depth. [Ticket 8ed5a0d3cc] */
+	const uint16_t *udp_ports; /* target UDP ports for XDP steer */
+	uint32_t udp_port_count;
+	uint32_t udp_ring_pkts;    /* UDP RX arena depth (0 = default 256, pow2 16..4096) */
 };
 
 /* Returns the compiled NK_HOST_ABI_VERSION value for runtime negotiation. */
@@ -72,6 +78,11 @@ int netkraft_host_shutdown(void);
  * Added for ticket 81b723273a. This host lifecycle export is additive: it
  * does not change struct netkraft_ffm_abi or any FFM slot. */
 int netkraft_host_listen_replica(int listen_fd, int shard);
+
+/* Reports the UDP replica that a secondary shard holds for the local port
+ * of udp_fd. udp_fd must name a bound UDP socket on shard 0. Returns the
+ * replica descriptor on shard, or -1 if none matches. [Ticket 8ed5a0d3cc] */
+int netkraft_host_udp_replica(int udp_fd, int shard);
 
 /* Resolved config-file policy view for the preload shim (ticket 014f621ccc).
  * A JSON config file selected by NETKRAFT_CONFIG can carry ports and

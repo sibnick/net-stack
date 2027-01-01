@@ -29,18 +29,18 @@ int main(void)
 
 	/* Verify binary layout invariants across both C headers. */
 	assert(sizeof(struct netkraft_ffm_abi) == 304u);
-	assert(sizeof(struct netkraft_host_config) == 80u);
+	assert(sizeof(struct netkraft_host_config) == 96u);
 	assert(sizeof(struct netkraft_shard_stats) == 80u);
 	assert(offsetof(struct netkraft_shard_stats, xdp_tx_invalid_descs) == 72u);
 	assert(offsetof(struct netkraft_shard_stats, xdp_rx_ring_full) == 76u);
 	assert(sizeof(struct netkraft_host_stats) == 1344u);
-	assert(NK_HOST_ABI_VERSION == 2u);
+	assert(NK_HOST_ABI_VERSION == 3u);
 	assert(netkraft_host_abi_version() == NK_HOST_ABI_VERSION);
 	assert(NK_HOST_CONFIG_V1_SIZE == 64u);
 	hcfg.struct_size = (uint32_t)sizeof(hcfg);
 	hcfg.backend = NK_HOST_BACKEND_LOOPBACK;
 	hcfg.queues = 1u;
-	assert(hcfg.struct_size == 80u);
+	assert(hcfg.struct_size == 96u);
 
 	/* Registry starts empty and inactive. */
 	assert(netkraft_ffm_get_abi() == NULL);

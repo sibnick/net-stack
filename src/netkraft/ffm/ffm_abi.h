@@ -31,6 +31,7 @@ extern "C" {
 /* setsockopt identifiers accepted by set_sockopt (Linux values) */
 #define NK_SOL_SOCKET          1
 #define NK_SO_REUSEADDR        2
+#define NK_SO_REUSEPORT        15
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 #define NK_FFM_READY_READABLE  1

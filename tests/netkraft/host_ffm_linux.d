@@ -14,7 +14,7 @@ import netkraft.ffm.registry : netkraft_ffm_is_active;
 import netkraft.plat.host.shard_runtime : HostFfmOps, NK_HOST_BACKEND_LOOPBACK,
     NetkraftHostConfig, NetkraftHostConfigPolicy, netkraft_host_config_policy,
     netkraft_host_init, netkraft_host_init_from_env, netkraft_host_listen_replica,
-    netkraft_host_shutdown, netkraft_host_test_socket_on_shard;
+    netkraft_host_shutdown, netkraft_host_test_socket_on_shard, netkraft_host_udp_replica;
 import netkraft.plat.host.time : monotonicNs;
 
 private struct WaitArg
@@ -286,7 +286,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.getMtu(999999) == -22);
     int reuse = 1;
     assert(abi.setSockopt(srv, 1, 2, &reuse, reuse.sizeof) == 0);
-    assert(abi.setSockopt(srv, 1, 15, &reuse, reuse.sizeof) == -92); // SO_REUSEPORT: later step
+    assert(abi.setSockopt(srv, 1, 15, &reuse, reuse.sizeof) == 0); // SO_REUSEPORT
+    assert(abi.setSockopt(srv, 1, 99, &reuse, reuse.sizeof) == -92); // unsupported opt
     assert(abi.setSockopt(999999, 1, 2, &reuse, reuse.sizeof) == -22);
 
     // Empty queue reports EAGAIN.
@@ -335,6 +336,39 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(rm.ttl != 0);
     assert(abi.close(srv) == 0);
     assert(abi.close(cli) == 0);
+}
+
+@("HostShardRuntime: multi-shard UDP bind replication and netkraft_host_udp_replica")
+@trusted unittest
+{
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 4;
+    cfg.spin_us = 10;
+    cfg.udp_ring_pkts = 64;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+
+    ubyte[16] self;
+    self[0 .. 4] = [10, 88, 0, 2];
+    immutable int ufd = abi.socketUdp(0);
+    assert(ufd >= 0);
+    assert(abi.bindAddr(ufd, self.ptr, 0, 4433) == 0);
+    foreach (int s; 1 .. 4)
+    {
+        immutable int rfd = netkraft_host_udp_replica(ufd, s);
+        assert(rfd >= s * HostFfmOps.FD_STRIDE);
+        assert(rfd < (s + 1) * HostFfmOps.FD_STRIDE);
+    }
+    assert(netkraft_host_udp_replica(ufd, 0) == -1);
+    assert(netkraft_host_udp_replica(ufd, 4) == -1);
+    assert(netkraft_host_udp_replica(999999, 1) == -1);
 }
 
 @("HostShardRuntime: FFM v5 connect lifecycle on loopback")

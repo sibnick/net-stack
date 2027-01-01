@@ -40,6 +40,7 @@ enum ubyte NK_UDP_META_TRUNC = 1;
 /// setsockopt identifiers accepted by set_sockopt (Linux values).
 enum int NK_SOL_SOCKET = 1;
 enum int NK_SO_REUSEADDR = 2;
+enum int NK_SO_REUSEPORT = 15;
 
 /// Binary-compatible D mirror of `struct nk_udp_meta` in ffm_abi.h (48 bytes).
 extern (C) struct FfmUdpMeta
@@ -486,6 +487,12 @@ struct FfmShardOpsT(SocketLimits L)
             if (val is null || len < int.sizeof)
                 return -22;
             return setReuse(shard, fd, *cast(const(int)*) val);
+        }
+        if (level == NK_SOL_SOCKET && opt == NK_SO_REUSEPORT)
+        {
+            if (val is null || len < int.sizeof)
+                return -22;
+            return mapFfmSocketError(shard.table.setReusePort(fd, *cast(const(int)*) val != 0));
         }
         return -92; // -ENOPROTOOPT
     }
