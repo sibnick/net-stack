@@ -19,8 +19,11 @@
 #                             listens, 11 of 13 subtests fail.
 #   http_listen_wildcard.t  - no signal: upstream plan(skip_all) on
 #                             this host in both arms.
-# Re-add these when host_ffm_listen supports more than one listener
-# per process. See README.md, "Known NetKraft gaps".
+# host_ffm_listen now supports more than one listener per process
+# (ticket ddc7bebc9c, 2027-01-01), so these are candidates again. Re-add
+# them only after a two-arm delta run records them green; the reasons
+# above describe the runs of 2026-12-31. See README.md, "Known NetKraft
+# gaps".
 #
 # Also excluded on purpose: run_daemon tests (the Python mock binds a
 # kernel socket the NetKraft side cannot reach), and ssl, h2, h3,

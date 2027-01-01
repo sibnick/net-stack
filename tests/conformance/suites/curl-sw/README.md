@@ -115,6 +115,8 @@ Artifacts under `build/conformance/artifacts/curl-sw/`:
 * The client stack resolves the server MAC with its own ARP request.
   A dial to an address with no ARP reply holds the SYN until the
   handshake timer reports it.
-* The tap backend runs one shard, so `listen()` EBUSY from the
-  multi-shard fan-out path does not fire here. Re-check the manifest
-  before a future sws variant runs two listeners in one process.
+* The tap backend runs one shard. It never hit the old multi-shard
+  `listen()` fan-out guard, and that guard is gone now anyway: ticket
+  ddc7bebc9c lets one process hold many listeners on every backend.
+  Re-check the manifest before a future sws variant runs two listeners
+  in one process.

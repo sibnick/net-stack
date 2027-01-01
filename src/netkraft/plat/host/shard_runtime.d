@@ -38,6 +38,7 @@ import netkraft.plat.host.time : monotonicNs;
 import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo,
     XdpAttachBackend, XdpSteer, discoverHostIf;
 import netkraft.posix.shard : ArpPropagationBus, NdpPropagationBus, SocketShardT;
+import netkraft.posix.socket : TcpState;
 
 @safe @nogc nothrow:
 
@@ -385,6 +386,12 @@ private extern (C) @trusted @nogc nothrow
         return HostFfmOps.FD_STRIDE;
     }
 
+    /// Reports the per-shard listener socket of the first listener (FFM
+    /// v5 slot 18). The runtime supports many listeners. Each one
+    /// replicates to every shard, but this slot names only the first
+    /// listener's socket. Replicas of later listeners report readiness
+    /// through poll_events_shard wake events, and accept routes each
+    /// reported fd to its own shard.
     int host_ffm_shard_listen_fd(int shard)
     {
         if (!g_rt.running || shard < 0 || shard >= cast(int) g_rt.activeShards)
@@ -413,6 +420,14 @@ private extern (C) @trusted @nogc nothrow
         return HostFfmOps.bind(g_rt.shards[s], fd, ipBe, port);
     }
 
+    /// Passive open for the shard path (FFM v5 slot 7). Ticket ddc7bebc9c
+    /// removed the one-listener guard. A process can hold many listeners.
+    /// Each listener opens on shard 0 and then replicates to every shard.
+    /// NIC RSS can land a flow SYN on any queue, so each shard table needs
+    /// a LISTEN slot for the port. listenFds keeps naming the first
+    /// listener's per-shard socket, so the v5 shard_listen_fd slot keeps
+    /// its contract. Replicas of later listeners report readiness through
+    /// poll_events_shard wake events, and accept routes each fd by shard.
     int host_ffm_listen(int fd, int backlog)
     {
         if (!g_rt.running)
@@ -420,29 +435,32 @@ private extern (C) @trusted @nogc nothrow
         immutable int s0 = shardOfFd(fd);
         if (s0 != 0)
             return -22;
-        if (atomicLoad!(MemoryOrder.acq)(g_rt.shardsReady) != 0u)
+
+        // Re-listen(2) on a listening socket is legal on Linux: the inner
+        // SocketTable updates the backlog. The first listener updates its
+        // replica backlogs too. Additional listeners keep the backlog from
+        // their first listen on the replicas.
+        TcpState st;
+        if (g_rt.shards[0].table.stateOf(fd, st) && st == TcpState.LISTEN)
         {
-            if (g_rt.activeShards > 1)
-                return -16; // -EBUSY: multi-shard fan-out supports one listener
-            immutable int rcExtra = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
-            if (rcExtra != 0)
-                return rcExtra;
-            if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.steer.isAttached())
+            immutable int rcRe = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
+            if (rcRe != 0)
+                return rcRe;
+            if (fd == g_rt.listenFds[0])
             {
-                ubyte[4] elip;
-                ushort elport = 0;
-                if (g_rt.shards[0].table.localOf(fd, elip, elport) && elport != 0)
+                foreach (int s; 1 .. cast(int) g_rt.activeShards)
                 {
-                    if (!g_rt.steer.addTcpPort(elport))
-                    {
-                        g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
-                        fprintf(stderr, "netkraft: failed to arm XDP steer for TCP port %u\n",
-                                cast(uint) elport);
-                    }
+                    if (g_rt.listenFds[s] >= 0)
+                        HostFfmOps.listen(g_rt.shards[s], g_rt.listenFds[s], backlog);
                 }
             }
             return 0;
         }
+
+        // A new listener after the runtime already has one.
+        if (atomicLoad!(MemoryOrder.acq)(g_rt.shardsReady) != 0u)
+            return listenExtra(fd, backlog);
+
         immutable int rc0 = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
         if (rc0 != 0)
             return rc0;
@@ -987,6 +1005,110 @@ private void closeSecondaryListeners(int upto) @trusted
         }
     }
     g_rt.listenFds[0] = -1;
+}
+
+/// Passive open for a listener that joins after the runtime already has
+/// one (ticket ddc7bebc9c). The caller's socket listens on shard 0 first.
+/// On a multi-queue runtime the runtime then replicates it to shards
+/// 1..activeShards-1, because NIC RSS can land a flow of this port on any
+/// queue and each shard accepts from its own table. A failed replication
+/// closes every replica made during this call and returns the first
+/// negative code. The shard-0 socket stays listening, and the caller owns
+/// and closes it, matching the first listener. listenFds keeps reporting
+/// the first listener, so the v5 shard_listen_fd contract is unchanged.
+/// Replicas of this listener report readiness through poll_events_shard
+/// wake events, and accept routes each reported fd to its shard.
+private int listenExtra(int fd, int backlog) @trusted @nogc nothrow
+{
+    immutable int rc0 = HostFfmOps.listen(g_rt.shards[0], fd, backlog);
+    if (rc0 != 0)
+        return rc0;
+
+    ubyte[4] lip;
+    ubyte[16] lip6;
+    ushort lport = 0;
+    bool hasV6Local = false;
+    bool useV6Any = false;
+    if (g_rt.ipv6Active && g_rt.shards[0].table.localOfV6(fd, lip6, lport))
+    {
+        hasV6Local = true;
+        useV6Any = isZeroIp6(lip6);
+    }
+    else
+    {
+        g_rt.shards[0].table.localOf(fd, lip, lport);
+    }
+
+    if (g_rt.activeShards > 1)
+    {
+        immutable int rrc = replicateExtraListener(lip, lip6, hasV6Local,
+                useV6Any, lport, backlog);
+        if (rrc != 0)
+            return rrc;
+    }
+
+    if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && lport != 0 && g_rt.steer.isAttached())
+    {
+        if (!g_rt.steer.addTcpPort(lport))
+        {
+            g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
+            fprintf(stderr, "netkraft: failed to arm XDP steer for TCP port %u\n",
+                    cast(uint) lport);
+        }
+    }
+    return 0;
+}
+
+/// Replicates a listening shard-0 socket onto shards 1..activeShards-1 for
+/// listenExtra. Each replica binds the same local endpoint and listens with
+/// the same backlog. On failure, closeCreatedReplicas closes every replica
+/// made during this call and the helper returns the first negative code.
+private int replicateExtraListener(const ref ubyte[4] lip, const ref ubyte[16] lip6,
+        bool hasV6Local, bool useV6Any, ushort lport, int backlog) @trusted @nogc nothrow
+{
+    immutable uint ipBe = useV6Any ? 0u : ipv4ToBe(lip);
+    immutable int port = cast(int) lport;
+    int[HOST_MAX_SHARDS] created = -1;
+    for (int s = 1; s < cast(int) g_rt.activeShards; s++)
+    {
+        immutable int lfd = g_rt.ipv6Active
+            ? HostFfmOps.socketTcpV6(g_rt.shards[s]) : HostFfmOps.socketTcp(g_rt.shards[s]);
+        if (lfd < 0)
+        {
+            closeCreatedReplicas(created);
+            return lfd;
+        }
+        created[s] = lfd;
+        immutable int brc = hasV6Local ? (useV6Any ? HostFfmOps.bindV6Any(g_rt.shards[s],
+                lfd, port) : HostFfmOps.bindV6(g_rt.shards[s], lfd, lip6, port)) : HostFfmOps.bind(
+                g_rt.shards[s], lfd, ipBe, port);
+        if (brc != 0)
+        {
+            closeCreatedReplicas(created);
+            return brc;
+        }
+        immutable int lrc = HostFfmOps.listen(g_rt.shards[s], lfd, backlog);
+        if (lrc != 0)
+        {
+            closeCreatedReplicas(created);
+            return lrc;
+        }
+    }
+    return 0;
+}
+
+/// Closes the replica fds created during one replicateExtraListener call.
+/// Used only on the failure path, so the array holds this call's fds alone.
+private void closeCreatedReplicas(ref int[HOST_MAX_SHARDS] created) @trusted @nogc nothrow
+{
+    foreach (int s, int lfd; created)
+    {
+        if (lfd >= 0)
+        {
+            closeFdOnShard(s, lfd);
+            created[s] = -1;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1897,6 +2019,55 @@ private bool parseEnvPorts(const(char)[] s, ushort[] outPorts, out uint count) p
         count += 1;
     }
     return true;
+}
+
+@("HostShardRuntime: host_ffm_listen accepts extra listeners and replicates them to every shard")
+@trusted unittest
+{
+    netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 2;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    scope (exit)
+        netkraft_host_shutdown();
+
+    immutable int lfdA = abi.socketTcp();
+    assert(lfdA >= 0);
+    assert(abi.bind(lfdA, 0, 4210) == 0);
+    assert(abi.listen(lfdA, 16) == 0);
+    immutable int replicaA = g_rt.listenFds[1];
+    assert(replicaA >= HostFfmOps.FD_STRIDE);
+
+    // A second listener joins instead of answering -EBUSY (ticket
+    // ddc7bebc9c), and it does not move the shard_listen_fd registry.
+    immutable int lfdB = abi.socketTcp();
+    assert(lfdB >= 0);
+    assert(abi.bind(lfdB, 0, 4211) == 0);
+    assert(abi.listen(lfdB, 16) == 0);
+    assert(g_rt.listenFds[1] == replicaA);
+
+    // Shard 1 must own exactly one LISTEN replica of port 4211, so
+    // flows that RSS lands on queue 1 complete the handshake locally.
+    int replicasB = 0;
+    foreach (int idx; 0 .. HostFfmOps.FD_STRIDE)
+    {
+        TcpState st;
+        immutable int fd = HostFfmOps.FD_STRIDE + idx;
+        if (g_rt.shards[1].table.stateOf(fd, st) && st == TcpState.LISTEN
+                && g_rt.shards[1].table.localPortOf(fd) == 4211)
+            replicasB += 1;
+    }
+    assert(replicasB == 1);
+
+    // Re-listen(2) on a tracked listener updates the backlog, like
+    // Linux, instead of answering -EBUSY.
+    assert(abi.listen(lfdA, 32) == 0);
+    assert(abi.listen(lfdB, 32) == 0);
 }
 
 @("HostShardRuntime: host_ffm_listen replicates exact IPv6 local address to secondary shards")

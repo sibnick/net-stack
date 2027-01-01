@@ -93,7 +93,7 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(lfd >= 0);
     assert(abi.bind(lfd, 0, 3000) == 0);
     assert(abi.listen(lfd, 64) == 0);
-    assert(abi.listen(lfd, 64) == -16); // -EBUSY after fan-out
+    assert(abi.listen(lfd, 64) == 0); // re-listen updates the backlog (ticket ddc7bebc9c)
 
     foreach (int s; 0 .. 4)
     {
@@ -304,6 +304,122 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.close(afd) == 0);
     assert(abi.close(rfd) == 0);
     assert(abi.close(lfd) == 0);
+}
+
+// Ticket ddc7bebc9c: the shard path serves many listeners per process.
+// Loopback reaches the live tiers unprivileged here. Clients dial their
+// own address, and the steered ephemeral picker keeps every flow on
+// shard 0, so both handshakes, accepts, and echoes run inside the
+// multi-shard runtime. The cross-shard replica leg (RSS lands a flow on
+// queue s > 0 and shard s accepts from its own replica) needs real
+// multi-queue traffic. make test-xdp-steer gates the live attach, and
+// it SKIPs its live stage without root/CAP_BPF: that stage stays the
+// documented live tier for replica-side accepts.
+@("HostShardRuntime: two listeners on the shard path both accept and echo")
+@trusted unittest
+{
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 4;
+    cfg.spin_us = 10;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.shardCount() == 4);
+
+    immutable int lfdA = abi.socketTcp();
+    assert(lfdA >= 0);
+    assert(abi.bind(lfdA, 0, 4310) == 0);
+    assert(abi.listen(lfdA, 16) == 0);
+    int[4] primaryReplicas;
+    foreach (int s; 0 .. 4)
+        primaryReplicas[s] = abi.shardListenFd(s);
+
+    // The second listen answers 0, not -EBUSY, and does not move the
+    // first listener's shard_listen_fd value on any shard.
+    immutable int lfdB = abi.socketTcp();
+    assert(lfdB >= 0);
+    assert(abi.bind(lfdB, 0, 4311) == 0);
+    assert(abi.listen(lfdB, 16) == 0);
+    foreach (int s; 0 .. 4)
+        assert(abi.shardListenFd(s) == primaryReplicas[s]);
+
+    // Re-listen on either listener updates the backlog.
+    assert(abi.listen(lfdA, 32) == 0);
+    assert(abi.listen(lfdB, 32) == 0);
+
+    static immutable ubyte[4] selfIp = [10, 88, 0, 2];
+    immutable uint selfBe = ipv4ToBe(selfIp);
+    int[16] ev;
+
+    foreach (int t; 0 .. 2)
+    {
+        immutable int port = t == 0 ? 4310 : 4311;
+        immutable int lfd = t == 0 ? lfdA : lfdB;
+        ubyte[8] payload;
+        payload[] = cast(ubyte)(t + 65);
+
+        immutable int cfd = abi.socketTcp();
+        assert(cfd >= 0);
+        assert(abi.connect(cfd, selfBe, port) == -115); // -EINPROGRESS
+
+        bool established = false;
+        int afd = -1;
+        foreach (nLoop; 0 .. 2000)
+        {
+            immutable int n = abi.pollEventsShard(0, ev.ptr, 8);
+            assert(n >= 0);
+            foreach (int k; 0 .. n)
+            {
+                immutable int fd = ev[k * 2];
+                immutable int mask = ev[k * 2 + 1];
+                if (fd == cfd && (mask & 2) != 0) // writable: connected
+                    established = true;
+                if (fd == lfd && (mask & 1) != 0 && afd < 0)
+                    afd = abi.accept(lfd, null, null);
+            }
+            if (established && afd >= 0)
+                break;
+            sleepMs(1);
+        }
+        assert(established);
+        assert(afd >= 0);
+
+        assert(abi.send(cfd, payload.ptr, payload.length, 1) == 8);
+        long got = -1;
+        ubyte[8] rx;
+        foreach (nLoop; 0 .. 2000)
+        {
+            abi.pollEventsShard(0, ev.ptr, 8);
+            got = abi.recv(afd, rx.ptr, rx.length);
+            if (got == 8)
+                break;
+            sleepMs(1);
+        }
+        assert(got == 8);
+        assert(rx == payload);
+        assert(abi.send(afd, payload.ptr, 1, 1) == 1);
+        got = -1;
+        foreach (nLoop; 0 .. 2000)
+        {
+            abi.pollEventsShard(0, ev.ptr, 8);
+            got = abi.recv(cfd, rx.ptr, rx.length);
+            if (got == 1)
+                break;
+            sleepMs(1);
+        }
+        assert(got == 1);
+        assert(abi.close(cfd) == 0);
+        assert(abi.close(afd) == 0);
+    }
+
+    assert(abi.close(lfdA) == 0);
+    assert(abi.close(lfdB) == 0);
 }
 
 @("RFC 7323 window scale: >80 KiB in flight with 256 KiB external rings")
