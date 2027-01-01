@@ -26,6 +26,7 @@ public final class NetKraftFfm {
     public static final int VERSION_4 = 4;
     public static final int VERSION_5 = 5;
     public static final int VERSION_6 = 6;
+    public static final int VERSION_7 = 7;
     public static final int HEADER_BYTES = 16;
     public static final int V1_FN_COUNT = 16;
     public static final int V2_FN_COUNT = 20;
@@ -33,12 +34,15 @@ public final class NetKraftFfm {
     public static final int V4_FN_COUNT = 24;
     public static final int V5_FN_COUNT = 28;
     public static final int V6_FN_COUNT = 29;
+    /** v7 appends UDP slots 29..35. The Java binding does not call them yet. */
+    public static final int V7_FN_COUNT = 36;
     public static final int V1_STRUCT_SIZE = HEADER_BYTES + V1_FN_COUNT * 8;
     public static final int V2_STRUCT_SIZE = HEADER_BYTES + V2_FN_COUNT * 8;
     public static final int V3_STRUCT_SIZE = HEADER_BYTES + V3_FN_COUNT * 8;
     public static final int V4_STRUCT_SIZE = HEADER_BYTES + V4_FN_COUNT * 8;
     public static final int V5_STRUCT_SIZE = HEADER_BYTES + V5_FN_COUNT * 8;
     public static final int V6_STRUCT_SIZE = HEADER_BYTES + V6_FN_COUNT * 8;
+    public static final int V7_STRUCT_SIZE = HEADER_BYTES + V7_FN_COUNT * 8;
 
     public static final int EAGAIN = -11;
     public static final int READY_READABLE = 1;
@@ -146,6 +150,11 @@ public final class NetKraftFfm {
             } else if (magic == MAGIC && version == VERSION_5 && size == V5_STRUCT_SIZE) {
                 fnCount = V5_FN_COUNT;
             } else if (magic == MAGIC && version == VERSION_6 && size == V6_STRUCT_SIZE) {
+                fnCount = V6_FN_COUNT;
+            } else if (magic == MAGIC && version == VERSION_7 && size == V7_STRUCT_SIZE) {
+                // Slots 0..28 stay compatible with v6. The UDP slots 29..35
+                // may be null on platforms without UDP support, so only the
+                // first V6_FN_COUNT slots are read and validated.
                 fnCount = V6_FN_COUNT;
             } else {
                 throw new IllegalStateException("Invalid NetKraft FFM table header: magic=0x"

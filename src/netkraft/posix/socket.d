@@ -1908,6 +1908,34 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return recvFrom(fd, buf, n, ip, port);
     }
 
+    /// Receives one UDP datagram with its full queue entry (source,
+    /// destination, TOS, TTL). Works for AF_INET and AF_INET6 slots.
+    /// `truncated` reports that the datagram exceeded buf. [Ticket 8ed5a0d3cc]
+    SocketError recvPacket(int fd, ubyte[] buf, out size_t n, out UdpPacket pkt,
+            out ushort localPort, out bool truncated)
+    {
+        n = 0;
+        localPort = 0;
+        truncated = false;
+        int uidx;
+        if (!resolveUdp(fd, uidx))
+            return SocketError.invalid;
+        markEvent(FD_UDP_BASE + uidx);
+        UdpSlot* u = &uslots[uidx];
+        if (u.endpointSlot < 0 || !udp_.pop(u.endpointSlot, pkt))
+            return SocketError.wouldBlock;
+        if (!pkt.isIpv6 && u.isIpv6 && u.v6Only)
+            return SocketError.wouldBlock;
+        immutable size_t m = pkt.length < buf.length ? pkt.length : buf.length;
+        buf[0 .. m] = pkt.data[0 .. m];
+        n = m;
+        truncated = pkt.length > buf.length;
+        localPort = u.localPort;
+        if (udp_.queued(u.endpointSlot) == 0)
+            u.wakeDipRx = true;
+        return SocketError.ok;
+    }
+
     /// recvfrom(2). The source address applies to UDP (truncated to
     /// buf.length, like POSIX without MSG_TRUNC).
     SocketError recvFrom(int fd, ubyte[] buf, out size_t n, out ubyte[4] srcIp, out ushort srcPort)

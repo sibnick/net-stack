@@ -28,7 +28,7 @@ int main(void)
 	int addr_len;
 
 	/* Verify binary layout invariants across both C headers. */
-	assert(sizeof(struct netkraft_ffm_abi) == 248u);
+	assert(sizeof(struct netkraft_ffm_abi) == 304u);
 	assert(sizeof(struct netkraft_host_config) == 80u);
 	assert(sizeof(struct netkraft_shard_stats) == 80u);
 	assert(offsetof(struct netkraft_shard_stats, xdp_tx_invalid_descs) == 72u);
@@ -54,8 +54,8 @@ int main(void)
 	abi = netkraft_ffm_get_abi();
 	assert(abi != NULL);
 	assert(abi->magic == NK_FFM_MAGIC);
-	assert(abi->version == NK_FFM_VERSION_6);
-	assert(abi->struct_size == 248u);
+	assert(abi->version == NK_FFM_VERSION_7);
+	assert(abi->struct_size == 304u);
 	assert(abi->activate != NULL);
 
 	/* Format and publish NETKRAFT_FFM_TABLE and verify roundtrip pointer match. */
@@ -97,7 +97,7 @@ int main(void)
 	assert(setenv("NETKRAFT_STATS_PATH", stats_path, 1) == 0);
 	abi = netkraft_host_init(&hcfg);
 	assert(abi != NULL);
-	assert(abi->version == NK_FFM_VERSION_6);
+	assert(abi->version == NK_FFM_VERSION_7);
 	assert(abi->shard_count() == 2);
 	assert(abi->fd_stride() == 16448);
 
@@ -233,6 +233,6 @@ int main(void)
 	unsetenv("NETKRAFT_CONFIG");
 
 	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard v2+v1 host runtime ok)\n",
-	       env_val, NK_FFM_VERSION_6, (unsigned)sizeof(struct netkraft_ffm_abi));
+	       env_val, NK_FFM_VERSION_7, (unsigned)sizeof(struct netkraft_ffm_abi));
 	return 0;
 }

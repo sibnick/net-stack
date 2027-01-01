@@ -21,7 +21,16 @@ extern "C" {
 #define NK_FFM_VERSION_4       4u
 #define NK_FFM_VERSION_5       5u
 #define NK_FFM_VERSION_6       6u
-#define NK_FFM_VERSION         NK_FFM_VERSION_6
+#define NK_FFM_VERSION_7       7u
+#define NK_FFM_VERSION         NK_FFM_VERSION_7
+#define NK_FFM_V7_SIZE         304u
+
+/* nk_udp_meta.flags bits */
+#define NK_UDP_META_TRUNC      1u /* datagram was longer than the buffer */
+
+/* setsockopt identifiers accepted by set_sockopt (Linux values) */
+#define NK_SOL_SOCKET          1
+#define NK_SO_REUSEADDR        2
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 #define NK_FFM_READY_READABLE  1
@@ -37,7 +46,26 @@ extern "C" {
  * v5 (240 bytes): v4 + connect/so_error/local_addr/set_reuse
  * slots 24..27 (32B).
  * v6 (248 bytes): v5 + pending_bytes slot 28 (8B).
+ * v7 (304 bytes): v6 + UDP slots 29..35 (56B).
  */
+
+/* Per-datagram UDP metadata, 48 bytes. peer is the remote endpoint,
+ * local is the local address the datagram was sent to (recv) or the
+ * source to use (send). IPv4 addresses sit in bytes 0..3 of the
+ * 16-byte fields. tos carries DSCP (6 bits) and ECN (2 bits) or the
+ * IPv6 traffic class. ttl is the IPv4 TTL or IPv6 hop limit. */
+struct nk_udp_meta {
+	uint8_t is_ipv6;
+	uint8_t tos;
+	uint8_t ttl;
+	uint8_t flags;
+	uint16_t peer_port;   /* host order */
+	uint16_t local_port;  /* host order */
+	uint8_t peer_ip[16];
+	uint8_t local_ip[16];
+	uint32_t orig_len;    /* datagram length before truncation */
+	uint32_t reserved;
+};
 struct netkraft_ffm_abi {
 	uint64_t magic;
 	uint32_t version;
@@ -105,7 +133,40 @@ struct netkraft_ffm_abi {
 	 * socket reports 0. An unknown descriptor reports -22
 	 * (-EINVAL). The call never consumes data. */
 	int64_t (*pending_bytes)(int fd);
+
+	/* Slot 29..35 (v7): UDP. All calls report a negative errno on
+	 * failure. Only the host runtime fills these slots. Other
+	 * platforms leave them NULL. Check the version and the slot. */
+	/* socket_udp: is_ipv6 != 0 makes a dual-stack AF_INET6 socket. */
+	int (*socket_udp)(int is_ipv6);
+	/* bind_addr: ip points to 16 bytes (IPv4 in bytes 0..3). */
+	int (*bind_addr)(int fd, const uint8_t *ip, int is_ipv6, int port);
+	/* connect_addr: sets the default peer. IPv6 peers report -97
+	 * (-EAFNOSUPPORT) until connected IPv6 UDP lands. */
+	int (*connect_addr)(int fd, const uint8_t *ip, int is_ipv6, int port);
+	/* sendto_meta: the destination comes from meta (is_ipv6,
+	 * peer_ip, peer_port). The call returns the byte count. A
+	 * non-zero tos, ttl, or flags reports -95 (-EOPNOTSUPP) until
+	 * the IP send path carries them. A send that waits for ARP or
+	 * NDP reports -11 (-EAGAIN). */
+	int64_t (*sendto_meta)(int fd, const uint8_t *data, size_t len,
+			       const struct nk_udp_meta *meta);
+	/* recvfrom_meta: returns the bytes copied. meta receives the peer,
+	 * the local address, tos, ttl, and orig_len. An empty queue
+	 * reports -11. */
+	int64_t (*recvfrom_meta)(int fd, uint8_t *buf, size_t len,
+				 struct nk_udp_meta *meta);
+	/* set_sockopt: NK_SOL_SOCKET/NK_SO_REUSEADDR (int value). Other
+	 * options report -92 (-ENOPROTOOPT). */
+	int (*set_sockopt)(int fd, int level, int opt, const void *val, size_t len);
+	/* get_mtu: the IP MTU of the stack in bytes. */
+	int (*get_mtu)(int fd);
 };
+
+#ifndef __cplusplus
+_Static_assert(sizeof(struct nk_udp_meta) == 48, "nk_udp_meta must be 48 bytes");
+_Static_assert(sizeof(struct netkraft_ffm_abi) == NK_FFM_V7_SIZE, "v7 table must be 304 bytes");
+#endif
 
 /* Registers the caller's FFM callback table inside libnetkraft.
  * Copies *ops into static storage, stamps magic/version/struct_size if zero,

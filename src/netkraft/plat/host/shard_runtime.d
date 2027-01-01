@@ -21,7 +21,7 @@ import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.time : nanosleep, timespec;
 import core.sys.posix.unistd : close, ftruncate, getpid, read, unlink, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC,
-    NK_FFM_V6_SIZE, NK_FFM_VERSION_6, beToIpv4, ipv4ToBe;
+    NK_FFM_V7_SIZE, NK_FFM_VERSION_7, FfmUdpMeta, beToIpv4, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
 import netkraft.meta.config : CongestionAlgo, ScaleLimits, ServeLimits, SocketLimits;
@@ -663,6 +663,86 @@ private extern (C) @trusted @nogc nothrow
         if (s < 0)
             return -22;
         return HostFfmOps.pendingBytes(g_rt.shards[s], fd);
+    }
+
+    // ---------------------------------------------------------------
+    // FFM v7 UDP slots 29..35 (ticket 8ed5a0d3cc). Thread affinity matches
+    // host_ffm_send: callers run on the owner thread of the fd shard.
+    // ---------------------------------------------------------------
+
+    /// Creates a UDP socket on shard 0.
+    int host_ffm_socket_udp(int isV6)
+    {
+        if (!g_rt.running || g_rt.shards is null)
+            return -22;
+        if (isV6 != 0 && !g_rt.ipv6Active)
+            return -97; // -EAFNOSUPPORT
+        return HostFfmOps.socketUdp(g_rt.shards[0], isV6);
+    }
+
+    int host_ffm_bind_addr(int fd, const(ubyte)* ip, int isV6, int port)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.bindAddr(g_rt.shards[s], fd, ip, isV6, port);
+    }
+
+    int host_ffm_connect_addr(int fd, const(ubyte)* ip, int isV6, int port)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.connectAddr(g_rt.shards[s], fd, ip, isV6, port, rtClockMs());
+    }
+
+    long host_ffm_sendto_meta(int fd, const(ubyte)* data, size_t len, const(FfmUdpMeta)* meta)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        immutable ulong nowMs = rtClockMs();
+        g_rt.shards[s].setClockUs(rtClockUs());
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+            return HostFfmOps.sendToMeta(g_rt.shards[s], g_rt.xdpQueues[s], fd,
+                    data, len, meta, nowMs, 1);
+        return HostFfmOps.sendToMeta(g_rt.shards[s], g_rt.fdQueues[s], fd, data, len, meta, nowMs, 1);
+    }
+
+    long host_ffm_recvfrom_meta(int fd, ubyte* buf, size_t len, FfmUdpMeta* meta)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.recvFromMeta(g_rt.shards[s], fd, buf, len, meta);
+    }
+
+    int host_ffm_set_sockopt(int fd, int level, int opt, const(void)* val, size_t len)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.setSockopt(g_rt.shards[s], fd, level, opt, val, len);
+    }
+
+    int host_ffm_get_mtu(int fd)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.getMtu(g_rt.shards[s], fd);
     }
 
     /// Starts an active open on fd toward big-endian ipBe and host-order
@@ -1715,8 +1795,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
 
     FfmAbiTable ops;
     ops.magic = NK_FFM_MAGIC;
-    ops.version_ = NK_FFM_VERSION_6;
-    ops.structSize = cast(uint) NK_FFM_V6_SIZE;
+    ops.version_ = NK_FFM_VERSION_7;
+    ops.structSize = cast(uint) NK_FFM_V7_SIZE;
     ops.ping = &host_ffm_ping;
     ops.sumBytes = &host_ffm_sum_bytes;
     ops.clockMs = &host_ffm_clock_ms;
@@ -1745,6 +1825,13 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     ops.localAddr = &host_ffm_local_addr;
     ops.setReuse = &host_ffm_set_reuse;
     ops.pendingBytes = &host_ffm_pending_bytes;
+    ops.socketUdp = &host_ffm_socket_udp;
+    ops.bindAddr = &host_ffm_bind_addr;
+    ops.connectAddr = &host_ffm_connect_addr;
+    ops.sendtoMeta = &host_ffm_sendto_meta;
+    ops.recvfromMeta = &host_ffm_recvfrom_meta;
+    ops.setSockopt = &host_ffm_set_sockopt;
+    ops.getMtu = &host_ffm_get_mtu;
 
     if (netkraft_ffm_register(&ops) != 0)
     {

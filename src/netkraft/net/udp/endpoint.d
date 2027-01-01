@@ -203,6 +203,9 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         {
             if (arena_ !is null)
                 return true;
+            // Shards may live in zeroed raw memory without D field initializers.
+            if (ringPkts_ == 0)
+                ringPkts_ = UDP_RING_PKTS_DEFAULT;
             if (!ringSet_)
             {
                 // NETKRAFT_UDP_RING_PKTS: power of 2 in 16..4096. Invalid
@@ -755,6 +758,8 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         foreach (step; 0 .. RANGE)
         {
             ushort port = nextEphemeral;
+            if (port < UDP_EPHEMERAL_FIRST) // zeroed raw shard memory
+                port = UDP_EPHEMERAL_FIRST;
             nextEphemeral = port == UDP_EPHEMERAL_LAST ? UDP_EPHEMERAL_FIRST : cast(ushort)(port + 1);
             bool inUse = false;
             foreach (ref s; sockets)
