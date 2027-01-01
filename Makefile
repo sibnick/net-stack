@@ -410,7 +410,7 @@ $(HOST_XDP_BIN): $(SRCS) $(HOST_SRCS) $(XDP_BPF_OBJ)
 
 test-host: $(HOST_BIN) $(HOST_XDP_BIN)
 
-# Standalone multi-shard HostShardRuntime FFM v4 test (ticket 55a19fe866).
+# Standalone multi-shard HostShardRuntime FFM v5 test (ticket 55a19fe866).
 test-host-ffm:
 	@mkdir -p $(BUILD_DIR)
 	$(LDC2) $(TEST_DFLAGS) -main $(SRCS) tests/netkraft/host_ffm_linux.d -of=$(BUILD_DIR)/netkraft_host_ffm

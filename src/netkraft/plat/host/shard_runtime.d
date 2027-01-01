@@ -1,4 +1,4 @@
-/// Multi-shard Linux host runtime exporting all 24 FFM v4 ABI slots.
+/// Multi-shard Linux host runtime exporting all 26 FFM v5 ABI slots.
 ///
 /// Allocates SocketShardT!ServeLimits[1..16] and backend queues once at
 /// startup via mmap (+ MADV_HUGEPAGE hint) to avoid static .bss bloat while
@@ -20,7 +20,7 @@ import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.time : nanosleep, timespec;
 import core.sys.posix.unistd : close, ftruncate, getpid, read, unlink, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC,
-    NK_FFM_V4_SIZE, NK_FFM_VERSION_4, beToIpv4, ipv4ToBe;
+    NK_FFM_V5_SIZE, NK_FFM_VERSION_5, beToIpv4, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
 import netkraft.meta.config : CongestionAlgo, ScaleLimits, ServeLimits, SocketLimits;
@@ -28,16 +28,15 @@ import netkraft.net.flow_steer : FlowSteerConfig, MAX_FLOW_SHARDS;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.net.ipv6.dispatch : Ipv6Config;
 import netkraft.net.ipv6.route : isZeroIp6;
-import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, XdpStatistics, MAP_ANONYMOUS,
-    MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE;
-import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice,
-    openTapDevice;
+import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, XdpStatistics,
+    MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE;
+import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice, openTapDevice;
 import netkraft.plat.host.fd_queue : FdQueue;
 import netkraft.plat.host.netlink_sync : NetlinkEvent, NetlinkSync, NetlinkSyncBus;
 import netkraft.plat.host.pcap_tap : PCAP_DEFAULT_MAX_BYTES, PCAP_DEFAULT_SNAPLEN, PcapTap;
 import netkraft.plat.host.time : monotonicNs;
-import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo, XdpAttachBackend, XdpSteer,
-    discoverHostIf;
+import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo,
+    XdpAttachBackend, XdpSteer, discoverHostIf;
 import netkraft.posix.shard : ArpPropagationBus, NdpPropagationBus, SocketShardT;
 
 @safe @nogc nothrow:
@@ -151,7 +150,7 @@ private enum int MADV_HUGEPAGE = 14;
 private enum int EFD_NONBLOCK = 0x800;
 private enum int EFD_CLOEXEC = 0x80000;
 private enum size_t PAGE_SIZE = 4096;
-private enum void* MAP_FAILED = cast(void*) -1;
+private enum void* MAP_FAILED = cast(void*)-1;
 
 private extern (C) @nogc nothrow
 {
@@ -173,8 +172,7 @@ private void* allocArena(size_t bytes, out size_t mappedBytes, bool tryHugepage)
     if (bytes == 0)
         return null;
     immutable size_t rounded = roundUpPage(bytes);
-    void* p = mmap(null, rounded, PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* p = mmap(null, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED)
         return null;
     if (tryHugepage)
@@ -342,7 +340,7 @@ private void drainEventFd(int fd) @trusted
 }
 
 // ---------------------------------------------------------------------------
-// 24 FFM v4 ABI callbacks
+// 26 FFM v5 ABI callbacks
 // ---------------------------------------------------------------------------
 
 private extern (C) @trusted @nogc nothrow
@@ -464,18 +462,15 @@ private extern (C) @trusted @nogc nothrow
         for (int s = 1; s < cast(int) g_rt.activeShards; s++)
         {
             immutable int lfd = g_rt.ipv6Active
-                ? HostFfmOps.socketTcpV6(g_rt.shards[s])
-                : HostFfmOps.socketTcp(g_rt.shards[s]);
+                ? HostFfmOps.socketTcpV6(g_rt.shards[s]) : HostFfmOps.socketTcp(g_rt.shards[s]);
             if (lfd < 0)
             {
                 closeSecondaryListeners(s);
                 return lfd;
             }
-            immutable int brc = hasV6Local
-                ? (useV6Any
-                    ? HostFfmOps.bindV6Any(g_rt.shards[s], lfd, port)
-                    : HostFfmOps.bindV6(g_rt.shards[s], lfd, lip6, port))
-                : HostFfmOps.bind(g_rt.shards[s], lfd, ipBe, port);
+            immutable int brc = hasV6Local ? (useV6Any ? HostFfmOps.bindV6Any(g_rt.shards[s],
+                    lfd, port) : HostFfmOps.bindV6(g_rt.shards[s], lfd, lip6, port)) : HostFfmOps.bind(g_rt.shards[s],
+                    lfd, ipBe, port);
             if (brc != 0)
             {
                 closeFdOnShard(s, lfd);
@@ -492,8 +487,7 @@ private extern (C) @trusted @nogc nothrow
             g_rt.listenFds[s] = lfd;
         }
 
-        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && lport != 0
-                && g_rt.steer.isAttached())
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && lport != 0 && g_rt.steer.isAttached())
         {
             if (!g_rt.steer.addTcpPort(lport))
             {
@@ -539,7 +533,8 @@ private extern (C) @trusted @nogc nothrow
         immutable ulong nowMs = rtClockMs();
         g_rt.shards[s].setClockUs(rtClockUs());
         if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
-            return HostFfmOps.send(g_rt.shards[s], g_rt.xdpQueues[s], fd, data, len, nowMs, flushNow);
+            return HostFfmOps.send(g_rt.shards[s], g_rt.xdpQueues[s], fd, data,
+                    len, nowMs, flushNow);
         return HostFfmOps.send(g_rt.shards[s], g_rt.fdQueues[s], fd, data, len, nowMs, flushNow);
     }
 
@@ -579,6 +574,38 @@ private extern (C) @trusted @nogc nothrow
         if (s < 0)
             return 0;
         return HostFfmOps.ready(g_rt.shards[s], fd);
+    }
+
+    /// Starts an active open on fd toward big-endian ipBe and host-order
+    /// port (FFM v5 slot 24). Routes to the owning shard, stages the SYN
+    /// on that shard's queue, and flushes it. Maps the in-progress TCP
+    /// handshake to -EINPROGRESS (-115), like connect(2) on a
+    /// non-blocking socket. Thread affinity matches host_ffm_send.
+    int host_ffm_connect(int fd, uint ipBe, int port)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        immutable ulong nowMs = rtClockMs();
+        g_rt.shards[s].setClockUs(rtClockUs());
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+            return HostFfmOps.connect(g_rt.shards[s], g_rt.xdpQueues[s], fd, ipBe, port, nowMs, 1);
+        return HostFfmOps.connect(g_rt.shards[s], g_rt.fdQueues[s], fd, ipBe, port, nowMs, 1);
+    }
+
+    /// Reports the sticky per-fd error as a positive errno (FFM v5 slot
+    /// 25), 0 when none, -22 for a non-socket fd. Carries ECONNREFUSED
+    /// and ETIMEDOUT from a failed connect and ECONNRESET from a reset.
+    int host_ffm_so_error(int fd)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.soError(g_rt.shards[s], fd);
     }
 
     int host_ffm_flush_tx()
@@ -725,15 +752,15 @@ private extern (C) @trusted @nogc nothrow
         }
 
         immutable ulong nowNs = monotonicNs();
-        ulong deadlineNs = cast(ulong) timeoutNs > ulong.max - nowNs
-            ? ulong.max : nowNs + cast(ulong) timeoutNs;
+        ulong deadlineNs = cast(ulong) timeoutNs > ulong.max - nowNs ? ulong.max
+            : nowNs + cast(ulong) timeoutNs;
 
         // Bound sleep by the earliest armed TCP or 2MSL timer on this shard.
         immutable ulong tMs = g_rt.shards[shard].nextTimerDeadlineMs();
         if (tMs != ulong.max)
         {
-            immutable ulong timerOffNs = tMs > ulong.max / 1_000_000UL
-                ? ulong.max : tMs * 1_000_000UL;
+            immutable ulong timerOffNs = tMs > ulong.max / 1_000_000UL ? ulong.max
+                : tMs * 1_000_000UL;
             immutable ulong timerNs = timerOffNs > ulong.max - g_rt.startNs
                 ? ulong.max : g_rt.startNs + timerOffNs;
             if (timerNs <= nowNs)
@@ -747,8 +774,8 @@ private extern (C) @trusted @nogc nothrow
         if (pUs != ulong.max)
         {
             immutable ulong pOffNs = pUs > ulong.max / 1_000UL ? ulong.max : pUs * 1_000UL;
-            immutable ulong pNs = pOffNs > ulong.max - g_rt.startNs
-                ? ulong.max : g_rt.startNs + pOffNs;
+            immutable ulong pNs = pOffNs > ulong.max - g_rt.startNs ? ulong.max
+                : g_rt.startNs + pOffNs;
             if (pNs <= nowNs)
                 return 1;
             if (pNs < deadlineNs)
@@ -787,8 +814,7 @@ private extern (C) @trusted @nogc nothrow
         if (g_rt.spinUs > 0)
         {
             immutable ulong spinBudgetNs = cast(ulong) g_rt.spinUs * 1_000UL;
-            immutable ulong spinEnd = spinBudgetNs > ulong.max - nowNs
-                ? deadlineNs
+            immutable ulong spinEnd = spinBudgetNs > ulong.max - nowNs ? deadlineNs
                 : (nowNs + spinBudgetNs < deadlineNs ? nowNs + spinBudgetNs : deadlineNs);
             while (monotonicNs() < spinEnd)
             {
@@ -944,7 +970,7 @@ export extern (C) uint netkraft_host_abi_version() @safe @nogc nothrow
     return NK_HOST_ABI_VERSION;
 }
 
-/// Starts the Linux multi-shard host runtime, registers FFM v4, and returns
+/// Starts the Linux multi-shard host runtime, registers FFM v5, and returns
 /// the registered ABI table pointer. Returns null on error.
 export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfig)* cfg) @trusted @nogc nothrow
 {
@@ -977,10 +1003,17 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     if (cfg.backend != NK_HOST_BACKEND_LOOPBACK && devName.length == 0)
         return null;
 
-    ubyte[4] ip = cfg.ip_be != 0 ? beToIpv4(cfg.ip_be) : cast(ubyte[4])[10, 88, 0, 2];
-    ubyte[4] netmask = cfg.netmask_be != 0 ? beToIpv4(cfg.netmask_be) : cast(ubyte[4])[255, 255, 255, 0];
-    ubyte[4] gw = cfg.gw_be != 0 ? beToIpv4(cfg.gw_be) : cast(ubyte[4])[10, 88, 0, 1];
-    ubyte[6] mac = cfg.has_mac != 0 ? cfg.mac : cast(ubyte[6])[0x02, 0, 0, 0, 0, 2];
+    ubyte[4] ip = cfg.ip_be != 0 ? beToIpv4(cfg.ip_be) : cast(ubyte[4])[
+        10, 88, 0, 2
+    ];
+    ubyte[4] netmask = cfg.netmask_be != 0
+        ? beToIpv4(cfg.netmask_be) : cast(ubyte[4])[255, 255, 255, 0];
+    ubyte[4] gw = cfg.gw_be != 0 ? beToIpv4(cfg.gw_be) : cast(ubyte[4])[
+        10, 88, 0, 1
+    ];
+    ubyte[6] mac = cfg.has_mac != 0 ? cfg.mac : cast(ubyte[6])[
+        0x02, 0, 0, 0, 0, 2
+    ];
     ubyte[16] ip6;
     ubyte prefixLen6 = 64;
     ubyte[16] gw6;
@@ -1109,9 +1142,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             g_rt.netlinkActive = true;
         }
     }
-    immutable FlowSteerConfig steerCfg = (cfg.backend == NK_HOST_BACKEND_AF_XDP && nq > 1)
-        ? FlowSteerConfig.hardwareTrust()
-        : FlowSteerConfig.defaultSoftware();
+    immutable FlowSteerConfig steerCfg = (cfg.backend == NK_HOST_BACKEND_AF_XDP && nq > 1) ? FlowSteerConfig
+        .hardwareTrust() : FlowSteerConfig.defaultSoftware();
 
     immutable size_t arenaLen = cast(size_t) HostShardLimits.maxTcp * cast(size_t) ringBytes;
     foreach (ushort s; 0 .. nq)
@@ -1124,10 +1156,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         g_rt.txArenas[s] = cast(ubyte*) allocArena(arenaLen, g_rt.txArenaBytes[s], true);
         g_rt.rxArenas[s] = cast(ubyte*) allocArena(arenaLen, g_rt.rxArenaBytes[s], true);
         if (g_rt.txArenas[s] is null || g_rt.rxArenas[s] is null
-                || !g_rt.shards[s].attachRingArenas(
-                    g_rt.txArenas[s][0 .. arenaLen],
-                    g_rt.rxArenas[s][0 .. arenaLen],
-                    ringBytes))
+                || !g_rt.shards[s].attachRingArenas(g_rt.txArenas[s][0 .. arenaLen],
+                    g_rt.rxArenas[s][0 .. arenaLen], ringBytes))
         {
             netkraft_host_shutdown();
             return null;
@@ -1188,8 +1218,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         }
         const(char)* bpfEnv = getenv("NETKRAFT_BPF_OBJ");
         const(char)[] bpfPath = bpfEnv !is null && bpfEnv[0] != '\0'
-            ? bpfEnv[0 .. strlen(bpfEnv)]
-            : DEFAULT_XDP_BPF_OBJ;
+            ? bpfEnv[0 .. strlen(bpfEnv)] : DEFAULT_XDP_BPF_OBJ;
         if (!g_rt.steer.attach(devName, bpfPath, g_rt.localIpBe, false))
         {
             netkraft_host_shutdown();
@@ -1232,8 +1261,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         {
             foreach (ushort s; 0 .. nq)
             {
-                if (!g_rt.fdDevs[s].openLoopback()
-                        || !g_rt.fdQueues[s].init(&g_rt.fdDevs[s], s))
+                if (!g_rt.fdDevs[s].openLoopback() || !g_rt.fdQueues[s].init(&g_rt.fdDevs[s], s))
                 {
                     netkraft_host_shutdown();
                     return null;
@@ -1262,8 +1290,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
 
     FfmAbiTable ops;
     ops.magic = NK_FFM_MAGIC;
-    ops.version_ = NK_FFM_VERSION_4;
-    ops.structSize = cast(uint) NK_FFM_V4_SIZE;
+    ops.version_ = NK_FFM_VERSION_5;
+    ops.structSize = cast(uint) NK_FFM_V5_SIZE;
     ops.ping = &host_ffm_ping;
     ops.sumBytes = &host_ffm_sum_bytes;
     ops.clockMs = &host_ffm_clock_ms;
@@ -1287,6 +1315,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     ops.wakeupShard = &host_ffm_wakeup_shard;
     ops.flushTxShard = &host_ffm_flush_tx_shard;
     ops.shutdownWr = &host_ffm_shutdown_wr;
+    ops.connect = &host_ffm_connect;
+    ops.soError = &host_ffm_so_error;
 
     if (netkraft_ffm_register(&ops) != 0)
     {
@@ -1435,12 +1465,12 @@ export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
     }
     foreach (s; 0 .. HOST_MAX_SHARDS)
     {
-        if (g_rt.txArenas[s] !is null)
+        if (g_rt.txArenas[s]!is null)
         {
             freeArena(g_rt.txArenas[s], g_rt.txArenaBytes[s]);
             g_rt.txArenas[s] = null;
         }
-        if (g_rt.rxArenas[s] !is null)
+        if (g_rt.rxArenas[s]!is null)
         {
             freeArena(g_rt.rxArenas[s], g_rt.rxArenaBytes[s]);
             g_rt.rxArenas[s] = null;
@@ -1461,7 +1491,7 @@ export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
 
 private ulong loadRelaxedU64(ref const ulong v) @trusted @nogc nothrow
 {
-    return atomicLoad!(MemoryOrder.raw)(*cast(shared const(ulong)*) &v);
+    return atomicLoad!(MemoryOrder.raw)(*cast(shared const(ulong)*)&v);
 }
 
 private void fillStatsInto(NetkraftHostStats* dst) @trusted @nogc nothrow
@@ -1506,8 +1536,8 @@ private void fillStatsInto(NetkraftHostStats* dst) @trusted @nogc nothrow
             {
                 ds.xdp_tx_invalid_descs = xst.tx_invalid_descs > uint.max
                     ? uint.max : cast(uint) xst.tx_invalid_descs;
-                ds.xdp_rx_ring_full = xst.rx_ring_full > uint.max
-                    ? uint.max : cast(uint) xst.rx_ring_full;
+                ds.xdp_rx_ring_full = xst.rx_ring_full > uint.max ? uint.max
+                    : cast(uint) xst.rx_ring_full;
             }
             else
             {

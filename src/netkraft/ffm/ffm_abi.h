@@ -19,7 +19,8 @@ extern "C" {
 #define NK_FFM_VERSION_2       2u
 #define NK_FFM_VERSION_3       3u
 #define NK_FFM_VERSION_4       4u
-#define NK_FFM_VERSION         NK_FFM_VERSION_4
+#define NK_FFM_VERSION_5       5u
+#define NK_FFM_VERSION         NK_FFM_VERSION_5
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 #define NK_FFM_READY_READABLE  1
@@ -32,6 +33,7 @@ extern "C" {
  * v2 (176 bytes): v1 + shard-aware slots 16..19 (32B).
  * v3 (192 bytes): v2 + wait/wakeup slots 20..21 (16B).
  * v4 (208 bytes): v3 + flush_tx_shard/shutdown_wr slots 22..23 (16B).
+ * v5 (224 bytes): v4 + connect/so_error slots 24..25 (16B).
  */
 struct netkraft_ffm_abi {
 	uint64_t magic;
@@ -75,6 +77,14 @@ struct netkraft_ffm_abi {
 	/* Slot 22..23 (v4): per-shard TX flush and TCP half-close (SHUT_WR) */
 	int (*flush_tx_shard)(int shard);
 	int (*shutdown_wr)(int fd);
+
+	/* Slot 24..25 (v5): active open and sticky error report.
+	 * connect maps ip_be like bind: a big-endian numeric IPv4 address
+	 * (MSB = first octet). A TCP handshake in progress reports
+	 * -EINPROGRESS (-115). so_error reports the sticky per-fd error as
+	 * a positive errno (ECONNREFUSED, ETIMEDOUT, ECONNRESET) or 0. */
+	int (*connect)(int fd, uint32_t ip_be, int port);
+	int (*so_error)(int fd);
 };
 
 /* Registers the caller's FFM callback table inside libnetkraft.

@@ -1,6 +1,6 @@
-/// Multi-shard Linux HostShardRuntime and FFM v4 C ABI tests.
+/// Multi-shard Linux HostShardRuntime and FFM v5 C ABI tests.
 ///
-/// Exercises all 24 slots of struct netkraft_ffm_abi v4 across 4 loopback
+/// Exercises all 26 slots of struct netkraft_ffm_abi v5 across 4 loopback
 /// shards, validates multi-threaded wait_shard / wakeup_shard under TSan,
 /// and verifies netkraft_host_init_from_env() + clean shutdown/re-init.
 module netkraft.host_ffm_linux;
@@ -9,12 +9,10 @@ import core.atomic : MemoryOrder, atomicLoad, atomicStore;
 import core.sys.posix.stdlib : setenv, unsetenv;
 import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
 import core.sys.posix.time : nanosleep, timespec;
-import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V4_SIZE,
-    NK_FFM_VERSION_4, ipv4ToBe;
+import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V5_SIZE, NK_FFM_VERSION_5, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_is_active;
 import netkraft.plat.host.shard_runtime : HostFfmOps, NK_HOST_BACKEND_LOOPBACK,
-    NetkraftHostConfig, netkraft_host_init, netkraft_host_init_from_env,
-    netkraft_host_shutdown;
+    NetkraftHostConfig, netkraft_host_init, netkraft_host_init_from_env, netkraft_host_shutdown;
 import netkraft.plat.host.time : monotonicNs;
 
 private struct WaitArg
@@ -45,7 +43,7 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     nanosleep(&req, null);
 }
 
-@("HostShardRuntime: all 24 FFM v4 slots across 4 loopback shards")
+@("HostShardRuntime: all 26 FFM v5 slots across 4 loopback shards")
 @trusted unittest
 {
     netkraft_host_shutdown();
@@ -69,8 +67,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
     assert(abi !is null);
     assert(abi.magic == NK_FFM_MAGIC);
-    assert(abi.version_ == NK_FFM_VERSION_4);
-    assert(abi.structSize == NK_FFM_V4_SIZE);
+    assert(abi.version_ == NK_FFM_VERSION_5);
+    assert(abi.structSize == NK_FFM_V5_SIZE);
 
     // Double init refused while running.
     assert(netkraft_host_init(&cfg) is null);
@@ -114,6 +112,13 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.send(999999, bytes.ptr, bytes.length, 1) == -22);
     assert(abi.shutdownWr(999999) == -22);
     assert(abi.ready(lfd) >= 0);
+    // Slots 24..25 (v5): argument and fd validation. The loopback
+    // connect lifecycle has its own unittest below.
+    assert(abi.connect(lfd, 0x0A580002, -1) == -22);
+    assert(abi.connect(lfd, 0x0A580002, 70000) == -22);
+    assert(abi.connect(999999, 0x0A580002, 7000) == -22);
+    assert(abi.soError(999999) == -22);
+    assert(abi.soError(lfd) == 0);
     assert(abi.flushTx() >= 0);
     foreach (int s; 0 .. 4)
         assert(abi.flushTxShard(s) >= 0);
@@ -181,6 +186,126 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.waitShard(0, 5_000_000L) == 0);
 }
 
+@("HostShardRuntime: FFM v5 connect lifecycle on loopback")
+@trusted unittest
+{
+    import core.stdc.stdio : fprintf, stderr;
+
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 1;
+    cfg.spin_us = 10;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.connect !is null);
+    assert(abi.soError !is null);
+
+    static immutable ubyte[4] selfIp = [10, 88, 0, 2];
+    immutable uint selfBe = ipv4ToBe(selfIp);
+
+    // Bad-fd and bad-argument paths answer before any state moves.
+    immutable int lfd = abi.socketTcp();
+    assert(lfd >= 0);
+    assert(abi.bind(lfd, 0, 4100) == 0);
+    assert(abi.listen(lfd, 16) == 0);
+    assert(abi.connect(999999, selfBe, 4100) == -22);
+    assert(abi.connect(lfd, selfBe, -5) == -22);
+    assert(abi.connect(lfd, selfBe, 70000) == -22);
+    assert(abi.soError(999999) == -22);
+
+    // Success: the client SYN loops back into the same stack, the
+    // listener answers, and the pump completes the handshake.
+    immutable int cfd = abi.socketTcp();
+    assert(cfd >= 0);
+    assert(abi.connect(cfd, selfBe, 4100) == -115); // -EINPROGRESS
+    assert(abi.soError(cfd) == 0);
+
+    bool established = false;
+    int sfd = -1;
+    int[16] ev;
+    foreach (nLoop; 0 .. 2000)
+    {
+        immutable int n = abi.pollEventsShard(0, ev.ptr, 8);
+        assert(n >= 0);
+        foreach (int k; 0 .. n)
+        {
+            immutable int fd = ev[k * 2];
+            immutable int mask = ev[k * 2 + 1];
+            if (fd == cfd && (mask & 2) != 0) // writable: connected
+                established = true;
+            if (fd == lfd && (mask & 1) != 0 && sfd < 0)
+                sfd = abi.accept(lfd, null, null);
+        }
+        if (established && sfd >= 0)
+            break;
+        sleepMs(1);
+    }
+    assert(established); // completion reports writable
+    assert(sfd >= 0);
+    assert(abi.soError(cfd) == 0);
+    uint pip;
+    int pport;
+    assert(abi.accept(lfd, &pip, &pport) == -11); // backlog drained
+    immutable int afd = sfd;
+
+    ubyte[8] msg = [1, 2, 3, 4, 5, 6, 7, 8];
+    assert(abi.send(cfd, msg.ptr, msg.length, 1) == 8);
+    long got = -1;
+    ubyte[8] rx;
+    foreach (nLoop; 0 .. 2000)
+    {
+        abi.pollEventsShard(0, ev.ptr, 8);
+        got = abi.recv(afd, rx.ptr, rx.length);
+        if (got == 8)
+            break;
+        sleepMs(1);
+    }
+    assert(got == 8);
+    assert(rx == msg);
+    assert(abi.send(afd, msg.ptr, 1, 1) == 1);
+    got = -1;
+    foreach (nLoop; 0 .. 2000)
+    {
+        abi.pollEventsShard(0, ev.ptr, 8);
+        got = abi.recv(cfd, rx.ptr, rx.length);
+        if (got == 1)
+            break;
+        sleepMs(1);
+    }
+    assert(got == 1);
+
+    // Refused: no listener owns the port, the stack answers the
+    // looped SYN with RST, and soError reports ECONNREFUSED (111).
+    immutable int rfd = abi.socketTcp();
+    assert(rfd >= 0);
+    assert(abi.connect(rfd, selfBe, 4199) == -115);
+    int soerr = 0;
+    foreach (nLoop; 0 .. 5000)
+    {
+        abi.pollEventsShard(0, ev.ptr, 8);
+        soerr = abi.soError(rfd);
+        if (soerr != 0)
+            break;
+        sleepMs(1);
+    }
+    if (soerr == 0)
+        fprintf(stderr, "connect refused test: soError stayed 0\n");
+    assert(soerr == 111); // ECONNREFUSED
+    assert(abi.ready(rfd) & 4); // ERROR set
+    assert(abi.ready(rfd) & 1); // readable: drain the error
+
+    assert(abi.close(cfd) == 0);
+    assert(abi.close(afd) == 0);
+    assert(abi.close(rfd) == 0);
+    assert(abi.close(lfd) == 0);
+}
+
 @("RFC 7323 window scale: >80 KiB in flight with 256 KiB external rings")
 @trusted unittest
 {
@@ -190,8 +315,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     import netkraft.net.tcp.endpoint : TcpEndpointT;
     import netkraft.net.tcp.options : RcvOptions, parseOptions;
     import netkraft.net.udp.endpoint : UdpEndpointT;
-    import netkraft.net.wire.headers : ETH_HLEN, Ipv4Header, TcpHeader, parseIpv4Header,
-        parseTcpHeader;
+    import netkraft.net.wire.headers : ETH_HLEN, Ipv4Header, TcpHeader,
+        parseIpv4Header, parseTcpHeader;
     import netkraft.net.wire.slice : PacketSlice;
     import netkraft.posix.socket : SocketError, SocketTableT, SocketType;
 
@@ -214,10 +339,14 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(a !is null && b !is null);
     scope (exit)
     {
-        if (a.txMem !is null) free(a.txMem);
-        if (a.rxMem !is null) free(a.rxMem);
-        if (b.txMem !is null) free(b.txMem);
-        if (b.rxMem !is null) free(b.rxMem);
+        if (a.txMem !is null)
+            free(a.txMem);
+        if (a.rxMem !is null)
+            free(a.rxMem);
+        if (b.txMem !is null)
+            free(b.txMem);
+        if (b.rxMem !is null)
+            free(b.rxMem);
         free(a);
         free(b);
     }
@@ -235,8 +364,12 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     static immutable ubyte[6] macB = [0x02, 0, 0, 0, 0, 2];
 
     Ipv4Config cfgA, cfgB;
-    cfgA.localIp = ipA; cfgA.netmask = mask; cfgA.localMac = macA;
-    cfgB.localIp = ipB; cfgB.netmask = mask; cfgB.localMac = macB;
+    cfgA.localIp = ipA;
+    cfgA.netmask = mask;
+    cfgA.localMac = macA;
+    cfgB.localIp = ipB;
+    cfgB.netmask = mask;
+    cfgB.localMac = macB;
     assert(a.ip.init(cfgA) && b.ip.init(cfgB));
     a.ip.arp.update(ipB, macB, 0);
     b.ip.arp.update(ipA, macA, 0);
@@ -264,7 +397,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(l1 > ETH_HLEN + 20);
     {
         auto ps = PacketSlice(f1[ETH_HLEN .. l1]);
-        Ipv4Header iph; TcpHeader th;
+        Ipv4Header iph;
+        TcpHeader th;
         assert(parseIpv4Header(ps, iph) && parseTcpHeader(ps, th));
         immutable size_t optStart = ETH_HLEN + iph.headerLength() + 20;
         immutable size_t optEnd = ETH_HLEN + iph.headerLength() + th.headerLength();
@@ -278,7 +412,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(l2 > ETH_HLEN + 20);
     {
         auto ps = PacketSlice(f2[ETH_HLEN .. l2]);
-        Ipv4Header iph; TcpHeader th;
+        Ipv4Header iph;
+        TcpHeader th;
         assert(parseIpv4Header(ps, iph) && parseTcpHeader(ps, th));
         immutable size_t optStart = ETH_HLEN + iph.headerLength() + 20;
         immutable size_t optEnd = ETH_HLEN + iph.headerLength() + th.headerLength();
@@ -306,7 +441,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     {
         size_t wr = 0;
         l1 = 0;
-        immutable size_t chunk = (payload.length - sentTotal) > 4096 ? 4096 : (payload.length - sentTotal);
+        immutable size_t chunk = (payload.length - sentTotal) > 4096 ? 4096 : (
+                payload.length - sentTotal);
         auto err = a.tbl.send(cfd, payload[sentTotal .. sentTotal + chunk], t, f1[], wr, l1);
         assert(err == SocketError.ok && wr > 0);
         sentTotal += wr;
@@ -334,7 +470,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     foreach (_; 0 .. 32)
     {
         t += 200;
-        l1 = 0; l2 = 0;
+        l1 = 0;
+        l2 = 0;
         b.tbl.tickTimers(t, f2[], l2);
         if (l2 > 0)
         {
@@ -422,15 +559,23 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     static immutable ubyte[4] ip4S = [10, 93, 0, 2];
     static immutable ubyte[4] ip4C = [10, 93, 0, 1];
     static immutable ubyte[4] mask4 = [255, 255, 255, 0];
-    static immutable ubyte[16] ip6S = [0xFD, 0, 0, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-    static immutable ubyte[16] ip6C = [0xFD, 0, 0, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    static immutable ubyte[16] ip6S = [
+        0xFD, 0, 0, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+    ];
+    static immutable ubyte[16] ip6C = [
+        0xFD, 0, 0, 0x93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    ];
     static immutable ubyte[6] macS = [0x02, 0, 0, 0, 0, 0x02];
     static immutable ubyte[6] macC = [0x02, 0, 0, 0, 0, 0x01];
 
     Ipv4Config c4S = {localIp: ip4S, netmask: mask4, localMac: macS};
     Ipv4Config c4C = {localIp: ip4C, netmask: mask4, localMac: macC};
-    Ipv6Config c6S = {localIp: ip6S, prefixLen: 64, localMac: macS, skipDad: true};
-    Ipv6Config c6C = {localIp: ip6C, prefixLen: 64, localMac: macC, skipDad: true};
+    Ipv6Config c6S = {
+        localIp: ip6S, prefixLen: 64, localMac: macS, skipDad: true
+    };
+    Ipv6Config c6C = {
+        localIp: ip6C, prefixLen: 64, localMac: macC, skipDad: true
+    };
 
     assert((*srv).init(0, 1, c4S) && (*cli).init(0, 1, c4C));
     assert(srv.initV6(c6S) && cli.initV6(c6C));
@@ -454,7 +599,9 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     ubyte[ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN] synFrame;
     auto m = MutPacketSlice(synFrame[]);
     EthHeader eh;
-    eh.dstMac = macS; eh.srcMac = macC; eh.etherType = ETH_P_IPV6;
+    eh.dstMac = macS;
+    eh.srcMac = macC;
+    eh.etherType = ETH_P_IPV6;
     Ipv6Header ih;
     ih.setVerTcFlow(6, 0, 0);
     ih.payloadLength = TCP_HLEN_MIN;
@@ -463,9 +610,13 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     ih.srcAddr = ip6C;
     ih.dstAddr = ip6S;
     TcpHeader th;
-    th.srcPort(50000); th.dstPort(3000);
-    th.seqNum(1000); th.ackNum(0);
-    th.setDataOffset(5); th.flags = TCP_SYN; th.window(16384);
+    th.srcPort(50000);
+    th.dstPort(3000);
+    th.seqNum(1000);
+    th.ackNum(0);
+    th.setDataOffset(5);
+    th.flags = TCP_SYN;
+    th.window(16384);
     assert(writeEthHeader(m, eh) && writeIpv6Header(m, ih) && writeTcpHeader(m, th));
     writeU16BE(synFrame[ETH_HLEN + IPV6_HLEN + 16 .. ETH_HLEN + IPV6_HLEN + 18],
             tcpv6Checksum(ip6C, ip6S, synFrame[ETH_HLEN + IPV6_HLEN .. $]));

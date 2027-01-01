@@ -7,8 +7,8 @@ module netkraft.ffm.registry;
 
 import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
 import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V1_SIZE,
-    NK_FFM_V2_SIZE, NK_FFM_V3_SIZE, NK_FFM_V4_SIZE, NK_FFM_VERSION_1,
-    NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4;
+    NK_FFM_V2_SIZE, NK_FFM_V3_SIZE, NK_FFM_V4_SIZE, NK_FFM_V5_SIZE,
+    NK_FFM_VERSION_1, NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5;
 
 @safe @nogc nothrow:
 
@@ -77,10 +77,15 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
             copySize = NK_FFM_V3_SIZE;
             effVersion = NK_FFM_VERSION_3;
         }
-        else if (ops.version_ == 0 || ops.version_ == NK_FFM_VERSION_4)
+        else if (ops.version_ == NK_FFM_VERSION_4)
         {
             copySize = NK_FFM_V4_SIZE;
             effVersion = NK_FFM_VERSION_4;
+        }
+        else if (ops.version_ == 0 || ops.version_ == NK_FFM_VERSION_5)
+        {
+            copySize = NK_FFM_V5_SIZE;
+            effVersion = NK_FFM_VERSION_5;
         }
         else
         {
@@ -103,6 +108,8 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
             effVersion = NK_FFM_VERSION_3;
         else if (ops.structSize == NK_FFM_V4_SIZE)
             effVersion = NK_FFM_VERSION_4;
+        else if (ops.structSize == NK_FFM_V5_SIZE)
+            effVersion = NK_FFM_VERSION_5;
         else
         {
             atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
@@ -116,7 +123,7 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
         copySize = ops.structSize;
     }
 
-    ubyte* dst = cast(ubyte*) &g_nk_ffm_abi;
+    ubyte* dst = cast(ubyte*)&g_nk_ffm_abi;
     const(ubyte)* src = cast(const(ubyte)*) ops;
     foreach (i; 0 .. FfmAbiTable.sizeof)
         dst[i] = 0;
@@ -162,7 +169,7 @@ export extern (C) int netkraft_ffm_format_addr(char* buf, size_t bufLen) @truste
         return -1;
 
     static immutable char[16] HEX = "0123456789abcdef";
-    size_t addr = cast(size_t) &g_nk_ffm_abi;
+    size_t addr = cast(size_t)&g_nk_ffm_abi;
     char[20] tmp;
     size_t digits = 0;
     if (addr == 0)
@@ -286,15 +293,15 @@ version (unittest)
         assert(netkraft_ffm_register(&v3) == 0);
         assert(netkraft_ffm_get_abi().structSize == NK_FFM_V3_SIZE);
 
-        // Verify v4 default activate invokes custom hook and publish_env matches.
+        // Verify v5 default activate invokes custom hook and publish_env matches.
         resetFfmRegistryForTest();
         g_testHookCalls = 0;
         netkraft_ffm_set_activate_hook(&testActivateHook);
-        FfmAbiTable v4;
-        assert(netkraft_ffm_register(&v4) == 0);
+        FfmAbiTable v5;
+        assert(netkraft_ffm_register(&v5) == 0);
         got = netkraft_ffm_get_abi();
-        assert(got.version_ == NK_FFM_VERSION_4);
-        assert(got.structSize == NK_FFM_V4_SIZE);
+        assert(got.version_ == NK_FFM_VERSION_5);
+        assert(got.structSize == NK_FFM_V5_SIZE);
 
         assert(netkraft_ffm_format_addr(smallBuf.ptr, 3) == -1);
         immutable int len = netkraft_ffm_format_addr(smallBuf.ptr, smallBuf.length);
@@ -304,7 +311,9 @@ version (unittest)
         assert(netkraft_ffm_is_active() == 1);
         assert(g_testHookCalls == 1);
 
-        version (Unikraft) {}
+        version (Unikraft)
+        {
+        }
         else
         {
             assert(netkraft_ffm_publish_env() == 0);
@@ -313,6 +322,15 @@ version (unittest)
             foreach (i; 0 .. len + 1)
                 assert(envVal[i] == smallBuf[i]);
         }
+
+        // v4 tables with an explicit 208-byte stamp keep negotiating as v4.
+        resetFfmRegistryForTest();
+        FfmAbiTable v4Pin;
+        v4Pin.version_ = NK_FFM_VERSION_4;
+        v4Pin.structSize = cast(uint) NK_FFM_V4_SIZE;
+        assert(netkraft_ffm_register(&v4Pin) == 0);
+        assert(netkraft_ffm_get_abi().version_ == NK_FFM_VERSION_4);
+        assert(netkraft_ffm_get_abi().structSize == NK_FFM_V4_SIZE);
 
         // Caller-supplied activate overrides the default implementation.
         resetFfmRegistryForTest();

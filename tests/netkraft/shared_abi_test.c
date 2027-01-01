@@ -1,4 +1,4 @@
-/* Smoke test for build/libnetkraft.so C headers and FFM v4 registry ABI. */
+/* Smoke test for build/libnetkraft.so C headers and FFM v5 registry ABI. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stddef.h>
@@ -28,7 +28,7 @@ int main(void)
 	int addr_len;
 
 	/* Verify binary layout invariants across both C headers. */
-	assert(sizeof(struct netkraft_ffm_abi) == 208u);
+	assert(sizeof(struct netkraft_ffm_abi) == 224u);
 	assert(sizeof(struct netkraft_host_config) == 80u);
 	assert(sizeof(struct netkraft_shard_stats) == 80u);
 	assert(offsetof(struct netkraft_shard_stats, xdp_tx_invalid_descs) == 72u);
@@ -46,7 +46,7 @@ int main(void)
 	assert(netkraft_ffm_get_abi() == NULL);
 	assert(netkraft_ffm_is_active() == 0);
 
-	/* Register a v4 table and verify magic, version, and struct size stamps. */
+	/* Register a v5 table and verify magic, version, and struct size stamps. */
 	netkraft_ffm_set_activate_hook(test_activate_hook);
 	assert(netkraft_ffm_register(&ops) == 0);
 	assert(netkraft_ffm_register(&ops) == -1);
@@ -54,8 +54,8 @@ int main(void)
 	abi = netkraft_ffm_get_abi();
 	assert(abi != NULL);
 	assert(abi->magic == NK_FFM_MAGIC);
-	assert(abi->version == NK_FFM_VERSION_4);
-	assert(abi->struct_size == 208u);
+	assert(abi->version == NK_FFM_VERSION_5);
+	assert(abi->struct_size == 224u);
 	assert(abi->activate != NULL);
 
 	/* Format and publish NETKRAFT_FFM_TABLE and verify roundtrip pointer match. */
@@ -84,7 +84,7 @@ int main(void)
 	assert(setenv("NETKRAFT_STATS_PATH", stats_path, 1) == 0);
 	abi = netkraft_host_init(&hcfg);
 	assert(abi != NULL);
-	assert(abi->version == NK_FFM_VERSION_4);
+	assert(abi->version == NK_FFM_VERSION_5);
 	assert(abi->shard_count() == 2);
 	assert(abi->fd_stride() == 16448);
 
@@ -128,6 +128,15 @@ int main(void)
 	assert(abi->flush_tx_shard(1) >= 0);
 	assert(abi->wakeup_shard(1) == 0);
 	assert(abi->wait_shard(1, 5000000LL) == 1);
+
+	/* FFM v5 slots 24..25 smoke checks: argument and fd validation.
+	 * The loopback connect lifecycle lives in tests/netkraft/host_ffm_linux.d. */
+	assert(abi->connect(lfd, 0x0A580002u, -1) == -22);
+	assert(abi->connect(lfd, 0x0A580002u, 70000) == -22);
+	assert(abi->connect(999999, 0x0A580002u, 7000) == -22);
+	assert(abi->so_error(999999) == -22);
+	assert(abi->so_error(lfd) == 0);
+
 	assert(netkraft_host_shutdown() == 0);
 	assert(access(stats_path, F_OK) != 0);
 	unsetenv("NETKRAFT_STATS_PATH");
@@ -145,6 +154,6 @@ int main(void)
 	assert(netkraft_host_shutdown() == 0);
 
 	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard v2+v1 host runtime ok)\n",
-	       env_val, NK_FFM_VERSION_4, (unsigned)sizeof(struct netkraft_ffm_abi));
+	       env_val, NK_FFM_VERSION_5, (unsigned)sizeof(struct netkraft_ffm_abi));
 	return 0;
 }
