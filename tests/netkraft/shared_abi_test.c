@@ -91,6 +91,12 @@ int main(void)
 	int lfd = abi->socket_tcp();
 	assert(lfd >= 0);
 	assert(abi->bind(lfd, 0u, 3000) == 0);
+	/* ABI bind contract: ip_be is a big-endian value, MSB = first
+	 * octet. 10.88.0.2 is 0x0A580002. The loopback runtime owns it. */
+	int efd = abi->socket_tcp();
+	assert(efd >= 0);
+	assert(abi->bind(efd, 0x0A580002u, 3005) == 0);
+	assert(abi->close(efd) == 0);
 	assert(abi->listen(lfd, 64) == 0);
 	assert(abi->shard_listen_fd(0) == lfd);
 	assert(abi->shard_listen_fd(1) >= abi->fd_stride());

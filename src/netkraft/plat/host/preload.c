@@ -96,6 +96,8 @@ struct nk_fd_info {
 	uint8_t rd_shutdown;
 	uint8_t reserved[2];
 	int nk_fd;
+	/* local_ip_be and peer_ip_be store IPv4 in FFM ABI numeric form:
+	 * MSB = first octet. Convert with htonl() before writing a sockaddr. */
 	uint32_t local_ip_be;
 	uint16_t local_port;
 	uint16_t peer_port;
@@ -834,7 +836,9 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	if (addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
 		const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
 		port = ntohs(sin->sin_port);
-		ip_be = sin->sin_addr.s_addr;
+		/* FFM ABI contract: ip_be is a big-endian value, MSB = first octet.
+		 * s_addr holds network-order bytes, so convert to that numeric form. */
+		ip_be = ntohl(sin->sin_addr.s_addr);
 	} else if (addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
 		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
 		port = ntohs(sin6->sin6_port);
@@ -974,6 +978,7 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 			pthread_mutex_unlock(&g_nk_mu);
 
 			if (addr && addrlen) {
+				uint32_t pip_net = htonl(pip);
 				if (listener_v6 && *addrlen >= sizeof(struct sockaddr_in6)) {
 					struct sockaddr_in6 sin6;
 					memset(&sin6, 0, sizeof(sin6));
@@ -981,7 +986,7 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 					sin6.sin6_port = htons((uint16_t)pport);
 					sin6.sin6_addr.s6_addr[10] = 0xFF;
 					sin6.sin6_addr.s6_addr[11] = 0xFF;
-					memcpy(&sin6.sin6_addr.s6_addr[12], &pip, 4);
+					memcpy(&sin6.sin6_addr.s6_addr[12], &pip_net, 4);
 					memcpy(addr, &sin6, sizeof(sin6));
 					*addrlen = sizeof(sin6);
 				} else if (*addrlen >= sizeof(struct sockaddr_in)) {
@@ -989,7 +994,7 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 					memset(&sin, 0, sizeof(sin));
 					sin.sin_family = AF_INET;
 					sin.sin_port = htons((uint16_t)pport);
-					sin.sin_addr.s_addr = pip;
+					sin.sin_addr.s_addr = pip_net;
 					memcpy(addr, &sin, sizeof(sin));
 					*addrlen = sizeof(sin);
 				}
@@ -1527,7 +1532,7 @@ ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src,
 		memset(&sin, 0, sizeof(sin));
 		sin.sin_family = AF_INET;
 		sin.sin_port = htons(g_fds[fd].peer_port);
-		sin.sin_addr.s_addr = g_fds[fd].peer_ip_be;
+		sin.sin_addr.s_addr = htonl(g_fds[fd].peer_ip_be);
 		memcpy(src, &sin, sizeof(sin));
 		*srclen = sizeof(sin);
 	}
@@ -1854,6 +1859,7 @@ static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockadd
 	}
 	uint32_t ip_be = peer ? info->peer_ip_be : info->local_ip_be;
 	uint16_t port = peer ? info->peer_port : info->local_port;
+	uint32_t ip_net = htonl(ip_be);
 	if (info->is_ipv6 && *addrlen >= sizeof(struct sockaddr_in6)) {
 		struct sockaddr_in6 sin6;
 		memset(&sin6, 0, sizeof(sin6));
@@ -1862,7 +1868,7 @@ static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockadd
 		if (ip_be != 0) {
 			sin6.sin6_addr.s6_addr[10] = 0xFF;
 			sin6.sin6_addr.s6_addr[11] = 0xFF;
-			memcpy(&sin6.sin6_addr.s6_addr[12], &ip_be, 4);
+			memcpy(&sin6.sin6_addr.s6_addr[12], &ip_net, 4);
 		}
 		memcpy(addr, &sin6, sizeof(sin6));
 		*addrlen = sizeof(sin6);
@@ -1873,7 +1879,7 @@ static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockadd
 		memset(&sin, 0, sizeof(sin));
 		sin.sin_family = AF_INET;
 		sin.sin_port = htons(port);
-		sin.sin_addr.s_addr = ip_be;
+		sin.sin_addr.s_addr = ip_net;
 		memcpy(addr, &sin, sizeof(sin));
 		*addrlen = sizeof(sin);
 		return 0;
