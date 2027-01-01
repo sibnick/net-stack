@@ -6,6 +6,7 @@
 /// keep-alive timer clock (ticket 30c78c23e2).
 module netkraft.posix_shims;
 
+import netkraft.net.ipv4.arp : buildArpRequest;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.meta.config : CongestionAlgo, RuntimeLimits, SocketLimits, TestLimits;
 import netkraft.net.tcp.endpoint : TcpEndpoint, TcpEndpointT;
@@ -4732,4 +4733,52 @@ unittest
     // Both pending dials close cleanly.
     assert(e.tbl.close(b, 1200, txBuf[], txLen) == SocketError.ok);
     assert(e.tbl.close(a, 1201, txBuf[], txLen) == SocketError.ok);
+}
+
+@("TCP: an ARP resolve re-sends the waiting SYN on the next tick [ticket caf8f79b52]")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    // A dial whose ARP starts unresolved: the SYN waits, and the
+    // request leaves.
+    static immutable ubyte[4] coldIp = [10, 0, 2, 94];
+    static immutable ubyte[6] coldMac = [0x02, 0x00, 0x00, 0x00, 0x05, 0x94];
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    assert(e.tbl.connect(cli, coldIp, 7, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(txLen == 42);
+
+    // The neighbor teaches its MAC with its own ARP request. Old code
+    // kept the waiting SYN until the base 1 s retransmit (ticket
+    // caf8f79b52).
+    ubyte[64] arp;
+    size_t arpLen;
+    assert(buildArpRequest(coldIp, coldMac, e.localIp, arp[], arpLen));
+    e.tbl.ingest(arp[0 .. arpLen], 1050, txBuf[]);
+
+    // The resolve pulls the retransmit clock to the next tick: the
+    // SYN goes out now, not at the base retransmit second.
+    assert(e.tbl.tickTimers(1051, txBuf[], txLen) == 1);
+    assert(txBuf[12 .. 14] == cast(const(ubyte)[])[0x08, 0x00]);
+    assert(txBuf[23] == IPPROTO_TCP);
+    uint seq, ack;
+    ubyte flags;
+    tcpOf(txBuf[], seq, ack, flags);
+    assert((flags & TCP_SYN) != 0);
+
+    // The refused answer lands within the same tens of milliseconds,
+    // far below the floor the cold dial used to take.
+    immutable ushort cliPort = e.tbl.localPortOf(cli);
+    assert(cliPort > 0);
+    ubyte[1514] frame;
+    size_t n = makeTcpFrame(e.localMac, e.localMac, coldIp, e.localIp, 7,
+            cliPort, 0, 0, TCP_RST, 0, null, frame[]);
+    e.tbl.ingest(frame[0 .. n], 1055, txBuf[]);
+    assert(e.tbl.softError(cli) == SocketError.connRefused);
+
+    assert(e.tbl.close(cli, 1056, txBuf[], txLen) == SocketError.ok);
 }
