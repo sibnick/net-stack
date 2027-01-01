@@ -190,6 +190,74 @@ static void test_exact_bind_accept(void)
 	assert(close(lfd) == 0);
 }
 
+/* IPv6 bind fidelity (ticket c83b602236).
+ *
+ * The FFM ABI bind op carries a numeric IPv4 only. Before the fix,
+ * bind() on an AF_INET6 socket took the port, dropped the address,
+ * and promoted the fd to the wildcard. A server then listened on
+ * every local address and could not detect the change.
+ *
+ * Case 1 pins the fix: a specific IPv6 address must stay on the
+ * glibc path. The shim keeps the fd off NetKraft, so the kernel
+ * answers bind() and getsockname(). getsockname must report the
+ * exact address back. 2001:db8::1 belongs to no host here, so the
+ * test sets IPV6_FREEBIND first; the kernel then accepts the bind
+ * and keeps the address in its own socket state. A promoted fd
+ * would instead report an IPv4-mapped stack address built by the
+ * shim, so the byte-exact compare tells the two paths apart.
+ *
+ * Case 2 pins the kept behaviour: in6addr_any still promotes.
+ * Under a backend, the promoted fd reports the stack address,
+ * never ::. Port 3001 sits in every stage's NETKRAFT_PORTS set.
+ * Both sockets close before the main flow rebinds 3001.
+ */
+#define NK_IPV6_BIND_PORT 3001
+
+static void test_ipv6_bind_passthrough(void)
+{
+	int yes = 1;
+
+	/* Case 1: specific address stays kernel-side, byte-exact. */
+	int sfd = socket(AF_INET6, SOCK_STREAM, 0);
+	assert(sfd >= 0);
+	assert(setsockopt(sfd, IPPROTO_IPV6, IPV6_FREEBIND, &yes, sizeof(yes)) == 0);
+	struct sockaddr_in6 sa6 = {0};
+	sa6.sin6_family = AF_INET6;
+	sa6.sin6_port = htons(NK_IPV6_BIND_PORT);
+	assert(inet_pton(AF_INET6, "2001:db8::1", &sa6.sin6_addr) == 1);
+	assert(bind(sfd, (struct sockaddr *)&sa6, sizeof(sa6)) == 0);
+	struct sockaddr_in6 sgot = {0};
+	socklen_t slen = sizeof(sgot);
+	assert(getsockname(sfd, (struct sockaddr *)&sgot, &slen) == 0);
+	assert(sgot.sin6_family == AF_INET6);
+	assert(sgot.sin6_port == sa6.sin6_port);
+	assert(memcmp(&sgot.sin6_addr, &sa6.sin6_addr, sizeof(sa6.sin6_addr)) == 0);
+	assert(close(sfd) == 0);
+
+	/* Case 2: in6addr_any keeps the promoted wildcard bind. */
+	int wfd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(wfd >= 0);
+	struct sockaddr_in6 wa = {0};
+	wa.sin6_family = AF_INET6;
+	wa.sin6_port = htons(NK_IPV6_BIND_PORT);
+	assert(bind(wfd, (struct sockaddr *)&wa, sizeof(wa)) == 0);
+	struct sockaddr_in6 wgot = {0};
+	socklen_t wlen = sizeof(wgot);
+	assert(getsockname(wfd, (struct sockaddr *)&wgot, &wlen) == 0);
+	assert(wgot.sin6_family == AF_INET6);
+	assert(wgot.sin6_port == wa.sin6_port);
+	if (getenv("NETKRAFT_BACKEND")) {
+		/* Promoted: the shim reports the stack address, never ::. */
+		assert(memcmp(&wgot.sin6_addr, &in6addr_any,
+		              sizeof(wgot.sin6_addr)) != 0);
+	} else {
+		/* Pass-through: the kernel still reports the wildcard. */
+		assert(memcmp(&wgot.sin6_addr, &in6addr_any,
+		              sizeof(wgot.sin6_addr)) == 0);
+	}
+	assert(close(wfd) == 0);
+}
+
 /* Connect policy and lifecycle test (ticket 8aa97e859e).
  *
  * The preload routes connect() to NetKraft only when the destination
@@ -611,6 +679,7 @@ static void test_sockopt_transparency(int lfd)
 int main(void)
 {
 	test_exact_bind_accept();
+	test_ipv6_bind_passthrough();
 
 	int pfd[2];
 	assert(pipe(pfd) == 0);
