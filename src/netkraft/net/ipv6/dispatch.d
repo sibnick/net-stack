@@ -259,7 +259,8 @@ struct Ipv6Stack
     /// When `ndpPending` is true, `txFrameBuf[0 .. txLen]` holds a multicast NS frame.
     bool sendPacket(const ref ubyte[16] dstIp, ubyte nextHeader,
             const(ubyte)[] payload, ulong nowMs, ubyte[] txFrameBuf,
-            out size_t txLen, out bool ndpPending, const bool gso = false)
+            out size_t txLen, out bool ndpPending, const bool gso = false,
+            const ubyte tos = 0, const ubyte hopLimit = 0, const bool bypassPmtu = false)
     {
         txLen = 0;
         ndpPending = false;
@@ -280,7 +281,8 @@ struct Ipv6Stack
             auto route = routes.lookup(dstIp);
             if (!route.found)
                 return false;
-            effMtu = pmtu.getMtu(dstIp, route.mtu < config.mtu ? route.mtu : config.mtu, nowMs);
+            immutable ushort linkMtu = route.mtu < config.mtu ? route.mtu : config.mtu;
+            effMtu = bypassPmtu ? linkMtu : pmtu.getMtu(dstIp, linkMtu, nowMs);
 
             bool needMcastNs;
             if (!ndp.resolveForTx(route.nextHop, nowMs, dstMac, needMcastNs))
@@ -311,10 +313,10 @@ struct Ipv6Stack
         eth.etherType = ETH_P_IPV6;
 
         Ipv6Header ip;
-        ip.setVerTcFlow(6, 0, 0);
+        ip.setVerTcFlow(6, tos, 0);
         ip.payloadLength = cast(ushort) payload.length;
         ip.nextHeader = nextHeader;
-        ip.hopLimit = config.defaultHopLimit;
+        ip.hopLimit = hopLimit == 0 ? config.defaultHopLimit : hopLimit;
         ip.srcAddr = srcIp;
         ip.dstAddr = dstIp;
 

@@ -590,6 +590,7 @@ struct XdpSteer
     private XdpAttachBackend backend_;
     private bool nativeMode_;
     private ulong portArmFailures_;
+    private ushort[65536] udpPortRefs_; // UDP steer refcount per port [Ticket 8ed5a0d3cc]
 
     /// Returns true while the XDP steering program is attached.
     bool isAttached() const pure
@@ -897,9 +898,40 @@ struct XdpSteer
     }
 
     /// Steers UDP traffic destined to port into XSKMAP without clearing TCP.
+    /// Each call takes one reference. The UDP bit stays armed until the
+    /// matching removeUdpPort calls drop every reference. [Ticket 8ed5a0d3cc]
     bool addUdpPort(ushort port)
     {
-        return addPortBits(port, NK_XDP_PORT_UDP);
+        if (udpPortRefs_[port] == ushort.max)
+            return false;
+        if (udpPortRefs_[port] == 0 && !addPortBits(port, NK_XDP_PORT_UDP))
+            return false;
+        udpPortRefs_[port] += 1;
+        return true;
+    }
+
+    /// Drops one UDP reference on port. At zero references it clears only
+    /// the UDP bit, so a TCP steer on the same port stays armed.
+    bool removeUdpPort(ushort port) @trusted
+    {
+        if (udpPortRefs_[port] == 0)
+            return false;
+        udpPortRefs_[port] -= 1;
+        if (udpPortRefs_[port] != 0)
+            return true;
+        if (portsMapFd_ < 0 || bpf_.mapUpdate is null)
+            return false;
+        uint key = port;
+        ubyte cur = 0;
+        if (bpf_.mapLookup !is null)
+            bpf_.mapLookup(portsMapFd_, &key, &cur);
+        return setPort(port, clearPortMask(cur, NK_XDP_PORT_UDP));
+    }
+
+    /// Live UDP reference count for port.
+    ushort udpPortRefCount(ushort port) const
+    {
+        return udpPortRefs_[port];
     }
 
     /// Removes steering for port so traffic returns to the Linux kernel.
@@ -1061,5 +1093,6 @@ version (unittest)
         assert(steer.portArmFailures() == 1);
         assert(!steer.addUdpPort(8080));
         assert(steer.portArmFailures() == 2);
+        assert(steer.udpPortRefCount(8080) == 0 && !steer.removeUdpPort(8080));
     }
 }

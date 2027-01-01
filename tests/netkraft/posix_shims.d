@@ -223,17 +223,23 @@ unittest
 @("UDP: wouldBlock on an unresolved route and on an empty queue; queue cap")
 unittest
 {
-    // Unresolved ARP: the send reports wouldBlock and leaves an ARP
-    // request frame for the caller.
+    // Unresolved ARP: the send stages the ARP request, holds the datagram
+    // in UdpPendingTx, and returns ok. Once ARP resolves, flushOneUdpPending
+    // replays the held datagram. [Ticket 8ed5a0d3cc]
     static ShimEnv e;
     assert(e.setup(false));
     ubyte[1514] txBuf;
     size_t wrote, txLen;
     int cli = e.tbl.socket(SocketType.dgram);
     assert(e.tbl.sendTo(cli, e.peerIp, 53, cast(const(ubyte)[]) "dns", 5, txBuf[], wrote, txLen) == SocketError
-            .wouldBlock);
-    assert(wrote == 0 && txLen > 0); // ARP request written
+            .ok);
+    assert(wrote == 3 && txLen > 0); // ARP request written, datagram held
+    assert(e.tbl.udpPendingTxCount() == 1);
     assert(isWouldBlock(SocketError.wouldBlock));
+    static immutable ubyte[6] pmac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
+    e.stack.arp.update(e.peerIp, pmac, 10);
+    assert(e.tbl.flushOneUdpPending(10, txBuf[], txLen));
+    assert(txLen > 0 && e.tbl.udpPendingTxCount() == 0);
 
     // Bound queue: UDP_RX_QUEUE_LEN datagrams wait, the rest drop.
     static ShimEnv q;

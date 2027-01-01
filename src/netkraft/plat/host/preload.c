@@ -33,7 +33,7 @@
  * 2001:db8::/32, beside IPv4 ones. An AF_INET6 connect promotes when
  * the address is IPv4-mapped: the shim dials the embedded IPv4
  * through the connect op, exactly like an AF_INET connect. A true
- * IPv6 destination dials through the v7 connect6 slot when the
+ * IPv6 destination dials through the v8 connect6 slot when the
  * policy matches it and the published table carries the slot. The
  * slot reports the same EINPROGRESS, POLLOUT, and SO_ERROR contract
  * as the v4 connect op. Without the slot, or when the runtime runs
@@ -1542,7 +1542,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	/* Resolve the destination. AF_INET is the ABI's native shape. An
 	 * IPv4-mapped AF_INET6 destination carries that same numeric IPv4
 	 * and takes the identical dial path. A true IPv6 destination
-	 * dials through the v7 connect6 slot when the policy matches it
+	 * dials through the v8 connect6 slot when the policy matches it
 	 * and the table carries the slot (header, ticket ee381e295a). */
 	uint32_t dst_be;
 	uint16_t dst_port;
@@ -1594,7 +1594,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 
 	/* Policy: only destinations inside NETKRAFT_CONNECT_TARGETS reach
 	 * NetKraft. Everything else passes to glibc, like AF_UNIX does.
-	 * A true IPv6 dial needs the v7 connect6 slot: a table without
+	 * A true IPv6 dial needs the v8 connect6 slot: a table without
 	 * it, or a runtime without the v6 stack, keeps the kernel path
 	 * for that family (ticket ee381e295a). */
 	if (v6_true && (g_abi == NULL || g_abi->connect6 == NULL))
@@ -2791,7 +2791,7 @@ int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen)
 		return real_getsockname(fd, addr, addrlen);
 	pthread_mutex_lock(&g_nk_mu);
 	if (g_fds[fd].is_ipv6 && g_abi != NULL && g_abi->local_addr6 != NULL) {
-		/* v7 slot 30 answers in family: the socket's v6 or
+		/* v8 slot 37 answers in family: the socket's v6 or
 		 * IPv4-mapped endpoint, so an AF_INET6 socket sees an
 		 * AF_INET6 name (ticket ee381e295a). On an ABI error,
 		 * fall back to the cached view below. */
