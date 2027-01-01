@@ -346,12 +346,15 @@ test-fuzz: $(TAPNET_BIN)
 	@FUZZ_SECS=$(FUZZ_SECS) bash tests/conformance/suite.sh fuzz
 	@FUZZ_LABEL=gate bash tests/conformance/suites/fuzz/store.sh
 
-# Umbrella gate for the external groups (ticket 89e1009af9): tapnet,
-# packetdrill, tcpreq, and scapy. external.sh prints PASS, FAIL, or
-# SKIP per group and fails only on FAIL, so a machine without rootless
-# podman still exits 0 with a reason. The hermetic `make conformance`
-# gate is unchanged.
-conformance-external: $(TAPNET_BIN)
+# Umbrella gate for the external groups (tickets 89e1009af9 and
+# b22102463f): tapnet, packetdrill, tcpreq, scapy, scapy-v6,
+# packetdrill-v6, nginx-testnginx, and curl-sw. external.sh prints
+# PASS, FAIL, or SKIP per group and fails only on FAIL, so a machine
+# without rootless podman still exits 0 with a reason. The nginx and
+# curl groups run a preload arm, so libnetkraft.so joins the runner
+# binary as a prerequisite. The hermetic `make conformance` gate is
+# unchanged.
+conformance-external: $(TAPNET_BIN) $(SHARED_TARGET)
 	@bash tests/conformance/external.sh
 
 # QEMU tap variant (ticket 89e1009af9): the pinned Phase 6 unikernel

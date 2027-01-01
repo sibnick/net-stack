@@ -175,7 +175,7 @@ make test-security-spec
 make test-tsan
 make test-asan
 
-# Run Phase 7 external wire conformance suites (tapnet, packetdrill, tcpreq, scapy, scapy-v6, packetdrill-v6)
+# Run Phase 7 external wire conformance suites (tapnet, packetdrill, tcpreq, scapy, scapy-v6, packetdrill-v6, nginx-testnginx, curl-sw)
 make conformance-external
 
 # Run the frame mutation fuzzer (plain or ASan-instrumented)

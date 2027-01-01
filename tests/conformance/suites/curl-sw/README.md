@@ -85,6 +85,7 @@ regenerates against the pinned version only.
 
 ```
 make test-curl-suite            # host entry. SKIPs without podman or TUN
+make conformance-external       # umbrella group curl-sw, promoted 2027-01
 ```
 
 Host-side flow: `gate.sh` takes the shared tap lock, builds the image
@@ -92,6 +93,14 @@ when missing, runs `probe.sh`, then starts `run.sh` inside the
 container through `tests/conformance/run.sh`. Inside the container the
 driver copies the built curl tree to `/artifacts/curl-sw/work`,
 applies the patch, runs both arms, and prints the delta report.
+
+The suite is promoted (ticket b22102463f). `external.sh` lists
+`curl-sw` in its `groups` array, so the umbrella runs the same driver
+in the derived image behind the shared tap lock. The umbrella builds
+the image on demand, then probes it. A failed probe reports
+`SKIP curl-sw: <reason>` and the umbrella still exits 0. The
+standalone target stays unchanged. To demote the group, remove
+`curl-sw` from the `groups` array in `tests/conformance/external.sh`.
 
 Artifacts under `build/conformance/artifacts/curl-sw/`:
 
