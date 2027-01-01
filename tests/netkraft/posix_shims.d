@@ -4532,3 +4532,42 @@ unittest
     assert(cli2 >= 0);
     assert(e.tbl.bind(cli2, e.localIp, cliPort) == SocketError.ok);
 }
+
+@("TCP: a shortened connect budget ends the active open with a sticky timeout [ticket f77768f0d1]")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    // The budget knob drives the tt_conn_est deadline directly (ticket
+    // d54f7295cf). The table default stays TCPTV_KEEP_INIT, which the
+    // connect_1 pin above checks.
+    e.tbl.setConnectTimeoutMs(250);
+    assert(e.tbl.connectTimeoutMs() == 250);
+
+    // A dial to an on-link address whose ARP nobody answers.
+    static immutable ubyte[4] deadIp = [10, 0, 2, 98];
+    int cli = e.tbl.socket(SocketType.stream);
+    assert(cli >= 0);
+    assert(e.tbl.connect(cli, deadIp, 7, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    TcpState st;
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.SYN_SENT);
+
+    // One tick before the budget: the handshake is still alive.
+    e.tbl.tickTimers(1249, txBuf[], txLen);
+    assert(e.tbl.stateOf(cli, st) && st == TcpState.SYN_SENT);
+    assert(e.tbl.softError(cli) == SocketError.ok);
+
+    // The budget expiry runs the same path the 75 s default ends on
+    // (ticket f77768f0d1): a sticky timeout the descriptor reports.
+    e.tbl.tickTimers(1250, txBuf[], txLen);
+    assert(e.tbl.softError(cli) == SocketError.timeout);
+    assert((e.tbl.ready(cli) & READY_ERROR) != 0);
+    assert((e.tbl.ready(cli) & READY_READABLE) != 0);
+    assert(e.tbl.connectPoll(cli, 1251, txBuf[], txLen) == SocketError.timeout);
+
+    // The caller can still close the descriptor cleanly.
+    assert(e.tbl.close(cli, 1252, txBuf[], txLen) == SocketError.ok);
+}
