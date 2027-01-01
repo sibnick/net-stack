@@ -636,6 +636,68 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     }
     assert(got == 1);
 
+    // Audit ticket 06e3e8c9d8: a replica-accepted child reports the
+    // same endpoints a primary-path child reports. Under the documented
+    // ABI contract, a child of a wildcard listener keeps the wildcard
+    // numeric with the listener port; the preload layer resolves it to
+    // the stack address, pinned by the preload_test v6 mapped-endpoint
+    // checks. An explicit-bind child must report the bound bytes
+    // byte-exact through the replica path.
+    uint aip;
+    int aport;
+    assert(abi.localAddr(afd, &aip, &aport) == 0);
+    assert(aip == 0 && aport == 4320);
+    uint clip;
+    int cport;
+    assert(abi.localAddr(cfd, &clip, &cport) == 0);
+    assert(clip == 0 && cport != 0);
+
+    // Listener with an explicit bind: its shard-3 replica must keep the
+    // bound endpoint. A second flow accepts with peer out-parameters set.
+    immutable int lfdC = abi.socketTcp();
+    assert(lfdC >= 0);
+    assert(abi.bind(lfdC, selfBe, 4322) == 0);
+    assert(abi.listen(lfdC, 16) == 0);
+    immutable int replica3C = netkraft_host_listen_replica(lfdC, 3);
+    assert(replica3C >= 3 * HostFfmOps.FD_STRIDE && replica3C < 4 * HostFfmOps.FD_STRIDE);
+
+    immutable int cfd2 = netkraft_host_test_socket_on_shard(3);
+    assert(cfd2 >= 3 * HostFfmOps.FD_STRIDE && cfd2 < 4 * HostFfmOps.FD_STRIDE);
+    assert(abi.connect(cfd2, selfBe, 4322) == -115); // -EINPROGRESS
+    bool ready2 = false;
+    foreach (nLoop; 0 .. 5000)
+    {
+        foreach (int s; 0 .. 4)
+        {
+            immutable int n = abi.pollEventsShard(s, ev.ptr, 8);
+            assert(n >= 0);
+            foreach (int k; 0 .. n)
+            {
+                immutable int fd = ev[k * 2];
+                immutable int mask = ev[k * 2 + 1];
+                if (fd == replica3C && (mask & 1) != 0)
+                    ready2 = true;
+            }
+        }
+        if (ready2)
+            break;
+        sleepMs(1);
+    }
+    assert(ready2);
+    uint pip2;
+    int pport2;
+    immutable int afd2 = abi.accept(replica3C, &pip2, &pport2);
+    assert(afd2 >= 3 * HostFfmOps.FD_STRIDE && afd2 < 4 * HostFfmOps.FD_STRIDE);
+    uint clip2;
+    int cport2;
+    assert(abi.localAddr(cfd2, &clip2, &cport2) == 0);
+    assert(pip2 == selfBe && pport2 == cport2 && cport2 != 0);
+    assert(abi.localAddr(afd2, &aip, &aport) == 0);
+    assert(aip == selfBe && aport == 4322);
+
+    assert(abi.close(cfd2) == 0);
+    assert(abi.close(afd2) == 0);
+    assert(abi.close(lfdC) == 0);
     assert(abi.close(cfd) == 0);
     assert(abi.close(afd) == 0);
     assert(abi.close(cfdProbe) == 0);
