@@ -45,6 +45,7 @@ export NK_STACK_MAC="${stack_mac}" NK_PEER_IP="${peer_ip}"
 
 checks=(baseline_echo rst_offedge_challenge rst_edge_reset
         rst_offwindow_silent closed_port_rst listen_rst_stray_ack
+        listen_rst_flag_mix
         broadcast_no_answer
         bad_checksums malformed_ipv4 seq_overlap flag_edges
         paws_old_drop paws_wrap_accept syn_flood

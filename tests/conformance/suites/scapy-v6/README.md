@@ -25,5 +25,6 @@ Each check writes `<check>.pcap`, `<check>.frames.jsonl`, and `<check>.runner.lo
 8. `rst_rfc5961_v6`: RFC 5961 off-window, off-edge, and on-edge RST handling over IPv6.
 9. `closed_port_v6`: Closed TCPv6 port returns RST. Closed UDPv6 port returns ICMPv6 Port Unreachable (1/4).
 10. `listen_rst_stray_ack_v6`: A stray SYN,ACK at the live IPv6 listener answers a bare RST whose seq is the input ack (RFC 9293 3.10.7.2).
-11. `flag_edges_v6`: Multicast SYN, SYN+FIN, SYN+RST, bare ACK, and reserved-bit policy over IPv6.
-12. `dual_stack_isolation`: Concurrent IPv4 and IPv6 TCP echo sessions stay isolated.
+11. `listen_rst_flag_mix_v6`: FIN-only, no-flag, and ACK+FIN inputs at the live IPv6 listener answer the same reset fields as the closed-port rule; SYN+FIN stays silent (ticket 81d20a4f14).
+12. `flag_edges_v6`: Multicast SYN, SYN+FIN, SYN+RST, bare ACK, and reserved-bit policy over IPv6.
+13. `dual_stack_isolation`: Concurrent IPv4 and IPv6 TCP echo sessions stay isolated.
