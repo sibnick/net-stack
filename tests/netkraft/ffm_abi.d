@@ -6,8 +6,9 @@ import core.stdc.string : memset;
 import netkraft.ffm.abi : beToIpv4, FfmAbiTable, FfmShardOpsT, ipv4ToBe,
     mapFfmSocketError, NK_FFM_MAGIC, NK_FFM_READY_ERROR,
     NK_FFM_READY_READABLE,
-    NK_FFM_READY_WRITABLE, NK_FFM_V1_SIZE, NK_FFM_V2_SIZE, NK_FFM_V3_SIZE, NK_FFM_V4_SIZE,
-    NK_FFM_V5_SIZE, NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5;
+    NK_FFM_READY_WRITABLE, NK_FFM_V1_SIZE, NK_FFM_V2_SIZE, NK_FFM_V3_SIZE,
+    NK_FFM_V4_SIZE, NK_FFM_V5_SIZE, NK_FFM_V6_SIZE,
+    NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5, NK_FFM_VERSION_6;
 import netkraft.meta.config : TestLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
@@ -123,12 +124,14 @@ import netkraft.posix.socket : SocketError;
         static assert(NK_FFM_VERSION_3 == 3u);
         static assert(NK_FFM_VERSION_4 == 4u);
         static assert(NK_FFM_VERSION_5 == 5u);
+        static assert(NK_FFM_VERSION_6 == 6u);
         static assert(NK_FFM_V1_SIZE == 144);
         static assert(NK_FFM_V2_SIZE == 176);
         static assert(NK_FFM_V3_SIZE == 192);
         static assert(NK_FFM_V4_SIZE == 208);
         static assert(NK_FFM_V5_SIZE == 240);
-        static assert(FfmAbiTable.sizeof == 240);
+        static assert(NK_FFM_V6_SIZE == 248);
+        static assert(FfmAbiTable.sizeof == 248);
         static assert(NK_FFM_READY_READABLE == 1);
         static assert(NK_FFM_READY_WRITABLE == 2);
         static assert(NK_FFM_READY_ERROR == 4);
@@ -211,7 +214,8 @@ import netkraft.posix.socket : SocketError;
         assert(peerIpBe == ipv4ToBe(PEER_IP));
         assert(peerPort == 40001);
 
-        // Deliver payload and read via Ops.recv.
+        // Deliver payload and read via Ops.recv. pendingBytes reports
+        // the exact queued count before and after the read (v6).
         static immutable ubyte[4] req = ['P', 'I', 'N', 'G'];
         n = buildTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 40001, 3000,
                 1001, srvIsn + 1, cast(ubyte)(TCP_ACK | TCP_PSH), 4096, req[], wire[]);
@@ -220,10 +224,14 @@ import netkraft.posix.socket : SocketError;
         if (txLen > 0)
             sh.stageTxOrHold(q, txLen);
 
+        assert(Ops.pendingBytes(*sh, cfd) == 4);
+        assert(Ops.pendingBytes(*sh, 999999) == -22);
+
         ubyte[16] rxBuf;
         immutable long got = Ops.recv(*sh, cfd, rxBuf.ptr, rxBuf.length);
         assert(got == 4);
         assert(rxBuf[0 .. 4] == req[]);
+        assert(Ops.pendingBytes(*sh, cfd) == 0);
 
         // Reply via Ops.send and close via Ops.close.
         static immutable ubyte[4] rsp = ['P', 'O', 'N', 'G'];
@@ -351,8 +359,7 @@ import netkraft.posix.socket : SocketError;
         // loopback device does completes the open to ESTABLISHED.
         ubyte[256] wire;
         size_t n = buildTcpFrame(GUEST_MAC, PEER_MAC, PEER_IP, GUEST_IP, 80,
-                55000, iss + 1, iss + 1, cast(ubyte)(TCP_SYN | TCP_ACK), 4096,
-                null, wire[]);
+                55000, iss + 1, iss + 1, cast(ubyte)(TCP_SYN | TCP_ACK), 4096, null, wire[]);
         assert(n > 0);
         immutable size_t beforeSynAck = q.stagedCount;
         size_t txLen = sh.ingest(wire[0 .. n], 11, sh.txBuf[]);

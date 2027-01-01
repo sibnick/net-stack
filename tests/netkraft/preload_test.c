@@ -774,6 +774,122 @@ static void test_fork_child_safety(int lfd, int rpipe, int wpipe)
 	}
 }
 
+
+/* ioctl(FIONREAD) byte-count fidelity (ticket 68162024e0).
+ *
+ * Linux reports the exact number of readable bytes. The shim used to
+ * answer 1 whenever the stack reported READABLE. An app that sizes a
+ * read or drains a socket with FIONREAD then saw one byte at a time.
+ * Write a known length over a connected pair and pin the exact
+ * pending count. The pair lives under the connect policy, where both
+ * ends are NetKraft sockets. */
+#define NK_FION_LEN 1333
+
+/* Poll until FIONREAD reports want exactly. Every interim report must
+ * stay below want: only the known write feeds the socket. */
+static int wait_fionread(int fd, int want, int timeout_ms)
+{
+	struct pollfd pf = { .fd = fd, .events = POLLIN };
+	int avail = -1;
+	for (int i = 0; i < timeout_ms / 2; i++) {
+		poll(&pf, 1, 2);
+		assert(ioctl(fd, FIONREAD, &avail) == 0);
+		if (avail == want)
+			return 1;
+		assert(avail >= 0 && avail < want);
+	}
+	return 0;
+}
+
+static void test_fionread_byte_count(int lfd)
+{
+	if (!getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	char lip[64];
+	assert(inet_ntop(AF_INET, &lb.sin_addr, lip, sizeof(lip)) != NULL);
+
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(cfd >= 0);
+	assert(dial(cfd, lip, 3000) == 0);
+	int afd = -1;
+	for (int i = 0; i < 100 && afd < 0; i++) {
+		afd = accept(lfd, NULL, NULL);
+		if (afd < 0)
+			usleep(2000);
+	}
+	assert(afd >= 0);
+
+	char wbuf[NK_FION_LEN];
+	memset(wbuf, 'a', sizeof(wbuf));
+	size_t sent = 0;
+	while (sent < sizeof(wbuf)) {
+		ssize_t w = write(afd, wbuf + sent, sizeof(wbuf) - sent);
+		if (w > 0)
+			sent += (size_t)w;
+		else
+			usleep(2000);
+	}
+
+	/* First read: FIONREAD reports the full known length exactly. */
+	int first_ok = wait_fionread(cfd, NK_FION_LEN, 5000);
+	if (!first_ok)
+		fprintf(stderr, "preload_test: ticket 68162024e0: FIONREAD never reported %d\n",
+		        NK_FION_LEN);
+	assert(first_ok);
+
+	/* Consume part of the data: the count drops by the consumed bytes. */
+	char rbuf[512];
+	size_t got = 0;
+	while (got < sizeof(rbuf)) {
+		ssize_t r = read(cfd, rbuf + got, sizeof(rbuf) - got);
+		if (r > 0)
+			got += (size_t)r;
+		else
+			usleep(2000);
+	}
+	int avail = -1;
+	assert(ioctl(cfd, FIONREAD, &avail) == 0);
+	assert(avail == NK_FION_LEN - 512);
+
+	/* A MSG_PEEK hold keeps the total: peek bytes plus queue bytes. */
+	char peekb[100];
+	size_t pk = 0;
+	while (pk < sizeof(peekb)) {
+		ssize_t r = recv(cfd, peekb + pk, sizeof(peekb) - pk, MSG_PEEK | MSG_DONTWAIT);
+		if (r > 0)
+			pk += (size_t)r;
+		else
+			usleep(2000);
+	}
+	assert(ioctl(cfd, FIONREAD, &avail) == 0);
+	assert(avail == NK_FION_LEN - 512);
+
+	/* Drain everything: the count reaches zero. */
+	while (got < (size_t)NK_FION_LEN) {
+		ssize_t r = read(cfd, rbuf, sizeof(rbuf));
+		if (r > 0)
+			got += (size_t)r;
+		else
+			usleep(2000);
+	}
+	assert(ioctl(cfd, FIONREAD, &avail) == 0 && avail == 0);
+
+	assert(close(cfd) == 0);
+	assert(close(afd) == 0);
+
+	/* Drain the backlog children like the other connect tests. */
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
 int main(void)
 {
 	test_exact_bind_accept();
@@ -816,6 +932,9 @@ int main(void)
 
 	/* NETKRAFT_CONNECT_TIMEOUT_MS bounds a dial when the stage sets it. */
 	test_connect_budget(lfd);
+
+	/* FIONREAD reports the exact pending byte count. */
+	test_fionread_byte_count(lfd);
 
 	int opt = 0;
 	socklen_t olen = sizeof(opt);

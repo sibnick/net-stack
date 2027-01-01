@@ -14,10 +14,9 @@ import java.lang.invoke.MethodHandle;
  * NetKraft socket operations without POSIX syscalls or epoll.
  *
  * <p>Supports ABI v1 (144 bytes, 16 function slots, single shard) through
- * ABI v5 (240 bytes, 28 function slots, adding {@code connect},
- * {@code soError}, {@code localAddr}, and {@code setReuse} to the v4 set:
- * {@code waitShard},
- * {@code wakeupShard}, {@code flushTxShard}, and {@code shutdownWr}).
+ * ABI v6 (248 bytes, 29 function slots, adding {@code pendingBytes} to
+ * the v5 set: {@code connect}, {@code soError}, {@code localAddr}, and
+ * {@code setReuse}).
  */
 public final class NetKraftFfm {
     public static final long MAGIC = 0x4E4B46464D303031L;
@@ -26,17 +25,20 @@ public final class NetKraftFfm {
     public static final int VERSION_3 = 3;
     public static final int VERSION_4 = 4;
     public static final int VERSION_5 = 5;
+    public static final int VERSION_6 = 6;
     public static final int HEADER_BYTES = 16;
     public static final int V1_FN_COUNT = 16;
     public static final int V2_FN_COUNT = 20;
     public static final int V3_FN_COUNT = 22;
     public static final int V4_FN_COUNT = 24;
     public static final int V5_FN_COUNT = 28;
+    public static final int V6_FN_COUNT = 29;
     public static final int V1_STRUCT_SIZE = HEADER_BYTES + V1_FN_COUNT * 8;
     public static final int V2_STRUCT_SIZE = HEADER_BYTES + V2_FN_COUNT * 8;
     public static final int V3_STRUCT_SIZE = HEADER_BYTES + V3_FN_COUNT * 8;
     public static final int V4_STRUCT_SIZE = HEADER_BYTES + V4_FN_COUNT * 8;
     public static final int V5_STRUCT_SIZE = HEADER_BYTES + V5_FN_COUNT * 8;
+    public static final int V6_STRUCT_SIZE = HEADER_BYTES + V6_FN_COUNT * 8;
 
     public static final int EAGAIN = -11;
     public static final int READY_READABLE = 1;
@@ -73,6 +75,7 @@ public final class NetKraftFfm {
     private static final MethodHandle SO_ERROR;
     private static final MethodHandle LOCAL_ADDR;
     private static final MethodHandle SET_REUSE;
+    private static final MethodHandle PENDING_BYTES;
 
     private NetKraftFfm() {}
 
@@ -111,6 +114,7 @@ public final class NetKraftFfm {
         MethodHandle waitShard = null, wakeupShard = null;
         MethodHandle flushTxShard = null, shutdownWr = null;
         MethodHandle connect = null, soError = null, localAddr = null, setReuse = null;
+        MethodHandle pendingBytes = null;
 
         try {
             String env = System.getenv("NETKRAFT_FFM_TABLE");
@@ -141,6 +145,8 @@ public final class NetKraftFfm {
                 fnCount = V4_FN_COUNT;
             } else if (magic == MAGIC && version == VERSION_5 && size == V5_STRUCT_SIZE) {
                 fnCount = V5_FN_COUNT;
+            } else if (magic == MAGIC && version == VERSION_6 && size == V6_STRUCT_SIZE) {
+                fnCount = V6_FN_COUNT;
             } else {
                 throw new IllegalStateException("Invalid NetKraft FFM table header: magic=0x"
                         + Long.toHexString(magic) + " version=" + version + " size=" + size);
@@ -222,6 +228,10 @@ public final class NetKraftFfm {
                         FunctionDescriptor.of(ValueLayout.JAVA_INT,
                                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             }
+            if (version >= VERSION_6) {
+                pendingBytes = bindCritical(linker, fns[28],
+                        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+            }
             abiVer = version;
         } catch (Throwable t) {
             cause = t;
@@ -256,6 +266,7 @@ public final class NetKraftFfm {
         SO_ERROR = soError;
         LOCAL_ADDR = localAddr;
         SET_REUSE = setReuse;
+        PENDING_BYTES = pendingBytes;
     }
 
     public static boolean isAvailable() { return UNAVAILABILITY_CAUSE == null; }
@@ -367,6 +378,14 @@ public final class NetKraftFfm {
 
     public static boolean hasLocalAddr() { return LOCAL_ADDR != null; }
     public static boolean hasSetReuse() { return SET_REUSE != null; }
+    public static boolean hasPendingBytes() { return PENDING_BYTES != null; }
+
+    /** Pending receive-queue byte count for fd (v6); -38 when the op is absent. */
+    public static long pendingBytes(int fd) {
+        if (PENDING_BYTES == null) return -38; // -ENOSYS
+        try { return (long) PENDING_BYTES.invokeExact(fd); }
+        catch (Throwable t) { throw propagate(t); }
+    }
 
     /** Writes the local endpoint into the two int addresses; returns 0 or -22. */
     public static int localAddr(int fd, long ipBeAddr, long portAddr) {
