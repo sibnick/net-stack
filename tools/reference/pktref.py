@@ -12,8 +12,12 @@ hand-written translation:
                 answered by an ACK; in-window data advances rcv_nxt and
                 draws an ACK; FIN draws an ACK plus EOF; RST drops the
                 connection; segments that match no connection draw a
-                RST, except RST itself (Section 3.4, "do not respond to
-                a reset with a reset").
+                RST whose fields answer the sender: an ACK-bearing
+                input gets <SEQ=SEG.ACK><CTL=RST>, every other input
+                gets <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>, with
+                SEG.LEN counting payload, SYN, and FIN (Section 3.4
+                and the RFC 9293 Section 3.10.7.1 restatement; "do not
+                respond to a reset with a reset" still holds).
   RFC 768  UDP: 8-byte header; checksum over the IPv4 pseudo-header,
                 transmitted as 0xFFFF when the computed value is zero.
                 A zero checksum field means "not computed" and is legal.
@@ -46,8 +50,13 @@ Pinned constants (source -> meaning):
   posix/socket.d      iss counter base 1000 and step 1000; TCP ephemeral
                       base 49152; TX and RX rings 2048; MSS 1460; MSS
                       option bytes 02 04 on SYN-bearing segments; window
-                      field = RX ring free bytes; RST reply seq = the
-                      peer ACK field when set, else 0.
+                      field = RX ring free bytes; the dead-port and
+                      listener-arm RST answer fields come from
+                      rstAnswerFields: an ACK input gets seq = the
+                      peer ACK field with the bare RST flag, every
+                      other input gets seq 0, the RST|ACK flags, and
+                      ack = input seq + payload + SYN + FIN (ticket
+                      a88e963834).
   net/ipv4/dispatch.d  ip id counter starts at 1 and steps by 1 per
                       emitted IPv4 frame; DF set on routed sends; TTL 64.
   net/udp/endpoint.d  UDP ephemeral base 49152.
@@ -166,8 +175,22 @@ must(
     r"tw\.expireMs = nowMs \+ TCPTV_2MSL_TICKS;",
     "TIME_WAIT refresh 2MSL",
 )
+must(SOCKET_SRC, r"private static void rstAnswerFields", "RST answer field chooser")
+must(SOCKET_SRC, r"seq = th\.ackNum\(\);", "RST answer seq = peer ack when set")
 must(
-    SOCKET_SRC, r"th\.isAck\(\) \? th\.ackNum\(\) : 0", "RST reply seq = peer ack or 0"
+    SOCKET_SRC,
+    r"ack = SeqForeign\(th\.seqNum\(\)\)\.add\(segLen\)\.raw;",
+    "RST answer ack = input seq + SEG.LEN",
+)
+must(
+    SOCKET_SRC,
+    r"flags = cast\(ubyte\)\(TCP_RST \| TCP_ACK\);",
+    "RST answer carries ACK for a no-ACK input",
+)
+must(
+    SOCKET_SRC,
+    r"if \(th\.isFin\(\)\)\s*\n\s*segLen \+= 1;",
+    "SEG.LEN counts the FIN octet",
 )
 # Timer clock (ticket 30c78c23e2): the shim drives tcb.d arithmetic.
 must(TCB_SRC, r"TCPTV_RTOBASE_TICKS = 3_000;", "RTO base 3 s")
@@ -278,6 +301,19 @@ def _fold(b, init=0):
 
 def checksum(b, init=0):
     return (~_fold(b, init)) & 0xFFFF
+
+
+def rst_answer(flags, seq, ack, dlen):
+    """Fields of the reset that answers a segment matching no
+    connection or a non-SYN at a listener (ticket a88e963834). RFC 793
+    Section 3.4 group 1 and RFC 9293 Section 3.10.7.1: an ACK input
+    gets <SEQ=SEG.ACK><CTL=RST>; every other input gets
+    <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>. SEG.LEN counts payload,
+    SYN, and FIN octets."""
+    if flags & ACK:
+        return ack, 0, RST
+    seg_len = dlen + (1 if flags & SYN else 0) + (1 if flags & FIN else 0)
+    return 0, (seq + seg_len) & 0xFFFFFFFF, RST | ACK
 
 
 def ip_bytes(text):
@@ -1019,8 +1055,8 @@ class Ref:
         if midx is None and lidx is None:
             if flags & RST:
                 return None  # RFC 793: never answer a reset with a reset
-            seqv = ack if flags & ACK else 0  # pinned RST seq rule
-            return self.tcp_seg(dp, sp, seqv, 0, RST, 0, self.LOCAL, self.PEER)
+            seqv, ackv, flg = rst_answer(flags, seq, ack, len(data))
+            return self.tcp_seg(dp, sp, seqv, ackv, flg, 0, self.LOCAL, self.PEER)
 
         idx = midx if midx is not None else lidx
         s = self.tcp[idx]
@@ -1047,7 +1083,8 @@ class Ref:
 
         if lidx is not None:
             if not flags & SYN:
-                return self.tcp_seg(dp, sp, 0, 0, RST, 0, self.LOCAL, self.PEER)
+                seqv, ackv, flg = rst_answer(flags, seq, ack, len(data))
+                return self.tcp_seg(dp, sp, seqv, ackv, flg, 0, self.LOCAL, self.PEER)
             cidx = next(i for i, t in enumerate(self.tcp) if t is None)
             if len(s["backlog"]) >= s["blLimit"] or cidx is None:
                 return None
@@ -1543,8 +1580,9 @@ def scenario_tcp_rst():
     lines = header(
         "TCP reset paths: RST aborts an established connection and a"
         " connect attempt, close during SYN-SENT emits RST, and segments"
-        " that match no connection draw a RST, while RST itself is never"
-        " answered (RFC 793 Section 3.4).",
+        " that match no connection draw a RST whose seq and ack fields"
+        " answer the sender, while RST itself is never answered"
+        " (RFC 793 Section 3.4, ticket a88e963834).",
         "# Direction tags: 'ingest' frames travel peer->host; each 'out' is",
         "# the byte-exact host->peer frame. Soft errors surface through",
         "# softerr, ready (READABLE|ERROR), and recv.",
@@ -1600,11 +1638,17 @@ def scenario_tcp_rst():
     lines.append("")
     lines.append(
         "# Unsolicited segments at port 8099 (no slot, no"
-        " listener, no ghost) draw RSTs: a bare SYN is answered"
-        " with seq 0, an ACK is echoed into the RST seq field"
-        " (pinned rule, RFC 793 Section 3.4)."
+        " listener, no ghost) draw RSTs whose fields answer the"
+        " sender (RFC 793 Section 3.4, RFC 9293 Section 3.10.7.1,"
+        " ticket a88e963834): a bare SYN gets RST,ACK at ack"
+        " SEQ+1, the ack its SYN,ACK would have used, so a peer"
+        " in SYN-SENT accepts it; a bare FIN also occupies one"
+        " number; the wrap probe crosses the sequence ceiling;"
+        " an ACK is echoed into the RST seq field."
     )
     r.ingest_tcp(80, 7, 8099, 50000, 0, SYN, 16384)
+    r.ingest_tcp(85, 7, 8099, 65534, 0, FIN, 16384)
+    r.ingest_tcp(88, 7, 8099, 0xFFFFFFFE, 0, SYN, 16384)
     r.ingest_tcp(90, 7, 8099, 60000, 12345, ACK, 16384)
     lines.append("")
     lines.append(
@@ -1620,7 +1664,8 @@ def scenario_tcp_rst():
     lines.append("")
     lines.append(
         "# A non-SYN segment at a live listener draws the"
-        " listener-arm RST (seq 0); its own RST is dropped."
+        " listener-arm RST at the echoed ACK (the same"
+        " closed-port rule); its own RST is dropped."
     )
     r.ingest_tcp(120, 30000, 80, 1, 1, ACK, 16384)
     r.ingest_tcp(130, 30000, 80, 1, 1, RST, 16384)

@@ -5021,6 +5021,47 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return flen;
     }
 
+    /// Picks the seq, ack, and flags fields for the reset that answers
+    /// a segment that matches no connection, or a non-SYN at a listener
+    /// (ticket a88e963834). RFC 793 Section 3.4 group 1 and RFC 9293
+    /// Section 3.10.7.1 select these fields to make the reset acceptable
+    /// to the sender of the offending segment. An input with the ACK
+    /// flag gets <SEQ=SEG.ACK><CTL=RST>. Every other input gets
+    /// <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>. SEG.LEN is the
+    /// sequence space the input occupies: payload plus SYN plus FIN.
+    /// A kernel peer in SYN-SENT keeps only a reset whose ACK field
+    /// acknowledges its SYN (RFC 793 Section 3.4, reset processing).
+    /// The old bare seq-0 answer failed that check. The peer dropped
+    /// the reset and retransmitted the SYN to its deadline.
+    /// Model divergence note (ticket a88e963834): the pinned model
+    /// derives the same fields in make_rst_segment_from_seg
+    /// (TCP1_auxFns.lem 1503), but it counts only SYN into SEG.LEN,
+    /// never FIN. A FIN-bearing no-ACK input at a closed port is the
+    /// one class where this fast path answers one above the Lem rule.
+    /// No pinned rule covers these answers: no TCB exists, so the
+    /// model never sees the input. The model-driven in-stack paths
+    /// (deliver_in_3b reset, tcp_drop_and_close) keep their pinned
+    /// rules unchanged.
+    private static void rstAnswerFields(const ref TcpHeader th,
+            const(ubyte)[] data, out uint seq, out uint ack, out ubyte flags) @nogc nothrow
+    {
+        if (th.isAck())
+        {
+            seq = th.ackNum();
+            ack = 0;
+            flags = TCP_RST;
+            return;
+        }
+        uint segLen = cast(uint) data.length;
+        if (th.isSyn())
+            segLen += 1;
+        if (th.isFin())
+            segLen += 1;
+        seq = 0;
+        ack = SeqForeign(th.seqNum()).add(segLen).raw;
+        flags = cast(ubyte)(TCP_RST | TCP_ACK);
+    }
+
     /// Socket-level TCP input routed through flat CTFE `deliver_in_1/2/3/4`
     /// and RFC 5961 RST evaluation. Writes at most one reply frame.
     private size_t tcpSlotEvent(int idx, bool isListener, const ref Ipv4Header ipHdr,
@@ -5147,16 +5188,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
             if (!th.isSyn())
             {
+                uint rstSeq, rstAck;
+                ubyte rstFlags;
+                rstAnswerFields(th, data, rstSeq, rstAck, rstFlags);
                 size_t flen;
                 if (isV6)
                     buildTcpSegmentV6(v6Local, v6Peer, th.dstPort(), th.srcPort(),
-                            0, 0, TCP_RST, 0, false, null, nowMs, txFrameBuf, flen);
+                            rstSeq, rstAck, rstFlags, 0, false, null, nowMs, txFrameBuf, flen);
                 else
                 {
                     ubyte[4] srcIp = ipHdr.dstAddr;
                     buildTcpSegment(srcIp, ipHdr.srcAddr, th.dstPort(),
-                            th.srcPort(), 0, 0, TCP_RST, 0, false, null, 0,
-                            nowMs, txFrameBuf, flen);
+                            th.srcPort(), rstSeq, rstAck, rstFlags, 0, false,
+                            null, 0, nowMs, txFrameBuf, flen);
                 }
                 return flen;
             }
@@ -5809,11 +5853,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // No socket matched: never answer a RST (RFC 793).
         if (th.isRst())
             return 0;
+        uint rstSeq, rstAck;
+        ubyte rstFlags;
+        rstAnswerFields(th, data, rstSeq, rstAck, rstFlags);
         size_t flen;
         ubyte[4] srcIp = dres.ipHdr.dstAddr;
         buildTcpSegment(srcIp, dres.ipHdr.srcAddr, th.dstPort(), th.srcPort(),
-                th.isAck() ? th.ackNum() : 0, 0, TCP_RST, 0, false, null, 0,
-                nowMs, txFrameBuf, flen);
+                rstSeq, rstAck, rstFlags, 0, false, null, 0, nowMs, txFrameBuf, flen);
         return flen;
     }
 
@@ -5949,10 +5995,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
 
         if (th.isRst())
             return 0;
+        uint rstSeq, rstAck;
+        ubyte rstFlags;
+        rstAnswerFields(th, data, rstSeq, rstAck, rstFlags);
         size_t flen;
         buildTcpSegmentV6(d6.ipHdr.dstAddr, d6.ipHdr.srcAddr, th.dstPort(),
-                th.srcPort(), th.isAck() ? th.ackNum() : 0, 0, TCP_RST, 0, false,
-                null, nowMs, txFrameBuf, flen);
+                th.srcPort(), rstSeq, rstAck, rstFlags, 0, false, null, nowMs, txFrameBuf, flen);
         return flen;
     }
 }

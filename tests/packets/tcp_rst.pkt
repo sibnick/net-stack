@@ -1,4 +1,4 @@
-# Pinned packet trace: TCP reset paths: RST aborts an established connection and a connect attempt, close during SYN-SENT emits RST, and segments that match no connection draw a RST, while RST itself is never answered (RFC 793 Section 3.4).
+# Pinned packet trace: TCP reset paths: RST aborts an established connection and a connect attempt, close during SYN-SENT emits RST, and segments that match no connection draw a RST whose seq and ack fields answer the sender, while RST itself is never answered (RFC 793 Section 3.4, ticket a88e963834).
 # Direction tags: 'ingest' frames travel peer->host; each 'out' is
 # the byte-exact host->peer frame. Soft errors surface through
 # softerr, ready (READABLE|ERROR), and recv.
@@ -61,9 +61,13 @@ err ok
 out none
 open 9 0
 
-# Unsolicited segments at port 8099 (no slot, no listener, no ghost) draw RSTs: a bare SYN is answered with seq 0, an ACK is echoed into the RST seq field (pinned rule, RFC 793 Section 3.4).
+# Unsolicited segments at port 8099 (no slot, no listener, no ghost) draw RSTs whose fields answer the sender (RFC 793 Section 3.4, RFC 9293 Section 3.10.7.1, ticket a88e963834): a bare SYN gets RST,ACK at ack SEQ+1, the ack its SYN,ACK would have used, so a peer in SYN-SENT accepts it; a bare FIN also occupies one number; the wrap probe crosses the sequence ceiling; an ACK is echoed into the RST seq field.
 ingest 80 525400123456525400aabbcc0800450000282329000040063f970a0002020a00020f00071fa30000c350000000005002400074d70000
-out 525400aabbcc52540012345608004500002800004000400622c00a00020f0a0002021fa3000700000000000000005004000078260000
+out 525400aabbcc52540012345608004500002800004000400622c00a00020f0a0002021fa30007000000000000c35150140000b4c40000
+ingest 85 525400123456525400aabbcc0800450000282329000040063f970a0002020a00020f00071fa30000fffe0000000050014000382a0000
+out 525400aabbcc52540012345608004500002800004000400622c00a00020f0a0002021fa30007000000000000ffff5014000078160000
+ingest 88 525400123456525400aabbcc0800450000282329000040063f970a0002020a00020f00071fa3fffffffe000000005002400038290000
+out 525400aabbcc52540012345608004500002800004000400622c00a00020f0a0002021fa3000700000000ffffffff5014000078160000
 ingest 90 525400123456525400aabbcc0800450000282329000040063f970a0002020a00020f00071fa30000ea6000003039501040001d800000
 out 525400aabbcc52540012345608004500002800004000400622c00a00020f0a0002021fa3000700003039000000005004000047ed0000
 
@@ -79,8 +83,8 @@ err ok
 out 525400aabbcc52540012345608004500002800004000400622c00a00020f0a000202c001004d00000fa10000000050040800bfe00000
 open 9 0
 
-# A non-SYN segment at a live listener draws the listener-arm RST (seq 0); its own RST is dropped.
+# A non-SYN segment at a live listener draws the listener-arm RST at the echoed ACK (the same closed-port rule); its own RST is dropped.
 ingest 120 525400123456525400aabbcc0800450000282329000040063f970a0002020a00020f75300050000000010000000150104000e2410000
-out 525400aabbcc52540012345608004500002800004000400622c00a00020f0a0002020050753000000000000000005004000022500000
+out 525400aabbcc52540012345608004500002800004000400622c00a00020f0a00020200507530000000010000000050040000224f0000
 ingest 130 525400123456525400aabbcc0800450000282329000040063f970a0002020a00020f75300050000000010000000150044000e24d0000
 out none
