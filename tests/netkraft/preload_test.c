@@ -890,6 +890,172 @@ static void test_fionread_byte_count(int lfd)
 	}
 }
 
+/* Ancillary-data boundary for sendmsg and recvmsg (ticket 390d75d0bc).
+ *
+ * NetKraft carries stream bytes only. It has no control-message
+ * channel. The shim must not hide that. sendmsg refuses a well-formed
+ * cmsg with ENOTSUP and sends no data bytes. recvmsg flags a dropped
+ * cmsg with MSG_CTRUNC when the caller reserved control room, and
+ * leaves msg_flags clean when the caller did not. All three checks run
+ * on a connected pair under the connect policy, where both ends are
+ * NetKraft sockets. Each sub-test fills its stream with a distinct
+ * octet, so a leak from one sub-test shows up as a wrong byte. */
+
+/* Open a connected NetKraft pair under the connect policy. The client
+ * dials the in-process listener; accept returns the server end. */
+static void open_policy_pair(int lfd, const char *lip, int *cfd_out, int *afd_out)
+{
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(cfd >= 0);
+	assert(dial(cfd, lip, 3000) == 0);
+	int afd = -1;
+	for (int i = 0; i < 100 && afd < 0; i++) {
+		afd = accept(lfd, NULL, NULL);
+		if (afd < 0)
+			usleep(2000);
+	}
+	assert(afd >= 0);
+	*cfd_out = cfd;
+	*afd_out = afd;
+}
+
+/* Write the whole buffer from a non-blocking client fd. */
+static void write_all(int fd, const char *buf, size_t len)
+{
+	size_t sent = 0;
+	while (sent < len) {
+		ssize_t w = write(fd, buf + sent, len - sent);
+		if (w > 0)
+			sent += (size_t)w;
+		else
+			usleep(2000);
+	}
+}
+
+/* Drain len bytes into out via recvmsg. want_ctl picks whether the
+ * caller reserves control room. Returns the byte count and reports
+ * whether any read set MSG_CTRUNC. */
+static ssize_t read_via_recvmsg(int fd, char *out, size_t len, int want_ctl,
+                                int *saw_ctrunc)
+{
+	char ctlbuf[CMSG_SPACE(sizeof(int))];
+	size_t got = 0;
+	*saw_ctrunc = 0;
+	for (int i = 0; i < 200 && got < len; i++) {
+		struct iovec iov = { .iov_base = out + got, .iov_len = len - got };
+		struct msghdr h = {0};
+		h.msg_iov = &iov;
+		h.msg_iovlen = 1;
+		if (want_ctl) {
+			memset(ctlbuf, 0, sizeof(ctlbuf));
+			h.msg_control = ctlbuf;
+			h.msg_controllen = sizeof(ctlbuf);
+		}
+		h.msg_flags = 0x7fff; /* sentinel: recvmsg must rewrite it */
+		ssize_t r = recvmsg(fd, &h, MSG_DONTWAIT);
+		if (r > 0) {
+			got += (size_t)r;
+			if ((h.msg_flags & MSG_CTRUNC) != 0)
+				*saw_ctrunc = 1;
+			assert(!want_ctl || (h.msg_flags & MSG_CTRUNC) != 0);
+			assert(want_ctl || h.msg_flags == 0);
+		} else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			usleep(2000);
+		}
+	}
+	return (ssize_t)got;
+}
+
+static void test_ancillary_data(int lfd)
+{
+	if (!getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	char lip[64];
+	assert(inet_ntop(AF_INET, &lb.sin_addr, lip, sizeof(lip)) != NULL);
+
+	/* sendmsg refuses a cmsg with ENOTSUP and pushes nothing. */
+	int cfd, afd;
+	open_policy_pair(lfd, lip, &cfd, &afd);
+
+	const char orig[4] = { 'a', 'n', 'c', '1' };
+	write_all(cfd, orig, sizeof(orig));
+
+	char extra[4] = { 'x', 'x', 'x', 'x' };
+	char cbuf[CMSG_SPACE(sizeof(int))];
+	memset(cbuf, 0, sizeof(cbuf));
+	struct iovec iov = { .iov_base = extra, .iov_len = sizeof(extra) };
+	struct msghdr h = {0};
+	h.msg_iov = &iov;
+	h.msg_iovlen = 1;
+	h.msg_control = cbuf;
+	h.msg_controllen = sizeof(cbuf);
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&h);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type = SCM_RIGHTS;
+	cm->cmsg_len = CMSG_LEN(sizeof(int));
+	int dummy_fd = 7; /* content is irrelevant: the shim must not act on it */
+	memcpy(CMSG_DATA(cm), &dummy_fd, sizeof(dummy_fd));
+	errno = 0;
+	assert(sendmsg(cfd, &h, 0) == -1 && errno == ENOTSUP);
+
+	/* The peer reads only the original bytes. The refused payload
+	 * never enters the stream. */
+	char rbuf[8] = {0};
+	size_t got = 0;
+	for (int i = 0; i < 100 && got < sizeof(orig); i++) {
+		ssize_t r = read(afd, rbuf + got, sizeof(rbuf) - got);
+		if (r > 0)
+			got += (size_t)r;
+		else
+			usleep(2000);
+	}
+	assert(got == sizeof(orig) && memcmp(rbuf, orig, sizeof(orig)) == 0);
+	ssize_t more = recv(afd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+	assert(more == 0 || (more < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)));
+
+	assert(close(cfd) == 0);
+	assert(close(afd) == 0);
+
+	/* recvmsg with control room returns the data and sets MSG_CTRUNC;
+	 * recvmsg without control room leaves msg_flags clean. */
+	open_policy_pair(lfd, lip, &cfd, &afd);
+
+	const char ctl_data[8] = {
+		'b', '2', 'c', 't', 'r', 'l', '0', '1'
+	};
+	write_all(cfd, ctl_data, sizeof(ctl_data));
+	char r2[8] = {0};
+	int saw_ctrunc = 0;
+	ssize_t n2 = read_via_recvmsg(afd, r2, sizeof(r2), 1, &saw_ctrunc);
+	assert((size_t)n2 == sizeof(ctl_data) && memcmp(r2, ctl_data, sizeof(ctl_data)) == 0);
+	assert(saw_ctrunc == 1);
+
+	const char noc_data[8] = {
+		'c', '3', 'n', 'o', 'c', 't', 'l', '9'
+	};
+	write_all(cfd, noc_data, sizeof(noc_data));
+	char r3[8] = {0};
+	int saw_clean = 0;
+	ssize_t n3 = read_via_recvmsg(afd, r3, sizeof(r3), 0, &saw_clean);
+	assert((size_t)n3 == sizeof(noc_data) && memcmp(r3, noc_data, sizeof(noc_data)) == 0);
+	assert(saw_clean == 0);
+
+	assert(close(cfd) == 0);
+	assert(close(afd) == 0);
+
+	/* Drain the backlog children like the other connect tests. */
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
 int main(void)
 {
 	test_exact_bind_accept();
@@ -935,6 +1101,9 @@ int main(void)
 
 	/* FIONREAD reports the exact pending byte count. */
 	test_fionread_byte_count(lfd);
+
+	/* sendmsg refuses a cmsg; recvmsg flags a dropped cmsg. */
+	test_ancillary_data(lfd);
 
 	int opt = 0;
 	socklen_t olen = sizeof(opt);
