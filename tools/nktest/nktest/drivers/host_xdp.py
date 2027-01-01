@@ -27,7 +27,9 @@ def _split_alias(alias: str | None) -> tuple[str, str]:
     return parts[0], (parts[1] if len(parts) == 2 else "")
 
 
-def _parse_result_files(cell_dir: Path, missing_msg: str) -> tuple[WorkloadOutcome, str]:
+def _parse_result_files(
+    cell_dir: Path, missing_msg: str
+) -> tuple[WorkloadOutcome, str]:
     serial_path = cell_dir / "serial.log"
     wrk_path = cell_dir / "wrk.log"
     res_path = cell_dir / "result.json"
@@ -101,7 +103,9 @@ class HostXdpDriver(Driver):
         )
         mode = mode_override or host_cfg.xdp_mode
         if mode == "nic":
-            return self._run_remote_nic(cell, sample, artifact, env_cfg, host_cfg, cell_dir, opts)
+            return self._run_remote_nic(
+                cell, sample, artifact, env_cfg, host_cfg, cell_dir, opts
+            )
         return self._run_remote_veth(cell, sample, artifact, host_cfg, cell_dir, opts)
 
     def _sync_artifacts(
@@ -166,7 +170,9 @@ class HostXdpDriver(Driver):
         queues = max(1, cell.queues)
         do_bench = "1" if ("bench" in cell.suites or "stress" in cell.suites) else "0"
         dur = opts.bench_dur_s * 2 if "stress" in cell.suites else opts.bench_dur_s
-        conns = max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
+        conns = (
+            max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
+        )
         entries = [
             parse_bench_entry(e) for e in (opts.bench_paths or [sample.health_path])
         ]
@@ -186,6 +192,19 @@ class HostXdpDriver(Driver):
             extra_xdp_args += f" --ring-kb {opts.ring_kb}"
         if opts.cc_algo:
             extra_xdp_args += f" --cc {shlex.quote(opts.cc_algo)}"
+        cli_netem_lines = ""
+        if netem_args:
+            if queues > 1:
+                cli_netem_lines = "\n".join(
+                    f'sudo ip netns exec "$CLI_NS" tc qdisc replace dev "$CLI_IF" '
+                    f"parent 1:{q + 1} root netem {netem_args}"
+                    for q in range(queues)
+                )
+            else:
+                cli_netem_lines = (
+                    'sudo ip netns exec "$CLI_NS" tc qdisc replace dev "$CLI_IF" '
+                    f"root netem {netem_args}"
+                )
 
         remote_script = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -234,17 +253,41 @@ sudo ip netns exec "$CLI_NS" ethtool -K "$CLI_IF" tx off rx off tso off gso off 
 
 if [ -n {shlex.quote(netem_args)} ]; then
   sudo tc qdisc replace dev "$SRV_IF" root netem {netem_args}
-  sudo ip netns exec "$CLI_NS" tc qdisc replace dev "$CLI_IF" root netem {netem_args}
 fi
 
-# Configure strict 1:1 XPS on the client peer so multi-queue veth keeps
-# every flow on one queue when paired with pinned wrk processes.
+# CPU-pinned wrk cells: XPS pins the TX queue to each sender CPU, so a
+# wrk process keeps its intended queue. Kernel-generated ACK and FIN
+# packets can still leave on another queue because softirq may run on a
+# different CPU. The per-flow steering below overrides XPS for IPv4
+# traffic and keeps every socket on one queue.
 if [ "$QUEUES" -gt 1 ]; then
   for q in $(seq 0 $((QUEUES - 1))); do
     HEX=$(printf '%x' $((1 << q)))
     sudo ip netns exec "$CLI_NS" sh -c "echo $HEX > /sys/class/net/$CLI_IF/queues/tx-$q/xps_cpus" 2>/dev/null || true
   done
+
+  # Emulate real-NIC RSS on the veth pair. veth mirrors the sender's TX
+  # queue choice onto the receiver's RX queue, and one AF_XDP shard owns
+  # each RX queue. The kernel drops an XDP redirect to a socket that does
+  # not own the arrival queue, so one flow must never change queues.
+  # mqprio installs a select_queue hook that maps skb->priority to a
+  # fixed TX queue before XPS runs. Egress u32 filters derive the
+  # priority from the low four source-port bits, so every packet of one
+  # socket, including softirq ACK and FIN packets, reaches one RX queue
+  # and one shard.
+  sudo ip netns exec "$CLI_NS" tc qdisc add dev "$CLI_IF" root handle 1: mqprio \\
+      num_tc "$QUEUES" map $(seq -s ' ' 0 $((QUEUES - 1))) \\
+      queues $(for q in $(seq 0 $((QUEUES - 1))); do printf '%s ' "1@$q"; done) hw 0
+  sudo ip netns exec "$CLI_NS" tc qdisc add dev "$CLI_IF" clsact
+  for b in $(seq 0 15); do
+    prio=$(( (b * QUEUES) / 16 ))
+    val=$(printf '0x%04x' "$b")
+    sudo ip netns exec "$CLI_NS" tc filter add dev "$CLI_IF" egress protocol ip \\
+        pref $((10 + b)) u32 match u16 $val 0x000f at 20 \\
+        action skbedit priority $prio
+  done
 fi
+{cli_netem_lines}
 
 # Warm ARP neighbour entry before launching AF_XDP.
 sudo ip netns exec "$CLI_NS" ping -c 1 -W 1 "$SRV_IP" >/dev/null 2>&1 || true
@@ -467,7 +510,9 @@ sudo chown -R "$(id -u):$(id -g)" "$RUN_DIR" 2>/dev/null || true
             ],
             check=False,
         )
-        return _parse_result_files(cell_dir, "missing result.json from host-xdp veth run")
+        return _parse_result_files(
+            cell_dir, "missing result.json from host-xdp veth run"
+        )
 
     def _run_remote_nic(
         self,
@@ -496,7 +541,9 @@ sudo chown -R "$(id -u):$(id -g)" "$RUN_DIR" 2>/dev/null || true
         queues = max(1, cell.queues)
         do_bench = "bench" in cell.suites or "stress" in cell.suites
         dur = opts.bench_dur_s * 2 if "stress" in cell.suites else opts.bench_dur_s
-        conns = max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
+        conns = (
+            max(opts.bench_conns, 128) if "stress" in cell.suites else opts.bench_conns
+        )
         entries = [
             parse_bench_entry(e) for e in (opts.bench_paths or [sample.health_path])
         ]
@@ -621,7 +668,9 @@ cat >/dev/null || true
             ],
             check=False,
         )
-        return _parse_result_files(cell_dir, "missing result.json from host-xdp nic run")
+        return _parse_result_files(
+            cell_dir, "missing result.json from host-xdp nic run"
+        )
 
     def gc(
         self, env_cfg: EnvConfig, max_age_minutes: int = 60, dry_run: bool = False
