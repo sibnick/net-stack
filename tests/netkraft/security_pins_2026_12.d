@@ -1009,3 +1009,159 @@ unittest
     }
     assert(replies == 60);
 }
+
+// ---------------------------------------------------------------------------
+// Ticket b95ce8f8d8: RFC 5961 per-connection challenge-ACK budget
+// ---------------------------------------------------------------------------
+
+/// One challenge ACK per connection per window. Both challenge-ACK
+/// sites share this window.
+private enum CHALLENGE_ACK_WINDOW_MS = 1000UL;
+
+/// Off-edge in-window RST toward an established connection. The
+/// sequence sits 50 octets past the next receive octet, so RFC 5961
+/// section 3.2 answers with a challenge ACK, not a reset.
+private size_t makeOffEdgeRst(ushort peerPort, uint peerSeq, uint iss, ubyte[] frame)
+{
+    return makeTcpFrame(PEER_IP, peerPort, LOCAL_IP, 8080, peerSeq + 1 + 50,
+            iss + 1, TCP_RST | TCP_ACK, 16384, frame);
+}
+
+@("Challenge ACK: an off-edge RST flood on one connection answers once per window")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 60000, 5000, 1000, tx[]);
+
+    // First probe draws the challenge ACK. The reply shape is a pure
+    // ACK naming the next receive octet.
+    size_t n = makeOffEdgeRst(60000, 5000, iss, rx[]);
+    assert(n > 0);
+    size_t rn = e.tbl.ingest(rx[0 .. n], 1002, tx[]);
+    assert(rn > 0);
+    TcpHeader ca = parseTxTcp(tx[0 .. rn]);
+    assert(ca.flags == TCP_ACK);
+    assert(ca.ackNum() == 5001);
+
+    // Same window, seven more probes: all silent.
+    foreach (i; 0 .. 7)
+    {
+        n = makeOffEdgeRst(60000, 5000, iss, rx[]);
+        assert(n > 0);
+        assert(e.tbl.ingest(rx[0 .. n], 1003 + i, tx[]) == 0);
+    }
+
+    // The next window answers again. The budget is a rate limit, not
+    // a shutdown.
+    n = makeOffEdgeRst(60000, 5000, iss, rx[]);
+    assert(n > 0);
+    rn = e.tbl.ingest(rx[0 .. n], 1002 + CHALLENGE_ACK_WINDOW_MS, tx[]);
+    assert(rn > 0);
+    ca = parseTxTcp(tx[0 .. rn]);
+    assert(ca.flags == TCP_ACK && ca.ackNum() == 5001);
+
+    // The connection recovers: two in-order segments pass the
+    // delayed-ACK rule, and the second carries the cumulative ACK.
+    static immutable ubyte[1] oneByte = [65];
+    n = makeTcpDataFrame(PEER_IP, 60000, LOCAL_IP, 8080, 5001, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, oneByte[], rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 2003, tx[]);
+    n = makeTcpDataFrame(PEER_IP, 60000, LOCAL_IP, 8080, 5002, iss + 1,
+            TCP_ACK | TCP_PSH, 16384, oneByte[], rx[]);
+    assert(n > 0);
+    rn = e.tbl.ingest(rx[0 .. n], 2004, tx[]);
+    assert(rn > 0);
+    assert(parseTxTcp(tx[0 .. rn]).ackNum() == 5003);
+
+    // An edge RST still resets. The budget never gates the reset path.
+    n = makeTcpFrame(PEER_IP, 60000, LOCAL_IP, 8080, 5003, iss + 1, TCP_RST | TCP_ACK, 16384, rx[]);
+    assert(n > 0);
+    assert(e.tbl.ingest(rx[0 .. n], 2005, tx[]) == 0);
+}
+
+@("Challenge ACK: a flooded connection cannot spend a second connection's budget")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    // Two children on one listener: ports 61000 and 61001.
+    immutable uint issA = handshakeIss(e.tbl, 61000, 7000, 500, tx[]);
+    immutable uint issB = handshakeIss(e.tbl, 61001, 8000, 500, tx[]);
+
+    // Connection A burns its window: one answer, then silence.
+    size_t n = makeOffEdgeRst(61000, 7000, issA, rx[]);
+    assert(n > 0);
+    assert(e.tbl.ingest(rx[0 .. n], 1000, tx[]) > 0);
+    foreach (i; 0 .. 4)
+    {
+        n = makeOffEdgeRst(61000, 7000, issA, rx[]);
+        assert(n > 0);
+        assert(e.tbl.ingest(rx[0 .. n], 1001 + i, tx[]) == 0);
+    }
+
+    // Same window, connection B answers its own first probe. A shared
+    // host counter would go silent here: the CVE-2016-5696 shape.
+    n = makeOffEdgeRst(61001, 8000, issB, rx[]);
+    assert(n > 0);
+    size_t rn = e.tbl.ingest(rx[0 .. n], 1002, tx[]);
+    assert(rn > 0);
+    TcpHeader ca = parseTxTcp(tx[0 .. rn]);
+    assert(ca.flags == TCP_ACK && ca.ackNum() == 8001);
+}
+
+@("Challenge ACK: in-window data ACKs keep their rate under throttle")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 62000, 6000, 300, tx[]);
+
+    // Burn the challenge budget: one answer, three probes throttled.
+    size_t n = makeOffEdgeRst(62000, 6000, iss, rx[]);
+    assert(n > 0);
+    assert(e.tbl.ingest(rx[0 .. n], 1000, tx[]) > 0);
+    foreach (i; 0 .. 3)
+    {
+        n = makeOffEdgeRst(62000, 6000, iss, rx[]);
+        assert(n > 0);
+        assert(e.tbl.ingest(rx[0 .. n], 1001 + i, tx[]) == 0);
+    }
+
+    // Four in-order octets while the connection is throttled. The
+    // delayed-ACK rule answers every second segment, and the throttle
+    // never touches it: two ACK frames, the last covering all four
+    // octets.
+    static immutable ubyte[1] oneByte = [66];
+    size_t acks;
+    uint ackSeen;
+    foreach (i; 0 .. 4)
+    {
+        n = makeTcpDataFrame(PEER_IP, 62000, LOCAL_IP, 8080, 6001 + i, iss + 1,
+                TCP_ACK | TCP_PSH, 16384, oneByte[], rx[]);
+        assert(n > 0);
+        size_t rn = e.tbl.ingest(rx[0 .. n], 1010 + i, tx[]);
+        if (rn > 0)
+        {
+            TcpHeader da = parseTxTcp(tx[0 .. rn]);
+            assert(da.flags == TCP_ACK);
+            acks += 1;
+            ackSeen = da.ackNum();
+        }
+    }
+    assert(acks == 2);
+    assert(ackSeen == 6005);
+}

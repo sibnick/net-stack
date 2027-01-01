@@ -68,6 +68,11 @@ import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, 
         bool hasFid = true;
         bool finSent;
         bool immediateAck = false;
+
+        // RFC 5961 section 4: per-connection challenge-ACK budget
+        // stamp. One challenge ACK per connection per second. The
+        // ulong.max default means "never sent". [Ticket b95ce8f8d8]
+        ulong lastChallengeAckMs = ulong.max;
     }
 
     /// Caller-owned flat inbound TCP segment descriptor.
@@ -914,7 +919,26 @@ import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, 
         }
     }
 
+    /// RFC 5961 section 4: per-connection challenge-ACK budget. One
+    /// challenge ACK per connection per one-second window. Both
+    /// challenge-ACK sites share this rule, so one stamp drives them.
+    /// The budget stays per connection. A shared host counter would
+    /// rebuild the CVE-2016-5696 side channel that blinds Linux. The
+    /// window reset mirrors the ICMP echo budget shape: a backward
+    /// stamp opens a new window. [Ticket b95ce8f8d8]
+    bool flatAllowChallengeAck(ref ulong lastChallengeAckMs, ulong nowMs) pure @nogc nothrow
+    {
+        if (nowMs >= lastChallengeAckMs + 1000UL || nowMs < lastChallengeAckMs)
+        {
+            lastChallengeAckMs = nowMs;
+            return true;
+        }
+        return false;
+    }
+
     /// Evaluates an inbound RST segment using RFC 5961 section 3.2 and RFC 1337.
+    /// Past the RFC 5961 section 4 budget, a challenge-ACK case sends
+    /// nothing: the action drops and the reply shape stays unchanged.
     FlatRstAction flatEvalRst(ref FlatSocketState sock, ref const(FlatSegmentIn) segIn,
             out FlatSegmentOut segOut, ref FlatTransitionResult res) pure @nogc nothrow
     {
@@ -939,6 +963,11 @@ import netkraft.net.wire.headers : TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, 
         }
         if (sock.st != TcpState.SYN_SENT && flatRecvAcceptable(sock.cb, rstSeq, 1))
         {
+            // RFC 5961 section 4: gate at the decision site so the
+            // model view and the wire view stay identical. Past
+            // budget, send nothing. [Ticket b95ce8f8d8]
+            if (!flatAllowChallengeAck(sock.lastChallengeAckMs, sock.nowTicks))
+                return FlatRstAction.drop;
             flatBuildAckSegment(sock, sock.cb, 0, false, segOut);
             res.hasSegmentOut = true;
             res.matched = true;

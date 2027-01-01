@@ -55,10 +55,10 @@ import netkraft.net.ipv6.dispatch : Ipv6DispatchResult, Ipv6RxEvent, Ipv6Stack;
 import netkraft.net.ipv6.route : isZeroIp6;
 import netkraft.net.wire.addr : IpAddr;
 import netkraft.net.tcp.endpoint : TCPTV_PAWS_MS, TcpEndpoint, TcpEndpointT;
-import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn,
-    FlatSegmentOut, FlatSocketState, FlatTransitionResult, ModelSegment,
-    ModelSockState, ModelTimerOutcome, flatInitSocketState,
-    modelDeliverDrop, modelDeliverIn1, modelDeliverSegment, modelEvalRst,
+import netkraft.net.tcp.model_output : FlatRstAction, FlatSegmentIn, FlatSegmentOut,
+    FlatSocketState, FlatTransitionResult, ModelSegment, ModelSockState,
+    ModelTimerOutcome, flatAllowChallengeAck,
+    flatInitSocketState, modelDeliverDrop, modelDeliverIn1, modelDeliverSegment, modelEvalRst,
     modelOutputSegmentForState, modelTick2Msl, modelTickKeep, modelTickPersist, modelTickRexmt;
 import netkraft.net.tcp.options : RcvOptions, parseOptions, pawsAccept, scaleWindow;
 import netkraft.net.tcp.reassembly : ReassemblyBuf;
@@ -484,6 +484,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte keepProbes; // keep-alive probes sent since the last peer answer
         uint finPumpProbes; // zero-window pumps sent since a deferred close
         uint txRetryProbes; // failed non-finPending TX retries since last send
+        ulong lastChallengeAckMs = ulong.max; // RFC 5961 4 budget stamp, ulong.max is never sent [Ticket b95ce8f8d8]
         CcState cc; // pacing schedule (ticket e8a828d3b3)
         uint sndCwnd = 10 * POSIX_TCP_MSS; // IW10 (ticket cc2574661e)
         uint sndSsthresh = 1_073_725_440;
@@ -4711,6 +4712,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         fs.immediateAck = true;
         fs.pawsWindowTicks = TCPTV_PAWS_MS;
         fs.nowTicks = nowMs;
+        fs.lastChallengeAckMs = s.lastChallengeAckMs;
 
         if (stack_ !is null)
         {
@@ -4995,6 +4997,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
             FlatSegmentOut fsegOut;
             FlatTransitionResult fres;
             immutable FlatRstAction act = modelEvalRst(fs, fseg, fsegOut, fres);
+            // The model consumes the RFC 5961 section 4 budget inside
+            // flatEvalRst. Store the stamp back so the slot and the
+            // next model view agree. [Ticket b95ce8f8d8]
+            s.lastChallengeAckMs = fs.lastChallengeAckMs;
             if (act == FlatRstAction.reset)
             {
                 if (s.appClosed)
@@ -5320,7 +5326,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 return flen;
             }
             // RFC 5961 Section 4.2: an unexpected SYN whose sequence does not
-            // match irs must not elicit a duplicate SYN,ACK. Send a challenge ACK.
+            // match irs must not elicit a duplicate SYN,ACK. Send a challenge
+            // ACK. RFC 5961 section 4 throttles it with the same shared
+            // per-connection budget as the RST path. Past budget, send
+            // nothing. [Ticket b95ce8f8d8]
+            if (!flatAllowChallengeAck(s.lastChallengeAckMs, nowMs))
+                return 0;
             sendSlotSegment(*s, TCP_ACK, s.sndNxt.raw, s.rcvNxt.raw, false,
                     null, nowMs, txFrameBuf, flen);
             return flen;

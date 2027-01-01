@@ -18,7 +18,7 @@ module netkraft.net.tcp.model_output;
 import netkraft.meta.compiler : RuleEvent;
 import netkraft.meta.config : TargetArch;
 public import netkraft.meta.flat : FlatRstAction, FlatSegmentIn, FlatSegmentOut,
-    FlatSocketState, FlatTransitionResult, flatInitSocketState;
+    FlatSocketState, FlatTransitionResult, flatInitSocketState, flatAllowChallengeAck;
 import netkraft.meta.flat : flatDeliverDrop, flatDeliverPassiveOpen,
     flatDeliverSegment, flatDispatchEvent, flatEvalRst, flatOutputSegment;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal;
