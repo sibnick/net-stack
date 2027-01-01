@@ -21,6 +21,12 @@
 /// privilege, no external peer, useful as a liveness check of this
 /// binary.
 ///
+/// --config names one flat JSON file (ticket 014f621ccc). It carries
+/// the same knobs as the flags: backend, dev, ip, mask, gw, mac,
+/// queues, spin_us, ring_kb, mtu, cc, ports, bpf_obj, stats_path,
+/// and pcap. A flag beats the file for each key. The reader is
+/// strict: a malformed file stops the sample with one error line.
+///
 /// The app drives HostRuntime (device pump) plus the plat/host app
 /// suite (TCP/UDP echo 7, HTTP 80, control 9) with the real
 /// monotonic clock, mirroring how tests drive a virtual clock.
@@ -40,6 +46,7 @@ import netkraft.meta.config : AppLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.sample.micro_httpd;
 import netkraft.plat.host.apps;
+import netkraft.plat.host.config_file : JsonConfig, loadJsonConfigFile;
 import netkraft.plat.host.device;
 import netkraft.plat.host.runtime;
 import netkraft.plat.host.shard_runtime : HOST_MAX_SHARDS, NK_HOST_BACKEND_AF_XDP,
@@ -81,6 +88,11 @@ __gshared Sample g_sample;
     size_t statsLen;
     char[256] pcapPath;
     size_t pcapLen;
+    char[256] configPath;
+    size_t configLen;
+    bool queuesGiven;
+    bool spinGiven;
+    bool ringGiven;
     ubyte[4] ip = [10, 88, 0, 2];
     ubyte[4] netmask = [255, 255, 255, 0];
     ubyte[4] gateway = [0, 0, 0, 0];
@@ -139,34 +151,45 @@ __gshared Sample g_sample;
             useXdp = true;
             i += 1;
         }
+        else if (opt == "--config")
+        {
+            enforce(configLen == 0 && val.length > 0
+                    && val.length < configPath.length, "bad --config path");
+            configPath[0 .. val.length] = cast(char[]) val;
+            configLen = val.length;
+            i += 1;
+        }
         else if (opt == "--queues")
         {
             uint qv;
             enforce(parseUintStr(val, qv) && qv >= 1 && qv <= HOST_MAX_SHARDS, "bad --queues");
             queues = cast(ushort) qv;
+            queuesGiven = true;
             i += 1;
         }
         else if (opt == "--spin-us")
         {
             enforce(parseUintStr(val, spinUs), "bad --spin-us");
+            spinGiven = true;
             i += 1;
         }
         else if (opt == "--ring-kb")
         {
             enforce(parseUintStr(val, ringKb) && ringKb >= 4 && ringKb <= 4096
                     && (ringKb & (ringKb - 1)) == 0, "bad --ring-kb");
+            ringGiven = true;
             i += 1;
         }
         else if (opt == "--mtu")
         {
-            enforce(parseUintStr(val, mtuOverride) && mtuOverride >= 576 && mtuOverride <= 9000,
-                    "bad --mtu");
+            enforce(parseUintStr(val, mtuOverride) && mtuOverride >= 576
+                    && mtuOverride <= 9000, "bad --mtu");
             i += 1;
         }
         else if (opt == "--cc")
         {
-            enforce(val == "reno" || val == "newreno" || val == "cubic" || val == "bbr",
-                    "bad --cc (expected reno|cubic|bbr)");
+            enforce(val == "reno" || val == "newreno" || val == "cubic"
+                    || val == "bbr", "bad --cc (expected reno|cubic|bbr)");
             ccName[0 .. val.length] = cast(char[]) val;
             ccLen = val.length;
             i += 1;
@@ -223,6 +246,103 @@ __gshared Sample g_sample;
         }
         else
             die("unknown option");
+    }
+
+    // File values fill every field that a flag did not set (ticket
+    // 014f621ccc). A flag wins over the file for each key.
+    JsonConfig fileCfg;
+    if (configLen > 0)
+    {
+        configPath[configLen] = '\0';
+        enforce(loadJsonConfigFile(configPath[0 .. configLen], fileCfg), "bad --config file");
+        if (fileCfg.hasBackend && !useTap && !useRaw && !useXdp)
+        {
+            const(char)[] fb = fileCfg.backend[0 .. fileCfg.backendLen];
+            if (fb == "tap")
+                useTap = true;
+            else if (fb == "raw")
+                useRaw = true;
+            else if (fb == "xdp" || fb == "af_xdp")
+                useXdp = true;
+            else
+                enforce(fb == "loopback", "bad config backend");
+        }
+        if (devLen == 0 && fileCfg.hasDev && fileCfg.devLen > 0)
+        {
+            enforce(fileCfg.devLen <= 15, "bad config dev");
+            devName[0 .. fileCfg.devLen] = fileCfg.dev[0 .. fileCfg.devLen];
+            devLen = fileCfg.devLen;
+        }
+        if (!ipGiven && fileCfg.hasIp)
+        {
+            enforce(parseIpStr(fileCfg.ip[0 .. fileCfg.ipLen], ip), "bad config ip");
+            ipGiven = true;
+        }
+        if (!maskGiven && fileCfg.hasMask)
+        {
+            enforce(parseIpStr(fileCfg.mask[0 .. fileCfg.maskLen], netmask), "bad config mask");
+            maskGiven = true;
+        }
+        if (!gwGiven && fileCfg.hasGw)
+        {
+            enforce(parseIpStr(fileCfg.gw[0 .. fileCfg.gwLen], gateway), "bad config gw");
+            gwGiven = true;
+        }
+        if (!macGiven && fileCfg.hasMac)
+        {
+            enforce(parseMacStr(fileCfg.mac[0 .. fileCfg.macLen], mac), "bad config mac");
+            macGiven = true;
+        }
+        if (!queuesGiven && fileCfg.hasQueues)
+        {
+            enforce(fileCfg.queues >= 1 && fileCfg.queues <= HOST_MAX_SHARDS, "bad config queues");
+            queues = cast(ushort) fileCfg.queues;
+        }
+        if (!spinGiven && fileCfg.hasSpinUs)
+            spinUs = fileCfg.spinUs;
+        if (!ringGiven && fileCfg.hasRingKb)
+        {
+            enforce(fileCfg.ringKb >= 4 && fileCfg.ringKb <= 4096
+                    && (fileCfg.ringKb & (fileCfg.ringKb - 1)) == 0, "bad config ring_kb");
+            ringKb = fileCfg.ringKb;
+        }
+        if (mtuOverride == 0 && fileCfg.hasMtu)
+        {
+            enforce(fileCfg.mtu >= 576 && fileCfg.mtu <= 9000, "bad config mtu");
+            mtuOverride = fileCfg.mtu;
+        }
+        if (ccLen == 0 && fileCfg.hasCc)
+        {
+            const(char)[] fc = fileCfg.cc[0 .. fileCfg.ccLen];
+            enforce(fc == "reno" || fc == "newreno" || fc == "cubic" || fc == "bbr",
+                    "bad config cc (expected reno|cubic|bbr)");
+            enforce(fileCfg.ccLen < ccName.length, "bad config cc");
+            ccName[0 .. fileCfg.ccLen] = fileCfg.cc[0 .. fileCfg.ccLen];
+            ccLen = fileCfg.ccLen;
+        }
+        if (xdpPortCount == 0 && fileCfg.hasPorts)
+        {
+            xdpPorts[] = fileCfg.ports;
+            xdpPortCount = fileCfg.portCount;
+        }
+        if (bpfLen == 0 && fileCfg.hasBpfObj && fileCfg.bpfLen > 0)
+        {
+            enforce(fileCfg.bpfLen < bpfPath.length, "bad config bpf_obj");
+            bpfPath[0 .. fileCfg.bpfLen] = fileCfg.bpfObj[0 .. fileCfg.bpfLen];
+            bpfLen = fileCfg.bpfLen;
+        }
+        if (statsLen == 0 && fileCfg.hasStatsPath && fileCfg.statsPathLen > 0)
+        {
+            enforce(fileCfg.statsPathLen < statsPath.length, "bad config stats_path");
+            statsPath[0 .. fileCfg.statsPathLen] = fileCfg.statsPath[0 .. fileCfg.statsPathLen];
+            statsLen = fileCfg.statsPathLen;
+        }
+        if (pcapLen == 0 && fileCfg.hasPcap && fileCfg.pcapLen > 0)
+        {
+            enforce(fileCfg.pcapLen < pcapPath.length, "bad config pcap");
+            pcapPath[0 .. fileCfg.pcapLen] = fileCfg.pcap[0 .. fileCfg.pcapLen];
+            pcapLen = fileCfg.pcapLen;
+        }
     }
     enforce((useTap ? 1 : 0) + (useRaw ? 1 : 0) + (useXdp ? 1 : 0) <= 1,
             "--tap, --dev, and --xdp are exclusive");
@@ -398,7 +518,7 @@ private:
     }
 }
 
-bool parseIpStr(const string s, out ubyte[4] ip) pure @nogc nothrow
+bool parseIpStr(const(char)[] s, out ubyte[4] ip) pure @nogc nothrow
 {
     size_t i;
     foreach (o; 0 .. 4)
@@ -426,7 +546,7 @@ bool parseIpStr(const string s, out ubyte[4] ip) pure @nogc nothrow
     return i == s.length;
 }
 
-bool parseMacStr(const string s, out ubyte[6] mac) pure @nogc nothrow
+bool parseMacStr(const(char)[] s, out ubyte[6] mac) pure @nogc nothrow
 {
     if (s.length != 17)
         return false;
@@ -452,6 +572,7 @@ int xdigit(dchar c) pure @nogc nothrow
 void usage()
 {
     log("usage: netkraft_host [--tap <name> | --dev <ifname> | --xdp <ifname>]");
+    log("                     [--config <json-file>]");
     log("                     [--queues N] [--ports p1,p2] [--spin-us us] [--ring-kb kb] [--mtu bytes] [--cc reno|cubic|bbr] [--bpf path] [--stats-file path] [--pcap path]");
     log("                     [--ip a.b.c.d] [--netmask a.b.c.d] [--gw a.b.c.d]");
     log("                     [--mac xx:xx:xx:xx:xx:xx] [--stats]");
@@ -476,7 +597,7 @@ private size_t writeUintStr(char[] dst, uint v) pure @nogc nothrow
     return n;
 }
 
-private bool parseUintStr(const string s, out uint val) pure @nogc nothrow
+private bool parseUintStr(const(char)[] s, out uint val) pure @nogc nothrow
 {
     val = 0;
     if (s.length == 0)
@@ -493,7 +614,7 @@ private bool parseUintStr(const string s, out uint val) pure @nogc nothrow
     return true;
 }
 
-private bool parsePortsStr(const string s, ushort[] outPorts, out uint count) pure @nogc nothrow
+private bool parsePortsStr(const(char)[] s, ushort[] outPorts, out uint count) pure @nogc nothrow
 {
     count = 0;
     size_t i = 0;
@@ -725,8 +846,7 @@ private struct XdpWorkerCtx
 {
     while (c.pendOff < c.pend.length)
     {
-        immutable long n = abi.send(c.fd, c.pend.ptr + c.pendOff,
-                c.pend.length - c.pendOff, 0);
+        immutable long n = abi.send(c.fd, c.pend.ptr + c.pendOff, c.pend.length - c.pendOff, 0);
         if (n == -11)
             return true;
         if (n <= 0)
@@ -756,8 +876,7 @@ private bool parseXdpRequests(ref XdpHttpConn c) @trusted @nogc nothrow
         return true;
     for (size_t i = 0; i + 3 < c.rxLen; i++)
     {
-        if (c.rx[i] == '\r' && c.rx[i + 1] == '\n'
-                && c.rx[i + 2] == '\r' && c.rx[i + 3] == '\n')
+        if (c.rx[i] == '\r' && c.rx[i + 1] == '\n' && c.rx[i + 2] == '\r' && c.rx[i + 3] == '\n')
         {
             const(ubyte)[] block = c.rx[0 .. i];
             c.closeAfter = bytesContains(block, "Connection: close");

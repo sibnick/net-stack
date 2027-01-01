@@ -492,6 +492,23 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	else \
 		echo "SKIP test-preload exact-bind stage (unshare -Urn unavailable)"; \
 	fi
+	# JSON config file (ticket 014f621ccc). NETKRAFT_CONFIG selects a
+	# flat file. The shim activates on it alone, without
+	# NETKRAFT_BACKEND. NETKRAFT_PORTS and NETKRAFT_SPIN_US override
+	# the file per key: the file lists port 3999, the env override
+	# drops it, so a bind on 3999 must stay on the glibc path.
+	@printf '%s' '{"backend": "loopback", "ports": [3000, 3001, 3005, 3006, 3999], "connect_targets": ["10.88.0.0/24"], "spin_us": 42}' > $(BUILD_DIR)/nk_json_cfg.json
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) \
+		NETKRAFT_CONFIG=$(abspath $(BUILD_DIR)/nk_json_cfg.json) \
+		NETKRAFT_PORTS=3000,3001,3005 NETKRAFT_SPIN_US=17 \
+		NETKRAFT_TEST_JSON=1 $(PRELOAD_TEST_BIN)
+	@rm -f $(BUILD_DIR)/nk_json_cfg.json
+	# A missing config file fails init, so the shim stays fully
+	# passthrough. The stage asserts the active flag and a plain
+	# loopback echo.
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) \
+		NETKRAFT_CONFIG=/nonexistent-netkraft-config.json \
+		NETKRAFT_TEST_JSON_BAD=1 $(PRELOAD_TEST_BIN)
 
 test-preload-tsan: $(SHARED_TARGET) $(PRELOAD_SRC) tests/netkraft/preload_test.c tests/netkraft/preload_tsan.supp src/netkraft/plat/host/host_abi.h src/netkraft/ffm/ffm_abi.h
 	@mkdir -p $(BUILD_DIR)

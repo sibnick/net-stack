@@ -73,6 +73,34 @@ int netkraft_host_shutdown(void);
  * does not change struct netkraft_ffm_abi or any FFM slot. */
 int netkraft_host_listen_replica(int listen_fd, int shard);
 
+/* Resolved config-file policy view for the preload shim (ticket 014f621ccc).
+ * A JSON config file selected by NETKRAFT_CONFIG can carry ports and
+ * connect_targets, so the shim reads them here instead of parsing the
+ * file itself. Call it after netkraft_host_init_from_env() succeeds. It
+ * returns NULL when NETKRAFT_CONFIG was not set or the runtime is not
+ * active. The returned pointer and its arrays stay valid until
+ * netkraft_host_shutdown(). target4_ip_be holds host-order prefix bases,
+ * the same form ntohl gives. target6_ip holds 16 bytes per entry.
+ * Added for ticket 014f621ccc. This host lifecycle export is additive:
+ * it does not change struct netkraft_ffm_abi or any FFM slot. */
+struct netkraft_host_config_policy {
+	uint32_t struct_size;     /* sizeof(struct netkraft_host_config_policy) */
+	uint32_t backend_active;  /* 1 when the backend is not loopback */
+	uint32_t backend;         /* enum netkraft_host_backend */
+	uint32_t spin_us;         /* spin budget from env or file, unclamped */
+	uint32_t spin_set;        /* 1 when NETKRAFT_SPIN_US or spin_us set it */
+	uint32_t port_count;
+	const uint16_t *ports;
+	uint32_t target4_count;
+	const uint32_t *target4_ip_be;   /* host-order IPv4, 1 entry */
+	const uint8_t *target4_len;      /* CIDR prefix bits 0..32 */
+	uint32_t target6_count;
+	const uint8_t *target6_ip;       /* 16 bytes per entry */
+	const uint8_t *target6_len;      /* CIDR prefix bits 0..128 */
+};
+
+const struct netkraft_host_config_policy *netkraft_host_config_policy(void);
+
 /* Runtime telemetry ABI (seqlock-guarded shared-memory compatible). */
 #define NK_HOST_STATS_MAGIC      0x4E4B535441543031ULL /* "NKSTAT01" */
 #define NK_HOST_STATS_VERSION    1u
