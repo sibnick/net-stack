@@ -431,6 +431,95 @@ static void test_ipv6_mapped_dial(int lfd)
 	}
 }
 
+/* Audit ticket 06e3e8c9d8: the v6 twin of the local_addr contract.
+ * A dual-stack listener that accepts an IPv4-mapped dial must report
+ * the same endpoint bytes through AF_INET6 getsockname and getpeername
+ * that the AF_INET path reports, promoted to ::ffff:a.b.c.d. */
+static void test_ipv6_mapped_child_endpoints(void)
+{
+	if (!getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	int lfd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(lfd >= 0);
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	struct sockaddr_in6 sb = {0};
+	sb.sin6_family = AF_INET6;
+	sb.sin6_port = htons(3008);
+	assert(bind(lfd, (struct sockaddr *)&sb, sizeof(sb)) == 0);
+	assert(listen(lfd, 64) == 0);
+
+	/* The promoted wildcard reports the stack address, like the
+	 * kernel reports the chosen source of a connected socket. */
+	struct sockaddr_in6 lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	assert(lb.sin6_family == AF_INET6);
+	assert(IN6_IS_ADDR_V4MAPPED(&lb.sin6_addr));
+	assert(lb.sin6_port == htons(3008));
+
+	struct sockaddr_in6 dst = {0};
+	dst.sin6_family = AF_INET6;
+	dst.sin6_port = lb.sin6_port;
+	dst.sin6_addr.s6_addr[10] = 0xFF;
+	dst.sin6_addr.s6_addr[11] = 0xFF;
+	memcpy(&dst.sin6_addr.s6_addr[12], &lb.sin6_addr.s6_addr[12], 4);
+
+	int cfd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(cfd >= 0);
+	assert(connect(cfd, (struct sockaddr *)&dst, sizeof(dst)) == -1);
+	assert(errno == EINPROGRESS);
+	struct pollfd pf = { .fd = cfd, .events = POLLOUT };
+	assert(poll(&pf, 1, 2000) == 1 && (pf.revents & POLLOUT) != 0);
+	int soerr = 0;
+	socklen_t slen = sizeof(soerr);
+	assert(getsockopt(cfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	assert(soerr == 0);
+
+	struct sockaddr_in6 cb = {0};
+	socklen_t cb_len = sizeof(cb);
+	assert(getsockname(cfd, (struct sockaddr *)&cb, &cb_len) == 0);
+	assert(IN6_IS_ADDR_V4MAPPED(&cb.sin6_addr));
+	assert(cb.sin6_port != 0);
+
+	int afd = -1;
+	for (int i = 0; i < 100 && afd < 0; i++) {
+		afd = accept(lfd, NULL, NULL);
+		if (afd < 0)
+			usleep(100000);
+	}
+	assert(afd >= 0);
+
+	/* The accepted child keeps the v6 flavor and reports the mapped
+	 * listener endpoint byte-exact. */
+	struct sockaddr_in6 ab = {0};
+	socklen_t ab_len = sizeof(ab);
+	assert(getsockname(afd, (struct sockaddr *)&ab, &ab_len) == 0);
+	assert(ab.sin6_family == AF_INET6);
+	assert(ab_len == sizeof(ab));
+	assert(IN6_IS_ADDR_V4MAPPED(&ab.sin6_addr));
+	assert(ab.sin6_port == lb.sin6_port);
+	assert(memcmp(&ab.sin6_addr.s6_addr[12], &lb.sin6_addr.s6_addr[12], 4) == 0);
+
+	/* getpeername matches the client socket's local endpoint. */
+	struct sockaddr_in6 pb = {0};
+	socklen_t pb_len = sizeof(pb);
+	assert(getpeername(afd, (struct sockaddr *)&pb, &pb_len) == 0);
+	assert(IN6_IS_ADDR_V4MAPPED(&pb.sin6_addr));
+	assert(pb.sin6_port == cb.sin6_port);
+	assert(memcmp(&pb.sin6_addr.s6_addr[12], &cb.sin6_addr.s6_addr[12], 4) == 0);
+
+	assert(write(cfd, "Q", 1) == 1);
+	char ch = 0;
+	assert(read(afd, &ch, 1) == 1 && ch == 'Q');
+
+	assert(close(cfd) == 0);
+	assert(close(afd) == 0);
+	assert(close(lfd) == 0);
+	printf("preload_test: v6 mapped child endpoints OK\n");
+}
+
 /* IPv6 connect policy pins (ticket 695148a872).
  *
  * The stages set NETKRAFT_CONNECT_TARGETS to IPv4 CIDRs only, and
@@ -1714,6 +1803,9 @@ int main(int argc, char **argv)
 
 	/* A mapped IPv6 dial of an in-policy address takes the IPv4 path. */
 	test_ipv6_mapped_dial(lfd);
+
+	/* Mapped v6 children report byte-exact v6 endpoints (06e3e8c9d8). */
+	test_ipv6_mapped_child_endpoints();
 
 	/* Repeat connect() errno fidelity for each socket state. */
 	test_connect_state_errno(lfd);
