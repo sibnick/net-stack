@@ -149,6 +149,14 @@ SUITES: tuple[SuiteSpec, ...] = (
         timeout_s=2700,
     ),
     SuiteSpec(
+        name="curl-sw",
+        category="conformance",
+        tiers=("full", "release"),
+        make_target="test-curl-suite",
+        probe_mode="curl",
+        timeout_s=3600,
+    ),
+    SuiteSpec(
         name="transport",
         category="conformance",
         tiers=("full", "release"),
@@ -260,7 +268,9 @@ def resolve_suites(
 ) -> list[SuiteSpec]:
     """Select suites in registry order after validating tier and suite names."""
     if tier not in VALID_TIERS:
-        raise ValueError(f"Unknown tier {tier!r}. Expected one of: {', '.join(VALID_TIERS)}")
+        raise ValueError(
+            f"Unknown tier {tier!r}. Expected one of: {', '.join(VALID_TIERS)}"
+        )
 
     only_set: set[str] | None = None
     if only_suites:
@@ -320,7 +330,9 @@ def load_nktest_subchecks(nktest_out_dir: Path) -> list[dict[str, Any]]:
                 {
                     "name": cell_id,
                     "status": str(cell.get("status", "FAIL")),
-                    "duration_ms": round(float(cell.get("duration_s", 0.0)) * 1000.0, 2),
+                    "duration_ms": round(
+                        float(cell.get("duration_s", 0.0)) * 1000.0, 2
+                    ),
                     "detail": str(cell.get("error", "")),
                 }
             )
@@ -383,6 +395,8 @@ def _run_probe(spec: SuiteSpec, repo_root: Path) -> str:
         env["IMAGE_KEY"] = "qemu_image_name"
     if spec.probe_mode == "nginx":
         env["IMAGE_KEY"] = "nginx_image_name"
+    if spec.probe_mode == "curl":
+        env["IMAGE_KEY"] = "curl_image_name"
     proc = subprocess.run(
         ["bash", str(probe_script), spec.name],
         cwd=repo_root,
@@ -514,7 +528,9 @@ def run_suite(
     except subprocess.TimeoutExpired as exc:
         duration = round(time.monotonic() - t0, 2)
         partial = exc.stdout if isinstance(exc.stdout, str) else ""
-        log_path.write_text(partial + f"\nTIMEOUT after {timeout_s}s\n", encoding="utf-8")
+        log_path.write_text(
+            partial + f"\nTIMEOUT after {timeout_s}s\n", encoding="utf-8"
+        )
         return SuiteResult(
             name=spec.name,
             category=spec.category,
@@ -540,9 +556,7 @@ def run_suite(
         )
 
 
-def _write_junit_xml(
-    junit_path: Path, tier: str, results: list[SuiteResult]
-) -> None:
+def _write_junit_xml(junit_path: Path, tier: str, results: list[SuiteResult]) -> None:
     testsuites = ET.Element("testsuites")
     total_cases = 0
     total_failures = 0

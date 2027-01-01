@@ -55,3 +55,15 @@ nginx_image_name=netkraft-tapnet-nginx:phase7
 # nftables, ethtool, and tcpdump: the base_image digest above pins the
 # Debian package set.
 qemu_image_name=netkraft-tapnet-qemu:phase7
+
+# curl sw-suite (ticket 82729597d789). curl builds from the pinned
+# release tarball; the sha256 is the digest measured 2026-01-01 against
+# the official release. The sw test flow (tests/data, servers.pm,
+# runtests.pl, tests/server/sws.c) ships inside the tarball, so one
+# pin fixes the data files and the binary together. TLS is off in the
+# image build: the suite is HTTP-only. curl/Containerfile builds
+# netkraft-tapnet-curl:phase7 on top of the harness image.
+curl_version=8.24.0
+curl_tarball_url=https://curl.se/download/curl-8.24.0.tar.gz
+curl_tarball_sha256=879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4
+curl_image_name=netkraft-tapnet-curl:phase7

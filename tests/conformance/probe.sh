@@ -46,6 +46,17 @@ if [ "${image_key}" = nginx_image_name ]; then
         || skip "${image_name} has no nginx or test tree; rebuild it with: bash tests/conformance/nginx/build-image.sh"
 fi
 
+# The curl variant has to carry the built curl, its sw test servers,
+# and the harness Perl modules: an image built before
+# curl/Containerfile landed is stale, so report it instead of failing
+# the gate on missing files.
+if [ "${image_key}" = curl_image_name ]; then
+    podman run --rm "${image_name}" sh -c \
+        'command -v perl patch gcc ip >/dev/null && test -x "$CURL_SRC/src/curl" && test -x "$CURL_SRC/tests/server/servers" && test -f "$CURL_SRC/tests/runtests.pl"' \
+        2>/dev/null \
+        || skip "${image_name} has no curl or sw test tree. Rebuild it with: bash tests/conformance/curl/build-image.sh"
+fi
+
 # Live check: create nothing, just prove the container sees the TUN
 # node with the capability set the targets use.
 podman run --rm \
