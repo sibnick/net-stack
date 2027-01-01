@@ -386,6 +386,164 @@ static void test_connect_policy(int lfd)
 	}
 }
 
+/* IPv6 mapped dial (ticket 695148a872).
+ *
+ * An AF_INET6 destination that is IPv4-mapped carries the same
+ * numeric IPv4 an AF_INET destination does. The loopback stages put
+ * the stack address in NETKRAFT_CONNECT_TARGETS, so a mapped dial of
+ * the listener must promote exactly like the IPv4 dial above:
+ * EINPROGRESS, then writable with SO_ERROR clear. */
+static void test_ipv6_mapped_dial(int lfd)
+{
+	if (!getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+
+	struct sockaddr_in6 dst = {0};
+	dst.sin6_family = AF_INET6;
+	dst.sin6_port = lb.sin_port;
+	dst.sin6_addr.s6_addr[10] = 0xFF;
+	dst.sin6_addr.s6_addr[11] = 0xFF;
+	memcpy(&dst.sin6_addr.s6_addr[12], &lb.sin_addr.s_addr, 4);
+
+	int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(fd >= 0);
+	assert(connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == -1);
+	assert(errno == EINPROGRESS);
+	struct pollfd pf = { .fd = fd, .events = POLLOUT };
+	assert(poll(&pf, 1, 2000) == 1 && (pf.revents & POLLOUT) != 0);
+	int soerr = 0;
+	socklen_t slen = sizeof(soerr);
+	assert(getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	assert(soerr == 0);
+	assert(close(fd) == 0);
+
+	/* Drain the backlog child like test_connect_policy does. */
+	for (;;) {
+		int x = accept(lfd, NULL, NULL);
+		if (x < 0)
+			break;
+		close(x);
+	}
+}
+
+/* IPv6 connect policy pins (ticket 695148a872).
+ *
+ * The stages set NETKRAFT_CONNECT_TARGETS to IPv4 CIDRs only, and
+ * the Makefile is fixed, so the parent re-execs this binary with an
+ * extended value that carries IPv6 CIDRs beside the IPv4 ones, plus
+ * NETKRAFT_TEST_IPV6_CONNECT=1 to select the child checks below.
+ * Malformed entries sit before and after the good IPv6 CIDR: a
+ * rejected entry must not stop the parser or break init. */
+static void run_ipv6_policy_child(char **argv)
+{
+	const char *targets = getenv("NETKRAFT_CONNECT_TARGETS");
+	if (!targets || !getenv("NETKRAFT_BACKEND"))
+		return; /* stage without a connect policy: nothing to pin */
+
+	size_t need = strlen(targets) + 96;
+	char *extended = malloc(need);
+	assert(extended != NULL);
+	snprintf(extended, need, "%s,junk-entry,2001:db8::/32,2001:db8::/999",
+	         targets);
+
+	pid_t kid = fork();
+	assert(kid >= 0);
+	if (kid == 0) {
+		if (setenv("NETKRAFT_CONNECT_TARGETS", extended, 1) != 0
+		    || setenv("NETKRAFT_TEST_IPV6_CONNECT", "1", 1) != 0)
+			_exit(126);
+		execv("/proc/self/exe", argv);
+		_exit(127); /* exec failed: loud failure for the parent */
+	}
+	int st = 0;
+	assert(waitpid(kid, &st, 0) == kid);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		fprintf(stderr,
+		        "preload_test: ticket 695148a872: IPv6 policy child failed: status=%d exited=%d code=%d signal=%d\n",
+		        st, WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+		        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+		assert(0);
+	}
+	free(extended);
+}
+
+/* Runs inside the re-execed child. The runtime is alive here, and
+ * the policy now holds 2001:db8::/32. */
+static void test_ipv6_policy_child(void)
+{
+	/* A policy-matched true IPv6 dial passes through: the kernel
+	 * answers, never the shim, so it is never ENODEV. A host with
+	 * no route to the prefix answers at once; here the kernel
+	 * queues its own handshake with EINPROGRESS. Prove the shim
+	 * kept no NetKraft state: a promoted fd reports the stack's
+	 * v4-mapped address, the kernel picks a native IPv6 source. */
+	int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(fd >= 0);
+	struct sockaddr_in6 d = {0};
+	d.sin6_family = AF_INET6;
+	d.sin6_port = htons(3998);
+	inet_pton(AF_INET6, "2001:db8::53", &d.sin6_addr);
+	assert(connect(fd, (struct sockaddr *)&d, sizeof(d)) == -1);
+	assert(errno != ENODEV);
+	if (errno == EINPROGRESS) {
+		struct sockaddr_in6 gs = {0};
+		socklen_t gl = sizeof(gs);
+		assert(getsockname(fd, (struct sockaddr *)&gs, &gl) == 0);
+		assert(!IN6_IS_ADDR_V4MAPPED(&gs.sin6_addr));
+	}
+	assert(close(fd) == 0);
+
+	/* Policy acceptance, pinned in a forked child: the dead-runtime
+	 * rule fires only for a destination inside policy. A matched
+	 * IPv6 address gives ENODEV, so the IPv6 CIDR parsed at init
+	 * and stays active. An address outside the /32 must not. */
+	pid_t kid = fork();
+	assert(kid >= 0);
+	if (kid == 0) {
+		signal(SIGALRM, SIG_DFL);
+		alarm(10);
+		int cfd = socket(AF_INET6, SOCK_STREAM, 0);
+		if (cfd < 0)
+			_exit(11);
+		struct sockaddr_in6 m = {0};
+		m.sin6_family = AF_INET6;
+		m.sin6_port = htons(3999);
+		inet_pton(AF_INET6, "2001:db8::9", &m.sin6_addr);
+		errno = 0;
+		if (connect(cfd, (struct sockaddr *)&m, sizeof(m)) == 0)
+			_exit(12); /* zombie runtime answered */
+		if (errno != ENODEV)
+			_exit(13); /* IPv6 CIDR entry lost or unmatched */
+		close(cfd);
+		/* Prefix compare, not catch-all: 2001:db9:: is outside
+		 * 2001:db8::/32, so the kernel answers there. */
+		cfd = socket(AF_INET6, SOCK_STREAM, 0);
+		if (cfd < 0)
+			_exit(14);
+		inet_pton(AF_INET6, "2001:db9::9", &m.sin6_addr);
+		errno = 0;
+		if (connect(cfd, (struct sockaddr *)&m, sizeof(m)) == 0)
+			_exit(15); /* nothing serves this prefix */
+		if (errno == ENODEV)
+			_exit(16); /* policy matched a non-member */
+		close(cfd);
+		alarm(0);
+		_exit(0);
+	}
+	int st = 0;
+	assert(waitpid(kid, &st, 0) == kid);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		fprintf(stderr,
+		        "preload_test: ticket 695148a872: IPv6 policy grandchild misbehaved: status=%d code=%d\n",
+		        st, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+		assert(0);
+	}
+}
+
 /* Repeat connect() state fidelity (ticket 200c00b5a2).
  *
  * Linux reports the state of the socket, not the state of the call. A
@@ -890,8 +1048,18 @@ static void test_fionread_byte_count(int lfd)
 	}
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	(void)argc;
+	/* Selected by run_ipv6_policy_child in the re-execed child. */
+	if (getenv("NETKRAFT_TEST_IPV6_CONNECT")) {
+		test_ipv6_policy_child();
+		return 0;
+	}
+	/* Pin the IPv6 connect policy in a re-execed child, before this
+	 * process touches port 3000. */
+	run_ipv6_policy_child(argv);
+
 	test_exact_bind_accept();
 	test_ipv6_bind_passthrough();
 
@@ -923,6 +1091,9 @@ int main(void)
 
 	/* Connect policy, lifecycle, and pass-through checks. */
 	test_connect_policy(lfd);
+
+	/* A mapped IPv6 dial of an in-policy address takes the IPv4 path. */
+	test_ipv6_mapped_dial(lfd);
 
 	/* Repeat connect() errno fidelity for each socket state. */
 	test_connect_state_errno(lfd);

@@ -17,6 +17,15 @@
  * the glibc path and returns the kernel result. It never widens a
  * specific IPv6 bind to the wildcard inside NetKraft.
  *
+ * IPv6 connect rule (ticket 695148a872): NETKRAFT_CONNECT_TARGETS
+ * accepts IPv6 CIDRs, for example 2001:db8::/32, beside IPv4 ones.
+ * An AF_INET6 connect promotes when the address is IPv4-mapped: the
+ * shim dials the embedded IPv4 through the connect op, exactly like
+ * an AF_INET connect. The FFM ABI connect op carries a numeric IPv4
+ * today, so a true IPv6 destination has no dial path: even when it
+ * matches the policy, the shim passes the connect to glibc and
+ * never promotes the fd, until a future ABI op can dial IPv6.
+ *
  * Fork safety (ticket ef83ee7b32): a pthread_atfork child handler runs in
  * every forked child. The NetKraft runtime threads do not exist there. The
  * handler marks the runtime dead, resets both shim mutexes, and demotes
@@ -184,6 +193,9 @@ static size_t g_port_count = 0;
 static uint32_t g_target_ip[NK_MAX_TARGETS];   /* host order */
 static uint32_t g_target_len[NK_MAX_TARGETS];  /* CIDR prefix bits */
 static size_t g_target_count = 0;
+static struct in6_addr g_target6[NK_MAX_TARGETS]; /* IPv6 policy entries */
+static uint32_t g_target6_len[NK_MAX_TARGETS];    /* CIDR prefix bits */
+static size_t g_target6_count = 0;
 static const struct netkraft_ffm_abi *g_abi = NULL;
 static int g_runtime_dead = 0; /* 1 in a forked child: never call or restart */
 static int g_null_fd = -1;
@@ -239,15 +251,17 @@ static int port_is_target(uint16_t port)
 	return 0;
 }
 
-/* Parse NETKRAFT_CONNECT_TARGETS: a comma list of IPv4 CIDRs or plain
- * dotted addresses, for example "10.88.0.0/16, 10.9.1.5". */
+/* Parse NETKRAFT_CONNECT_TARGETS: a comma list of IPv4 or IPv6 CIDRs
+ * or plain addresses, for example "10.88.0.0/16, 2001:db8::/32,
+ * 10.9.1.5". A malformed entry is skipped like before. */
 static void parse_connect_targets(const char *s)
 {
 	g_target_count = 0;
+	g_target6_count = 0;
 	if (!s || s[0] == '\0')
 		return;
 	const char *p = s;
-	while (*p && g_target_count < NK_MAX_TARGETS) {
+	while (*p && g_target_count + g_target6_count < NK_MAX_TARGETS) {
 		while (*p == ' ' || *p == '\t' || *p == ',')
 			p++;
 		if (!*p)
@@ -258,25 +272,39 @@ static void parse_connect_targets(const char *s)
 			item[n++] = *p++;
 		item[n] = '\0';
 		char *slash = strchr(item, '/');
-		uint32_t len = 32;
+		long len = -1;
 		if (slash) {
 			*slash = '\0';
 			char *end = NULL;
 			unsigned long v = strtoul(slash + 1, &end, 10);
-			if (end == slash + 1 || *end != '\0' || v > 32UL)
+			if (end == slash + 1 || *end != '\0')
 				continue;
-			len = (uint32_t)v;
+			len = (long)v;
 		}
 		struct in_addr ia;
-		if (inet_pton(AF_INET, item, &ia) != 1)
+		if (inet_pton(AF_INET, item, &ia) == 1) {
+			if (len > 32)
+				continue;
+			g_target_ip[g_target_count] = ntohl(ia.s_addr);
+			g_target_len[g_target_count] = (len < 0) ? 32u : (uint32_t)len;
+			g_target_count++;
 			continue;
-		g_target_ip[g_target_count] = ntohl(ia.s_addr);
-		g_target_len[g_target_count] = len;
-		g_target_count++;
+		}
+		struct in6_addr a6;
+		if (inet_pton(AF_INET6, item, &a6) == 1) {
+			if (len > 128)
+				continue;
+			g_target6[g_target6_count] = a6;
+			g_target6_len[g_target6_count] = (len < 0) ? 128u : (uint32_t)len;
+			g_target6_count++;
+			continue;
+		}
+		/* Neither family parses: malformed, skipped. */
 	}
 }
 
-/* True when the host-order IPv4 destination matches a policy entry. */
+/* True when the host-order IPv4 destination matches a policy entry.
+ * IPv6 entries never match an IPv4 destination. */
 static int target_matches_ip(uint32_t ip_host)
 {
 	for (size_t i = 0; i < g_target_count; i++) {
@@ -284,6 +312,29 @@ static int target_matches_ip(uint32_t ip_host)
 		                ? 0u : (0xFFFFFFFFu << (32 - g_target_len[i]));
 		if ((ip_host & mask) == (g_target_ip[i] & mask))
 			return 1;
+	}
+	return 0;
+}
+
+/* True when the IPv6 destination matches a policy IPv6 entry by
+ * prefix compare over 0-128 bits. IPv4 entries never match a true
+ * IPv6 destination; an IPv4-mapped destination matches the IPv4
+ * entries on its embedded address instead. */
+static int target_matches_ip6(const struct in6_addr *a6)
+{
+	for (size_t i = 0; i < g_target6_count; i++) {
+		uint32_t len = g_target6_len[i];
+		size_t full = len / 8;
+		if (memcmp(a6->s6_addr, g_target6[i].s6_addr, full) != 0)
+			continue;
+		uint32_t rest = len % 8;
+		if (rest != 0) {
+			uint8_t mask = (uint8_t)(0xFFu << (8 - rest));
+			if ((a6->s6_addr[full] & mask)
+			    != (g_target6[i].s6_addr[full] & mask))
+				continue;
+		}
+		return 1;
 	}
 	return 0;
 }
@@ -1222,12 +1273,38 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	ensure_init();
 	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS || !addr)
 		return real_connect(fd, addr, addrlen);
-	if (addr->sa_family != AF_INET || addrlen < sizeof(struct sockaddr_in))
-		return real_connect(fd, addr, addrlen);
 
-	const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-	uint32_t dst_be = ntohl(sin->sin_addr.s_addr);
-	uint16_t dst_port = ntohs(sin->sin_port);
+	/* Resolve the destination. AF_INET is the ABI's native shape. An
+	 * IPv4-mapped AF_INET6 destination carries that same numeric IPv4
+	 * and takes the identical dial path. A true IPv6 destination has
+	 * no ABI dial op yet: it never promotes (header, ticket 695148a872). */
+	uint32_t dst_be;
+	uint16_t dst_port;
+	int v6_true = 0;
+	struct in6_addr v6_dst;
+	if (addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+		dst_be = ntohl(sin->sin_addr.s_addr);
+		dst_port = ntohs(sin->sin_port);
+	} else if (addr->sa_family == AF_INET6
+	           && addrlen >= sizeof(struct sockaddr_in6)) {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+		dst_port = ntohs(sin6->sin6_port);
+		const struct in6_addr *a6 = &sin6->sin6_addr;
+		if (IN6_IS_ADDR_V4MAPPED(a6)) {
+			/* ::ffff:a.b.c.d: pass the embedded IPv4 through
+			 * the ABI byte-exact, like the AF_INET branch. */
+			uint32_t v4_net;
+			memcpy(&v4_net, a6->s6_addr + 12, 4);
+			dst_be = ntohl(v4_net);
+		} else {
+			v6_true = 1;
+			v6_dst = *a6;
+			dst_be = 0; /* unused: a true IPv6 dial never happens */
+		}
+	} else {
+		return real_connect(fd, addr, addrlen);
+	}
 
 	pthread_mutex_lock(&g_nk_mu);
 	int is_nk = g_fds[fd].is_nk;
@@ -1237,18 +1314,24 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	if (!stream)
 		return real_connect(fd, addr, addrlen);
 
+	int in_policy = v6_true ? target_matches_ip6(&v6_dst)
+	                   : target_matches_ip(dst_be);
+
 	/* A forked child lost the runtime. A dial inside the connect
 	 * policy has no path left. Fail at once with ENODEV, the errno
 	 * of an unavailable runtime, instead of driving dead state or
 	 * silently switching to glibc. */
-	if (g_runtime_dead && target_matches_ip(dst_be)) {
+	if (g_runtime_dead && in_policy) {
 		errno = ENODEV;
 		return -1;
 	}
 
+	if (v6_true)
+		return real_connect(fd, addr, addrlen);
+
 	/* Policy: only destinations inside NETKRAFT_CONNECT_TARGETS reach
 	 * NetKraft. Everything else passes to glibc, like AF_UNIX does. */
-	if (!is_nk && (!target_matches_ip(dst_be) || g_abi == NULL
+	if (!is_nk && (!in_policy || g_abi == NULL
 	              || g_abi->connect == NULL))
 		return real_connect(fd, addr, addrlen);
 
