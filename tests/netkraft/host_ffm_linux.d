@@ -12,8 +12,9 @@ import core.sys.posix.time : nanosleep, timespec;
 import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V6_SIZE, NK_FFM_VERSION_6, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_is_active;
 import netkraft.plat.host.shard_runtime : HostFfmOps, NK_HOST_BACKEND_LOOPBACK,
-    NetkraftHostConfig, netkraft_host_init, netkraft_host_init_from_env,
-    netkraft_host_listen_replica, netkraft_host_shutdown, netkraft_host_test_socket_on_shard;
+    NetkraftHostConfig, NetkraftHostConfigPolicy, netkraft_host_config_policy,
+    netkraft_host_init, netkraft_host_init_from_env, netkraft_host_listen_replica,
+    netkraft_host_shutdown, netkraft_host_test_socket_on_shard;
 import netkraft.plat.host.time : monotonicNs;
 
 private struct WaitArg
@@ -185,6 +186,64 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
 
     // Pure timeout returns 0.
     assert(abi.waitShard(0, 5_000_000L) == 0);
+}
+
+// Ticket 014f621ccc: JSON config file precedence pin. The file sets
+// queues, spin, ports, and two targets. The env sets spin only. The
+// env value must win per key, the file values must apply for the
+// rest, and the policy export must report them. A malformed file
+// must fail init and publish no policy.
+@("HostShardRuntime: NETKRAFT_CONFIG feeds init and the policy export")
+@trusted unittest
+{
+    import core.stdc.stdio : FILE, fclose, fopen, fputs, remove;
+
+    netkraft_host_shutdown();
+    scope (exit)
+    {
+        netkraft_host_shutdown();
+        unsetenv("NETKRAFT_CONFIG");
+        unsetenv("NETKRAFT_BACKEND");
+        unsetenv("NETKRAFT_QUEUES");
+        unsetenv("NETKRAFT_SPIN_US");
+        remove("/tmp/nk_host_ffm_cfg.json");
+    }
+    unsetenv("NETKRAFT_BACKEND");
+    unsetenv("NETKRAFT_QUEUES");
+
+    enum path = "/tmp/nk_host_ffm_cfg.json";
+    FILE* f = fopen(path.ptr, "w");
+    assert(f !is null);
+    assert(fputs(`{"queues": 2, "spin_us": 42, "ports": [3000, 3001],`
+            ~ ` "connect_targets": ["10.88.0.0/24", "2001:db8::/32"]}`, f) >= 0);
+    assert(fclose(f) == 0);
+    assert(setenv("NETKRAFT_CONFIG", path, 1) == 0);
+    assert(setenv("NETKRAFT_SPIN_US", "17", 1) == 0);
+
+    const(FfmAbiTable)* abi = netkraft_host_init_from_env();
+    assert(abi !is null);
+    assert(abi.shardCount() == 2); // queues comes from the file
+    const(NetkraftHostConfigPolicy)* pol = netkraft_host_config_policy();
+    assert(pol !is null);
+    assert(pol.struct_size == cast(uint) NetkraftHostConfigPolicy.sizeof);
+    assert(pol.spin_us == 17); // env NETKRAFT_SPIN_US won per key
+    assert(pol.spin_set == 1);
+    assert(pol.port_count == 2 && pol.ports[0] == 3000 && pol.ports[1] == 3001);
+    assert(pol.target4_count == 1);
+    assert(pol.target4_ip_be[0] == 0x0A580000 && pol.target4_len[0] == 24);
+    assert(pol.target6_count == 1 && pol.target6_len[0] == 32);
+    assert(pol.target6_ip[0] == 0x20 && pol.target6_ip[1] == 0x01);
+    assert(pol.target6_ip[2] == 0x0D && pol.target6_ip[3] == 0xB8);
+    assert(pol.backend_active == 0); // no backend key: loopback
+
+    // A malformed file fails init and publishes no policy.
+    netkraft_host_shutdown();
+    f = fopen(path.ptr, "w");
+    assert(f !is null);
+    assert(fputs(`{"nope": 1}`, f) >= 0);
+    assert(fclose(f) == 0);
+    assert(netkraft_host_init_from_env() is null);
+    assert(netkraft_host_config_policy() is null);
 }
 
 @("HostShardRuntime: FFM v5 connect lifecycle on loopback")

@@ -43,10 +43,38 @@ reach it. Use it as a liveness check of this binary.
 | Option      | Default     | Meaning                     |
 |-------------|-------------|-----------------------------|
 | `--tap`     | loopback    | TAP interface name          |
+| `--config`  | unset       | flat JSON config file       |
 | `--ip`      | 10.88.0.2   | interface IPv4 address      |
 | `--netmask` | 255.255.255.0 | interface netmask         |
 | `--gw`      | 0.0.0.0     | default gateway             |
 | `--mac`     | 02:00:00:00:00:02 | interface MAC address |
+
+## JSON config file
+
+`--config` names one flat JSON file. It carries the same knobs as the
+flags: `backend`, `dev`, `ip`, `mask`, `gw`, `mac`, `queues`,
+`spin_us`, `ring_kb`, `mtu`, `cc`, `ports`, `bpf_obj`, `stats_path`,
+and `pcap`. A flag wins over the file for each key. Example:
+
+```json
+{
+  "backend": "tap",
+  "dev": "nktap0",
+  "ip": "10.88.0.2",
+  "mask": "255.255.255.0",
+  "ports": [3000, 3001]
+}
+```
+
+The reader is strict. An unknown key, a duplicate key, a wrong type,
+or malformed JSON stops the sample with one error line. The same file
+also works without any flag or variable: export
+`NETKRAFT_CONFIG=<path>` and the preload shim plus the runtime read
+it in place of the `NETKRAFT_*` variables. On that path the file
+carries the full key set. It adds `connect_targets`, `ip6`,
+`tx_csum`, `connect_timeout_ms`, `pcap_snaplen`, and `pcap_max_mb`.
+There the environment wins per key over the file, and the file wins
+over the built-in default.
 
 ## What it uses
 

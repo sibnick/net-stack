@@ -1659,6 +1659,104 @@ static void test_multishard_replicas(void)
 	printf("preload_test: multishard replicas OK (shards=%d)\n", ns);
 }
 
+/* JSON config stages (ticket 014f621ccc). The Makefile writes a flat
+ * file with ports [3000, 3001, 3005, 3006, 3999], one IPv4 target
+ * 10.88.0.0/24, and spin_us 42. The stage env sets NETKRAFT_PORTS to
+ * three ports and NETKRAFT_SPIN_US to 17. NETKRAFT_BACKEND stays
+ * unset: NETKRAFT_CONFIG alone must activate the shim. The
+ * env-wins-per-key rule must hold end to end: the shim serves the
+ * env ports and the env spin budget, not the file values. Diagnostic
+ * exports come through dlsym(), so this file keeps its zero
+ * NetKraft-header rule. */
+static void test_json_config(void)
+{
+	/* The first shim call runs the init path: it starts the runtime
+	 * from NETKRAFT_CONFIG and applies the resolved policy. */
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(fd >= 0);
+	void (*diag)(int *, int *, int *, unsigned *) =
+		(void (*)(int *, int *, int *, unsigned *))
+			dlsym(RTLD_DEFAULT, "netkraft_preload_config_diag");
+	assert(diag != NULL);
+	int enabled = -1;
+	int ports = -1;
+	int targets = -1;
+	unsigned spin = 0;
+	diag(&enabled, &ports, &targets, &spin);
+	assert(enabled == 1);
+	assert(ports == 3);   /* env NETKRAFT_PORTS won over the file */
+	assert(targets == 1); /* file connect_targets applied */
+	assert(spin == 17);   /* env NETKRAFT_SPIN_US won over the file */
+
+	int (*nk_fd)(int) = (int (*)(int)) dlsym(RTLD_DEFAULT, "netkraft_preload_nk_fd");
+	assert(nk_fd != NULL);
+	struct sockaddr_in a = {0};
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl(INADDR_ANY);
+	int yes = 1;
+
+	/* A port that survives the env override promotes. */
+	assert(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	a.sin_port = htons(3001);
+	assert(bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+	assert(nk_fd(fd) >= 0);
+	assert(close(fd) == 0);
+
+	/* 3999 sits only in the file: the env override dropped it, so the
+	 * bind must stay on the glibc path. */
+	int fd2 = socket(AF_INET, SOCK_STREAM, 0);
+	assert(fd2 >= 0);
+	assert(setsockopt(fd2, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	a.sin_port = htons(3999);
+	assert(bind(fd2, (struct sockaddr *)&a, sizeof(a)) == 0);
+	assert(nk_fd(fd2) == -1);
+	assert(close(fd2) == 0);
+
+	printf("preload_test: json-config stage PASS\n");
+}
+
+/* A missing config file fails host init (ticket 014f621ccc). The shim
+ * must pass every call to glibc with the active flag at 0. The plain
+ * socket work below proves the app still runs end to end. */
+static void test_json_bad_config(void)
+{
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(fd >= 0);
+	void (*diag)(int *, int *, int *, unsigned *) =
+		(void (*)(int *, int *, int *, unsigned *))
+			dlsym(RTLD_DEFAULT, "netkraft_preload_config_diag");
+	assert(diag != NULL);
+	int enabled = -1;
+	diag(&enabled, NULL, NULL, NULL);
+	assert(enabled == 0);
+
+	int yes = 1;
+	assert(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	struct sockaddr_in a = {0};
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl(INADDR_ANY);
+	a.sin_port = htons(3001);
+	assert(bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+	assert(listen(fd, 8) == 0);
+	int cfd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(cfd >= 0);
+	struct sockaddr_in dst = {0};
+	dst.sin_family = AF_INET;
+	dst.sin_port = htons(3001);
+	inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+	assert(connect(cfd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
+	int afd = accept(fd, NULL, NULL);
+	assert(afd >= 0);
+	assert(write(cfd, "x", 1) == 1);
+	char got = 0;
+	assert(read(afd, &got, 1) == 1 && got == 'x');
+	assert(close(afd) == 0);
+	assert(close(cfd) == 0);
+	assert(close(fd) == 0);
+
+	printf("preload_test: json-bad-config stage PASS\n");
+}
+
 int main(int argc, char **argv)
 {
 	(void)argc;
@@ -1670,6 +1768,16 @@ int main(int argc, char **argv)
 	/* Selected by run_tty_pin_child in the re-execed child. */
 	if (getenv("NETKRAFT_TEST_TTY_PIN")) {
 		test_tty_pin_child();
+		return 0;
+	}
+	/* JSON config stages, run directly by the Makefile (ticket
+	 * 014f621ccc). */
+	if (getenv("NETKRAFT_TEST_JSON")) {
+		test_json_config();
+		return 0;
+	}
+	if (getenv("NETKRAFT_TEST_JSON_BAD")) {
+		test_json_bad_config();
 		return 0;
 	}
 	/* Pin the IPv6 connect policy in a re-execed child, before this

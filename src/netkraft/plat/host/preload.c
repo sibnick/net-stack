@@ -7,7 +7,18 @@
  * timers, and files pass through transparently to glibc, including inside
  * the same epoll or poll instance.
  *
- * When NETKRAFT_BACKEND is unset or empty, all calls pass straight to glibc.
+ * When NETKRAFT_BACKEND is unset or empty and NETKRAFT_CONFIG is
+ * unset, all calls pass straight to glibc.
+ *
+ * JSON config rule (ticket 014f621ccc): NETKRAFT_CONFIG names one
+ * flat JSON file that carries the same knobs as the NETKRAFT_*
+ * variables. The runtime parses the file, so on this path the shim
+ * starts the runtime at init and reads the resolved ports, targets,
+ * and spin budget from netkraft_host_config_policy(). Per key, an
+ * environment value wins over a file value. A malformed file fails
+ * host init, so every call passes through to glibc with no notice.
+ * The TCP-only boundary rule above also applies here: the shim
+ * states it once, on a terminal stderr, after init succeeds.
  *
  * IPv6 bind rule (ticket c83b602236): the FFM ABI bind op carries a
  * numeric IPv4 only. An AF_INET6 bind promotes when the address is
@@ -387,6 +398,45 @@ static void atfork_prepare(void);
 static void atfork_parent(void);
 static void atfork_child(void);
 
+/* Copies the resolved config-file policy into the shim tables (ticket
+ * 014f621ccc). Call after netkraft_host_init_from_env() succeeds with
+ * NETKRAFT_CONFIG set. The runtime parsed the file, applied the
+ * per-key env-over-file precedence, and keeps the arrays alive until
+ * shutdown, so the shim copies the values it needs. g_enabled
+ * follows the same rule as the env path: v6 targets never enable. */
+static void apply_config_policy(void)
+{
+	const struct netkraft_host_config_policy *pol = netkraft_host_config_policy();
+	if (pol == NULL || pol->struct_size < sizeof(*pol))
+		return;
+	g_port_count = 0;
+	if (pol->ports != NULL) {
+		for (uint32_t i = 0; i < pol->port_count && g_port_count < NK_MAX_PORTS; i++)
+			g_ports[g_port_count++] = pol->ports[i];
+	}
+	g_target_count = 0;
+	if (pol->target4_ip_be != NULL) {
+		for (uint32_t i = 0; i < pol->target4_count && g_target_count < NK_MAX_TARGETS; i++) {
+			g_target_ip[g_target_count] = pol->target4_ip_be[i];
+			g_target_len[g_target_count] = pol->target4_len[i];
+			g_target_count++;
+		}
+	}
+	g_target6_count = 0;
+	if (pol->target6_ip != NULL) {
+		for (uint32_t i = 0; i < pol->target6_count && g_target6_count < NK_MAX_TARGETS; i++) {
+			memcpy(&g_target6[g_target6_count], pol->target6_ip + i * 16u, 16u);
+			g_target6_len[g_target6_count] = pol->target6_len[i];
+			g_target6_count++;
+		}
+	}
+	if (pol->spin_set) {
+		uint32_t sv = (pol->spin_us > NK_MAX_SPIN_US) ? NK_MAX_SPIN_US : pol->spin_us;
+		g_spin_us = sv;
+	}
+	g_enabled = (g_port_count > 0 || g_target_count > 0) ? 1 : 0;
+}
+
 static void resolve_syms(void)
 {
 	g_in_preload = 1;
@@ -467,9 +517,54 @@ static void resolve_syms(void)
 	g_in_preload = 0;
 }
 
+static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_cfg_done = 0; /* set once by ensure_config_runtime */
+
+/* Late activation for the JSON config path (ticket 014f621ccc). The
+ * runtime parses the file, so the shim starts it and reads the
+ * resolved policy. Run this only after the once-init finished, and
+ * never inside resolve_syms: the runtime open path calls fcntl() and
+ * close(), and every shim wrapper runs ensure_init() first. Reenter-
+ * ing pthread_once from the same thread inside its own init blocks
+ * forever. g_in_preload keeps the calls made during this init on the
+ * glibc path. A failed init leaves the shim in full passthrough,
+ * with no notice. */
+static void ensure_config_runtime(void)
+{
+	pthread_mutex_lock(&g_cfg_mu);
+	if (g_cfg_done) {
+		pthread_mutex_unlock(&g_cfg_mu);
+		return;
+	}
+	g_cfg_done = 1;
+	const char *cfg_path = getenv("NETKRAFT_CONFIG");
+	if (cfg_path != NULL) {
+		g_in_preload = 1;
+		g_abi = netkraft_host_init_from_env();
+		if (g_abi != NULL) {
+			int ns = (g_abi->shard_count != NULL) ? g_abi->shard_count() : 1;
+			if (ns < 1)
+				ns = 1;
+			if (ns > NK_MAX_SHARDS)
+				ns = NK_MAX_SHARDS;
+			g_nk_shards = ns;
+			int st = (g_abi->fd_stride != NULL) ? g_abi->fd_stride() : 0;
+			g_nk_fd_stride = (st > 0) ? st : 1;
+			apply_config_policy();
+			if (isatty(2))
+				fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
+				      stderr);
+		}
+		g_in_preload = 0;
+	}
+	pthread_mutex_unlock(&g_cfg_mu);
+}
+
 static inline void ensure_init(void)
 {
 	pthread_once(&g_init_once, resolve_syms);
+	if (!g_in_preload && !g_cfg_done)
+		ensure_config_runtime();
 }
 
 static int ensure_runtime_locked(void)
@@ -3402,5 +3497,22 @@ int netkraft_preload_listen_replica(int fd, int index)
 		r = g_fds[fd].replica_fds[index];
 	pthread_mutex_unlock(&g_nk_mu);
 	return r;
+}
+
+/* Resolved config state for the JSON config stage in preload_test.c
+ * (ticket 014f621ccc). Reports the active flag, the promoted port
+ * count, the IPv4 target count, and the effective spin budget. A
+ * caller passes NULL for any field it does not read. */
+void netkraft_preload_config_diag(int *enabled, int *port_count, int *target_count,
+                                  unsigned *spin_us)
+{
+	if (enabled)
+		*enabled = g_enabled;
+	if (port_count)
+		*port_count = (int) g_port_count;
+	if (target_count)
+		*target_count = (int) g_target_count;
+	if (spin_us)
+		*spin_us = g_spin_us;
 }
 

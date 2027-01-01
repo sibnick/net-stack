@@ -177,6 +177,61 @@ int main(void)
 	assert(v1st.ring_bytes == 131072u);
 	assert(netkraft_host_shutdown() == 0);
 
+	/* Policy export for the JSON config file (ticket 014f621ccc).
+	 * The export is additive: host ABI v2 and the 80-byte config
+	 * struct stay as pinned above. */
+	assert(sizeof(struct netkraft_host_config_policy) == 80u);
+	const char *cfg_path = "/tmp/nk_shared_abi_policy.json";
+	FILE *cf = fopen(cfg_path, "w");
+	assert(cf != NULL);
+	fputs("{\"ports\": [3000, 3001, 3005], \"connect_targets\":"
+	      " [\"10.88.0.0/24\", \"2001:db8::/32\"], \"spin_us\": 42}",
+	      cf);
+	assert(fclose(cf) == 0);
+	assert(setenv("NETKRAFT_CONFIG", cfg_path, 1) == 0);
+	abi = netkraft_host_init_from_env();
+	assert(abi != NULL);
+	const struct netkraft_host_config_policy *pol = netkraft_host_config_policy();
+	assert(pol != NULL);
+	assert(pol->struct_size == 80u);
+	assert(pol->backend_active == 0u); /* no backend key: loopback */
+	assert(pol->spin_us == 42u);
+	assert(pol->spin_set == 1u);
+	assert(pol->port_count == 3u);
+	assert(pol->ports[0] == 3000u && pol->ports[2] == 3005u);
+	assert(pol->target4_count == 1u);
+	assert(pol->target4_ip_be[0] == 0x0A580000u);
+	assert(pol->target4_len[0] == 24u);
+	assert(pol->target6_count == 1u);
+	assert(pol->target6_len[0] == 32u);
+	assert(pol->target6_ip[0] == 0x20u && pol->target6_ip[1] == 0x01u);
+	assert(pol->target6_ip[2] == 0x0Du && pol->target6_ip[3] == 0xB8u);
+	/* The environment wins per key over the file. */
+	assert(setenv("NETKRAFT_SPIN_US", "17", 1) == 0);
+	assert(netkraft_host_shutdown() == 0);
+	abi = netkraft_host_init_from_env();
+	assert(abi != NULL);
+	pol = netkraft_host_config_policy();
+	assert(pol != NULL && pol->spin_us == 17u && pol->port_count == 3u);
+	assert(netkraft_host_shutdown() == 0);
+	unsetenv("NETKRAFT_SPIN_US");
+	/* The env-only path publishes no policy. */
+	unsetenv("NETKRAFT_CONFIG");
+	abi = netkraft_host_init_from_env();
+	assert(abi != NULL);
+	assert(netkraft_host_config_policy() == NULL);
+	assert(netkraft_host_shutdown() == 0);
+	/* A malformed file fails init and publishes no policy. */
+	cf = fopen(cfg_path, "w");
+	assert(cf != NULL);
+	fputs("{\"queues\": 01}", cf);
+	assert(fclose(cf) == 0);
+	assert(setenv("NETKRAFT_CONFIG", cfg_path, 1) == 0);
+	assert(netkraft_host_init_from_env() == NULL);
+	assert(netkraft_host_config_policy() == NULL);
+	remove(cfg_path);
+	unsetenv("NETKRAFT_CONFIG");
+
 	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard v2+v1 host runtime ok)\n",
 	       env_val, NK_FFM_VERSION_6, (unsigned)sizeof(struct netkraft_ffm_abi));
 	return 0;

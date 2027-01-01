@@ -7,6 +7,7 @@
 /// Implements the C lifecycle API declared in src/netkraft/plat/host/host_abi.h:
 ///   - netkraft_host_init
 ///   - netkraft_host_init_from_env
+///   - netkraft_host_config_policy
 ///   - netkraft_host_shutdown
 module netkraft.plat.host.shard_runtime;
 
@@ -30,6 +31,7 @@ import netkraft.net.ipv6.dispatch : Ipv6Config;
 import netkraft.net.ipv6.route : isZeroIp6;
 import netkraft.plat.host.af_xdp : AfXdpConfig, AfXdpQueue, XdpStatistics,
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE;
+import netkraft.plat.host.config_file;
 import netkraft.plat.host.device : NetDevice, openLoopback, openRawDevice, openTapDevice;
 import netkraft.plat.host.fd_queue : FdQueue;
 import netkraft.plat.host.netlink_sync : NetlinkEvent, NetlinkSync, NetlinkSyncBus;
@@ -152,6 +154,30 @@ static assert(NetkraftHostConfig.ring_bytes.offsetof == 60);
 static assert(NetkraftHostConfig.max_tcp_per_shard.offsetof == 64);
 static assert(NetkraftHostConfig.flags.offsetof == 72);
 
+/// D mirror of struct netkraft_host_config_policy in host_abi.h (ticket
+/// 014f621ccc). Additive lifecycle export; not part of the FFM table.
+extern (C) struct NetkraftHostConfigPolicy
+{
+    uint struct_size;
+    uint backend_active;
+    uint backend;
+    uint spin_us;
+    uint spin_set;
+    uint port_count;
+    const(ushort)* ports;
+    uint target4_count;
+    const(uint)* target4_ip_be;
+    const(ubyte)* target4_len;
+    uint target6_count;
+    const(ubyte)* target6_ip;
+    const(ubyte)* target6_len;
+}
+
+static assert(NetkraftHostConfigPolicy.sizeof == 80);
+static assert(NetkraftHostConfigPolicy.ports.offsetof == 24);
+static assert(NetkraftHostConfigPolicy.target4_ip_be.offsetof == 40);
+static assert(NetkraftHostConfigPolicy.target6_ip.offsetof == 64);
+
 private enum int MADV_HUGEPAGE = 14;
 private enum int EFD_NONBLOCK = 0x800;
 private enum int EFD_CLOEXEC = 0x80000;
@@ -264,6 +290,26 @@ private struct HostShardState
 }
 
 private __gshared HostShardState g_rt;
+
+// Config-file state for NETKRAFT_CONFIG (ticket 014f621ccc). These
+// live outside HostShardState, so they survive the reset inside
+// netkraft_host_init. netkraft_host_init_from_env owns them while it
+// builds the config, and the policy fields feed the additive
+// netkraft_host_config_policy export after init succeeds.
+private __gshared JsonConfig g_fileCfg;
+private __gshared bool g_fileCfgLoaded;
+private __gshared ushort[NK_CFG_MAX_PORTS] g_policyPorts;
+private __gshared uint g_policyPortCount;
+private __gshared bool g_policySpinSet;
+private __gshared uint g_policySpinUs;
+private __gshared uint[NK_CFG_MAX_TARGETS] g_target4IpBe;
+private __gshared ubyte[NK_CFG_MAX_TARGETS] g_target4Len;
+private __gshared uint g_target4Count;
+private __gshared ubyte[16 * NK_CFG_MAX_TARGETS] g_target6Ip;
+private __gshared ubyte[NK_CFG_MAX_TARGETS] g_target6Len;
+private __gshared uint g_target6Count;
+private __gshared NetkraftHostConfigPolicy g_policy;
+private __gshared bool g_policyReady;
 
 private struct RxCtx
 {
@@ -1252,6 +1298,18 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         else if (cc == "reno" || cc == "newreno")
             ccAlgo = CongestionAlgo.newReno;
     }
+    else if (g_fileCfgLoaded && g_fileCfg.hasCc)
+    {
+        const(char)[] cc = g_fileCfg.cc[0 .. g_fileCfg.ccLen];
+        if (cc == "cubic")
+            ccAlgo = CongestionAlgo.cubic;
+        else if (cc == "bbr")
+            ccAlgo = CongestionAlgo.bbr;
+        else if (cc == "reno" || cc == "newreno")
+            ccAlgo = CongestionAlgo.newReno;
+        else
+            return null; // strict file rule
+    }
 
     if (const(char)* mtuEnv = getenv("NETKRAFT_MTU"))
     {
@@ -1262,12 +1320,22 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             mtuFromEnv = true;
         }
     }
+    else if (g_fileCfgLoaded && g_fileCfg.hasMtu)
+    {
+        immutable uint mv = g_fileCfg.mtu;
+        if (mv < 576 || mv > 9000)
+            return null; // strict file rule
+        mtu = cast(ushort) mv;
+        mtuFromEnv = true;
+    }
     if (const(char)* csEnv = getenv("NETKRAFT_TX_CSUM"))
     {
         const(char)[] cs = csEnv[0 .. strlen(csEnv)];
         if (cs == "1" || cs == "true" || cs == "on")
             reqTxCsum = true;
     }
+    else if (g_fileCfgLoaded && g_fileCfg.hasTxCsum)
+        reqTxCsum = g_fileCfg.txCsum;
 
     // Active-open budget for every shard table (ticket d54f7295cf).
     // Unset or invalid keeps the pinned model default of 75 s.
@@ -1278,6 +1346,13 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         if (parseEnvUint(ctEnv[0 .. strlen(ctEnv)], cv) && cv > 0 && cv <= NK_CONNECT_TIMEOUT_MAX_MS)
             connEstMs = cv;
     }
+    else if (g_fileCfgLoaded && g_fileCfg.hasConnectTimeoutMs)
+    {
+        immutable uint cv = g_fileCfg.connectTimeoutMs;
+        if (cv == 0 || cv > NK_CONNECT_TIMEOUT_MAX_MS)
+            return null; // strict file rule
+        connEstMs = cv;
+    }
 
     if (const(char)* ip6Env = getenv("NETKRAFT_IP6"))
     {
@@ -1287,6 +1362,14 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             ip6 = parsed6;
             enableIpv6 = true;
         }
+    }
+    else if (g_fileCfgLoaded && g_fileCfg.hasIp6)
+    {
+        ubyte[16] parsed6;
+        if (!parseEnvIpv6(g_fileCfg.ip6[0 .. g_fileCfg.ip6Len], parsed6))
+            return null; // strict file rule
+        ip6 = parsed6;
+        enableIpv6 = true;
     }
 
     if (devName.length > 0)
@@ -1444,8 +1527,13 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             }
         }
         const(char)* bpfEnv = getenv("NETKRAFT_BPF_OBJ");
-        const(char)[] bpfPath = bpfEnv !is null && bpfEnv[0] != '\0'
-            ? bpfEnv[0 .. strlen(bpfEnv)] : DEFAULT_XDP_BPF_OBJ;
+        const(char)[] bpfPath;
+        if (bpfEnv !is null && bpfEnv[0] != '\0')
+            bpfPath = bpfEnv[0 .. strlen(bpfEnv)];
+        else if (g_fileCfgLoaded && g_fileCfg.hasBpfObj && g_fileCfg.bpfLen > 0)
+            bpfPath = g_fileCfg.bpfObj[0 .. g_fileCfg.bpfLen];
+        else
+            bpfPath = DEFAULT_XDP_BPF_OBJ;
         if (!g_rt.steer.attach(devName, bpfPath, g_rt.localIpBe, false))
         {
             netkraft_host_shutdown();
@@ -1560,9 +1648,207 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     return netkraft_ffm_get_abi();
 }
 
-/// Reads NETKRAFT_* environment variables and calls netkraft_host_init().
+/// Clears all config-file state before each init attempt (ticket
+/// 014f621ccc).
+private void resetConfigFileState() @trusted
+{
+    g_fileCfg = JsonConfig.init;
+    g_fileCfgLoaded = false;
+    g_policyPorts[] = 0;
+    g_policyPortCount = 0;
+    g_policySpinSet = false;
+    g_policySpinUs = 0;
+    g_target4IpBe[] = 0;
+    g_target4Len[] = 0;
+    g_target4Count = 0;
+    g_target6Ip[] = 0;
+    g_target6Len[] = 0;
+    g_target6Count = 0;
+    g_policy = NetkraftHostConfigPolicy.init;
+    g_policyReady = false;
+}
+
+/// Maps a backend name to enum netkraft_host_backend. Unknown fails.
+private bool mapBackendName(const(char)[] s, out uint backend) pure
+{
+    if (s == "loopback")
+        backend = NK_HOST_BACKEND_LOOPBACK;
+    else if (s == "tap")
+        backend = NK_HOST_BACKEND_TAP;
+    else if (s == "raw")
+        backend = NK_HOST_BACKEND_RAW;
+    else if (s == "xdp" || s == "af_xdp")
+        backend = NK_HOST_BACKEND_AF_XDP;
+    else
+        return false;
+    return true;
+}
+
+/// Splits "addr[/len]" into an IPv4 base and prefix. The default len
+/// is 32, the same rule parse_connect_targets() in preload.c uses.
+private bool parseCidr4Item(const(char)[] item, out uint ipBe, out ubyte len) pure
+{
+    len = 32;
+    size_t slash = 0;
+    while (slash < item.length && item[slash] != '/')
+        slash += 1;
+    if (slash < item.length)
+    {
+        const(char)[] lenText = item[slash + 1 .. item.length];
+        uint lv;
+        if (!parseEnvUint(lenText, lv) || lv > 32)
+            return false; // also rejects an empty len after the slash
+        len = cast(ubyte) lv;
+    }
+    ubyte[4] ip;
+    if (!parseEnvIpv4(item[0 .. slash < item.length ? slash: item.length], ip))
+        return false;
+    ipBe = ipv4ToBe(ip);
+    return true;
+}
+
+/// Splits "addr[/len]" into an IPv6 base and prefix. The default len
+/// is 128. parseEnvIpv6 rejects embedded IPv4 forms, a known limit.
+private bool parseCidr6Item(const(char)[] item, out ubyte[16] ip, out ubyte len) pure
+{
+    len = 128;
+    const(char)[] addr = item;
+    size_t slash = 0;
+    while (slash < item.length && item[slash] != '/')
+        slash += 1;
+    if (slash < item.length)
+    {
+        const(char)[] lenText = item[slash + 1 .. item.length];
+        uint lv;
+        if (!parseEnvUint(lenText, lv) || lv > 128)
+            return false;
+        len = cast(ubyte) lv;
+        addr = item[0 .. slash];
+    }
+    return parseEnvIpv6(addr, ip);
+}
+
+/// Parses the lenient env form of NETKRAFT_CONNECT_TARGETS: a comma
+/// list of CIDRs or plain addresses. A malformed entry is skipped,
+/// like parse_connect_targets() in preload.c (ticket 014f621ccc).
+private void parseConnectTargetsEnv(const(char)[] s) @trusted
+{
+    size_t i = 0;
+    while (i < s.length && g_target4Count + g_target6Count < NK_CFG_MAX_TARGETS)
+    {
+        while (i < s.length && (s[i] == ',' || s[i] == ' ' || s[i] == '\t'))
+            i += 1;
+        if (i >= s.length)
+            break;
+        size_t start = i;
+        while (i < s.length && s[i] != ',')
+            i += 1;
+        size_t end = i;
+        while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t'))
+            end -= 1;
+        const(char)[] item = s[start .. end];
+        uint ipBe;
+        ubyte len4;
+        ubyte[16] ip6;
+        ubyte len6;
+        if (parseCidr4Item(item, ipBe, len4))
+        {
+            g_target4IpBe[g_target4Count] = ipBe;
+            g_target4Len[g_target4Count] = len4;
+            g_target4Count += 1;
+            continue;
+        }
+        if (parseCidr6Item(item, ip6, len6))
+        {
+            g_target6Ip[g_target6Count * 16 .. (g_target6Count + 1) * 16] = ip6;
+            g_target6Len[g_target6Count] = len6;
+            g_target6Count += 1;
+            continue;
+        }
+        // Neither family parses: malformed, skipped.
+    }
+}
+
+/// Parses the strict file form of connect_targets. Any malformed
+/// element rejects the whole file, so init fails (ticket 014f621ccc).
+private bool parseConnectTargetsFile() @trusted
+{
+    foreach (k; 0 .. g_fileCfg.connectTargetCount)
+    {
+        const(char)[] item = g_fileCfg.connectTargets[k][0 .. g_fileCfg.connectTargetLens[k]];
+        uint ipBe;
+        ubyte len4;
+        ubyte[16] ip6;
+        ubyte len6;
+        if (parseCidr4Item(item, ipBe, len4))
+        {
+            g_target4IpBe[g_target4Count] = ipBe;
+            g_target4Len[g_target4Count] = len4;
+            g_target4Count += 1;
+            continue;
+        }
+        if (parseCidr6Item(item, ip6, len6))
+        {
+            g_target6Ip[g_target6Count * 16 .. (g_target6Count + 1) * 16] = ip6;
+            g_target6Len[g_target6Count] = len6;
+            g_target6Count += 1;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Publishes the resolved policy after a successful config-file init
+/// (ticket 014f621ccc). The arrays live in module storage, so the
+/// pointers stay valid until netkraft_host_shutdown().
+private void fillConfigPolicy() @trusted
+{
+    g_policy = NetkraftHostConfigPolicy.init;
+    g_policy.struct_size = cast(uint) NetkraftHostConfigPolicy.sizeof;
+    g_policy.backend_active = g_rt.backend != NK_HOST_BACKEND_LOOPBACK ? 1u : 0u;
+    g_policy.backend = g_rt.backend;
+    g_policy.spin_us = g_policySpinUs;
+    g_policy.spin_set = g_policySpinSet ? 1u : 0u;
+    g_policy.port_count = g_policyPortCount;
+    g_policy.ports = g_policyPortCount > 0 ? g_policyPorts.ptr : null;
+    g_policy.target4_count = g_target4Count;
+    g_policy.target4_ip_be = g_target4Count > 0 ? g_target4IpBe.ptr : null;
+    g_policy.target4_len = g_target4Count > 0 ? g_target4Len.ptr : null;
+    g_policy.target6_count = g_target6Count;
+    g_policy.target6_ip = g_target6Count > 0 ? g_target6Ip.ptr : null;
+    g_policy.target6_len = g_target6Count > 0 ? g_target6Len.ptr : null;
+    g_policyReady = true;
+}
+
+/// Additive lifecycle export for the preload shim (ticket 014f621ccc).
+/// Returns the resolved config-file policy after a successful
+/// netkraft_host_init_from_env() call with NETKRAFT_CONFIG set. The
+/// env-only path and the state before any config init return null.
+export extern (C) const(NetkraftHostConfigPolicy)* netkraft_host_config_policy() @trusted @nogc nothrow
+{
+    return g_policyReady ? &g_policy : null;
+}
+
+/// Reads NETKRAFT_* environment variables and the optional flat JSON
+/// file named by NETKRAFT_CONFIG, then calls netkraft_host_init().
+/// Per key, an environment value wins over a file value, and a file
+/// value wins over the built-in default (ticket 014f621ccc). An unset
+/// NETKRAFT_CONFIG keeps the env-only path exactly as before. A
+/// malformed file or an invalid file value rejects the file, so init
+/// fails and returns null.
 export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @nogc nothrow
 {
+    resetConfigFileState();
+    if (const(char)* cfgPath = getenv("NETKRAFT_CONFIG"))
+    {
+        if (cfgPath[0] == '\0')
+            return null;
+        if (!loadJsonConfigFile(cfgPath[0 .. strlen(cfgPath)], g_fileCfg))
+            return null;
+        g_fileCfgLoaded = true;
+    }
+
     NetkraftHostConfig cfg;
     cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
     cfg.backend = NK_HOST_BACKEND_LOOPBACK;
@@ -1570,25 +1856,29 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @no
 
     if (const(char)* b = getenv("NETKRAFT_BACKEND"))
     {
-        const(char)[] s = b[0 .. strlen(b)];
-        if (s == "loopback")
-            cfg.backend = NK_HOST_BACKEND_LOOPBACK;
-        else if (s == "tap")
-            cfg.backend = NK_HOST_BACKEND_TAP;
-        else if (s == "raw")
-            cfg.backend = NK_HOST_BACKEND_RAW;
-        else if (s == "xdp" || s == "af_xdp")
-            cfg.backend = NK_HOST_BACKEND_AF_XDP;
-        else
+        if (!mapBackendName(b[0 .. strlen(b)], cfg.backend))
+            return null;
+    }
+    else if (g_fileCfgLoaded && g_fileCfg.hasBackend)
+    {
+        if (!mapBackendName(g_fileCfg.backend[0 .. g_fileCfg.backendLen], cfg.backend))
             return null;
     }
 
     cfg.dev_name = getenv("NETKRAFT_DEV");
+    if (cfg.dev_name is null && g_fileCfgLoaded && g_fileCfg.hasDev && g_fileCfg.devLen > 0)
+        cfg.dev_name = g_fileCfg.dev.ptr;
 
     ubyte[4] tmp4;
     if (const(char)* s = getenv("NETKRAFT_IP"))
     {
         if (!parseEnvIpv4(s[0 .. strlen(s)], tmp4))
+            return null;
+        cfg.ip_be = ipv4ToBe(tmp4);
+    }
+    else if (g_fileCfgLoaded && g_fileCfg.hasIp)
+    {
+        if (!parseEnvIpv4(g_fileCfg.ip[0 .. g_fileCfg.ipLen], tmp4))
             return null;
         cfg.ip_be = ipv4ToBe(tmp4);
     }
@@ -1598,15 +1888,33 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @no
             return null;
         cfg.netmask_be = ipv4ToBe(tmp4);
     }
+    else if (g_fileCfgLoaded && g_fileCfg.hasMask)
+    {
+        if (!parseEnvIpv4(g_fileCfg.mask[0 .. g_fileCfg.maskLen], tmp4))
+            return null;
+        cfg.netmask_be = ipv4ToBe(tmp4);
+    }
     if (const(char)* s = getenv("NETKRAFT_GW"))
     {
         if (!parseEnvIpv4(s[0 .. strlen(s)], tmp4))
             return null;
         cfg.gw_be = ipv4ToBe(tmp4);
     }
+    else if (g_fileCfgLoaded && g_fileCfg.hasGw)
+    {
+        if (!parseEnvIpv4(g_fileCfg.gw[0 .. g_fileCfg.gwLen], tmp4))
+            return null;
+        cfg.gw_be = ipv4ToBe(tmp4);
+    }
     if (const(char)* s = getenv("NETKRAFT_MAC"))
     {
         if (!parseEnvMac(s[0 .. strlen(s)], cfg.mac))
+            return null;
+        cfg.has_mac = 1;
+    }
+    else if (g_fileCfgLoaded && g_fileCfg.hasMac)
+    {
+        if (!parseEnvMac(g_fileCfg.mac[0 .. g_fileCfg.macLen], cfg.mac))
             return null;
         cfg.has_mac = 1;
     }
@@ -1617,12 +1925,27 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @no
             return null;
         cfg.queues = cast(ushort) v;
     }
+    else if (g_fileCfgLoaded && g_fileCfg.hasQueues)
+    {
+        immutable uint v = g_fileCfg.queues;
+        if (v == 0 || v > HOST_MAX_SHARDS)
+            return null;
+        cfg.queues = cast(ushort) v;
+    }
     if (const(char)* s = getenv("NETKRAFT_SPIN_US"))
     {
         uint v;
         if (!parseEnvUint(s[0 .. strlen(s)], v))
             return null;
         cfg.spin_us = v;
+        g_policySpinUs = v;
+        g_policySpinSet = true;
+    }
+    else if (g_fileCfgLoaded && g_fileCfg.hasSpinUs)
+    {
+        cfg.spin_us = g_fileCfg.spinUs;
+        g_policySpinUs = g_fileCfg.spinUs;
+        g_policySpinSet = true;
     }
     if (const(char)* s = getenv("NETKRAFT_RING_KB"))
     {
@@ -1631,18 +1954,43 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @no
             return null;
         cfg.ring_bytes = kb * 1024u;
     }
-
-    ushort[64] ports;
-    uint portCount = 0;
-    if (const(char)* s = getenv("NETKRAFT_PORTS"))
+    else if (g_fileCfgLoaded && g_fileCfg.hasRingKb)
     {
-        if (!parseEnvPorts(s[0 .. strlen(s)], ports[], portCount))
+        immutable uint kb = g_fileCfg.ringKb;
+        if (kb < 4 || kb > 4096 || (kb & (kb - 1)) != 0)
             return null;
-        cfg.ports = ports.ptr;
-        cfg.port_count = portCount;
+        cfg.ring_bytes = kb * 1024u;
     }
 
-    return netkraft_host_init(&cfg);
+    if (const(char)* s = getenv("NETKRAFT_PORTS"))
+    {
+        if (!parseEnvPorts(s[0 .. strlen(s)], g_policyPorts[], g_policyPortCount))
+            return null;
+        cfg.ports = g_policyPorts.ptr;
+        cfg.port_count = g_policyPortCount;
+    }
+    else if (g_fileCfgLoaded && g_fileCfg.hasPorts)
+    {
+        g_policyPorts[] = g_fileCfg.ports;
+        g_policyPortCount = g_fileCfg.portCount;
+        cfg.ports = g_policyPorts.ptr;
+        cfg.port_count = g_policyPortCount;
+    }
+
+    if (const(char)* s = getenv("NETKRAFT_CONNECT_TARGETS"))
+        parseConnectTargetsEnv(s[0 .. strlen(s)]); // lenient, mirrors the shim
+    else if (g_fileCfgLoaded && g_fileCfg.hasConnectTargets)
+    {
+        if (!parseConnectTargetsFile())
+            return null; // strict file rule
+    }
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    if (abi is null)
+        return null;
+    if (g_fileCfgLoaded)
+        fillConfigPolicy();
+    return abi;
 }
 
 /// Stops all shards, detaches XDP, closes descriptors, and unmaps arenas.
@@ -1653,6 +2001,7 @@ export extern (C) int netkraft_host_shutdown() @trusted @nogc nothrow
         publishStatsSnapshot();
     g_rt.running = false;
     g_rt.pcapActive = false;
+    g_policyReady = false; // policy pointers die with the runtime (ticket 014f621ccc)
     g_rt.pcap.close();
     closeStatsShm();
     atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 0u);
@@ -1811,7 +2160,12 @@ private void publishStatsSnapshot() @trusted @nogc nothrow
 private void openPcapFromEnv() @trusted @nogc nothrow
 {
     const(char)* p = getenv("NETKRAFT_PCAP");
-    if (p is null || p[0] == '\0')
+    const(char)[] path;
+    if (p !is null && p[0] != '\0')
+        path = p[0 .. strlen(p)];
+    else if (g_fileCfgLoaded && g_fileCfg.hasPcap && g_fileCfg.pcapLen > 0)
+        path = g_fileCfg.pcap[0 .. g_fileCfg.pcapLen];
+    else
         return;
     uint snap = PCAP_DEFAULT_SNAPLEN;
     if (const(char)* s = getenv("NETKRAFT_PCAP_SNAPLEN"))
@@ -1820,6 +2174,8 @@ private void openPcapFromEnv() @trusted @nogc nothrow
         if (parseEnvUint(s[0 .. strlen(s)], v) && v >= 64)
             snap = v;
     }
+    else if (g_fileCfgLoaded && g_fileCfg.hasPcapSnaplen && g_fileCfg.pcapSnaplen >= 64)
+        snap = g_fileCfg.pcapSnaplen;
     ulong maxBytes = PCAP_DEFAULT_MAX_BYTES;
     if (const(char)* m = getenv("NETKRAFT_PCAP_MAX_MB"))
     {
@@ -1827,7 +2183,9 @@ private void openPcapFromEnv() @trusted @nogc nothrow
         if (parseEnvUint(m[0 .. strlen(m)], v) && v > 0)
             maxBytes = cast(ulong) v * 1024UL * 1024UL;
     }
-    if (g_rt.pcap.open(p[0 .. strlen(p)], snap, maxBytes))
+    else if (g_fileCfgLoaded && g_fileCfg.hasPcapMaxMb && g_fileCfg.pcapMaxMb > 0)
+        maxBytes = cast(ulong) g_fileCfg.pcapMaxMb * 1024UL * 1024UL;
+    if (g_rt.pcap.open(path, snap, maxBytes))
     {
         g_rt.pcapActive = true;
         foreach (s; 0 .. g_rt.activeShards)
@@ -1841,32 +2199,42 @@ private void openPcapFromEnv() @trusted @nogc nothrow
 private void openStatsShmFromEnv() @trusted @nogc nothrow
 {
     const(char)* p = getenv("NETKRAFT_STATS_PATH");
-    if (p is null || p[0] == '\0')
+    const(char)[] path;
+    if (p !is null && p[0] != '\0')
+        path = p[0 .. strlen(p)];
+    else if (g_fileCfgLoaded && g_fileCfg.hasStatsPath && g_fileCfg.statsPathLen > 0)
+        path = g_fileCfg.statsPath[0 .. g_fileCfg.statsPathLen];
+    else
         return;
-    immutable size_t plen = strlen(p);
+    immutable size_t plen = path.length;
     if (plen >= g_rt.statsPath.length)
         return;
-    immutable int fd = open(p, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0x1A4); // 0644
+    char[256] npath;
+    if (plen >= npath.length)
+        return;
+    npath[0 .. plen] = path;
+    npath[plen] = '\0';
+    immutable int fd = open(npath.ptr, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0x1A4); // 0644
     if (fd < 0)
         return;
     immutable size_t mapLen = PAGE_SIZE;
     if (ftruncate(fd, cast(long) mapLen) != 0)
     {
         close(fd);
-        unlink(p);
+        unlink(npath.ptr);
         return;
     }
     void* m = mmap(null, mapLen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED)
     {
         close(fd);
-        unlink(p);
+        unlink(npath.ptr);
         return;
     }
     g_rt.statsFd = fd;
     g_rt.statsMap = cast(NetkraftHostStats*) m;
     g_rt.statsMapBytes = mapLen;
-    g_rt.statsPath[0 .. plen] = p[0 .. plen];
+    g_rt.statsPath[0 .. plen] = path;
     g_rt.statsPath[plen] = '\0';
     g_rt.statsPathLen = plen;
     atomicStore!(MemoryOrder.raw)(g_rt.statsSeq, 0UL);
