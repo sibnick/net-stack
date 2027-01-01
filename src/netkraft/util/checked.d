@@ -30,7 +30,6 @@
 /// * Hash mixers: SipHash and FNV in `net/classify.d`, Toeplitz RSS in
 ///   `net/flow_steer.d`.
 /// * Power-of-two ring index masks and monotone ring counters.
-/// * The IPv4 identification counter in `net/ipv4/dispatch.d`.
 /// * The one's-complement end-around carry fold in `net/wire/checksum.d`.
 ///   Only an input-length guard there may use this module.
 module netkraft.util.checked;

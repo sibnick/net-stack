@@ -3,7 +3,7 @@ module netkraft.net.ipv6.icmpv6;
 
 import netkraft.net.ipv6.route : isMulticastIp6;
 import netkraft.net.wire.checksum : icmpv6Checksum;
-import netkraft.net.wire.endian : readU16BE;
+import netkraft.net.wire.endian : readU16BE, readU32BE;
 import netkraft.net.wire.headers : IPPROTO_TCP, IPPROTO_UDP;
 import netkraft.net.wire.ipv6 : ICMPV6_DEST_UNREACH, ICMPV6_ECHO_REPLY,
     ICMPV6_ECHO_REQUEST, ICMPV6_HLEN, ICMPV6_NEIGHBOR_ADVERT, ICMPV6_NEIGHBOR_SOLICIT,
@@ -45,6 +45,11 @@ struct Icmpv6ProcessResult
     ubyte origProtocol;
     ushort origSrcPort;
     ushort origDstPort;
+    /// Quoted TCP sequence number. Valid only when origSeqValid holds
+    /// (quoted next header is TCP and the quote carries the full
+    /// 8-byte TCP prefix). [Ticket 3610db37d5]
+    uint origSeq;
+    bool origSeqValid;
     size_t txLen;
 }
 
@@ -169,6 +174,13 @@ Icmpv6ProcessResult processIcmpv6Packet(const ref Ipv6Header ipHdr,
             const(ubyte)[] ports = innerSlice.data();
             res.origSrcPort = readU16BE(ports[0 .. 2]);
             res.origDstPort = readU16BE(ports[2 .. 4]);
+            // RFC 5927 section 4.1 needs the quoted sequence number too.
+            // A TCP quote carries it right after the port pair. [Ticket 3610db37d5]
+            if (innerIp.nextHeader == IPPROTO_TCP && innerSlice.remaining() >= 8)
+            {
+                res.origSeq = readU32BE(ports[4 .. 8]);
+                res.origSeqValid = true;
+            }
         }
         if (hdr.type == ICMPV6_PACKET_TOO_BIG)
         {

@@ -11,6 +11,7 @@ to <artifact-dir>/<check-name>.pcap.
 
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ from scapy.all import (
     ICMPv6ParamProblem,
     IP,
     IPv6,
+    IPv6ExtHdrFragment,
     IPv6ExtHdrRouting,
     Raw,
     TCP,
@@ -194,9 +196,7 @@ class Net:
         return out
 
     def answers4(self, wait=SETTLE):
-        return [
-            f for f in self.wait_all(wait) if IP in f and f[IP].src == STACK_IP
-        ]
+        return [f for f in self.wait_all(wait) if IP in f and f[IP].src == STACK_IP]
 
     def expect_silence6(self, label, wait=SILENCE, include_ndp=False):
         got = self.answers6(wait, include_ndp=include_ndp)
@@ -332,7 +332,9 @@ def handshake4(net, sport, dport=ECHO_PORT, base=2000):
     net.send4(net.tcp(sport, dport, "A", base + 1, iss + 1))
     got = net.answers4(SETTLE)
     if got:
-        raise CheckFail("final ACK4: want silence, got " + "; ".join(describe(f) for f in got))
+        raise CheckFail(
+            "final ACK4: want silence, got " + "; ".join(describe(f) for f in got)
+        )
     time.sleep(0.15)
     return iss, base + 1
 
@@ -356,6 +358,46 @@ def echoed4(net, wait=SETTLE):
 # ---------------------------------------------------------------------------
 # Checks
 # ---------------------------------------------------------------------------
+
+
+def csum16(b):
+    """One's complement of the one's complement 16-bit sum (RFC 1071)."""
+    total = 0
+    for k in range(0, len(b) - 1, 2):
+        total += (b[k] << 8) | b[k + 1]
+    if len(b) % 2:
+        total += b[-1] << 8
+    total = (total >> 16) + (total & 0xFFFF)
+    total += total >> 16
+    return (~total) & 0xFFFF
+
+
+def icmpv6_redirect(target_ip6, quoted=b""):
+    """ICMPv6 Redirect (type 137) crafted as bytes. This scapy build
+    exports no class for Redirect, so the check writes the message and
+    its checksum itself. Raw under IPv6 would set next header 59, so
+    send_redirect states next header 58 explicitly."""
+    msg = struct.pack("!BBHI", 137, 1, 0, 0)
+    msg += socket.inet_pton(socket.AF_INET6, target_ip6)
+    msg += quoted
+    pseudo = (
+        socket.inet_pton(socket.AF_INET6, PEER_IP6)
+        + socket.inet_pton(socket.AF_INET6, STACK_IP6)
+        + len(msg).to_bytes(4, "big")
+        + bytes([0, 0, 0, 58])
+    )
+    ck = csum16(pseudo + msg) or 0xFFFF
+    msg = msg[:2] + struct.pack("!H", ck) + msg[4:]
+    return msg
+
+
+def send_redirect(net, target_ip6, quoted=b""):
+    msg = icmpv6_redirect(target_ip6, quoted)
+    net.send_l2(
+        Ether(dst=STACK_MAC, src=net.my_mac, type=0x86DD)
+        / IPv6(src=PEER_IP6, dst=STACK_IP6, hlim=64, nh=58)
+        / Raw(load=msg)
+    )
 
 
 def check_ndp_ns_na(net):
@@ -416,12 +458,51 @@ def check_icmpv6_echo(net):
 
 
 def check_icmpv6_ptb_floor(net):
-    """RFC 8201: Packet Too Big below 1280 clamps PMTU to 1280."""
+    """RFC 8201: Packet Too Big below 1280 clamps PMTU to 1280.
+
+    RFC 5927 section 4.1: a PTB may only lower PMTU when its quote
+    ties to a live TCP connection with the sequence in flight. A UDP
+    quote matches no connection, so the first PTB must be dropped."""
     prime_ndp(net)
-    quoted = IPv6(src=STACK_IP6, dst=PEER_IP6) / UDP(sport=ECHO_PORT, dport=40000) / Raw(b"q" * 64)
+    quoted = (
+        IPv6(src=STACK_IP6, dst=PEER_IP6)
+        / UDP(sport=ECHO_PORT, dport=40000)
+        / Raw(b"q" * 64)
+    )
     net.mark_now()
     net.send6(ICMPv6PacketTooBig(mtu=576) / quoted)
-    net.expect_silence6("PTB mtu=576", wait=SETTLE)
+    net.expect_silence6("PTB mtu=576 quoting UDP", wait=SETTLE)
+
+    # Tie the next quote to a live connection. The client sends FIN.
+    # The stack answers with its own FIN on sequence iss + 1. That
+    # byte stays unacked, so the send window holds iss + 1 in flight
+    # (RFC 5927 section 4.1). Wait for the stack FIN, then quote it.
+    # The echo check below proves the PMTU actually dropped.
+    iss, irs = handshake6(net, 50024)
+    net.send6(net.tcp(50024, ECHO_PORT, "FA", irs, iss + 1))
+    stack_fin = False
+    for _ in range(10):
+        time.sleep(0.3)
+        for f in net.captured:
+            if (
+                IPv6 in f
+                and TCP in f
+                and f[IPv6].src == STACK_IP6
+                and f[TCP].dport == 50024
+                and "F" in str(f[TCP].flags)
+            ):
+                stack_fin = True
+                break
+        if stack_fin:
+            break
+    if not stack_fin:
+        raise CheckFail("stack never sent FIN on the quote connection")
+    tcp_quote = IPv6(src=STACK_IP6, dst=PEER_IP6) / TCP(
+        sport=ECHO_PORT, dport=50024, flags="F", seq=iss + 1
+    )
+    net.send6(ICMPv6PacketTooBig(mtu=576) / tcp_quote)
+    # PMTU is lowered. Ack the stack FIN so it stops retransmitting.
+    net.send6(net.tcp(50024, ECHO_PORT, "A", irs + 1, iss + 2))
 
     # 1000-byte TCPv6 echo (40 IPv6 + 20 TCP + 1000 = 1060 bytes):
     # strictly larger than the reported 576 MTU and below the 1280 floor.
@@ -431,24 +512,42 @@ def check_icmpv6_ptb_floor(net):
     net.mark_now()
     net.send6(net.tcp(50025, ECHO_PORT, "PA", irs, iss + 1, ok_payload))
     if echoed6(net) != ok_payload:
-        raise CheckFail("1060-byte TCPv6 echo after PTB 576 did not return full payload")
-    net.send6(net.tcp(50025, ECHO_PORT, "A", irs + len(ok_payload), iss + 1 + len(ok_payload)))
+        raise CheckFail(
+            "1060-byte TCPv6 echo after PTB 576 did not return full payload"
+        )
+    net.send6(
+        net.tcp(50025, ECHO_PORT, "A", irs + len(ok_payload), iss + 1 + len(ok_payload))
+    )
 
     # 1300-byte TCPv6 echo (40 IPv6 + 20 TCP + 1300 = 1360 bytes > 1280):
     # exceeds the clamped 1280-byte PMTU so sendPacket rejects the segment.
     big_payload = b"b" * 1300
     net.mark_now()
-    net.send6(net.tcp(50025, ECHO_PORT, "PA", irs + len(ok_payload), iss + 1 + len(ok_payload), big_payload))
+    net.send6(
+        net.tcp(
+            50025,
+            ECHO_PORT,
+            "PA",
+            irs + len(ok_payload),
+            iss + 1 + len(ok_payload),
+            big_payload,
+        )
+    )
     got_big = echoed6(net)
     if len(got_big) == len(big_payload):
         # Verify no single emitted IPv6 packet exceeded 1280 bytes.
         oversized = [
             f[IPv6].plen
             for f in net.captured[net.mark :]
-            if IPv6 in f and f[IPv6].src == STACK_IP6 and TCP in f and (40 + f[IPv6].plen) > 1280
+            if IPv6 in f
+            and f[IPv6].src == STACK_IP6
+            and TCP in f
+            and (40 + f[IPv6].plen) > 1280
         ]
         if oversized:
-            raise CheckFail(f"TCPv6 reply exceeded 1280 PMTU floor: IPv6 sizes {[40 + x for x in oversized]}")
+            raise CheckFail(
+                f"TCPv6 reply exceeded 1280 PMTU floor: IPv6 sizes {[40 + x for x in oversized]}"
+            )
 
 
 def check_ext_rh0_policy(net):
@@ -486,7 +585,13 @@ def check_ext_unknown_opt_actions(net):
         ext = bytes([58, 0, opt_type, 2, 0, 0, 1, 0])
         pkt = (
             Ether(dst=dst_mac, src=net.my_mac, type=0x86DD)
-            / IPv6(src=PEER_IP6, dst=dst_ip, nh=60, plen=len(ext) + len(icmp_built), hlim=64)
+            / IPv6(
+                src=PEER_IP6,
+                dst=dst_ip,
+                nh=60,
+                plen=len(ext) + len(icmp_built),
+                hlim=64,
+            )
             / Raw(ext + icmp_built)
         )
         net.send_l2(pkt)
@@ -557,7 +662,9 @@ def check_bad_checksums_v6(net):
     net.mark_now()
     net.send6(UDP(sport=5353, dport=ECHO_PORT) / Raw(b"ok"))
     got = [
-        bytes(f[UDP].payload) for f in net.answers6() if UDP in f and f[UDP].dport == 5353
+        bytes(f[UDP].payload)
+        for f in net.answers6()
+        if UDP in f and f[UDP].dport == 5353
     ]
     if got != [b"ok"]:
         raise CheckFail(f"UDPv6 valid checksum did not echo: {got}")
@@ -678,7 +785,9 @@ def check_dual_stack_isolation(net):
 
     # Bad IPv4 segment must not affect the IPv6 connection.
     net.mark_now()
-    net.send4(net.tcp(51004, ECHO_PORT, "PA", irs4 + 7, iss4 + 8, b"bad", chksum=0xBEEF))
+    net.send4(
+        net.tcp(51004, ECHO_PORT, "PA", irs4 + 7, iss4 + 8, b"bad", chksum=0xBEEF)
+    )
     net.expect_silence6("bad IPv4 must not trigger IPv6", wait=SETTLE)
 
     net.mark_now()
@@ -686,6 +795,92 @@ def check_dual_stack_isolation(net):
     if echoed6(net) != b"still-v6":
         raise CheckFail("IPv6 session broke after bad IPv4 segment")
     net.send6(net.tcp(51006, ECHO_PORT, "A", irs6 + 15, iss6 + 16))
+
+
+def check_frag_policy_pin(net):
+    """IPv6 Fragment Headers drop silently: first fragment, atomic
+    header, non-first fragment, and a nested duplicate all draw no
+    reply. The listener stays alive afterwards."""
+    prime_ndp(net)
+
+    def fh_case(label, nh, offset, mflag, upper):
+        # send6 prepends the IPv6 header, so pass the Fragment Header
+        # chain only. A full IPv6 packet here would double-encapsulate.
+        net.mark_now()
+        net.send6(IPv6ExtHdrFragment(nh=nh, offset=offset, m=mflag, id=0x5EED) / upper)
+        net.expect_silence6(label)
+
+    fh_case(
+        "first-fragment SYN",
+        6,
+        0,
+        1,
+        TCP(sport=50200, dport=ECHO_PORT, flags="S", seq=1000),
+    )
+    fh_case("atomic fragment header with echo", 58, 0, 0, ICMPv6EchoRequest(id=5))
+    fh_case("non-first fragment", 6, 100, 0, Raw(load=b"tail-bytes!!"))
+    # A Fragment Header behind another Fragment Header is a duplicate
+    # shape and drops as well.
+    net.mark_now()
+    net.send6(
+        IPv6ExtHdrFragment(nh=44, offset=0, m=1, id=0x5EED)
+        / IPv6ExtHdrFragment(nh=58, offset=0, m=0, id=0x5EED)
+        / ICMPv6EchoRequest(id=6)
+    )
+    net.expect_silence6("nested duplicate Fragment Header")
+    # Service intact: a clean handshake and echo still work.
+    iss, irs = handshake6(net, 50201)
+    net.send6(net.tcp(50201, ECHO_PORT, "PA", irs, iss + 1, b"alive"))
+    if echoed6(net) != b"alive":
+        raise CheckFail("listener broke after Fragment Header probes")
+
+
+def check_icmp_redirect_ignore(net):
+    """ICMPv6 Redirect (type 137) is inert: no reply and no path
+    change to the echo service."""
+    prime_ndp(net)
+    iss, irs = handshake6(net, 50210)
+    net.send6(net.tcp(50210, ECHO_PORT, "PA", irs, iss + 1, b"before"))
+    if echoed6(net) != b"before":
+        raise CheckFail("baseline echo failed")
+    # Ack the echo: an unacked reply retransmits into the probe windows.
+    net.send6(net.tcp(50210, ECHO_PORT, "A", irs + 6, iss + 7))
+    irs += 6
+    quoted = bytes(
+        IPv6(src=STACK_IP6, dst=PEER_IP6)
+        / TCP(sport=ECHO_PORT, dport=50210, flags="A", seq=iss + 1)
+    )
+    for target in (PEER_IP6, STACK_IP6):
+        net.mark_now()
+        send_redirect(net, target, quoted)
+        net.expect_silence6(f"ICMPv6 Redirect target {target}")
+    # Off-path target as well.
+    net.mark_now()
+    send_redirect(net, "2001:db8::1")
+    net.expect_silence6("off-path ICMPv6 Redirect")
+    # The echo path did not change.
+    net.send6(net.tcp(50210, ECHO_PORT, "PA", irs, iss + 1, b"after"))
+    if echoed6(net) != b"after":
+        raise CheckFail("echo broke after ICMPv6 Redirects")
+
+
+def check_echo_reply_flood(net):
+    """ICMPv6 Echo traffic must not amplify: at most one reply per
+    request, and Echo Replies reflect nothing."""
+    prime_ndp(net)
+    reqs = 120
+    net.mark_now()
+    for i in range(reqs):
+        net.send6(ICMPv6EchoRequest(id=i, seq=0))
+    outs = net.answers6(wait=SILENCE + 1.0)
+    reps = [f for f in outs if ICMPv6EchoReply in f]
+    if len(reps) > reqs:
+        raise CheckFail(f"amplification: {len(reps)} replies to {reqs} requests")
+    # Echo Replies must not reflect anything back.
+    net.mark_now()
+    for i in range(40):
+        net.send6(ICMPv6EchoReply(id=i, seq=0))
+    net.expect_silence6("flood of ICMPv6 Echo Replies", wait=SILENCE)
 
 
 CHECKS = {
@@ -700,6 +895,9 @@ CHECKS = {
     "closed_port_v6": check_closed_port_v6,
     "flag_edges_v6": check_flag_edges_v6,
     "dual_stack_isolation": check_dual_stack_isolation,
+    "frag_policy_pin": check_frag_policy_pin,
+    "icmp_redirect_ignore": check_icmp_redirect_ignore,
+    "echo_reply_flood": check_echo_reply_flood,
 }
 
 

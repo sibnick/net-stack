@@ -4,7 +4,7 @@ module netkraft.net.ipv4.icmp;
 import netkraft.net.wire.checksum : internetChecksum, verifyChecksum;
 import netkraft.net.wire.endian : readU16BE, writeU16BE;
 import netkraft.net.wire.headers : ICMP_DEST_UNREACH, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HLEN, ICMP_TIME_EXCEEDED,
-    IPV4_HLEN_MIN, IcmpHeader, Ipv4Header, parseIcmpHeader, parseIpv4Header, writeIcmpHeader;
+    IPPROTO_TCP, IPV4_HLEN_MIN, IcmpHeader, Ipv4Header, parseIcmpHeader, parseIpv4Header, writeIcmpHeader;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 
 @safe @nogc nothrow pure:
@@ -42,6 +42,11 @@ struct IcmpProcessResult
     ubyte origProtocol;
     ushort origSrcPort;
     ushort origDstPort;
+    /// Quoted TCP sequence number. Valid only when origSeqValid holds
+    /// (quoted protocol is TCP and the quote carries the full 8-byte
+    /// TCP prefix). [Ticket 3610db37d5]
+    uint origSeq;
+    bool origSeqValid;
     size_t txLen;
 }
 
@@ -199,6 +204,17 @@ private void parseQuotedIpv4(const(ubyte)[] quoted, ref IcmpProcessResult res)
         {
             res.origSrcPort = sPort;
             res.origDstPort = dPort;
+        }
+        // RFC 5927 section 4.1 needs the quoted sequence number too.
+        // A TCP quote carries it right after the port pair. [Ticket 3610db37d5]
+        if (qHdr.protocol == IPPROTO_TCP)
+        {
+            uint seq;
+            if (qSlice.takeU32BE(seq))
+            {
+                res.origSeq = seq;
+                res.origSeqValid = true;
+            }
         }
     }
 }

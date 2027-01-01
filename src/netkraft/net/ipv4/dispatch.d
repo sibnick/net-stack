@@ -75,9 +75,20 @@ struct Ipv4Stack
     ArpCache arp;
     RoutingTable routes;
     PmtuCache pmtu;
-    ushort nextIpId = 1;
+    /// Off-path PMTU quote verifier installed by the socket layer in
+    /// SocketTableT.link. It takes the quoted 4-tuple plus the quoted
+    /// TCP sequence number and returns true only when a live TCP
+    /// connection matches and the sequence sits in [SND.UNA, SND.NXT)
+    /// (RFC 5927 section 4.1). [Ticket 3610db37d5]
+    /// A null verifier keeps the legacy address-only gate for bare
+    /// net-layer use with no connection table.
+    bool delegate(const ref ubyte[4] localIp, ushort localPort,
+            const ref ubyte[4] peerIp, ushort peerPort, uint seq)
+        @safe @nogc nothrow pmtuQuoteValidator;
     private ulong icmpErrWindowMs;
     private uint icmpErrCount;
+    private ulong icmpEchoWindowMs;
+    private uint icmpEchoCount;
 
     private bool allowIcmpError(ulong nowMs) pure
     {
@@ -92,6 +103,24 @@ struct Ipv4Stack
         return true;
     }
 
+    /// Echo reply budget: 100 replies per second in one window per
+    /// stack instance. A request over budget is dropped in silence.
+    /// This budget is separate from the generated-error budget above.
+    /// RFC 4443 section 2.5 asks nodes to rate-limit ICMP replies.
+    /// [Ticket 3294993c24]
+    private bool allowIcmpEcho(ulong nowMs) pure
+    {
+        if (nowMs >= icmpEchoWindowMs + 1000UL || nowMs < icmpEchoWindowMs)
+        {
+            icmpEchoWindowMs = nowMs;
+            icmpEchoCount = 0;
+        }
+        if (icmpEchoCount >= 100)
+            return false;
+        icmpEchoCount++;
+        return true;
+    }
+
     /// Initializes the IPv4 stack and installs connected and default routes.
     bool init(const ref Ipv4Config cfg) pure
     {
@@ -100,8 +129,6 @@ struct Ipv4Stack
             config.mtu = DEFAULT_ETHER_MTU;
         if (config.defaultTtl == 0)
             config.defaultTtl = 64;
-        if (nextIpId == 0)
-            nextIpId = 1;
         if (arp.entryTtlMs == 0)
             arp = ArpCache.init;
         pmtu.defaultMtu = config.mtu;
@@ -396,6 +423,10 @@ struct Ipv4Stack
                     || isBroadcastIp(ipHdr.srcAddr)
                     || isMulticastIp(ipHdr.srcAddr))
                 return res;
+            // Past the echo budget, drop the request in silence.
+            // Send no reply and no error. [Ticket 3294993c24]
+            if (!allowIcmpEcho(nowMs))
+                return res;
             size_t txLen;
             immutable size_t frameLen = ETH_HLEN + IPV4_HLEN_MIN + icmpRes.txLen;
             if (txFrameBuf.length < frameLen)
@@ -407,9 +438,11 @@ struct Ipv4Stack
             Ipv4Header ipOut;
             ipOut.setVersionIhl(4, 5);
             ipOut.totalLength(cast(ushort)(IPV4_HLEN_MIN + icmpRes.txLen));
-            ipOut.identification(nextIpId++);
-            if (nextIpId == 0)
-                nextIpId = 1;
+            // RFC 6864 section 4: the reply is an atomic DF datagram, so
+            // the Identification field is not in use. Send zero. A counter
+            // here would be an off-path packet-count side channel.
+            // [Ticket f8518e704f]
+            ipOut.identification(0);
             ipOut.setFlagsFragOffset(IPV4_FLAG_DF, 0);
             ipOut.ttl = config.defaultTtl;
             ipOut.protocol = IPPROTO_ICMP;
@@ -428,11 +461,15 @@ struct Ipv4Stack
         else if (icmpRes.action == IcmpAction.pmtuUpdate)
         {
             // Verify the quoted inner header originated from this host before
-            // lowering PMTU to prevent off-path PMTU reduction DoS.
+            // lowering PMTU to prevent off-path PMTU reduction DoS. The quote
+            // is attacker-fabricable, so a linked socket table must also tie
+            // it to a live connection with the sequence in flight (RFC 5927
+            // section 4.1). [Ticket 3610db37d5]
             if (icmpRes.origSrcIp == config.localIp
                     && !isZeroIp(icmpRes.origDstIp)
                     && !isBroadcastIp(icmpRes.origDstIp)
-                    && !isMulticastIp(icmpRes.origDstIp))
+                    && !isMulticastIp(icmpRes.origDstIp)
+                    && pmtuQuoteProved(icmpRes))
             {
                 pmtu.updateFromFragNeeded(icmpRes.origDstIp, icmpRes.nextHopMtu, nowMs);
                 res.event = Ipv4RxEvent.pmtuUpdated;
@@ -443,6 +480,21 @@ struct Ipv4Stack
             res.event = Ipv4RxEvent.icmpErrorRecv;
         }
         return res;
+    }
+
+    /// True when a Frag Needed quote may lower PMTU. A bare stack has
+    /// no connection table, so a null verifier keeps the legacy
+    /// address-only gate. A linked table demands a live TCP match with
+    /// the quoted sequence in [SND.UNA, SND.NXT) per RFC 5927
+    /// section 4.1. [Ticket 3610db37d5]
+    private bool pmtuQuoteProved(const ref IcmpProcessResult q)
+    {
+        if (pmtuQuoteValidator is null)
+            return true;
+        if (q.origProtocol != IPPROTO_TCP || !q.origSeqValid)
+            return false;
+        return pmtuQuoteValidator(q.origSrcIp, q.origSrcPort, q.origDstIp,
+                q.origDstPort, q.origSeq);
     }
 
     private bool isLocalUnicast(const ref ubyte[4] dstIp) const pure
@@ -500,8 +552,11 @@ struct Ipv4Stack
         ip.setVersionIhl(4, 5);
         ip.dscpEcn = 0;
         ip.totalLength(cast(ushort) ipTotalLen);
-        ip.identification(nextIpId);
-        nextIpId += 1;
+        // RFC 6864 section 4: all callers build atomic datagrams and the
+        // stack never reassembles, so Identification is not in use. Send
+        // zero. A counter here would be an off-path packet-count side
+        // channel. [Ticket f8518e704f]
+        ip.identification(0);
         ip.setFlagsFragOffset(setDontFragment ? IPV4_FLAG_DF : 0, 0);
         ip.ttl = config.defaultTtl;
         ip.protocol = protocol;

@@ -8,7 +8,11 @@ Checks:
 3. ICMPv6 Echo Request/Reply.
 4. UDPv6 echo with valid non-zero checksum.
 5. TCPv6 handshake (MSS 1440), data echo, and orderly FIN close.
-6. ICMPv6 Packet Too Big (mtu=576) clamps PMTU to 1280 bytes:
+6. ICMPv6 Packet Too Big honors RFC 5927 quote validation:
+   - PTB quoting UDP matches no connection: ignored, and the
+     1348-byte UDPv6 datagram still echoes.
+   - PTB quoting the unacked FIN of a live TCPv6 connection clamps
+     PMTU to the 1280-byte floor.
    - 1280-byte UDPv6 echo (1232 B payload) succeeds.
    - 1348-byte UDPv6 datagram (1300 B payload) draws no reply.
    - 1060-byte TCPv6 echo (1000 B payload) succeeds and closes.
@@ -51,6 +55,7 @@ ECHO_PORT = 7
 UDP6_HOST_PORT = 4242
 TCP6_HOST_PORT = 5353
 TCP6_PTB_PORT = 5354
+TCP6_PTB2_PORT = 5355
 TCP6_MSS = 1440
 
 ICMP6_PAYLOAD = b"netkraft-qemu-v6-echo\x00\xff\x01"
@@ -93,18 +98,48 @@ def _ipv6_frame(dst_mac, src_mac, src_ip6, dst_ip6, next_hdr, payload, hlim=64):
 def ndp_ns_frame(src_mac, src_ip6, target_ip6, hlim=255):
     dst_ip6 = sol_node_ip6(target_ip6)
     dst_mac = mcast_mac6(dst_ip6)
-    body = struct.pack("!BBHI16sBB6s", ICMPV6_ND_NS, 0, 0, 0, target_ip6, NDP_OPT_SLLAO, 1, src_mac)
+    body = struct.pack(
+        "!BBHI16sBB6s", ICMPV6_ND_NS, 0, 0, 0, target_ip6, NDP_OPT_SLLAO, 1, src_mac
+    )
     csum = v6_checksum(src_ip6, dst_ip6, IPPROTO_ICMPV6, body)
     body = body[:2] + struct.pack("!H", csum) + body[4:]
-    return _ipv6_frame(dst_mac, src_mac, src_ip6, dst_ip6, IPPROTO_ICMPV6, body, hlim=hlim)
+    return _ipv6_frame(
+        dst_mac, src_mac, src_ip6, dst_ip6, IPPROTO_ICMPV6, body, hlim=hlim
+    )
 
 
-def ndp_na_frame(src_mac, dst_mac, src_ip6, dst_ip6, target_ip6, solicited=True, override=True, hlim=255):
-    flags = (NDP_FLAG_SOLICITED if solicited else 0) | (NDP_FLAG_OVERRIDE if override else 0)
-    body = struct.pack("!BBHBBBB16sBB6s", ICMPV6_ND_NA, 0, 0, flags, 0, 0, 0, target_ip6, NDP_OPT_TLLAO, 1, src_mac)
+def ndp_na_frame(
+    src_mac,
+    dst_mac,
+    src_ip6,
+    dst_ip6,
+    target_ip6,
+    solicited=True,
+    override=True,
+    hlim=255,
+):
+    flags = (NDP_FLAG_SOLICITED if solicited else 0) | (
+        NDP_FLAG_OVERRIDE if override else 0
+    )
+    body = struct.pack(
+        "!BBHBBBB16sBB6s",
+        ICMPV6_ND_NA,
+        0,
+        0,
+        flags,
+        0,
+        0,
+        0,
+        target_ip6,
+        NDP_OPT_TLLAO,
+        1,
+        src_mac,
+    )
     csum = v6_checksum(src_ip6, dst_ip6, IPPROTO_ICMPV6, body)
     body = body[:2] + struct.pack("!H", csum) + body[4:]
-    return _ipv6_frame(dst_mac, src_mac, src_ip6, dst_ip6, IPPROTO_ICMPV6, body, hlim=hlim)
+    return _ipv6_frame(
+        dst_mac, src_mac, src_ip6, dst_ip6, IPPROTO_ICMPV6, body, hlim=hlim
+    )
 
 
 def icmpv6_echo_request(ident, seq, payload):
@@ -131,7 +166,10 @@ def udp6_echo_request(payload, sport=UDP6_HOST_PORT, dport=ECHO_PORT):
 
 
 def tcp6_segment(seq, ack, flags, payload=b"", sport=TCP6_HOST_PORT, dport=ECHO_PORT):
-    tcp = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, 5 << 4, flags, 65535, 0, 0) + payload
+    tcp = (
+        struct.pack("!HHIIBBHHH", sport, dport, seq, ack, 5 << 4, flags, 65535, 0, 0)
+        + payload
+    )
     csum = v6_checksum(HOST_IP6, GUEST_IP6, IPPROTO_TCP, tcp)
     tcp = tcp[:16] + struct.pack("!H", csum) + tcp[18:]
     return _ipv6_frame(GUEST_MAC, HOST_MAC, HOST_IP6, GUEST_IP6, IPPROTO_TCP, tcp)
@@ -178,7 +216,10 @@ def check_proactive_ndp_ns(frame):
     require(body[0] == ICMPV6_ND_NS and body[1] == 0, "bad NS type/code")
     require(v6_checksum(src6, dst6, IPPROTO_ICMPV6, body) == 0, "bad NS checksum")
     require(body[8:24] == HOST_IP6, "bad NS target")
-    require(body[24] == NDP_OPT_SLLAO and body[25] == 1 and body[26:32] == GUEST_MAC, "bad NS SLLAO")
+    require(
+        body[24] == NDP_OPT_SLLAO and body[25] == 1 and body[26:32] == GUEST_MAC,
+        "bad NS SLLAO",
+    )
 
 
 def check_ndp_na(frame, expected_target=GUEST_IP6):
@@ -191,9 +232,15 @@ def check_ndp_na(frame, expected_target=GUEST_IP6):
     require(body[0] == ICMPV6_ND_NA and body[1] == 0, "bad NA type/code")
     require(v6_checksum(src6, dst6, IPPROTO_ICMPV6, body) == 0, "bad NA checksum")
     flags = body[4]
-    require((flags & NDP_FLAG_SOLICITED) and (flags & NDP_FLAG_OVERRIDE), "NA missing S or O flag")
+    require(
+        (flags & NDP_FLAG_SOLICITED) and (flags & NDP_FLAG_OVERRIDE),
+        "NA missing S or O flag",
+    )
     require(body[8:24] == expected_target, "bad NA target")
-    require(body[24] == NDP_OPT_TLLAO and body[25] == 1 and body[26:32] == GUEST_MAC, "bad NA TLLAO")
+    require(
+        body[24] == NDP_OPT_TLLAO and body[25] == 1 and body[26:32] == GUEST_MAC,
+        "bad NA TLLAO",
+    )
 
 
 def check_icmpv6_echo_reply(frame, ident, seq, payload):
@@ -205,7 +252,10 @@ def check_icmpv6_echo_reply(frame, ident, seq, payload):
     require(v6_checksum(src6, dst6, IPPROTO_ICMPV6, body) == 0, "bad ICMPv6 checksum")
     r_type, r_code, _, r_id, r_seq = struct.unpack_from("!BBHHH", body, 0)
     require(r_type == ICMPV6_ECHO_REPLY and r_code == 0, "not ICMPv6 Echo Reply")
-    require(r_id == ident and r_seq == seq and body[8:] == payload, "bad ICMPv6 echo reply payload")
+    require(
+        r_id == ident and r_seq == seq and body[8:] == payload,
+        "bad ICMPv6 echo reply payload",
+    )
 
 
 def check_udp6_echo_reply(frame, payload, sport=UDP6_HOST_PORT):
@@ -311,8 +361,13 @@ def run(args, log, guest_path):
             cmd, stdin=subprocess.DEVNULL, stdout=guest, stderr=subprocess.STDOUT
         )
         try:
+
             def wait_for(predicate, description, local_deadline=None):
-                limit = deadline if local_deadline is None else min(deadline, local_deadline)
+                limit = (
+                    deadline
+                    if local_deadline is None
+                    else min(deadline, local_deadline)
+                )
                 while time.monotonic() < limit:
                     if proc.poll() is not None:
                         raise RuntimeError(
@@ -332,6 +387,7 @@ def run(args, log, guest_path):
             )
             conn, _ = listener.accept()
             with conn:
+
                 def read_exact(length, local_deadline=None):
                     data = b""
                     while len(data) < length:
@@ -364,10 +420,23 @@ def run(args, log, guest_path):
                     conn.sendall(struct.pack("!I", len(frame)) + frame)
 
                 def maybe_answer_nud(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, src6, _, nh, _, body = parse_ipv6(frame)
-                        if nh == IPPROTO_ICMPV6 and len(body) >= 24 and body[0] == ICMPV6_ND_NS and body[8:24] == HOST_IP6:
-                            tx("NDP NA (NUD)", ndp_na_frame(HOST_MAC, GUEST_MAC, HOST_IP6, src6, HOST_IP6))
+                        if (
+                            nh == IPPROTO_ICMPV6
+                            and len(body) >= 24
+                            and body[0] == ICMPV6_ND_NS
+                            and body[8:24] == HOST_IP6
+                        ):
+                            tx(
+                                "NDP NA (NUD)",
+                                ndp_na_frame(
+                                    HOST_MAC, GUEST_MAC, HOST_IP6, src6, HOST_IP6
+                                ),
+                            )
                             return True
                     return False
 
@@ -395,15 +464,25 @@ def run(args, log, guest_path):
                     return None
 
                 recv_until("proactive NDP NS", match_proactive_ns)
-                tx("NDP NA", ndp_na_frame(HOST_MAC, GUEST_MAC, HOST_IP6, GUEST_IP6, HOST_IP6))
+                tx(
+                    "NDP NA",
+                    ndp_na_frame(HOST_MAC, GUEST_MAC, HOST_IP6, GUEST_IP6, HOST_IP6),
+                )
 
                 # 2. Peer NS for fd00::15 gets solicited NA (proves DAD complete).
                 tx("peer NDP NS", ndp_ns_frame(HOST_MAC, HOST_IP6, GUEST_IP6))
 
                 def match_na(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, _, _, nh, _, body = parse_ipv6(frame)
-                        if nh == IPPROTO_ICMPV6 and len(body) >= 24 and body[0] == ICMPV6_ND_NA:
+                        if (
+                            nh == IPPROTO_ICMPV6
+                            and len(body) >= 24
+                            and body[0] == ICMPV6_ND_NA
+                        ):
                             check_ndp_na(frame, GUEST_IP6)
                             return frame
                     return None
@@ -414,9 +493,16 @@ def run(args, log, guest_path):
                 tx("ICMPv6 Echo", icmpv6_echo_request(0x4261, 1, ICMP6_PAYLOAD))
 
                 def match_icmp6_echo(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, _, _, nh, _, body = parse_ipv6(frame)
-                        if nh == IPPROTO_ICMPV6 and len(body) >= 8 and body[0] == ICMPV6_ECHO_REPLY:
+                        if (
+                            nh == IPPROTO_ICMPV6
+                            and len(body) >= 8
+                            and body[0] == ICMPV6_ECHO_REPLY
+                        ):
                             check_icmpv6_echo_reply(frame, 0x4261, 1, ICMP6_PAYLOAD)
                             return frame
                     return None
@@ -428,7 +514,10 @@ def run(args, log, guest_path):
 
                 def match_udp6(payload, sport=UDP6_HOST_PORT):
                     def pred(frame):
-                        if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                        if (
+                            len(frame) >= 54
+                            and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                        ):
                             _, _, _, nh, _, body = parse_ipv6(frame)
                             if nh == IPPROTO_UDP and len(body) >= 8:
                                 r_dp = struct.unpack_from("!H", body, 2)[0]
@@ -436,6 +525,7 @@ def run(args, log, guest_path):
                                     check_udp6_echo_reply(frame, payload, sport=sport)
                                     return frame
                         return None
+
                     return pred
 
                 recv_until("UDPv6 echo", match_udp6(UDP6_PAYLOAD))
@@ -445,7 +535,10 @@ def run(args, log, guest_path):
                 tx("TCPv6 SYN", tcp6_segment(our_seq, 0, TCP_SYN))
 
                 def match_synack6(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, _, _, nh, _, body = parse_ipv6(frame)
                         if nh == IPPROTO_TCP and len(body) >= 20:
                             r_dp = struct.unpack_from("!H", body, 2)[0]
@@ -459,11 +552,17 @@ def run(args, log, guest_path):
                 tx("TCPv6 ACK", tcp6_segment(our_seq, guest_ack, TCP_ACK))
 
                 guest_data_ack = (our_seq + len(TCP6_PAYLOAD)) & 0xFFFFFFFF
-                tx("TCPv6 data", tcp6_segment(our_seq, guest_ack, TCP_ACK | TCP_PSH, TCP6_PAYLOAD))
+                tx(
+                    "TCPv6 data",
+                    tcp6_segment(our_seq, guest_ack, TCP_ACK | TCP_PSH, TCP6_PAYLOAD),
+                )
                 our_seq = guest_data_ack
 
                 def match_tcp6_echo(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, _, _, nh, _, body = parse_ipv6(frame)
                         if nh == IPPROTO_TCP and len(body) >= 20:
                             r_dp = struct.unpack_from("!H", body, 2)[0]
@@ -475,75 +574,252 @@ def run(args, log, guest_path):
                 recv_until("TCPv6 echo", match_tcp6_echo)
 
                 fin_ack = (our_seq + 1) & 0xFFFFFFFF
-                tx("TCPv6 FIN", tcp6_segment(our_seq, guest_data_ack, TCP_FIN | TCP_ACK))
+                tx(
+                    "TCPv6 FIN",
+                    tcp6_segment(our_seq, guest_data_ack, TCP_FIN | TCP_ACK),
+                )
 
                 def match_tcp6_fin(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, _, _, nh, _, body = parse_ipv6(frame)
                         if nh == IPPROTO_TCP and len(body) >= 20:
                             r_dp = struct.unpack_from("!H", body, 2)[0]
-                            if r_dp == TCP6_HOST_PORT and (parse_tcp6(frame)[0] & TCP_FIN):
+                            if r_dp == TCP6_HOST_PORT and (
+                                parse_tcp6(frame)[0] & TCP_FIN
+                            ):
                                 check_tcp6_fin(frame, fin_ack)
                                 return frame
                     return None
 
                 recv_until("TCPv6 close", match_tcp6_fin)
-                tx("TCPv6 final ACK", tcp6_segment(fin_ack, (guest_seq + len(TCP6_PAYLOAD) + 2) & 0xFFFFFFFF, TCP_ACK))
+                tx(
+                    "TCPv6 final ACK",
+                    tcp6_segment(
+                        fin_ack,
+                        (guest_seq + len(TCP6_PAYLOAD) + 2) & 0xFFFFFFFF,
+                        TCP_ACK,
+                    ),
+                )
 
-                # 6. ICMPv6 PTB (mtu=576) clamps PMTU to 1280 bytes.
-                quoted = _ipv6_frame(HOST_MAC, GUEST_MAC, GUEST_IP6, HOST_IP6, IPPROTO_UDP, struct.pack("!HHHH", ECHO_PORT, 40000, 72, 0) + b"q" * 64)[14:]
-                tx("ICMPv6 PTB mtu=576", icmpv6_ptb_frame(576, quoted))
+                # 6. ICMPv6 Packet Too Big honors RFC 5927 quote
+                # validation. A PTB quoting UDP matches no connection,
+                # so it must clamp nothing.
+                quoted = _ipv6_frame(
+                    HOST_MAC,
+                    GUEST_MAC,
+                    GUEST_IP6,
+                    HOST_IP6,
+                    IPPROTO_UDP,
+                    struct.pack("!HHHH", ECHO_PORT, 40000, 72, 0) + b"q" * 64,
+                )[14:]
+                tx("ICMPv6 PTB mtu=576 quoting UDP", icmpv6_ptb_frame(576, quoted))
                 time.sleep(0.1)
 
-                ok_udp6 = b"m" * 1232  # 40 + 8 + 1232 = 1280
-                tx("UDPv6 1280B", udp6_echo_request(ok_udp6, sport=UDP6_HOST_PORT + 1))
-                recv_until("UDPv6 1280B echo (PTB floor)", match_udp6(ok_udp6, sport=UDP6_HOST_PORT + 1))
-
-                big_udp6 = b"x" * 1300  # 40 + 8 + 1300 = 1348 > 1280
+                big_udp6 = b"x" * 1300  # 40 + 8 + 1300 = 1348, fits 1500
                 tx("UDPv6 1348B", udp6_echo_request(big_udp6, sport=UDP6_HOST_PORT + 2))
                 got_big = recv_until(
-                    "unexpected UDPv6 1348B reply",
+                    "UDPv6 1348B echo after the ignored PTB",
                     match_udp6(big_udp6, sport=UDP6_HOST_PORT + 2),
-                    local_deadline=time.monotonic() + 0.6,
                 )
-                require(got_big is None, "guest echoed 1348-byte UDPv6 packet above clamped 1280 PMTU")
-                print("PASS UDPv6 1348B suppressed above 1280 PMTU", file=log, flush=True)
+                require(
+                    got_big is not None,
+                    "a UDP-quote PTB clamped PMTU instead of being ignored",
+                )
+                print(
+                    "PASS UDP-quote PTB ignored, 1348-byte UDPv6 echoed",
+                    file=log,
+                    flush=True,
+                )
 
-                # 1000-byte TCPv6 echo (40 + 20 + 1000 = 1060 <= 1280).
-                ptb_seq = 5000
-                tx("TCPv6 PTB SYN", tcp6_segment(ptb_seq, 0, TCP_SYN, sport=TCP6_PTB_PORT))
+                # Open one TCPv6 connection and let the host close it.
+                # The guest FIN stays unacked, so its sequence number
+                # is an in-flight byte a PTB may quote (RFC 5927 4.1).
+                q_seq = 5000
+                tx(
+                    "TCPv6 quote SYN",
+                    tcp6_segment(q_seq, 0, TCP_SYN, sport=TCP6_PTB_PORT),
+                )
 
-                def match_ptb_synack(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                def match_quote_synack(frame):
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, _, _, nh, _, body = parse_ipv6(frame)
                         if nh == IPPROTO_TCP and len(body) >= 20:
                             r_dp = struct.unpack_from("!H", body, 2)[0]
                             if r_dp == TCP6_PTB_PORT:
-                                return check_tcp6_synack(frame, ptb_seq, expected_dport=TCP6_PTB_PORT)
+                                return check_tcp6_synack(
+                                    frame, q_seq, expected_dport=TCP6_PTB_PORT
+                                )
+                    return None
+
+                q_gseq = recv_until("TCPv6 quote SYN,ACK", match_quote_synack)
+                q_gack = (q_gseq + 1) & 0xFFFFFFFF
+                q_seq = (q_seq + 1) & 0xFFFFFFFF
+                tx(
+                    "TCPv6 quote ACK",
+                    tcp6_segment(q_seq, q_gack, TCP_ACK, sport=TCP6_PTB_PORT),
+                )
+                tx(
+                    "TCPv6 host FIN",
+                    tcp6_segment(q_seq, q_gack, TCP_FIN | TCP_ACK, sport=TCP6_PTB_PORT),
+                )
+                q_fin_ack = (q_seq + 1) & 0xFFFFFFFF
+                q_gfin = (q_gseq + 1) & 0xFFFFFFFF
+
+                def match_quote_fin(frame):
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
+                        _, _, _, nh, _, body = parse_ipv6(frame)
+                        if nh == IPPROTO_TCP and len(body) >= 20:
+                            r_dp = struct.unpack_from("!H", body, 2)[0]
+                            if r_dp == TCP6_PTB_PORT and (
+                                parse_tcp6(frame, expected_dport=TCP6_PTB_PORT)[0]
+                                & TCP_FIN
+                            ):
+                                check_tcp6_fin(
+                                    frame, q_fin_ack, expected_dport=TCP6_PTB_PORT
+                                )
+                                return frame
+                    return None
+
+                recv_until("TCPv6 guest FIN", match_quote_fin)
+
+                # Quote that unacked guest FIN with mtu=576. The quote
+                # ties to the live connection, so PMTU clamps to the
+                # RFC 8201 floor of 1280. Then ACK the FIN so the
+                # guest stops its retransmit clock.
+                fin_quote = _ipv6_frame(
+                    HOST_MAC,
+                    GUEST_MAC,
+                    GUEST_IP6,
+                    HOST_IP6,
+                    IPPROTO_TCP,
+                    struct.pack(
+                        "!HHIIBBHHH",
+                        ECHO_PORT,
+                        TCP6_PTB_PORT,
+                        q_gfin,
+                        q_fin_ack,
+                        0x50,
+                        TCP_FIN | TCP_ACK,
+                        16384,
+                        0,
+                        0,
+                    ),
+                )[14:]
+                tx(
+                    "ICMPv6 PTB mtu=576 quoting the FIN",
+                    icmpv6_ptb_frame(576, fin_quote),
+                )
+                tx(
+                    "TCPv6 FIN ACK",
+                    tcp6_segment(
+                        q_fin_ack,
+                        (q_gfin + 1) & 0xFFFFFFFF,
+                        TCP_ACK,
+                        sport=TCP6_PTB_PORT,
+                    ),
+                )
+                time.sleep(0.1)
+
+                # The floor holds now: 1280 passes, 1348 is suppressed.
+                ok_udp6 = b"m" * 1232  # 40 + 8 + 1232 = 1280
+                tx("UDPv6 1280B", udp6_echo_request(ok_udp6, sport=UDP6_HOST_PORT + 1))
+                recv_until(
+                    "UDPv6 1280B echo (PTB floor)",
+                    match_udp6(ok_udp6, sport=UDP6_HOST_PORT + 1),
+                )
+
+                blocked_udp6 = b"y" * 1300  # 40 + 8 + 1300 = 1348 > 1280
+                tx(
+                    "UDPv6 1348B",
+                    udp6_echo_request(blocked_udp6, sport=UDP6_HOST_PORT + 2),
+                )
+                got_block = recv_until(
+                    "unexpected UDPv6 1348B reply",
+                    match_udp6(blocked_udp6, sport=UDP6_HOST_PORT + 2),
+                    local_deadline=time.monotonic() + 0.6,
+                )
+                require(
+                    got_block is None,
+                    "guest echoed 1348-byte UDPv6 packet above clamped 1280 PMTU",
+                )
+                print(
+                    "PASS UDPv6 1348B suppressed above 1280 PMTU", file=log, flush=True
+                )
+
+                # 1000-byte TCPv6 echo (40 + 20 + 1000 = 1060 <= 1280)
+                # on a fresh port: the quote tuple may sit in TIME_WAIT.
+                ptb_seq = 5100
+                tx(
+                    "TCPv6 PTB SYN",
+                    tcp6_segment(ptb_seq, 0, TCP_SYN, sport=TCP6_PTB2_PORT),
+                )
+
+                def match_ptb_synack(frame):
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
+                        _, _, _, nh, _, body = parse_ipv6(frame)
+                        if nh == IPPROTO_TCP and len(body) >= 20:
+                            r_dp = struct.unpack_from("!H", body, 2)[0]
+                            if r_dp == TCP6_PTB2_PORT:
+                                return check_tcp6_synack(
+                                    frame, ptb_seq, expected_dport=TCP6_PTB2_PORT
+                                )
                     return None
 
                 ptb_gseq = recv_until("TCPv6 PTB SYN,ACK", match_ptb_synack)
                 ptb_gack = (ptb_gseq + 1) & 0xFFFFFFFF
                 ptb_seq = (ptb_seq + 1) & 0xFFFFFFFF
-                tx("TCPv6 PTB ACK", tcp6_segment(ptb_seq, ptb_gack, TCP_ACK, sport=TCP6_PTB_PORT))
+                tx(
+                    "TCPv6 PTB ACK",
+                    tcp6_segment(ptb_seq, ptb_gack, TCP_ACK, sport=TCP6_PTB2_PORT),
+                )
 
                 tcp_big = b"t" * 1000
                 ptb_data_ack = (ptb_seq + len(tcp_big)) & 0xFFFFFFFF
-                tx("TCPv6 1000B data", tcp6_segment(ptb_seq, ptb_gack, TCP_ACK | TCP_PSH, tcp_big, sport=TCP6_PTB_PORT))
+                tx(
+                    "TCPv6 1000B data",
+                    tcp6_segment(
+                        ptb_seq,
+                        ptb_gack,
+                        TCP_ACK | TCP_PSH,
+                        tcp_big,
+                        sport=TCP6_PTB2_PORT,
+                    ),
+                )
                 ptb_seq = ptb_data_ack
 
                 collected = bytearray()
 
                 def match_tcp_big(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, _, _, nh, _, body = parse_ipv6(frame)
                         if nh == IPPROTO_TCP and len(body) >= 20:
                             r_dp = struct.unpack_from("!H", body, 2)[0]
-                            if r_dp == TCP6_PTB_PORT:
-                                flags, _, ack, _, data = parse_tcp6(frame, expected_dport=TCP6_PTB_PORT)
+                            if r_dp == TCP6_PTB2_PORT:
+                                flags, _, ack, _, data = parse_tcp6(
+                                    frame, expected_dport=TCP6_PTB2_PORT
+                                )
                                 if data:
-                                    require(flags & TCP_ACK, "TCPv6 1000B echo missing ACK")
-                                    require(ack == ptb_data_ack, "TCPv6 1000B echo bad ack")
+                                    require(
+                                        flags & TCP_ACK, "TCPv6 1000B echo missing ACK"
+                                    )
+                                    require(
+                                        ack == ptb_data_ack, "TCPv6 1000B echo bad ack"
+                                    )
                                     collected.extend(data)
                                     tx(
                                         "TCPv6 1000B ACK",
@@ -551,7 +827,7 @@ def run(args, log, guest_path):
                                             ptb_seq,
                                             (ptb_gack + len(collected)) & 0xFFFFFFFF,
                                             TCP_ACK,
-                                            sport=TCP6_PTB_PORT,
+                                            sport=TCP6_PTB2_PORT,
                                         ),
                                     )
                                     if bytes(collected) == tcp_big:
@@ -566,17 +842,25 @@ def run(args, log, guest_path):
                         ptb_seq,
                         (ptb_gack + len(tcp_big)) & 0xFFFFFFFF,
                         TCP_FIN | TCP_ACK,
-                        sport=TCP6_PTB_PORT,
+                        sport=TCP6_PTB2_PORT,
                     ),
                 )
 
                 def match_ptb_fin(frame):
-                    if len(frame) >= 54 and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6:
+                    if (
+                        len(frame) >= 54
+                        and struct.unpack_from("!H", frame, 12)[0] == ETH_P_IPV6
+                    ):
                         _, _, _, nh, _, body = parse_ipv6(frame)
                         if nh == IPPROTO_TCP and len(body) >= 20:
                             r_dp = struct.unpack_from("!H", body, 2)[0]
-                            if r_dp == TCP6_PTB_PORT and (parse_tcp6(frame, expected_dport=TCP6_PTB_PORT)[0] & TCP_FIN):
-                                check_tcp6_fin(frame, ptb_fin_ack, expected_dport=TCP6_PTB_PORT)
+                            if r_dp == TCP6_PTB2_PORT and (
+                                parse_tcp6(frame, expected_dport=TCP6_PTB2_PORT)[0]
+                                & TCP_FIN
+                            ):
+                                check_tcp6_fin(
+                                    frame, ptb_fin_ack, expected_dport=TCP6_PTB2_PORT
+                                )
                                 return frame
                     return None
 
@@ -596,7 +880,11 @@ def run(args, log, guest_path):
                 tx("IPv4 ICMP", v4.echo_request())
 
                 def match_icmp4(frame):
-                    if len(frame) >= 42 and frame[12:14] == b"\x08\x00" and frame[23] == 1:
+                    if (
+                        len(frame) >= 42
+                        and frame[12:14] == b"\x08\x00"
+                        and frame[23] == 1
+                    ):
                         v4.check_echo(frame)
                         return frame
                     return None
@@ -606,7 +894,11 @@ def run(args, log, guest_path):
                 tx("IPv4 UDP", v4.udp_echo_request())
 
                 def match_udp4(frame):
-                    if len(frame) >= 42 and frame[12:14] == b"\x08\x00" and frame[23] == IPPROTO_UDP:
+                    if (
+                        len(frame) >= 42
+                        and frame[12:14] == b"\x08\x00"
+                        and frame[23] == IPPROTO_UDP
+                    ):
                         v4.check_udp_echo(frame)
                         return frame
                     return None
@@ -617,7 +909,11 @@ def run(args, log, guest_path):
                 tx("IPv4 TCP SYN", v4.tcp_syn(seq4))
 
                 def match_synack4(frame):
-                    if len(frame) >= 54 and frame[12:14] == b"\x08\x00" and frame[23] == IPPROTO_TCP:
+                    if (
+                        len(frame) >= 54
+                        and frame[12:14] == b"\x08\x00"
+                        and frame[23] == IPPROTO_TCP
+                    ):
                         return v4.check_tcp_synack(frame, seq4)
                     return None
 
@@ -631,7 +927,11 @@ def run(args, log, guest_path):
                 seq4 = dack4
 
                 def match_tcp4_echo(frame):
-                    if len(frame) >= 54 and frame[12:14] == b"\x08\x00" and frame[23] == IPPROTO_TCP:
+                    if (
+                        len(frame) >= 54
+                        and frame[12:14] == b"\x08\x00"
+                        and frame[23] == IPPROTO_TCP
+                    ):
                         if v4.parse_tcp(frame)[3] == v4.TCP_PAYLOAD:
                             v4.check_tcp_echo(frame, v4.TCP_PAYLOAD, dack4)
                             return frame
@@ -643,7 +943,11 @@ def run(args, log, guest_path):
                 tx("IPv4 TCP FIN", v4.tcp_fin(seq4, dack4))
 
                 def match_tcp4_fin(frame):
-                    if len(frame) >= 54 and frame[12:14] == b"\x08\x00" and frame[23] == IPPROTO_TCP:
+                    if (
+                        len(frame) >= 54
+                        and frame[12:14] == b"\x08\x00"
+                        and frame[23] == IPPROTO_TCP
+                    ):
                         if v4.parse_tcp(frame)[0] & TCP_FIN:
                             v4.check_tcp_fin(frame, fack4)
                             return frame
