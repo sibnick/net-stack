@@ -324,9 +324,8 @@ unittest
         immutable size_t off = ETH_HLEN + IPV6_HLEN;
         auto ts = MutPacketSlice(frame[off .. off + TCP_HLEN_MIN]);
         assert(writeTcpHeader(ts, th));
-        writeU16BE(frame[off + 16 .. off + 18],
-                ipv6TransportChecksum(PEER_IP6, LOCAL_IP6, IPPROTO_TCP,
-                    frame[off .. off + TCP_HLEN_MIN]));
+        writeU16BE(frame[off + 16 .. off + 18], ipv6TransportChecksum(PEER_IP6,
+                LOCAL_IP6, IPPROTO_TCP, frame[off .. off + TCP_HLEN_MIN]));
         return off + TCP_HLEN_MIN;
     }
 
@@ -471,9 +470,8 @@ unittest
         immutable size_t off = ETH_HLEN + IPV6_HLEN;
         auto ts = MutPacketSlice(frame[off .. off + TCP_HLEN_MIN]);
         assert(writeTcpHeader(ts, th));
-        writeU16BE(frame[off + 16 .. off + 18],
-                ipv6TransportChecksum(PEER_IP6, LOCAL_IP6, IPPROTO_TCP,
-                    frame[off .. off + TCP_HLEN_MIN]));
+        writeU16BE(frame[off + 16 .. off + 18], ipv6TransportChecksum(PEER_IP6,
+                LOCAL_IP6, IPPROTO_TCP, frame[off .. off + TCP_HLEN_MIN]));
         return off + TCP_HLEN_MIN;
     }
 
@@ -519,4 +517,105 @@ unittest
     assert(parseTcpHeader(ps, ans));
     assert(ans.isRst() && !ans.isAck());
     assert(ans.seqNum() == 9999 && ans.ackNum() == 0);
+}
+
+@("IPv6 TCP: stray SYN,ACK at a live listener answers the RFC 9293 reset")
+@trusted unittest
+{
+    import netkraft.net.wire.checksum : ipv6TransportChecksum;
+    import netkraft.net.wire.endian : writeU16BE;
+    import netkraft.net.wire.headers : TCP_ACK, TCP_HLEN_MIN, TCP_SYN,
+        TcpHeader, parseTcpHeader, writeTcpHeader;
+    import netkraft.net.wire.slice : PacketSlice;
+
+    static immutable ubyte[6] LOCAL_MAC = [0x02, 0, 0, 0, 0, 0x02];
+    static immutable ubyte[6] PEER_MAC = [0x02, 0, 0, 0, 0, 0x01];
+    static immutable ubyte[16] LOCAL_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+    ];
+    static immutable ubyte[16] PEER_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    ];
+
+    size_t makeTcp6Frame(ushort srcPort, ushort dstPort, uint seq, uint ack,
+            ubyte flags, ushort win, ubyte[] frame)
+    {
+        EthHeader eth;
+        eth.dstMac = LOCAL_MAC;
+        eth.srcMac = PEER_MAC;
+        eth.etherType = ETH_P_IPV6;
+        Ipv6Header ip6;
+        ip6.setVerTcFlow(6, 0, 0);
+        ip6.payloadLength = TCP_HLEN_MIN;
+        ip6.nextHeader = IPPROTO_TCP;
+        ip6.hopLimit = 64;
+        ip6.srcAddr = PEER_IP6;
+        ip6.dstAddr = LOCAL_IP6;
+        TcpHeader th;
+        th.srcPort = srcPort;
+        th.dstPort = dstPort;
+        th.seqNum = seq;
+        th.ackNum = ack;
+        th.setDataOffset(5);
+        th.flags = flags;
+        th.window = win;
+        th.checksum = 0;
+        th.urgentPtr = 0;
+        auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN]);
+        assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+        immutable size_t off = ETH_HLEN + IPV6_HLEN;
+        auto ts = MutPacketSlice(frame[off .. off + TCP_HLEN_MIN]);
+        assert(writeTcpHeader(ts, th));
+        writeU16BE(frame[off + 16 .. off + 18], ipv6TransportChecksum(PEER_IP6,
+                LOCAL_IP6, IPPROTO_TCP, frame[off .. off + TCP_HLEN_MIN]));
+        return off + TCP_HLEN_MIN;
+    }
+
+    static Ipv4Stack st4;
+    static Ipv6Stack st6;
+    static UdpEndpoint udp;
+    static TcpEndpoint tcp;
+    static SocketTable tbl;
+
+    Ipv4Config c4;
+    c4.localIp = [10, 88, 0, 2];
+    c4.netmask = [255, 255, 255, 0];
+    c4.localMac = LOCAL_MAC;
+    assert(st4.init(c4));
+
+    Ipv6Config c6;
+    c6.localIp = LOCAL_IP6;
+    c6.localMac = LOCAL_MAC;
+    assert(st6.init(c6));
+    st6.ndp.insertStatic(PEER_IP6, PEER_MAC, 100);
+    assert(tbl.link(&st4, &udp, &tcp));
+    assert(tbl.linkV6(&st6));
+
+    ubyte[16] anyIp6;
+    int srv = tbl.socketV6(SocketType.stream);
+    assert(srv >= 0);
+    assert(tbl.bindV6(srv, anyIp6, 443) == SocketError.ok);
+    assert(tbl.listen(srv, 4) == SocketError.ok);
+
+    ubyte[256] rx, tx;
+    // A stray SYN,ACK (seq 1000, ack 2000) from a lost connection
+    // matches no connection. RFC 9293 Section 3.10.7.2 answers any
+    // ACK-bearing input in LISTEN <SEQ=SEG.ACK><CTL=RST> (ticket
+    // 7b37cd9e5b). The old build dropped it in silence.
+    size_t n = makeTcp6Frame(52110, 443, 1000, 2000, TCP_SYN | TCP_ACK, 16384, rx[]);
+    size_t txLen = tbl.ingest(rx[0 .. n], 1000, tx[]);
+    assert(txLen > 0);
+    auto ps = PacketSlice(tx[ETH_HLEN + IPV6_HLEN .. txLen]);
+    TcpHeader ans;
+    assert(parseTcpHeader(ps, ans));
+    assert(ans.isRst() && !ans.isAck());
+    assert(ans.seqNum() == 2000 && ans.ackNum() == 0);
+
+    // The listener stays live: a plain SYN draws a SYN,ACK.
+    n = makeTcp6Frame(52111, 443, 700, 0, TCP_SYN, 16384, rx[]);
+    txLen = tbl.ingest(rx[0 .. n], 1010, tx[]);
+    assert(txLen > 0);
+    ps = PacketSlice(tx[ETH_HLEN + IPV6_HLEN .. txLen]);
+    assert(parseTcpHeader(ps, ans));
+    assert(ans.isSyn() && ans.isAck() && !ans.isRst());
 }

@@ -730,6 +730,31 @@ def check_closed_port_v6(net):
     net.expect_one6("UDP6 to closed port", is_port_unreach)
 
 
+def check_listen_rst_stray_ack_v6(net):
+    """RFC 9293 3.10.7.2 (ticket 7b37cd9e5b): a stray SYN,ACK at a
+    live IPv6 listener answers a bare RST whose seq is the input ack."""
+    prime_ndp(net)
+    probe = {"sport": 50180, "dport": ECHO_PORT}
+    net.mark_now()
+    net.send6(net.tcp(50180, ECHO_PORT, "SA", 1000, 2000))
+
+    def want_rst_seq(f):
+        why = want_rst6(probe)(f)
+        if why:
+            return why
+        if str(f[TCP].flags) != "R":
+            return f"want bare RST, got flags={f[TCP].flags}"
+        if f[TCP].seq != 2000:
+            return f"want seq=2000 (the input ack), got seq={f[TCP].seq}"
+        if f[TCP].ack != 0:
+            return f"want ack=0, got ack={f[TCP].ack}"
+        return None
+
+    net.expect_one6("stray SYN,ACK6 to the listener", want_rst_seq)
+    # The listener is still live: a normal handshake completes.
+    handshake6(net, 50181)
+
+
 def check_flag_edges_v6(net):
     """Multicast SYN, SYN+FIN, SYN+RST, bare ACK, and reserved bits over IPv6."""
     prime_ndp(net)
@@ -893,6 +918,7 @@ CHECKS = {
     "bad_checksums_v6": check_bad_checksums_v6,
     "rst_rfc5961_v6": check_rst_rfc5961_v6,
     "closed_port_v6": check_closed_port_v6,
+    "listen_rst_stray_ack_v6": check_listen_rst_stray_ack_v6,
     "flag_edges_v6": check_flag_edges_v6,
     "dual_stack_isolation": check_dual_stack_isolation,
     "frag_policy_pin": check_frag_policy_pin,

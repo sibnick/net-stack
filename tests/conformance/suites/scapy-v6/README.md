@@ -24,5 +24,6 @@ Each check writes `<check>.pcap`, `<check>.frames.jsonl`, and `<check>.runner.lo
 7. `bad_checksums_v6`: Invalid TCPv6, UDPv6, ICMPv6, and zero UDPv6 checksums drop silently.
 8. `rst_rfc5961_v6`: RFC 5961 off-window, off-edge, and on-edge RST handling over IPv6.
 9. `closed_port_v6`: Closed TCPv6 port returns RST. Closed UDPv6 port returns ICMPv6 Port Unreachable (1/4).
-10. `flag_edges_v6`: Multicast SYN, SYN+FIN, SYN+RST, bare ACK, and reserved-bit policy over IPv6.
-11. `dual_stack_isolation`: Concurrent IPv4 and IPv6 TCP echo sessions stay isolated.
+10. `listen_rst_stray_ack_v6`: A stray SYN,ACK at the live IPv6 listener answers a bare RST whose seq is the input ack (RFC 9293 3.10.7.2).
+11. `flag_edges_v6`: Multicast SYN, SYN+FIN, SYN+RST, bare ACK, and reserved-bit policy over IPv6.
+12. `dual_stack_isolation`: Concurrent IPv4 and IPv6 TCP echo sessions stay isolated.
