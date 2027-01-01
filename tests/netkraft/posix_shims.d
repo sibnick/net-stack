@@ -4735,3 +4735,35 @@ unittest
 
     assert(e.tbl.close(cli, 3750, txBuf[], txLen) == SocketError.ok);
 }
+
+@("TCP: a second dial within the ARP retry window stays pending [ticket ba4c2aa9e1]")
+@trusted unittest
+{
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] txBuf;
+    size_t txLen;
+
+    static immutable ubyte[4] deadIp = [10, 0, 2, 95];
+    int a = e.tbl.socket(SocketType.stream);
+    assert(a >= 0);
+    // The first dial emits the ARP request for the unresolved peer.
+    assert(e.tbl.connect(a, deadIp, 7, 1000, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(txLen == 42);
+    assert(txBuf[12 .. 14] == cast(const(ubyte)[])[0x08, 0x06]);
+
+    // A second dial to the same next hop inside the retry window.
+    // Old code: invalid (EINVAL), because no request was due. New
+    // code: pending like the first dial, without a second request.
+    int b = e.tbl.socket(SocketType.stream);
+    assert(b >= 0);
+    assert(e.tbl.connect(b, deadIp, 7, 1100, txBuf[], txLen) == SocketError.wouldBlock);
+    assert(txLen == 0);
+    TcpState st;
+    assert(e.tbl.stateOf(b, st) && st == TcpState.SYN_SENT);
+    assert(e.tbl.softError(b) == SocketError.ok);
+
+    // Both pending dials close cleanly.
+    assert(e.tbl.close(b, 1200, txBuf[], txLen) == SocketError.ok);
+    assert(e.tbl.close(a, 1201, txBuf[], txLen) == SocketError.ok);
+}

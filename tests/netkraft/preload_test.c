@@ -565,8 +565,9 @@ static int connect_once(int fd, const struct sockaddr_in *dst)
  * handshake stays in flight, which is what the in-flight cases need.
  * Each caller passes a distinct host octet: once the stack sends the
  * ARP request for one address, that next hop stays incomplete until
- * the ARP retry interval (1 s), and a dial to it before then fails.
- * A fresh octet gives each test its own unresolved next hop. */
+ * the ARP retry interval (1 s). A dial to it inside that window stays
+ * pending without a new request (ticket ba4c2aa9e1). A fresh octet
+ * still gives each test a clean unresolved next hop. */
 static void blackhole_addr(const struct sockaddr_in *lb, int host,
                            struct sockaddr_in *out)
 {
@@ -860,6 +861,46 @@ static void test_connect_restart_after_error(int lfd)
 	assert(close(nfd) == 0);
 
 	alarm(0);
+}
+
+/* Two dials to one unresolved next hop inside the ARP retry window
+ * (ticket ba4c2aa9e1). The first request goes out for the first
+ * dial. The second dial must report the same pending state, not
+ * EINVAL: Linux queues the SYN for the running resolution. Both
+ * dials are non-blocking, so the section never waits. Only the
+ * connect-policy stage runs it. */
+static void test_arp_pending_second_dial(int lfd)
+{
+	if (!getenv("NETKRAFT_CONNECT_TARGETS"))
+		return;
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	struct sockaddr_in bh = {0};
+	blackhole_addr(&lb, 241, &bh);
+	bh.sin_port = htons(7);
+
+	int a = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(a >= 0);
+	assert(connect_once(a, &bh) == EINPROGRESS);
+
+	/* Old code: the ARP request was not due, so this reported
+	 * EINVAL. New code: pending, like the first dial. */
+	int b = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(b >= 0);
+	assert(connect_once(b, &bh) == EINPROGRESS);
+
+	/* A third dial with a fresh next hop still starts its own
+	 * resolution and reports EINPROGRESS. */
+	struct sockaddr_in bh2 = {0};
+	blackhole_addr(&lb, 242, &bh2);
+	bh2.sin_port = htons(7);
+	int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(c >= 0);
+	assert(connect_once(c, &bh2) == EINPROGRESS);
+
+	assert(close(a) == 0 && close(b) == 0 && close(c) == 0);
 }
 
 /* Socket option transparency on a promoted fd (ticket 4d13fe9e52).
@@ -1345,6 +1386,9 @@ int main(int argc, char **argv)
 
 	/* Repeat connect after a consumed error restarts the dial. */
 	test_connect_restart_after_error(lfd);
+
+	/* Dials to an unresolved neighbor both report pending. */
+	test_arp_pending_second_dial(lfd);
 
 	/* Close cancels a handshake in flight. */
 	test_connect_cancel_on_close(lfd);
