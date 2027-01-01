@@ -1394,7 +1394,7 @@ static ssize_t nk_send_iov_locked(posix_sock *sock, const struct iovec *iov,
 struct nk_sendmsg_args {
 	posix_sock *sock;
 	const struct iovec *iov;
-	size_t iovcnt;
+	int iovcnt; /* guest msg_iovlen, still signed; op_sendmsg checks it */
 	int flags;
 	const struct sockaddr *name;
 	socklen_t namelen;
@@ -1404,8 +1404,22 @@ static long op_sendmsg(void *p)
 {
 	struct nk_sendmsg_args *a = p;
 	uk_pollevent ev = nk_track_locked(a->sock);
-	long rc = nk_send_iov_locked(a->sock, a->iov, a->iovcnt, a->flags,
-	                             a->name, a->namelen);
+	size_t iovcnt;
+	long rc;
+
+	/* The guest libc (unikraft nolibc, musl shape) types msg_iovlen
+	 * as int. The count crosses to this thread signed on purpose.
+	 * Check it once here, before a cast can turn a negative count
+	 * into a huge bound that walks the loops in nk_send_iov_locked
+	 * past iov[]. [Ticket 869d739a0b]
+	 */
+	if (a->iovcnt < 0) {
+		nk_publish_unlocked(a->sock, ev);
+		return -EINVAL;
+	}
+	iovcnt = (size_t) a->iovcnt;
+	rc = nk_send_iov_locked(a->sock, a->iov, iovcnt, a->flags, a->name,
+	                        a->namelen);
 
 	nk_publish_unlocked(a->sock, ev);
 	return rc;
