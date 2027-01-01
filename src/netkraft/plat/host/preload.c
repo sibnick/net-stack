@@ -8,6 +8,14 @@
  * the same epoll or poll instance.
  *
  * When NETKRAFT_BACKEND is unset or empty, all calls pass straight to glibc.
+ *
+ * IPv6 bind rule (ticket c83b602236): the FFM ABI bind op carries a
+ * numeric IPv4 only. An AF_INET6 bind promotes when the address is
+ * in6addr_any or IPv4-mapped. The shim passes the embedded IPv4
+ * byte-exact, the same way an AF_INET bind does. A specific IPv6
+ * address cannot pass through the ABI, so the shim keeps the fd on
+ * the glibc path and returns the kernel result. It never widens a
+ * specific IPv6 bind to the wildcard inside NetKraft.
  */
 #define _GNU_SOURCE
 #undef _FORTIFY_SOURCE
@@ -954,7 +962,28 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	} else if (addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
 		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
 		port = ntohs(sin6->sin6_port);
-		ip_be = 0;
+		const struct in6_addr *a6 = &sin6->sin6_addr;
+		if (IN6_IS_ADDR_V4MAPPED(a6)) {
+			/* ::ffff:a.b.c.d: pass the embedded IPv4 through the
+			 * ABI byte-exact, like the AF_INET branch above. A
+			 * mapped wildcard embeds INADDR_ANY, so this covers
+			 * ::ffff:0.0.0.0 as a wildcard bind too. */
+			uint32_t v4_net;
+			memcpy(&v4_net, a6->s6_addr + 12, 4);
+			ip_be = ntohl(v4_net);
+		} else if (IN6_IS_ADDR_UNSPECIFIED(a6)) {
+			/* in6addr_any keeps today's wildcard bind. */
+			ip_be = 0;
+		} else {
+			/* Specific IPv6: the ABI cannot carry a 16-byte bind
+			 * address. Demote the fd to candidate-off so every
+			 * later call stays on the glibc path, and report the
+			 * kernel result instead of widening the bind. */
+			pthread_mutex_lock(&g_nk_mu);
+			g_fds[fd].is_candidate = 0;
+			pthread_mutex_unlock(&g_nk_mu);
+			return real_bind(fd, addr, addrlen);
+		}
 	} else {
 		return real_bind(fd, addr, addrlen);
 	}
