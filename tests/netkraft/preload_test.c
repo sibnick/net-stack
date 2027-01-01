@@ -3,6 +3,8 @@
  * Uses zero NetKraft headers. Verifies mixed-FD epoll (kernel pipe + TCP
  * listener on port 3000), socket options, getsockname, fcntl, poll, and
  * clean close in both native pass-through and LD_PRELOAD modes.
+ * Verifies the exact-IPv4 bind and accept byte order on a veth pair
+ * when NETKRAFT_TEST_LOCAL_IP and NETKRAFT_TEST_PEER_IP are set.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -80,8 +82,118 @@ static void test_peek_close_race(void)
 	assert(pthread_join(th, NULL) == 0);
 }
 
+/* Regression test for ticket ae330a9019 (bind byte reversal).
+ *
+ * The preload must pass an exact IPv4 bind address to the FFM ABI
+ * without reversing its bytes. The Makefile runs this section under
+ * LD_PRELOAD with NETKRAFT_BACKEND=raw on a veth pair inside a
+ * private netns. The NetKraft stack owns the exact address
+ * NETKRAFT_TEST_LOCAL_IP. The kernel peer NETKRAFT_TEST_PEER_IP dials
+ * it. A byte-reversed bind makes the stack answer the SYN with RST,
+ * so connect fails with ECONNREFUSED. The peer address checks cover
+ * the accept direction of the same byte-order contract. The section
+ * stays inactive unless both environment variables are set.
+ *
+ * The client uses a non-blocking connect. poll() alternates between
+ * the NetKraft listener and the kernel client socket. That keeps the
+ * preload pump running, so NetKraft answers ARP and the SYN while the
+ * kernel handshake progresses. A blocking client connect would park
+ * this thread outside the pump and starve the stack.
+ */
+#define NK_EXACT_BIND_PORT 3002
+
+static void test_exact_bind_accept(void)
+{
+	const char *lip = getenv("NETKRAFT_TEST_LOCAL_IP");
+	const char *pip = getenv("NETKRAFT_TEST_PEER_IP");
+	if (!lip || !pip)
+		return;
+
+	int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(lfd >= 0);
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(NK_EXACT_BIND_PORT);
+	assert(inet_pton(AF_INET, lip, &sa.sin_addr) == 1);
+	assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	assert(listen(lfd, 16) == 0);
+
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(cfd >= 0);
+	int rc = connect(cfd, (struct sockaddr *)&sa, sizeof(sa));
+	int err = errno;
+	assert(rc == 0 || (rc < 0 && err == EINPROGRESS));
+
+	int afd = -1;
+	int soerr = (rc == 0) ? 0 : EINPROGRESS;
+	for (int i = 0; i < 200 && soerr == EINPROGRESS; i++) {
+		struct pollfd pfds[2] = {
+			{ .fd = cfd, .events = POLLOUT | POLLERR | POLLHUP },
+			{ .fd = lfd, .events = POLLIN },
+		};
+		assert(poll(pfds, 2, 100) >= 0);
+		if (afd < 0 && (pfds[1].revents & POLLIN) != 0) {
+			afd = accept(lfd, NULL, NULL);
+			assert(afd >= 0 || errno == EAGAIN || errno == EWOULDBLOCK);
+		}
+		if ((pfds[0].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP)) != 0) {
+			socklen_t slen = sizeof(soerr);
+			assert(getsockopt(cfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+		}
+	}
+	if (soerr != 0)
+		fprintf(stderr, "preload_test: ticket ae330a9019: connect to exact bind %s:%u failed: %s\n",
+		        lip, NK_EXACT_BIND_PORT, strerror(soerr));
+	assert(soerr == 0);
+	if (afd < 0) {
+		for (int i = 0; i < 100 && afd < 0; i++) {
+			afd = accept(lfd, NULL, NULL);
+			if (afd < 0)
+				usleep(100000);
+		}
+	}
+	assert(afd >= 0);
+
+	/* getpeername must report the kernel peer address byte-exact. */
+	struct sockaddr_in peer = {0};
+	socklen_t plen = sizeof(peer);
+	assert(getpeername(afd, (struct sockaddr *)&peer, &plen) == 0);
+	assert(inet_addr(pip) != INADDR_NONE && peer.sin_addr.s_addr == inet_addr(pip));
+
+	struct sockaddr_in clocal = {0};
+	socklen_t clen = sizeof(clocal);
+	assert(getsockname(cfd, (struct sockaddr *)&clocal, &clen) == 0);
+	assert(peer.sin_port == clocal.sin_port);
+
+	/* getsockname on the accepted socket reports the exact bind. */
+	struct sockaddr_in alocal = {0};
+	socklen_t alen = sizeof(alocal);
+	assert(getsockname(afd, (struct sockaddr *)&alocal, &alen) == 0);
+	assert(alocal.sin_addr.s_addr == sa.sin_addr.s_addr);
+	assert(alocal.sin_port == sa.sin_port);
+
+	/* One byte must round-trip in both directions. */
+	assert(write(cfd, "Z", 1) == 1);
+	char b = 0;
+	assert(read(afd, &b, 1) == 1 && b == 'Z');
+	assert(write(afd, "Y", 1) == 1);
+	struct pollfd pf = { .fd = cfd, .events = POLLIN };
+	assert(poll(&pf, 1, 5000) == 1);
+	b = 0;
+	assert(read(cfd, &b, 1) == 1 && b == 'Y');
+
+	assert(close(cfd) == 0);
+	assert(close(afd) == 0);
+	assert(close(lfd) == 0);
+}
+
 int main(void)
 {
+	test_exact_bind_accept();
+
 	int pfd[2];
 	assert(pipe(pfd) == 0);
 

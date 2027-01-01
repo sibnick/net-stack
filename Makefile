@@ -452,6 +452,23 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	$(CC) -std=c17 -O2 -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(PRELOAD_TEST_BIN)
 	$(PRELOAD_TEST_BIN)
 	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 $(PRELOAD_TEST_BIN)
+	# Exact-bind regression (ticket ae330a9019). The preload binds the
+	# exact address 10.88.0.2 on the NetKraft side of a veth pair. The
+	# kernel peer 10.88.0.1 dials it over ARP and TCP. A byte-reversed
+	# bind answer makes the stack RST the SYN. Requires unshare -Urn.
+	@if unshare -Urn true 2>/dev/null; then \
+		unshare -Urn bash -c 'ip link add nkr0 type veth peer name nkr1 \
+			&& ip addr add 10.88.0.1/24 dev nkr1 \
+			&& ip link set nkr1 up && ip link set nkr0 up \
+			&& LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=raw \
+				NETKRAFT_DEV=nkr0 NETKRAFT_IP=10.88.0.2 \
+				NETKRAFT_MASK=255.255.255.0 NETKRAFT_GW=10.88.0.1 \
+				NETKRAFT_MAC=02:00:00:00:00:02 NETKRAFT_PORTS=3000,3001,3002 \
+				NETKRAFT_TEST_LOCAL_IP=10.88.0.2 NETKRAFT_TEST_PEER_IP=10.88.0.1 \
+				$(CURDIR)/$(PRELOAD_TEST_BIN)'; \
+	else \
+		echo "SKIP test-preload exact-bind stage (unshare -Urn unavailable)"; \
+	fi
 
 test-preload-tsan: $(SHARED_TARGET) $(PRELOAD_SRC) tests/netkraft/preload_test.c tests/netkraft/preload_tsan.supp src/netkraft/plat/host/host_abi.h src/netkraft/ffm/ffm_abi.h
 	@mkdir -p $(BUILD_DIR)
