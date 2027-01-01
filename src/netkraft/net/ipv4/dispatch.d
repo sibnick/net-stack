@@ -85,7 +85,6 @@ struct Ipv4Stack
     bool delegate(const ref ubyte[4] localIp, ushort localPort,
             const ref ubyte[4] peerIp, ushort peerPort, uint seq)
         @safe @nogc nothrow pmtuQuoteValidator;
-    ushort nextIpId = 1;
     private ulong icmpErrWindowMs;
     private uint icmpErrCount;
 
@@ -110,8 +109,6 @@ struct Ipv4Stack
             config.mtu = DEFAULT_ETHER_MTU;
         if (config.defaultTtl == 0)
             config.defaultTtl = 64;
-        if (nextIpId == 0)
-            nextIpId = 1;
         if (arp.entryTtlMs == 0)
             arp = ArpCache.init;
         pmtu.defaultMtu = config.mtu;
@@ -417,9 +414,11 @@ struct Ipv4Stack
             Ipv4Header ipOut;
             ipOut.setVersionIhl(4, 5);
             ipOut.totalLength(cast(ushort)(IPV4_HLEN_MIN + icmpRes.txLen));
-            ipOut.identification(nextIpId++);
-            if (nextIpId == 0)
-                nextIpId = 1;
+            // RFC 6864 section 4: the reply is an atomic DF datagram, so
+            // the Identification field is not in use. Send zero. A counter
+            // here would be an off-path packet-count side channel.
+            // [Ticket f8518e704f]
+            ipOut.identification(0);
             ipOut.setFlagsFragOffset(IPV4_FLAG_DF, 0);
             ipOut.ttl = config.defaultTtl;
             ipOut.protocol = IPPROTO_ICMP;
@@ -529,8 +528,11 @@ struct Ipv4Stack
         ip.setVersionIhl(4, 5);
         ip.dscpEcn = 0;
         ip.totalLength(cast(ushort) ipTotalLen);
-        ip.identification(nextIpId);
-        nextIpId += 1;
+        // RFC 6864 section 4: all callers build atomic datagrams and the
+        // stack never reassembles, so Identification is not in use. Send
+        // zero. A counter here would be an off-path packet-count side
+        // channel. [Ticket f8518e704f]
+        ip.identification(0);
         ip.setFlagsFragOffset(setDontFragment ? IPV4_FLAG_DF : 0, 0);
         ip.ttl = config.defaultTtl;
         ip.protocol = protocol;

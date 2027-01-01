@@ -11,6 +11,7 @@ module netkraft.posix_abi_fixes;
 import core.stdc.stdlib : free, malloc;
 import core.stdc.string : memcmp, memcpy;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
+import netkraft.net.ipv4.pmtu : DEFAULT_ETHER_MTU;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum, transportChecksum;
 import netkraft.net.wire.endian : writeU16BE;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPPROTO_TCP, IPPROTO_UDP,
@@ -869,7 +870,11 @@ import netkraft.posix.socket : E_MSGSIZE, POSIX_TX_RING_BYTES, READY_READABLE, S
         assert(sh.registerWithBridge(&sinkFramesFn));
 
         // Verify non-zero defaults were restored by init() / link().
-        assert(sh.stack.nextIpId == 1);
+        // The .bss shard starts with every field zero, so these values
+        // prove init() ran its default restorations. [Ticket f8518e704f
+        // removed the old nextIpId probe: TX Identification is now zero.]
+        assert(sh.stack.config.mtu == DEFAULT_ETHER_MTU);
+        assert(sh.stack.config.defaultTtl == 64);
         assert(sh.strictSteering);
 
         int srv = bridgeCreate(1);

@@ -215,8 +215,8 @@ must(
     r"if \(nowMs < nextTimerDeadlineMs\)\s*\n\s*return 0;",
     "idle ticks skip the scan via the cached deadline",
 )
-must(DISPATCH_SRC, r"ushort nextIpId = 1;", "ip id starts at 1")
-must(DISPATCH_SRC, r"nextIpId \+= 1;", "ip id steps by 1")
+must(DISPATCH_SRC, r"ipOut\.identification\(0\);", "icmp reply tx ip id is 0")
+must(DISPATCH_SRC, r"ip\.identification\(0\);", "tx ip id is 0 (RFC 6864)")
 must(DISPATCH_SRC, r"ubyte defaultTtl = 64;", "default TTL 64")
 must(
     DISPATCH_SRC,
@@ -307,7 +307,7 @@ class Ref:
 
     def __init__(self, lines):
         self.lines = lines
-        self.ip_id = 1  # pinned: dispatch.d starts at 1
+        self.ip_id = 0  # pinned: dispatch.d sends 0 (RFC 6864 section 4)
         self.iss = 1000  # pinned: socket.d counter base
         self.tcp_eph = 49152  # pinned: RFC 6335 private-use base
         self.udp_eph = 49152
@@ -320,8 +320,9 @@ class Ref:
     # -- frame construction ------------------------------------------------
 
     def frame(self, dst_mac, proto, seg):
-        """Ethernet + IPv4 wrapper. The IPv4 id counter steps per frame
-        (pinned dispatch.d rule); DF and TTL 64 are pinned there too."""
+        """Ethernet + IPv4 wrapper. The IPv4 id is constant 0 (pinned
+        dispatch.d rule, RFC 6864 section 4); DF and TTL 64 are pinned
+        there too."""
         total = 20 + len(seg)
         ip = struct.pack(
             "!BBHHHBBH4s4s",
@@ -338,7 +339,6 @@ class Ref:
         )
         c = checksum(ip)
         ip = ip[:10] + struct.pack("!H", c) + ip[12:]
-        self.ip_id += 1
         return (
             mac_bytes(self.PEER_MAC)
             + mac_bytes("52:54:00:12:34:56")

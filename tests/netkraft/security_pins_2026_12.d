@@ -17,9 +17,11 @@ import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.net.wire.checksum : icmpv6Checksum, internetChecksum,
     ipv6TransportChecksum, tcpChecksum;
 import netkraft.net.wire.endian : writeU16BE, writeU32BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, ETH_P_IPV6, EthHeader, ICMP_DEST_UNREACH, IPPROTO_ICMP,
-    IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader,
-    parseIpv4Header, parseTcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, ETH_P_IPV6, EthHeader, ICMP_DEST_UNREACH, ICMP_ECHO_REPLY,
+    ICMP_ECHO_REQUEST, IPPROTO_ICMP, IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP,
+    Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_PSH, TCP_RST,
+    TCP_SYN, TcpHeader, parseIpv4Header, parseTcpHeader, writeEthHeader,
+    writeIpv4Header, writeTcpHeader;
 import netkraft.net.wire.ipv6 : ICMPV6_PACKET_TOO_BIG, IPPROTO_ICMPV6,
     IPV6_HLEN, IPV6_MIN_MTU, Ipv6Header, writeIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
@@ -751,4 +753,97 @@ unittest
     assert(n > 0);
     e6.tbl.ingest(rx[0 .. n], 502, tx[]);
     assert(e6.stack6.pmtu.getMtu(PEER_IP6, 1500, 502) == 1500);
+}
+
+// ---------------------------------------------------------------------------
+// Ticket f8518e704f: RFC 6864 section 4 zero TX Identification
+// ---------------------------------------------------------------------------
+
+/// Builds one Ethernet/IPv4/ICMP Echo Request frame with a correct
+/// ICMP checksum. The inbound ID is deliberately nonzero: only TX
+/// frames are pinned to zero.
+private size_t makeEchoFrame(const ref ubyte[4] srcIp, ubyte[] frame)
+{
+    immutable size_t icmpLen = 16; // header + 8 payload bytes
+    immutable size_t totalLen = IPV4_HLEN_MIN + icmpLen;
+    immutable size_t frameLen = ETH_HLEN + totalLen;
+    if (frame.length < frameLen)
+        return 0;
+    frame[0 .. frameLen] = 0;
+
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IP);
+    Ipv4Header ip;
+    ip.setVersionIhl(4, 5);
+    ip.totalLength(cast(ushort) totalLen);
+    ip.identification(cast(ushort) 0xABCD);
+    ip.ttl = 64;
+    ip.protocol = IPPROTO_ICMP;
+    ip.srcAddr = srcIp;
+    ip.dstAddr = LOCAL_IP;
+    auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV4_HLEN_MIN]);
+    assert(writeEthHeader(fs, eth) && writeIpv4Header(fs, ip));
+
+    immutable size_t io = ETH_HLEN + IPV4_HLEN_MIN;
+    frame[io] = ICMP_ECHO_REQUEST;
+    writeU16BE(frame[io + 4 .. io + 6], 0x1234); // echo id
+    writeU16BE(frame[io + 6 .. io + 8], 1); // echo seq
+    static immutable ubyte[8] echoPayload = [1, 2, 3, 4, 5, 6, 7, 8];
+    frame[io + 8 .. io + 16] = echoPayload[];
+    writeU16BE(frame[io + 2 .. io + 4], internetChecksum(frame[io .. io + icmpLen]));
+    writeU16BE(frame[ETH_HLEN + 10 .. ETH_HLEN + 12], internetChecksum(frame[ETH_HLEN .. io]));
+    return frameLen;
+}
+
+@("IP-ID: TX TCP frames carry Identification 0, not a counter")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+
+    // SYN,ACK of a passive handshake.
+    handshakeIss(e.tbl, 58000, 1000, 500, tx[]);
+    assert(parseTxIpv4(tx[0 .. ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN]).identification() == 0);
+
+    // A data segment on the accepted child.
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    static immutable ubyte[4] data = [0xDE, 0xAD, 0xBE, 0xEF];
+    size_t written;
+    size_t txLen;
+    assert(e.tbl.send(cfd, data[], 502, tx[], written, txLen) == SocketError.ok);
+    assert(written == 4 && txLen > 0);
+    Ipv4Header txIp = parseTxIpv4(tx[0 .. txLen]);
+    assert(txIp.identification() == 0);
+    assert(txIp.dontFragment()); // atomic datagram: RFC 6864 allows zero
+
+    // The FIN of the close is zero too, so no frame in the sample steps.
+    size_t finLen;
+    assert(e.tbl.close(cfd, 503, tx[], finLen) == SocketError.ok);
+    assert(finLen > 0);
+    assert(parseTxIpv4(tx[0 .. finLen]).identification() == 0);
+}
+
+@("IP-ID: the ICMP Echo Reply carries Identification 0")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    size_t n = makeEchoFrame(PEER_IP, rx[]);
+    assert(n > 0);
+    auto res = e.stack.receiveFrame(rx[0 .. n], 500, tx[]);
+    assert(res.txLen > 0);
+    Ipv4Header reply = parseTxIpv4(tx[0 .. res.txLen]);
+    assert(reply.identification() == 0);
+    assert(reply.dontFragment());
+    assert(tx[ETH_HLEN + IPV4_HLEN_MIN] == ICMP_ECHO_REPLY);
 }
