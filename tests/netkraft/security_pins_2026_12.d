@@ -9,13 +9,19 @@ module netkraft.security_pins_2026_12;
 import netkraft.net.classify : PolicyState, SYN_COOKIE_EPOCH_MS, computeKeyedIsn;
 import netkraft.net.flow_table : FlowTuple;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.ipv4.icmp : ICMP_CODE_FRAG_NEEDED;
+import netkraft.net.ipv4.pmtu : IPV4_MIN_MTU;
+import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
-import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
-import netkraft.net.wire.endian : writeU16BE;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, EthHeader, IPV4_HLEN_MIN, IPPROTO_TCP, Ipv4Header,
-    TCP_ACK, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, parseIpv4Header,
-    parseTcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.checksum : icmpv6Checksum, internetChecksum,
+    ipv6TransportChecksum, tcpChecksum;
+import netkraft.net.wire.endian : writeU16BE, writeU32BE;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, ETH_P_IPV6, EthHeader, ICMP_DEST_UNREACH, IPPROTO_ICMP,
+    IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader,
+    parseIpv4Header, parseTcpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader;
+import netkraft.net.wire.ipv6 : ICMPV6_PACKET_TOO_BIG, IPPROTO_ICMPV6,
+    IPV6_HLEN, IPV6_MIN_MTU, Ipv6Header, writeIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.posix.socket;
 
@@ -25,6 +31,12 @@ private immutable ubyte[4] LOCAL_IP = [10, 0, 2, 15];
 private immutable ubyte[6] LOCAL_MAC = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 private immutable ubyte[4] PEER_IP = [10, 0, 2, 2];
 private immutable ubyte[6] PEER_MAC = [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC];
+private static immutable ubyte[16] LOCAL_IP6 = [
+    0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+];
+private static immutable ubyte[16] PEER_IP6 = [
+    0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+];
 private static immutable ubyte[16] ISN_KEY = [
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
     0x0D, 0x0E, 0x0F, 0x10
@@ -177,6 +189,7 @@ private struct SecEnv
     TcpEndpoint tcp;
     PolicyState policy;
     SocketTable tbl;
+    int listenFd = -1;
 
     bool setup(bool attachPolicy, bool attachKey)
     {
@@ -203,6 +216,7 @@ private struct SecEnv
         assert(srv >= 0);
         assert(tbl.bind(srv, LOCAL_IP, 8080) == SocketError.ok);
         assert(tbl.listen(srv, 4) == SocketError.ok);
+        listenFd = srv;
         return srv;
     }
 }
@@ -359,4 +373,382 @@ unittest
     assert(ackSeg.isAck());
     assert(ackSeg.seqNum() == cookie + 1);
     assert(ackSeg.ackNum() == 1005);
+}
+
+// ---------------------------------------------------------------------------
+// Ticket 3610db37d5: RFC 5927 section 4.1 PMTU quote validation
+// ---------------------------------------------------------------------------
+
+/// Builds one Ethernet/IPv4/ICMP error frame quoting an inner L4
+/// header. The quote carries the given 4-tuple; a TCP quote also
+/// carries the given sequence number in the first TCP prefix byte
+/// pair after the ports.
+private size_t makeFragNeededFrame(const ref ubyte[4] routerIp, ushort mtu,
+        ubyte quoteProto, const ref ubyte[4] qSrcIp, ushort qSrcPort,
+        const ref ubyte[4] qDstIp, ushort qDstPort, uint qSeq, ubyte[] frame)
+{
+    immutable size_t icmpLen = 8 + IPV4_HLEN_MIN + 8; // header + 28-byte quote
+    immutable size_t totalLen = IPV4_HLEN_MIN + icmpLen;
+    immutable size_t frameLen = ETH_HLEN + totalLen;
+    if (frame.length < frameLen)
+        return 0;
+    frame[0 .. frameLen] = 0;
+
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IP);
+    Ipv4Header ip;
+    ip.setVersionIhl(4, 5);
+    ip.totalLength(cast(ushort) totalLen);
+    ip.ttl = 64;
+    ip.protocol = IPPROTO_ICMP;
+    ip.srcAddr = routerIp;
+    ip.dstAddr = LOCAL_IP;
+    auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV4_HLEN_MIN]);
+    assert(writeEthHeader(fs, eth) && writeIpv4Header(fs, ip));
+
+    immutable size_t io = ETH_HLEN + IPV4_HLEN_MIN;
+    frame[io] = ICMP_DEST_UNREACH;
+    frame[io + 1] = ICMP_CODE_FRAG_NEEDED;
+    writeU16BE(frame[io + 6 .. io + 8], mtu); // RFC 1191 next-hop MTU field
+    // Quoted inner header: 20-byte IPv4 then ports then sequence.
+    immutable size_t qo = io + 8;
+    frame[qo] = 0x45;
+    writeU16BE(frame[qo + 2 .. qo + 4], 28);
+    frame[qo + 8] = 64;
+    frame[qo + 9] = quoteProto;
+    frame[qo + 12 .. qo + 16] = qSrcIp[];
+    frame[qo + 16 .. qo + 20] = qDstIp[];
+    writeU16BE(frame[qo + 20 .. qo + 22], qSrcPort);
+    writeU16BE(frame[qo + 22 .. qo + 24], qDstPort);
+    writeU32BE(frame[qo + 24 .. qo + 28], qSeq);
+    writeU16BE(frame[io + 2 .. io + 4], internetChecksum(frame[io .. io + icmpLen]));
+    writeU16BE(frame[ETH_HLEN + 10 .. ETH_HLEN + 12], internetChecksum(frame[ETH_HLEN .. io]));
+    return frameLen;
+}
+
+/// Builds one Ethernet/IPv6/ICMPv6 Packet Too Big frame quoting an
+/// inner L4 header with the given 4-tuple and sequence bytes.
+private size_t makePtbFrame(uint mtu, ubyte quoteProto, const ref ubyte[16] qSrcIp,
+        ushort qSrcPort, const ref ubyte[16] qDstIp, ushort qDstPort, uint qSeq, ubyte[] frame)
+{
+    immutable size_t icmpLen = 8 + IPV6_HLEN + 8; // header + 48-byte quote
+    immutable size_t frameLen = ETH_HLEN + IPV6_HLEN + icmpLen;
+    if (frame.length < frameLen)
+        return 0;
+    frame[0 .. frameLen] = 0;
+
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IPV6);
+    Ipv6Header ip6;
+    ip6.setVerTcFlow(6, 0, 0);
+    ip6.payloadLength = cast(ushort) icmpLen;
+    ip6.nextHeader = IPPROTO_ICMPV6;
+    ip6.hopLimit = 64;
+    ip6.srcAddr = PEER_IP6;
+    ip6.dstAddr = LOCAL_IP6;
+    auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN]);
+    assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+
+    immutable size_t io = ETH_HLEN + IPV6_HLEN;
+    frame[io] = ICMPV6_PACKET_TOO_BIG;
+    writeU32BE(frame[io + 4 .. io + 8], mtu); // RFC 4443 §3.2 MTU field
+    // Quoted inner header: 40-byte IPv6 then ports then sequence.
+    immutable size_t qo = io + 8;
+    frame[qo] = 0x60;
+    writeU16BE(frame[qo + 4 .. qo + 6], 8);
+    frame[qo + 6] = quoteProto;
+    frame[qo + 7] = 64;
+    frame[qo + 8 .. qo + 24] = qSrcIp[];
+    frame[qo + 24 .. qo + 40] = qDstIp[];
+    writeU16BE(frame[qo + 40 .. qo + 42], qSrcPort);
+    writeU16BE(frame[qo + 42 .. qo + 44], qDstPort);
+    writeU32BE(frame[qo + 44 .. qo + 48], qSeq);
+    writeU16BE(frame[io + 2 .. io + 4], icmpv6Checksum(PEER_IP6, LOCAL_IP6,
+            frame[io .. io + icmpLen]));
+    return frameLen;
+}
+
+/// Parses the TCP header of a stack-emitted Ethernet/IPv6 frame.
+private TcpHeader parseTxTcp6(const(ubyte)[] frame)
+{
+    assert(frame.length >= ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN);
+    PacketSlice ps = PacketSlice(frame[ETH_HLEN + IPV6_HLEN .. $]);
+    TcpHeader th;
+    assert(parseTcpHeader(ps, th));
+    return th;
+}
+
+/// Builds one Ethernet/IPv6/TCP frame with a correct TCP checksum.
+private size_t makeTcp6Frame(ushort srcPort, ushort dstPort, uint seq, uint ack,
+        ubyte flags, ushort window, ubyte[] frame)
+{
+    immutable size_t frameLen = ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN;
+    if (frame.length < frameLen)
+        return 0;
+    frame[0 .. frameLen] = 0;
+
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType(ETH_P_IPV6);
+    Ipv6Header ip6;
+    ip6.setVerTcFlow(6, 0, 0);
+    ip6.payloadLength = TCP_HLEN_MIN;
+    ip6.nextHeader = IPPROTO_TCP;
+    ip6.hopLimit = 64;
+    ip6.srcAddr = PEER_IP6;
+    ip6.dstAddr = LOCAL_IP6;
+    TcpHeader th;
+    th.srcPort(srcPort);
+    th.dstPort(dstPort);
+    th.seqNum(seq);
+    th.ackNum(ack);
+    th.setDataOffset(5);
+    th.flags = flags;
+    th.window(window);
+    th.checksum(0);
+    auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN]);
+    assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+    immutable size_t off = ETH_HLEN + IPV6_HLEN;
+    auto ts = MutPacketSlice(frame[off .. off + TCP_HLEN_MIN]);
+    assert(writeTcpHeader(ts, th));
+    writeU16BE(frame[off + 16 .. off + 18], ipv6TransportChecksum(PEER_IP6,
+            LOCAL_IP6, IPPROTO_TCP, frame[off .. off + TCP_HLEN_MIN]));
+    return frameLen;
+}
+
+/// Drives a passive v6 handshake to one listener on port 443 and
+/// reports the child ISN carried by the SYN,ACK reply.
+private uint handshakeIss6(ref SocketTable tbl, ushort peerPort, uint peerSeq,
+        ulong nowMs, ubyte[] tx)
+{
+    ubyte[1514] rx;
+    size_t n = makeTcp6Frame(peerPort, 443, peerSeq, 0, TCP_SYN, 16384, rx[]);
+    assert(n > 0);
+    size_t txLen = tbl.ingest(rx[0 .. n], nowMs, tx);
+    assert(txLen > 0);
+    TcpHeader sa = parseTxTcp6(tx[0 .. txLen]);
+    assert(sa.isSyn() && sa.isAck());
+    immutable uint iss = sa.seqNum();
+    n = makeTcp6Frame(peerPort, 443, peerSeq + 1, iss + 1, TCP_ACK, 16384, rx[]);
+    assert(n > 0);
+    assert(tbl.ingest(rx[0 .. n], nowMs + 1, tx) == 0);
+    return iss;
+}
+
+/// Dual-stack fixture: v4 and v6 stacks with one linked socket table.
+/// Both stacks therefore carry the socket table quote verifier.
+private struct SecEnv6
+{
+@safe @nogc nothrow:
+    Ipv4Stack stack4;
+    Ipv6Stack stack6;
+    UdpEndpoint udp;
+    TcpEndpoint tcp;
+    SocketTable tbl;
+    int listenFd6 = -1;
+
+    bool setup()
+    {
+        Ipv4Config c4;
+        c4.localIp = LOCAL_IP;
+        c4.netmask = [255, 255, 255, 0];
+        c4.localMac = LOCAL_MAC;
+        if (!stack4.init(c4))
+            return false;
+        Ipv6Config c6;
+        c6.localIp = LOCAL_IP6;
+        c6.localMac = LOCAL_MAC;
+        if (!stack6.init(c6))
+            return false;
+        stack6.ndp.insertStatic(PEER_IP6, PEER_MAC, 1);
+        if (!tbl.link(&stack4, &udp, &tcp))
+            return false;
+        return tbl.linkV6(&stack6);
+    }
+
+    /// One v6 LISTEN socket on port 443 bound to the wildcard address.
+    int listenLocal6()
+    {
+        ubyte[16] anyIp6;
+        int srv = tbl.socketV6(SocketType.stream);
+        assert(srv >= 0);
+        assert(tbl.bindV6(srv, anyIp6, 443) == SocketError.ok);
+        assert(tbl.listen(srv, 4) == SocketError.ok);
+        listenFd6 = srv;
+        return srv;
+    }
+}
+
+@("PMTU: a forged Frag Needed or PTB quote leaves PMTU unchanged")
+unittest
+{
+    // v4: quote our address with a 4-tuple that names no connection.
+    SecEnv e;
+    assert(e.setup(true, true));
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    size_t n = makeFragNeededFrame(PEER_IP, 1400, IPPROTO_TCP, LOCAL_IP, 41000,
+            PEER_IP, 9999, 777, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 500, tx[]);
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 500) == 1500);
+
+    // A UDP quote names no TCP connection and carries no proof.
+    n = makeFragNeededFrame(PEER_IP, 1400, IPPROTO_UDP, LOCAL_IP, 41001, PEER_IP, 9999, 777, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 501, tx[]);
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 501) == 1500);
+
+    // v6: the same shape through Packet Too Big.
+    SecEnv6 e6;
+    assert(e6.setup());
+    n = makePtbFrame(1400, IPPROTO_TCP, LOCAL_IP6, 41002, PEER_IP6, 9999, 777, rx[]);
+    assert(n > 0);
+    e6.tbl.ingest(rx[0 .. n], 500, tx[]);
+    assert(e6.stack6.pmtu.getMtu(PEER_IP6, 1500, 500) == 1500);
+}
+
+@("PMTU: a quote on a live connection but out-of-window seq leaves PMTU unchanged")
+unittest
+{
+    // v4: complete a handshake, then close the child. The FIN sits in
+    // flight, so the connection is live with one sequence in the window.
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 47000, 1000, 500, tx[]);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    size_t finLen;
+    assert(e.tbl.close(cfd, 501, tx[], finLen) == SocketError.ok);
+    assert(finLen > 0);
+
+    // The 4-tuple matches but the sequence is far outside the window.
+    size_t n = makeFragNeededFrame(PEER_IP, 1400, IPPROTO_TCP, LOCAL_IP, 8080,
+            PEER_IP, peerPort, iss + 5000, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 502, tx[]);
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 502) == 1500);
+
+    // v6: same shape through Packet Too Big on a closed v6 child.
+    SecEnv6 e6;
+    assert(e6.setup());
+    assert(e6.listenLocal6() >= 0);
+    immutable uint iss6 = handshakeIss6(e6.tbl, 47100, 1000, 500, tx[]);
+    int cfd6;
+    ubyte[16] peerOut6;
+    assert(e6.tbl.acceptV6(e6.listenFd6, cfd6, peerOut6, peerPort) == SocketError.ok);
+    assert(e6.tbl.close(cfd6, 501, tx[], finLen) == SocketError.ok);
+    assert(finLen > 0);
+    n = makePtbFrame(1400, IPPROTO_TCP, LOCAL_IP6, 443, PEER_IP6, peerPort, iss6 + 5000, rx[]);
+    assert(n > 0);
+    e6.tbl.ingest(rx[0 .. n], 502, tx[]);
+    assert(e6.stack6.pmtu.getMtu(PEER_IP6, 1500, 502) == 1500);
+}
+
+@("PMTU: an in-window quote tied to a live connection lowers PMTU")
+unittest
+{
+    // v4: the quoted sequence is the one the FIN carries.
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 47200, 1000, 500, tx[]);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    uint issA, unaA, nxtA, rcvA;
+    assert(e.tbl.seqOf(cfd, issA, unaA, nxtA, rcvA)); // before close
+    assert(issA == iss && unaA == iss + 1 && nxtA == iss + 1);
+    size_t finLen;
+    assert(e.tbl.close(cfd, 501, tx[], finLen) == SocketError.ok);
+    assert(finLen > 0); // the FIN carries iss + 1: the window is now [iss+1, iss+2)
+
+    size_t n = makeFragNeededFrame(PEER_IP, 1400, IPPROTO_TCP, LOCAL_IP, 8080,
+            PEER_IP, peerPort, iss + 1, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 502, tx[]);
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 502) == 1400);
+
+    // v6: the in-window PTB lowers the v6 PMTU.
+    SecEnv6 e6;
+    assert(e6.setup());
+    assert(e6.listenLocal6() >= 0);
+    immutable uint iss6 = handshakeIss6(e6.tbl, 47300, 1000, 500, tx[]);
+    int cfd6;
+    ubyte[16] peerOut6;
+    assert(e6.tbl.acceptV6(e6.listenFd6, cfd6, peerOut6, peerPort) == SocketError.ok);
+    assert(e6.tbl.close(cfd6, 501, tx[], finLen) == SocketError.ok);
+    assert(finLen > 0);
+    n = makePtbFrame(1400, IPPROTO_TCP, LOCAL_IP6, 443, PEER_IP6, peerPort, iss6 + 1, rx[]);
+    assert(n > 0);
+    e6.tbl.ingest(rx[0 .. n], 502, tx[]);
+    assert(e6.stack6.pmtu.getMtu(PEER_IP6, 1500, 502) == 1400);
+}
+
+@("PMTU: a quoted MTU above the interface MTU never raises PMTU")
+unittest
+{
+    // v4: first lower with a valid in-window quote, then quote 9000.
+    SecEnv e;
+    assert(e.setup(true, true));
+    assert(e.listenLocal() >= 0);
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    immutable uint iss = handshakeIss(e.tbl, 47400, 1000, 500, tx[]);
+    int cfd;
+    ubyte[4] peerOut;
+    ushort peerPort;
+    assert(e.tbl.accept(e.listenFd, cfd, peerOut, peerPort) == SocketError.ok);
+    size_t finLen;
+    assert(e.tbl.close(cfd, 501, tx[], finLen) == SocketError.ok);
+    assert(finLen > 0); // the FIN carries iss + 1, in flight
+    immutable uint liveSeq = iss + 1;
+
+    size_t n = makeFragNeededFrame(PEER_IP, 1400, IPPROTO_TCP, LOCAL_IP, 8080,
+            PEER_IP, peerPort, liveSeq, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 502, tx[]);
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 502) == 1400);
+
+    // The huge quote passes the RFC 5927 check but the cache clamps it:
+    // the entry must never rise back above the stored or interface value.
+    n = makeFragNeededFrame(PEER_IP, 9000, IPPROTO_TCP, LOCAL_IP, 8080,
+            PEER_IP, peerPort, liveSeq, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 503, tx[]);
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 503) == 1400);
+    // A floor quote still clamps to the RFC 791 minimum.
+    n = makeFragNeededFrame(PEER_IP, 40, IPPROTO_TCP, LOCAL_IP, 8080, PEER_IP,
+            peerPort, liveSeq, rx[]);
+    assert(n > 0);
+    e.tbl.ingest(rx[0 .. n], 504, tx[]);
+    assert(e.stack.pmtu.getMtu(PEER_IP, 1500, 504) == IPV4_MIN_MTU);
+
+    // v6: a fresh table clamps a 9000-byte PTB to the interface MTU.
+    SecEnv6 e6;
+    assert(e6.setup());
+    assert(e6.listenLocal6() >= 0);
+    immutable uint iss6 = handshakeIss6(e6.tbl, 47500, 1000, 500, tx[]);
+    int cfd6;
+    ubyte[16] peerOut6;
+    assert(e6.tbl.acceptV6(e6.listenFd6, cfd6, peerOut6, peerPort) == SocketError.ok);
+    assert(e6.tbl.close(cfd6, 501, tx[], finLen) == SocketError.ok);
+    assert(finLen > 0);
+    n = makePtbFrame(9000, IPPROTO_TCP, LOCAL_IP6, 443, PEER_IP6, peerPort, iss6 + 1, rx[]);
+    assert(n > 0);
+    e6.tbl.ingest(rx[0 .. n], 502, tx[]);
+    assert(e6.stack6.pmtu.getMtu(PEER_IP6, 1500, 502) == 1500);
 }

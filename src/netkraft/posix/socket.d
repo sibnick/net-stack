@@ -834,7 +834,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return policy_.removeFlow(tuple);
     }
 
-    /// Attach the stack and endpoints. Returns false on a null pointer.
+    /// Attaches the caller-owned IPv4 stack. Also installs the RFC 5927
+    /// section 4.1 PMTU quote verifier into the stack, so a Frag Needed
+    /// message must name a live connection before it lowers PMTU.
+    /// [Ticket 3610db37d5] Returns false on a null pointer.
     bool link(Ipv4Stack* stack, UdpEndpointT!L* udp, TcpEndpointT!L* tcp)
     {
         if (stack is null || udp is null || tcp is null)
@@ -842,6 +845,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         stack_ = stack;
         udp_ = udp;
         tcp_ = tcp;
+        stack.pmtuQuoteValidator = &pmtuQuoteValid;
         // Support zero-initialized (.bss / = void) tables so large ServeLimits
         // instances avoid 100+ MB of .rodata __initZ / .data ELF bloat.
         if (nextTimerDeadlineMs == 0)
@@ -905,13 +909,53 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return k;
     }
 
-    /// Attaches an optional IPv6 stack for dual-stack operation (`Ticket 953a1254cf`).
+    /// Attaches an optional IPv6 stack for dual-stack operation
+    /// (`Ticket 953a1254cf`). Also installs the RFC 5927 section 4.1 PMTU
+    /// quote verifier, so a Packet Too Big message must name a live
+    /// connection before it lowers PMTU. [Ticket 3610db37d5]
     bool linkV6(Ipv6Stack* stack6)
     {
         if (stack6 is null)
             return false;
         stack6_ = stack6;
+        stack6.pmtuQuoteValidator = &pmtuQuoteValidV6;
         return true;
+    }
+
+    /// RFC 5927 section 4.1 verifier for a quoted ICMP error. True only
+    /// when a live connection matches the quoted 4-tuple and the quoted
+    /// TCP sequence number sits inside [SND.UNA, SND.NXT). The socket
+    /// layer installs this on the IPv4 stack in link(). [Ticket 3610db37d5]
+    bool pmtuQuoteValid(const ref ubyte[4] localIp, ushort localPort,
+            const ref ubyte[4] peerIp, ushort peerPort, uint seq)
+    {
+        return quoteInSendWindow(tcpMatchSlot(peerIp, peerPort, localIp, localPort), seq);
+    }
+
+    /// IPv6 form of pmtuQuoteValid for a quoted ICMPv6 error. The socket
+    /// layer installs this on the IPv6 stack in linkV6(). [Ticket 3610db37d5]
+    bool pmtuQuoteValidV6(const ref ubyte[16] localIp6, ushort localPort,
+            const ref ubyte[16] peerIp6, ushort peerPort, uint seq)
+    {
+        return quoteInSendWindow(tcpMatchSlotV6(peerIp6, peerPort, localIp6, localPort), seq);
+    }
+
+    /// True when idx names a live connection slot and seq sits in its
+    /// send window [SND.UNA, SND.NXT). Mod-2^32 arithmetic keeps a
+    /// wrapped window correct. An empty window proves nothing was in
+    /// flight, so it never accepts a quote.
+    private bool quoteInSendWindow(int idx, uint seq) const
+    {
+        if (idx < 0 || idx >= MAX_TCP_SOCKETS)
+            return false;
+        const TcpSlot* s = &tslots[idx];
+        if (!s.used || s.state == TcpState.CLOSED || s.state == TcpState.LISTEN)
+            return false;
+        immutable uint una = s.sndUna.raw;
+        immutable uint nxt = s.sndNxt.raw;
+        if (nxt == una)
+            return false;
+        return cast(uint)(seq - una) < cast(uint)(nxt - una);
     }
 
     /// Returns true when an IPv6 stack is attached.

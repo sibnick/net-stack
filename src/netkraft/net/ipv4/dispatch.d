@@ -75,6 +75,16 @@ struct Ipv4Stack
     ArpCache arp;
     RoutingTable routes;
     PmtuCache pmtu;
+    /// Off-path PMTU quote verifier installed by the socket layer in
+    /// SocketTableT.link. It takes the quoted 4-tuple plus the quoted
+    /// TCP sequence number and returns true only when a live TCP
+    /// connection matches and the sequence sits in [SND.UNA, SND.NXT)
+    /// (RFC 5927 section 4.1). [Ticket 3610db37d5]
+    /// A null verifier keeps the legacy address-only gate for bare
+    /// net-layer use with no connection table.
+    bool delegate(const ref ubyte[4] localIp, ushort localPort,
+            const ref ubyte[4] peerIp, ushort peerPort, uint seq)
+        @safe @nogc nothrow pmtuQuoteValidator;
     ushort nextIpId = 1;
     private ulong icmpErrWindowMs;
     private uint icmpErrCount;
@@ -428,11 +438,15 @@ struct Ipv4Stack
         else if (icmpRes.action == IcmpAction.pmtuUpdate)
         {
             // Verify the quoted inner header originated from this host before
-            // lowering PMTU to prevent off-path PMTU reduction DoS.
+            // lowering PMTU to prevent off-path PMTU reduction DoS. The quote
+            // is attacker-fabricable, so a linked socket table must also tie
+            // it to a live connection with the sequence in flight (RFC 5927
+            // section 4.1). [Ticket 3610db37d5]
             if (icmpRes.origSrcIp == config.localIp
                     && !isZeroIp(icmpRes.origDstIp)
                     && !isBroadcastIp(icmpRes.origDstIp)
-                    && !isMulticastIp(icmpRes.origDstIp))
+                    && !isMulticastIp(icmpRes.origDstIp)
+                    && pmtuQuoteProved(icmpRes))
             {
                 pmtu.updateFromFragNeeded(icmpRes.origDstIp, icmpRes.nextHopMtu, nowMs);
                 res.event = Ipv4RxEvent.pmtuUpdated;
@@ -443,6 +457,21 @@ struct Ipv4Stack
             res.event = Ipv4RxEvent.icmpErrorRecv;
         }
         return res;
+    }
+
+    /// True when a Frag Needed quote may lower PMTU. A bare stack has
+    /// no connection table, so a null verifier keeps the legacy
+    /// address-only gate. A linked table demands a live TCP match with
+    /// the quoted sequence in [SND.UNA, SND.NXT) per RFC 5927
+    /// section 4.1. [Ticket 3610db37d5]
+    private bool pmtuQuoteProved(const ref IcmpProcessResult q)
+    {
+        if (pmtuQuoteValidator is null)
+            return true;
+        if (q.origProtocol != IPPROTO_TCP || !q.origSeqValid)
+            return false;
+        return pmtuQuoteValidator(q.origSrcIp, q.origSrcPort, q.origDstIp,
+                q.origDstPort, q.origSeq);
     }
 
     private bool isLocalUnicast(const ref ubyte[4] dstIp) const pure

@@ -9,8 +9,8 @@ import netkraft.net.ipv6.ndp : NdpCache, buildNdpNaFrame, buildNdpNsFrame;
 import netkraft.net.ipv6.pmtu : IPV6_DEFAULT_ETHER_MTU, Ipv6PmtuCache;
 import netkraft.net.ipv6.route : Ipv6RoutingTable, isMulticastIp6, isZeroIp6;
 import netkraft.net.wire.addr : IpAddr;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, parseEthHeader,
-    writeEthHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, IPPROTO_TCP,
+    parseEthHeader, writeEthHeader;
 import netkraft.net.wire.ipv6 : ExtHdrVerdict, ICMPV6_DEST_UNREACH,
     ICMPV6_PARAM_PROBLEM, ICMPV6_REDIRECT, IPPROTO_DSTOPTS, IPPROTO_HOPOPTS,
     IPPROTO_ICMPV6, IPPROTO_ROUTING, IPV6_HLEN, IPV6_MAX_EXT_HEADERS,
@@ -71,6 +71,16 @@ struct Ipv6Stack
     NdpCache ndp;
     Ipv6RoutingTable routes;
     Ipv6PmtuCache pmtu;
+    /// Off-path PMTU quote verifier installed by the socket layer in
+    /// SocketTableT.linkV6. It takes the quoted 4-tuple plus the quoted
+    /// TCP sequence number and returns true only when a live TCP
+    /// connection matches and the sequence sits in [SND.UNA, SND.NXT)
+    /// (RFC 5927 section 4.1). [Ticket 3610db37d5]
+    /// A null verifier keeps the legacy address-only gate for bare
+    /// net-layer use with no connection table.
+    bool delegate(const ref ubyte[16] localIp, ushort localPort,
+            const ref ubyte[16] peerIp, ushort peerPort, uint seq)
+        @safe @nogc nothrow pmtuQuoteValidator;
     private bool pendingInitialDad;
     private ubyte[16] initialDadTarget;
     private ulong icmpErrWindowMs;
@@ -387,9 +397,14 @@ struct Ipv6Stack
             return res;
 
         case Icmpv6Action.pmtuUpdate:
+            // The quote is attacker-fabricable. A linked socket table
+            // must tie it to a live connection with the quoted sequence
+            // in flight before PMTU drops (RFC 5927 section 4.1).
+            // [Ticket 3610db37d5]
             if (addrs.isLocalUnicast(icmpRes.origSrcIp)
                     && !isZeroIp6(icmpRes.origDstIp)
-                    && !isMulticastIp6(icmpRes.origDstIp))
+                    && !isMulticastIp6(icmpRes.origDstIp)
+                    && pmtuQuoteProved(icmpRes))
             {
                 pmtu.updateFromPacketTooBig(icmpRes.origDstIp, icmpRes.nextHopMtu, nowMs);
                 res.event = Ipv6RxEvent.pmtuUpdated;
@@ -410,6 +425,21 @@ struct Ipv6Stack
             res.event = Ipv6RxEvent.ndpProcessed;
             return res;
         }
+    }
+
+    /// True when a Packet Too Big quote may lower PMTU. A bare stack has
+    /// no connection table, so a null verifier keeps the legacy
+    /// address-only gate. A linked table demands a live TCP match with
+    /// the quoted sequence in [SND.UNA, SND.NXT) per RFC 5927
+    /// section 4.1. [Ticket 3610db37d5]
+    private bool pmtuQuoteProved(const ref Icmpv6ProcessResult q)
+    {
+        if (pmtuQuoteValidator is null)
+            return true;
+        if (q.origProtocol != IPPROTO_TCP || !q.origSeqValid)
+            return false;
+        return pmtuQuoteValidator(q.origSrcIp, q.origSrcPort, q.origDstIp,
+                q.origDstPort, q.origSeq);
     }
 
     private Ipv6DispatchResult handleNdpNs(const ref EthHeader ethHdr,
