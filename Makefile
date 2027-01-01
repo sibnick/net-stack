@@ -467,6 +467,17 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001,3005 \
 		NETKRAFT_CONNECT_TARGETS=10.88.0.0/24 NETKRAFT_CONNECT_TIMEOUT_MS=1500 \
 		$(PRELOAD_TEST_BIN)
+	# True IPv6 dial (ticket ee381e295a). NETKRAFT_IP6 gives the
+	# loopback runtime a unique-local address, and the policy
+	# carries fd00::/64 beside the IPv4 one. Only the shim can
+	# reach fd00::5: the kernel has no route there. The stage
+	# child pins the promoted v6 dial, the v6 socket names, the
+	# echo, and the pass-through of a destination outside the
+	# prefix.
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback \
+		NETKRAFT_IP6=fd00::5 NETKRAFT_PORTS=3000,3001,3005 \
+		NETKRAFT_CONNECT_TARGETS=10.88.0.0/24,fd00::/64 \
+		NETKRAFT_TEST_V6_DIAL=1 $(PRELOAD_TEST_BIN)
 	# Multi-queue pin (ticket 81b723273a). A four-shard loopback runtime
 	# exercises the shim's shard-aware paths: the pump loops all shards,
 	# and listen() registers every listener replica. The multishard

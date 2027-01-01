@@ -504,6 +504,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ubyte[16] localIp6;
         ubyte[16] peerIp6;
         bool peerIsIpv6;
+        bool ndpAwaitResolve; // SYN held on NDP; pull the clock once when resolved
     }
 
     /// Sink adapter that drops delivered reassembly bytes after SHUT_RD.
@@ -1706,6 +1707,109 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return SocketError.wouldBlock; // EINPROGRESS: poll writable
     }
 
+    /// Starts an active open to a true IPv6 peer (ticket ee381e295a).
+    /// The slot must carry the IPv6 family: the v4 connect() above
+    /// keeps its byte-exact contract for v1-v6 consumers. Same
+    /// SYN_SENT machine as v4: same options, ISN keying, retransmit
+    /// and establishment timers, and TX staging. A SYN held on
+    /// neighbor resolution sets ndpAwaitResolve; the v6 ingest path
+    /// pulls that clock when the neighbor resolves, like the ARP
+    /// pull in armResolvedOpens.
+    SocketError connect6(int fd, const ref ubyte[16] peerIp6, ushort port,
+            ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+    {
+        txLen = 0;
+        if (isZeroIp6(peerIp6))
+            return SocketError.invalid;
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid; // UDP slots have no v6 dial here
+        markEvent(FD_TCP_BASE + tidx); // state and error move on connect
+        TcpSlot* s = &tslots[tidx];
+        if (!s.isIpv6)
+            return SocketError.invalid; // v4 slots dial through connect()
+        if (stack6_ is null)
+            return SocketError.invalid; // no IPv6 stack: no v6 route
+        if (s.state == TcpState.CLOSED && s.hasPeer && !s.finSent
+                && !s.rstPending && s.peerIsIpv6 && s.peerIp6 == peerIp6 && s.peerPort == port)
+        {
+            // Repeat connect6() on the endpoint of a finished dial
+            // restarts the handshake, like Linux (ticket a442a57094).
+            resetSpentDial(tidx);
+        }
+        else if (s.state != TcpState.CLOSED || s.hasPeer)
+            return SocketError.invalid;
+        if (s.localPort == 0)
+        {
+            ushort p = pickTcpPort();
+            if (p == 0)
+                return SocketError.full;
+            s.localPort = p;
+            addPortRef(p);
+        }
+        if (!acquireRings(*s))
+            return SocketError.full;
+        s.peerIp6 = peerIp6;
+        s.peerIsIpv6 = true;
+        s.peerPort = port;
+        s.hasPeer = true;
+        // The flat model matches the wire 4-tuple. IPv6 frames carry
+        // a deterministic fake IPv4 form (handleTcpV6): the peer's
+        // low-order four bytes, replaced by a documentation prefix
+        // when they collide with the local v4 address or are zero.
+        // Seed the slot the same way so deliver_in_2 recognizes the
+        // SYN,ACK. The v6 map keys stay authoritative for routing.
+        ubyte[4] fakePeer;
+        fakePeer[] = peerIp6[12 .. 16];
+        if (stack_ !is null && (fakePeer == stack_.config.localIp || isWildcardIp(fakePeer)))
+            fakePeer = [192, 0, 2, 1];
+        s.peerIp = fakePeer;
+        ubyte[16] issSrcIp6 = s.localIp6;
+        if (isZeroIp6(issSrcIp6))
+            issSrcIp6 = stack6_.config.localIp;
+        s.iss = keyedIss(connKey6(issSrcIp6, s.localPort, peerIp6, port), nowMs);
+        s.sndUna = SeqLocal(s.iss);
+        s.sndNxt = SeqLocal(s.iss + 1);
+        s.rcvNxt = SeqForeign(0);
+        s.sndWnd = 0;
+        s.rcvScale = desiredRcvScale();
+        s.sndScale = 0;
+        s.wscaleEnabled = false;
+        s.sinceMs = nowMs;
+        s.state = TcpState.SYN_SENT;
+        size_t n;
+        immutable SegSend r = sendSlotSegment(*s, TCP_SYN, s.sndNxt.raw - 1, 0,
+                true, null, nowMs, txFrameBuf, n);
+        txLen = n;
+        if (r == SegSend.failed)
+        {
+            // No route or over MTU: fail now. An NDP-pending route
+            // left the solicit request in txFrameBuf; the pull below
+            // retries the SYN after the peer resolves.
+            s.state = TcpState.CLOSED;
+            s.hasPeer = false;
+            s.peerIsIpv6 = false;
+            releaseRings(*s);
+            return SocketError.invalid;
+        }
+        s.ndpAwaitResolve = (r == SegSend.arpPending);
+        tcpConnMap.insert(connKey6(s.localIp6, s.localPort, s.peerIp6, s.peerPort), tidx);
+        // The SYN is outstanding: connect_1 arms both the retransmit
+        // timer and the connection-establishment timer, under the
+        // same active-open budget as the v4 path (d54f7295cf).
+        armShimRexmt(s.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
+        noteDeadline(s.tt_rexmt.deadline);
+        if (r == SegSend.sinkBusy)
+        {
+            s.synBusyRetry = true;
+            armTxBusyRetry(*s, nowMs);
+        }
+        s.tt_conn_est.arm(nowMs + connEstMs);
+        noteDeadline(s.tt_conn_est.deadline);
+        syncTimerBit(tidx);
+        return SocketError.wouldBlock; // EINPROGRESS: poll writable
+    }
+
     /// Drive a connect that is still in progress (for example after
     /// an ARP-pending first SYN). Reports the handshake result:
     /// wouldBlock while SYN_SENT, ok once established, or the sticky
@@ -2804,6 +2908,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 && rxFrame[12] == 0x86 && rxFrame[13] == 0xDD)
         {
             Ipv6DispatchResult d6 = stack6_.receiveFrame(rxFrame, nowMs, txFrameBuf, hwCsumValid);
+            // Ticket ee381e295a: this frame can resolve a neighbor a
+            // waiting v6 SYN needs. Pull those handshakes' retransmit
+            // clocks, like the ARP pull below.
+            armResolvedOpens6(nowMs);
             if (d6.event == Ipv6RxEvent.deliverUdp)
             {
                 auto r6 = udp_.receiveV6(*stack6_, d6, rxFrame, nowMs, txFrameBuf);
@@ -3206,6 +3314,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.txHead = 0;
         s.txCount = 0;
         s.txSent = 0;
+        s.ndpAwaitResolve = false;
         clearSlotTimers(tidx);
     }
 
@@ -3233,6 +3342,31 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ulong untilMs;
             if (!stack_.nextHopMac(s.peerIp, nowMs, mac, untilMs))
                 continue;
+            s.tt_rexmt.deadline = next;
+            noteDeadline(next);
+            syncTimerBit(tidx);
+        }
+    }
+
+    /// NDP twin of armResolvedOpens for true IPv6 dials (ticket
+    /// ee381e295a). A Neighbor Advertisement can resolve the peer a
+    /// held v6 SYN waits on. Pull that handshake's retransmit clock
+    /// to the next tick, once, when the neighbor becomes usable. The
+    /// ndpAwaitResolve latch makes the pull edge-triggered.
+    private void armResolvedOpens6(ulong nowMs)
+    {
+        if (stack6_ is null)
+            return;
+        immutable ulong next = nowMs + 1;
+        foreach (tidx; 0 .. MAX_TCP_SOCKETS)
+        {
+            TcpSlot* s = &tslots[tidx];
+            if (!s.used || s.state != TcpState.SYN_SENT || !s.peerIsIpv6
+                    || !s.ndpAwaitResolve || !s.tt_rexmt.armed || s.tt_rexmt.deadline <= next)
+                continue;
+            if (!stack6_.ndp.hasUsableNeighbor(s.peerIp6))
+                continue;
+            s.ndpAwaitResolve = false;
             s.tt_rexmt.deadline = next;
             noteDeadline(next);
             syncTimerBit(tidx);

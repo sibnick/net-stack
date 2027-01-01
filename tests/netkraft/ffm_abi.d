@@ -7,8 +7,9 @@ import netkraft.ffm.abi : beToIpv4, FfmAbiTable, FfmShardOpsT, ipv4ToBe,
     mapFfmSocketError, NK_FFM_MAGIC, NK_FFM_READY_ERROR,
     NK_FFM_READY_READABLE,
     NK_FFM_READY_WRITABLE, NK_FFM_V1_SIZE, NK_FFM_V2_SIZE, NK_FFM_V3_SIZE,
-    NK_FFM_V4_SIZE, NK_FFM_V5_SIZE, NK_FFM_V6_SIZE,
-    NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5, NK_FFM_VERSION_6;
+    NK_FFM_V4_SIZE, NK_FFM_V5_SIZE, NK_FFM_V6_SIZE, NK_FFM_V7_SIZE,
+    NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4,
+    NK_FFM_VERSION_5, NK_FFM_VERSION_6, NK_FFM_VERSION_7, NK_FFM_VERSION;
 import netkraft.meta.config : TestLimits;
 import netkraft.net.ipv4.dispatch : Ipv4Config;
 import netkraft.net.wire.checksum : internetChecksum, tcpChecksum;
@@ -125,13 +126,16 @@ import netkraft.posix.socket : SocketError;
         static assert(NK_FFM_VERSION_4 == 4u);
         static assert(NK_FFM_VERSION_5 == 5u);
         static assert(NK_FFM_VERSION_6 == 6u);
+        static assert(NK_FFM_VERSION_7 == 7u);
+        static assert(NK_FFM_VERSION == NK_FFM_VERSION_7);
         static assert(NK_FFM_V1_SIZE == 144);
         static assert(NK_FFM_V2_SIZE == 176);
         static assert(NK_FFM_V3_SIZE == 192);
         static assert(NK_FFM_V4_SIZE == 208);
         static assert(NK_FFM_V5_SIZE == 240);
         static assert(NK_FFM_V6_SIZE == 248);
-        static assert(FfmAbiTable.sizeof == 248);
+        static assert(NK_FFM_V7_SIZE == 264);
+        static assert(FfmAbiTable.sizeof == 264);
         static assert(NK_FFM_READY_READABLE == 1);
         static assert(NK_FFM_READY_WRITABLE == 2);
         static assert(NK_FFM_READY_ERROR == 4);

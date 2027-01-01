@@ -21,7 +21,8 @@ extern "C" {
 #define NK_FFM_VERSION_4       4u
 #define NK_FFM_VERSION_5       5u
 #define NK_FFM_VERSION_6       6u
-#define NK_FFM_VERSION         NK_FFM_VERSION_6
+#define NK_FFM_VERSION_7       7u
+#define NK_FFM_VERSION         NK_FFM_VERSION_7
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 #define NK_FFM_READY_READABLE  1
@@ -37,6 +38,7 @@ extern "C" {
  * v5 (240 bytes): v4 + connect/so_error/local_addr/set_reuse
  * slots 24..27 (32B).
  * v6 (248 bytes): v5 + pending_bytes slot 28 (8B).
+ * v7 (264 bytes): v6 + connect6/local_addr6 slots 29..30 (16B).
  */
 struct netkraft_ffm_abi {
 	uint64_t magic;
@@ -105,6 +107,20 @@ struct netkraft_ffm_abi {
 	 * socket reports 0. An unknown descriptor reports -22
 	 * (-EINVAL). The call never consumes data. */
 	int64_t (*pending_bytes)(int fd);
+	/* connect6 (v7 slot 29) dials a true IPv6 peer. The slot itself
+	 * carries the family: ip6 names the 16-byte wire-order peer
+	 * address. A TCP handshake in progress reports -EINPROGRESS
+	 * (-115), and completion or failure arrive through ready,
+	 * so_error, and the shard pump, exactly like the v4 connect.
+	 * The v4 connect slot keeps its byte-exact contract for v1-v6
+	 * consumers. A UDP descriptor reports -22 (-EINVAL). */
+	int (*connect6)(int fd, const uint8_t *ip6, int port);
+	/* local_addr6 (v7 slot 30) writes the socket's local endpoint
+	 * in IPv6 form: the 16-byte wire-order address and the
+	 * host-order port. A v4 socket answers its IPv4-mapped address.
+	 * A dual-stack socket bound to the wildcard answers the stack's
+	 * configured v6 address. An unknown descriptor reports -22. */
+	int (*local_addr6)(int fd, uint8_t *ip6, int *port);
 };
 
 /* Registers the caller's FFM callback table inside libnetkraft.

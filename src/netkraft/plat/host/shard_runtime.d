@@ -21,7 +21,7 @@ import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.time : nanosleep, timespec;
 import core.sys.posix.unistd : close, ftruncate, getpid, read, unlink, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC,
-    NK_FFM_V6_SIZE, NK_FFM_VERSION_6, beToIpv4, ipv4ToBe;
+    NK_FFM_V7_SIZE, NK_FFM_VERSION_7, beToIpv4, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
 import netkraft.meta.config : CongestionAlgo, ScaleLimits, ServeLimits, SocketLimits;
@@ -684,6 +684,25 @@ private extern (C) @trusted @nogc nothrow
         return HostFfmOps.connect(g_rt.shards[s], g_rt.fdQueues[s], fd, ipBe, port, nowMs, 1);
     }
 
+    /// Starts a true IPv6 active open on fd toward the 16-byte
+    /// wire-order peer address and host-order port (FFM v7 slot 29).
+    /// Same routing, staging, and -EINPROGRESS contract as
+    /// host_ffm_connect above. The slot family decides: dial a slot
+    /// opened while the IPv6 stack was active. (Ticket ee381e295a)
+    int host_ffm_connect6(int fd, const(ubyte)* ip6, int port)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        immutable ulong nowMs = rtClockMs();
+        g_rt.shards[s].setClockUs(rtClockUs());
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+            return HostFfmOps.connect6(g_rt.shards[s], g_rt.xdpQueues[s], fd, ip6, port, nowMs, 1);
+        return HostFfmOps.connect6(g_rt.shards[s], g_rt.fdQueues[s], fd, ip6, port, nowMs, 1);
+    }
+
     /// Reports the sticky per-fd error as a positive errno (FFM v5 slot
     /// 25), 0 when none, -22 for a non-socket fd. Carries ECONNREFUSED
     /// and ETIMEDOUT from a failed connect and ECONNRESET from a reset.
@@ -719,6 +738,19 @@ private extern (C) @trusted @nogc nothrow
         if (s < 0)
             return -22;
         return HostFfmOps.localAddr(g_rt.shards[s], fd, ipBe, port);
+    }
+
+    /// Writes the socket's local endpoint in IPv6 form (FFM v7 slot
+    /// 30): the 16-byte wire-order address and the host-order port.
+    /// Returns -22 for a non-socket fd. (Ticket ee381e295a)
+    int host_ffm_local_addr6(int fd, ubyte* ip6, int* port)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        return HostFfmOps.localAddr6(g_rt.shards[s], fd, ip6, port);
     }
 
     int host_ffm_flush_tx()
@@ -1715,8 +1747,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
 
     FfmAbiTable ops;
     ops.magic = NK_FFM_MAGIC;
-    ops.version_ = NK_FFM_VERSION_6;
-    ops.structSize = cast(uint) NK_FFM_V6_SIZE;
+    ops.version_ = NK_FFM_VERSION_7;
+    ops.structSize = cast(uint) NK_FFM_V7_SIZE;
     ops.ping = &host_ffm_ping;
     ops.sumBytes = &host_ffm_sum_bytes;
     ops.clockMs = &host_ffm_clock_ms;
@@ -1745,6 +1777,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     ops.localAddr = &host_ffm_local_addr;
     ops.setReuse = &host_ffm_set_reuse;
     ops.pendingBytes = &host_ffm_pending_bytes;
+    ops.connect6 = &host_ffm_connect6;
+    ops.localAddr6 = &host_ffm_local_addr6;
 
     if (netkraft_ffm_register(&ops) != 0)
     {

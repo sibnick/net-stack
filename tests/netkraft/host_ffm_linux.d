@@ -9,7 +9,7 @@ import core.atomic : MemoryOrder, atomicLoad, atomicStore;
 import core.sys.posix.stdlib : setenv, unsetenv;
 import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
 import core.sys.posix.time : nanosleep, timespec;
-import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V6_SIZE, NK_FFM_VERSION_6, ipv4ToBe;
+import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V7_SIZE, NK_FFM_VERSION_7, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_is_active;
 import netkraft.plat.host.shard_runtime : HostFfmOps, NK_HOST_BACKEND_LOOPBACK,
     NetkraftHostConfig, NetkraftHostConfigPolicy, netkraft_host_config_policy,
@@ -69,8 +69,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
     assert(abi !is null);
     assert(abi.magic == NK_FFM_MAGIC);
-    assert(abi.version_ == NK_FFM_VERSION_6);
-    assert(abi.structSize == NK_FFM_V6_SIZE);
+    assert(abi.version_ == NK_FFM_VERSION_7);
+    assert(abi.structSize == NK_FFM_V7_SIZE);
 
     // Double init refused while running.
     assert(netkraft_host_init(&cfg) is null);
@@ -378,6 +378,144 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(soerr == 111); // ECONNREFUSED
     assert(abi.ready(rfd) & 4); // ERROR set
     assert(abi.ready(rfd) & 1); // readable: drain the error
+
+    assert(abi.close(cfd) == 0);
+    assert(abi.close(afd) == 0);
+    assert(abi.close(rfd) == 0);
+    assert(abi.close(lfd) == 0);
+}
+
+// Ticket ee381e295a: a true IPv6 active open through the v7
+// connect6 slot. The loopback backend returns every frame to the
+// same runtime, so the neighbor solicit, its advertisement, and the
+// SYN all complete inside one stack. Semantics match the v4
+// lifecycle above: -EINPROGRESS, writable on completion, and
+// ECONNREFUSED on a closed port, under the same timers.
+@("HostShardRuntime: FFM v7 connect6 lifecycle on loopback")
+@trusted unittest
+{
+    import core.stdc.stdio : fprintf, stderr;
+
+    netkraft_host_shutdown();
+    scope (exit)
+    {
+        unsetenv("NETKRAFT_IP6");
+        netkraft_host_shutdown();
+    }
+
+    assert(setenv("NETKRAFT_IP6", "::1", 1) == 0);
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 1;
+    cfg.spin_us = 10;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.connect6 !is null);
+    assert(abi.localAddr6 !is null);
+
+    static immutable ubyte[16] self6 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    ];
+    static immutable ubyte[16] zero6;
+
+    // Bad-fd and bad-argument paths answer before any state moves.
+    immutable int lfd = abi.socketTcp();
+    assert(lfd >= 0);
+    assert(abi.bind(lfd, 0, 4321) == 0);
+    assert(abi.listen(lfd, 16) == 0);
+    assert(abi.connect6(999999, self6.ptr, 4321) == -22);
+    assert(abi.connect6(lfd, null, 4321) == -22);
+    assert(abi.connect6(lfd, self6.ptr, -5) == -22);
+    assert(abi.connect6(lfd, self6.ptr, 70000) == -22);
+    assert(abi.connect6(lfd, zero6.ptr, 4321) == -22); // :: has no dial
+
+    // Success: the client SYN waits on the neighbor resolution of
+    // the stack's own address. The advertisement arrives, the ingest
+    // pull re-clocks the SYN, and the listener answers.
+    immutable int cfd = abi.socketTcp();
+    assert(cfd >= 0);
+    assert(abi.connect6(cfd, self6.ptr, 4321) == -115); // -EINPROGRESS
+    assert(abi.soError(cfd) == 0);
+
+    bool established = false;
+    int sfd = -1;
+    int[16] ev;
+    foreach (nLoop; 0 .. 2000)
+    {
+        immutable int n = abi.pollEventsShard(0, ev.ptr, 8);
+        assert(n >= 0);
+        foreach (int k; 0 .. n)
+        {
+            immutable int fd = ev[k * 2];
+            immutable int mask = ev[k * 2 + 1];
+            if (fd == cfd && (mask & 2) != 0) // writable: connected
+                established = true;
+            if (fd == lfd && (mask & 1) != 0 && sfd < 0)
+                sfd = abi.accept(lfd, null, null);
+        }
+        if (established && sfd >= 0)
+            break;
+        sleepMs(1);
+    }
+    assert(established); // completion reports writable
+    assert(sfd >= 0);
+    assert(abi.soError(cfd) == 0);
+    immutable int afd = sfd;
+
+    ubyte[6] msg = [9, 8, 7, 6, 5, 4];
+    assert(abi.send(cfd, msg.ptr, msg.length, 1) == 6);
+    long got = -1;
+    ubyte[6] rx;
+    foreach (nLoop; 0 .. 2000)
+    {
+        abi.pollEventsShard(0, ev.ptr, 8);
+        got = abi.recv(afd, rx.ptr, rx.length);
+        if (got == 6)
+            break;
+        sleepMs(1);
+    }
+    assert(got == 6);
+    assert(rx == msg);
+    assert(abi.send(afd, msg.ptr, 1, 1) == 1);
+    got = -1;
+    foreach (nLoop; 0 .. 2000)
+    {
+        abi.pollEventsShard(0, ev.ptr, 8);
+        got = abi.recv(cfd, rx.ptr, rx.length);
+        if (got == 1)
+            break;
+        sleepMs(1);
+    }
+    assert(got == 1);
+
+    // v7 slot 30 answers the client endpoint in family. The client
+    // kept the wildcard bind, so its source is the stack address.
+    ubyte[16] la6;
+    int laPort = 0;
+    assert(abi.localAddr6(cfd, la6.ptr, &laPort) == 0);
+    assert(la6 == self6);
+    assert(laPort != 0);
+    assert(abi.localAddr6(999999, la6.ptr, &laPort) == -22);
+
+    // Refused: no listener owns the v6 port, the stack answers the
+    // looped SYN with RST, and soError reports ECONNREFUSED (111).
+    immutable int rfd = abi.socketTcp();
+    assert(rfd >= 0);
+    assert(abi.connect6(rfd, self6.ptr, 4399) == -115);
+    int soerr = 0;
+    foreach (nLoop; 0 .. 5000)
+    {
+        abi.pollEventsShard(0, ev.ptr, 8);
+        soerr = abi.soError(rfd);
+        if (soerr != 0)
+            break;
+        sleepMs(1);
+    }
+    if (soerr == 0)
+        fprintf(stderr, "connect6 refused test: soError stayed 0\n");
+    assert(soerr == 111); // ECONNREFUSED
 
     assert(abi.close(cfd) == 0);
     assert(abi.close(afd) == 0);

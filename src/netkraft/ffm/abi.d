@@ -6,6 +6,7 @@
 module netkraft.ffm.abi;
 
 import netkraft.meta.config : SocketLimits;
+import netkraft.net.ipv6.route : isZeroIp6;
 import netkraft.posix.shard : SocketShardT;
 import netkraft.posix.socket : SocketError, SocketType;
 
@@ -21,7 +22,8 @@ enum uint NK_FFM_VERSION_3 = 3u;
 enum uint NK_FFM_VERSION_4 = 4u;
 enum uint NK_FFM_VERSION_5 = 5u;
 enum uint NK_FFM_VERSION_6 = 6u;
-enum uint NK_FFM_VERSION = NK_FFM_VERSION_6;
+enum uint NK_FFM_VERSION_7 = 7u;
+enum uint NK_FFM_VERSION = NK_FFM_VERSION_7;
 
 /// Expected struct sizes in bytes on 64-bit targets.
 enum size_t NK_FFM_V1_SIZE = 16 + 16 * (void*).sizeof;
@@ -30,6 +32,7 @@ enum size_t NK_FFM_V3_SIZE = 16 + 22 * (void*).sizeof;
 enum size_t NK_FFM_V4_SIZE = 16 + 24 * (void*).sizeof;
 enum size_t NK_FFM_V5_SIZE = 16 + 28 * (void*).sizeof;
 enum size_t NK_FFM_V6_SIZE = 16 + 29 * (void*).sizeof;
+enum size_t NK_FFM_V7_SIZE = 16 + 31 * (void*).sizeof;
 
 /// Readiness bitmask constants shared with Java NetKraftFfm.
 enum int NK_FFM_READY_READABLE = 1;
@@ -76,9 +79,16 @@ extern (C) struct FfmAbiTable
     extern (C) int function(int, uint*, int*) @nogc nothrow localAddr;
     extern (C) int function(int, int) @nogc nothrow setReuse;
     extern (C) long function(int) @nogc nothrow pendingBytes;
+    /// Dials a true IPv6 peer (v7 slot 29). The family is the slot
+    /// itself: ip6 carries the 16-byte wire-order address. The v4
+    /// connect slot above stays byte-exact for v1-v6 consumers.
+    extern (C) int function(int, const(ubyte)*, int) @nogc nothrow connect6;
+    /// Writes the socket's local endpoint in IPv6 form (v7 slot 30):
+    /// the 16-byte wire-order address and the host-order port.
+    extern (C) int function(int, ubyte*, int*) @nogc nothrow localAddr6;
 }
 
-static assert(FfmAbiTable.sizeof == NK_FFM_V6_SIZE,
+static assert(FfmAbiTable.sizeof == NK_FFM_V7_SIZE,
         "FfmAbiTable size must match struct netkraft_ffm_abi in ffm_abi.h");
 static assert(FfmAbiTable.magic.offsetof == 0);
 static assert(FfmAbiTable.version_.offsetof == 8);
@@ -94,6 +104,8 @@ static assert(FfmAbiTable.soError.offsetof == 16 + 25 * (void*).sizeof);
 static assert(FfmAbiTable.localAddr.offsetof == 16 + 26 * (void*).sizeof);
 static assert(FfmAbiTable.setReuse.offsetof == 16 + 27 * (void*).sizeof);
 static assert(FfmAbiTable.pendingBytes.offsetof == 16 + 28 * (void*).sizeof);
+static assert(FfmAbiTable.connect6.offsetof == 16 + 29 * (void*).sizeof);
+static assert(FfmAbiTable.localAddr6.offsetof == 16 + 30 * (void*).sizeof);
 
 /// Maps a NetKraft SocketError to a negative Linux errno code.
 int mapFfmSocketError(SocketError err) pure
@@ -342,6 +354,43 @@ struct FfmShardOpsT(SocketLimits L)
         return mapFfmSocketError(err);
     }
 
+    /// Starts a true IPv6 active open (v7 slot 29). The slot itself
+    /// carries the family: peerIp6 names the 16-byte wire-order peer
+    /// address. TCP only: the ABI exposes no UDP socket, and a UDP
+    /// descriptor reports -EINVAL. Semantics match the v4 connect
+    /// above: the in-progress handshake maps to -EINPROGRESS (-115),
+    /// the SYN goes out through queue, and completion or failure
+    /// arrive through ready(), soError(), and the shard pump, under
+    /// the same establishment budget.
+    static int connect6(Q)(ref SocketShardT!L shard, ref Q queue, int fd,
+            const(ubyte)* peerIp6, int port, ulong nowMs, int flushNow) @trusted
+    {
+        if (port < 0 || port > 65535)
+            return -22;
+        if (peerIp6 is null)
+            return -22;
+        if (shard.txHoldLen > 0)
+        {
+            queue.flushAllTx();
+            if (!shard.retryHeldTx(queue))
+                return -11;
+        }
+        ubyte[16] ip6;
+        ip6[] = peerIp6[0 .. 16][];
+        size_t txLen = 0;
+        immutable SocketError err = shard.table.connect6(fd, ip6,
+                cast(ushort) port, nowMs, shard.txBuf[], txLen);
+        if (txLen > 0)
+            shard.stageTxOrHold(queue, txLen);
+        if ((flushNow != 0 && queue.txPending() > 0) || queue.txPending() >= 16)
+            queue.flushAllTx();
+        if (err == SocketError.ok)
+            return 0;
+        if (err == SocketError.wouldBlock)
+            return -115; // -EINPROGRESS: connect_1 armed
+        return mapFfmSocketError(err);
+    }
+
     /// Returns the sticky per-fd connect or send error as a positive
     /// errno (v5), 0 when none. Reports ECONNREFUSED for a RST answer,
     /// ETIMEDOUT for an expired handshake, and ECONNRESET for a reset
@@ -375,6 +424,28 @@ struct FfmShardOpsT(SocketLimits L)
             return -22;
         if (ipBeOut !is null)
             *ipBeOut = ipv4ToBe(ip);
+        if (portOut !is null)
+            *portOut = cast(int) port;
+        return 0;
+    }
+
+    /// Writes the socket's local endpoint in IPv6 form (v7 slot 30):
+    /// the 16-byte wire-order address into ip6Out and the host-order
+    /// port into portOut. A v4 socket answers its IPv4-mapped address,
+    /// exactly like localOfV6. A dual-stack socket still bound to the
+    /// wildcard answers the stack's configured v6 address, the same
+    /// rule the segment builder applies to the wire source. Returns 0
+    /// on success and -EINVAL for a non-socket fd.
+    static int localAddr6(ref SocketShardT!L shard, int fd, ubyte* ip6Out, int* portOut) @trusted
+    {
+        ubyte[16] ip6;
+        ushort port = 0;
+        if (!shard.table.localOfV6(fd, ip6, port))
+            return -22;
+        if (isZeroIp6(ip6))
+            ip6 = shard.stack6.config.localIp;
+        if (ip6Out !is null)
+            ip6Out[0 .. 16] = ip6[];
         if (portOut !is null)
             *portOut = cast(int) port;
         return 0;
