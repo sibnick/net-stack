@@ -8,10 +8,10 @@ module netkraft.security_pins_2026_12;
 
 import netkraft.net.classify : PolicyState, SYN_COOKIE_EPOCH_MS, computeKeyedIsn;
 import netkraft.net.flow_table : FlowTuple;
-import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
+import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4RxEvent, Ipv4Stack;
 import netkraft.net.ipv4.icmp : ICMP_CODE_FRAG_NEEDED;
 import netkraft.net.ipv4.pmtu : IPV4_MIN_MTU;
-import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6Stack;
+import netkraft.net.ipv6.dispatch : Ipv6Config, Ipv6RxEvent, Ipv6Stack;
 import netkraft.net.tcp.endpoint : TcpEndpoint;
 import netkraft.net.udp.endpoint : UdpEndpoint;
 import netkraft.net.wire.checksum : icmpv6Checksum, internetChecksum,
@@ -22,8 +22,9 @@ import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, ETH_P_IPV6, EthHeader, IC
     Ipv4Header, TCP_ACK, TCP_HLEN_MIN, TCP_PSH, TCP_RST,
     TCP_SYN, TcpHeader, parseIpv4Header, parseTcpHeader, writeEthHeader,
     writeIpv4Header, writeTcpHeader;
-import netkraft.net.wire.ipv6 : ICMPV6_PACKET_TOO_BIG, IPPROTO_ICMPV6,
-    IPV6_HLEN, IPV6_MIN_MTU, Ipv6Header, writeIpv6Header;
+import netkraft.net.wire.ipv6 : ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST,
+    ICMPV6_PACKET_TOO_BIG, IPPROTO_ICMPV6, IPV6_HLEN, IPV6_MIN_MTU,
+    Ipv6Header, writeIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice, PacketSlice;
 import netkraft.posix.socket;
 
@@ -846,4 +847,165 @@ unittest
     assert(reply.identification() == 0);
     assert(reply.dontFragment());
     assert(tx[ETH_HLEN + IPV4_HLEN_MIN] == ICMP_ECHO_REPLY);
+}
+
+// ---------------------------------------------------------------------------
+// Ticket 3294993c24: ICMP and ICMPv6 echo reply budgets
+// ---------------------------------------------------------------------------
+
+/// One window holds this many echo replies in each stack.
+private enum ECHO_BUDGET = 100;
+
+/// Builds one Ethernet/IPv6/ICMPv6 Echo Request frame with a correct
+/// checksum. The body carries a 4-byte payload after the 8-byte header.
+private size_t makeEchoFrame6(ubyte[] frame)
+{
+    immutable size_t icmpLen = 12;
+    immutable size_t frameLen = ETH_HLEN + IPV6_HLEN + icmpLen;
+    if (frame.length < frameLen)
+        return 0;
+    frame[0 .. frameLen] = 0;
+
+    EthHeader eth;
+    eth.dstMac = LOCAL_MAC;
+    eth.srcMac = PEER_MAC;
+    eth.etherType = ETH_P_IPV6;
+    Ipv6Header ip;
+    ip.setVerTcFlow(6, 0, 0);
+    ip.payloadLength = cast(ushort) icmpLen;
+    ip.nextHeader = IPPROTO_ICMPV6;
+    ip.hopLimit = 64;
+    ip.srcAddr = PEER_IP6;
+    ip.dstAddr = LOCAL_IP6;
+    auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN]);
+    assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip));
+
+    immutable size_t io = ETH_HLEN + IPV6_HLEN;
+    frame[io] = ICMPV6_ECHO_REQUEST;
+    writeU16BE(frame[io + 4 .. io + 6], 0x4A17); // echo id
+    writeU16BE(frame[io + 6 .. io + 8], 1); // echo seq
+    static immutable ubyte[4] echoPayload6 = [10, 11, 12, 13];
+    frame[io + 8 .. io + 12] = echoPayload6[];
+    writeU16BE(frame[io + 2 .. io + 4],
+            icmpv6Checksum(PEER_IP6, LOCAL_IP6, frame[io .. io + icmpLen]));
+    return frameLen;
+}
+
+/// One bare IPv6 stack with the FD00::2 test address.
+private Ipv6Stack makeStack6()
+{
+    Ipv6Config cfg;
+    cfg.localIp = LOCAL_IP6;
+    cfg.localMac = LOCAL_MAC;
+    Ipv6Stack st;
+    assert(st.init(cfg));
+    return st;
+}
+
+@("Echo: a flood of budget+10 ICMPv4 requests gets at most 100 replies")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    size_t n = makeEchoFrame(PEER_IP, rx[]);
+    assert(n > 0);
+
+    // 110 requests inside one 1-second window. The stack answers the
+    // first 100 and drops the last 10 in silence.
+    size_t replies;
+    foreach (i; 0 .. ECHO_BUDGET + 10)
+    {
+        auto res = e.stack.receiveFrame(rx[0 .. n], 1000 + i, tx[]);
+        if (res.txLen > 0)
+        {
+            assert(res.event == Ipv4RxEvent.icmpReplyTx);
+            assert(tx[ETH_HLEN + IPV4_HLEN_MIN] == ICMP_ECHO_REPLY);
+            replies++;
+        }
+    }
+    assert(replies == ECHO_BUDGET);
+
+    // The next window opens the budget again.
+    auto res = e.stack.receiveFrame(rx[0 .. n], 2000, tx[]);
+    assert(res.event == Ipv4RxEvent.icmpReplyTx && res.txLen > 0);
+}
+
+@("Echo: a modest ICMPv4 echo rate answers every request")
+unittest
+{
+    SecEnv e;
+    assert(e.setup(true, true));
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    size_t n = makeEchoFrame(PEER_IP, rx[]);
+    assert(n > 0);
+
+    // 60 requests spread over three seconds: 20 per window, well
+    // under budget, so every request gets its Echo Reply.
+    size_t replies;
+    foreach (i; 0 .. 60)
+    {
+        auto res = e.stack.receiveFrame(rx[0 .. n], 1000 + i * 50, tx[]);
+        if (res.txLen > 0)
+        {
+            assert(res.event == Ipv4RxEvent.icmpReplyTx);
+            assert(tx[ETH_HLEN + IPV4_HLEN_MIN] == ICMP_ECHO_REPLY);
+            replies++;
+        }
+    }
+    assert(replies == 60);
+}
+
+@("Echo: a flood of budget+10 ICMPv6 requests gets at most 100 replies")
+unittest
+{
+    auto st = makeStack6();
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    size_t n = makeEchoFrame6(rx[]);
+    assert(n > 0);
+
+    // Same shape as the ICMPv4 pin, through Ipv6Stack.receiveFrame.
+    size_t replies;
+    foreach (i; 0 .. ECHO_BUDGET + 10)
+    {
+        auto res = st.receiveFrame(rx[0 .. n], 1000 + i, tx[]);
+        if (res.txLen > 0)
+        {
+            assert(res.event == Ipv6RxEvent.icmpv6ReplyTx);
+            assert(tx[ETH_HLEN + IPV6_HLEN] == ICMPV6_ECHO_REPLY);
+            replies++;
+        }
+    }
+    assert(replies == ECHO_BUDGET);
+
+    // The next window opens the budget again.
+    auto res = st.receiveFrame(rx[0 .. n], 2000, tx[]);
+    assert(res.event == Ipv6RxEvent.icmpv6ReplyTx && res.txLen > 0);
+}
+
+@("Echo: a modest ICMPv6 echo rate answers every request")
+unittest
+{
+    auto st = makeStack6();
+    ubyte[1514] rx;
+    ubyte[1514] tx;
+    size_t n = makeEchoFrame6(rx[]);
+    assert(n > 0);
+
+    // 60 requests spread over three seconds, all answered.
+    size_t replies;
+    foreach (i; 0 .. 60)
+    {
+        auto res = st.receiveFrame(rx[0 .. n], 1000 + i * 50, tx[]);
+        if (res.txLen > 0)
+        {
+            assert(res.event == Ipv6RxEvent.icmpv6ReplyTx);
+            assert(tx[ETH_HLEN + IPV6_HLEN] == ICMPV6_ECHO_REPLY);
+            replies++;
+        }
+    }
+    assert(replies == 60);
 }

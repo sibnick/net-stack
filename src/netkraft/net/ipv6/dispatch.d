@@ -85,6 +85,8 @@ struct Ipv6Stack
     private ubyte[16] initialDadTarget;
     private ulong icmpErrWindowMs;
     private uint icmpErrCount;
+    private ulong icmpEchoWindowMs;
+    private uint icmpEchoCount;
 
     private bool allowIcmpv6Error(ulong nowMs) pure
     {
@@ -96,6 +98,24 @@ struct Ipv6Stack
         if (icmpErrCount >= 100)
             return false;
         icmpErrCount++;
+        return true;
+    }
+
+    /// Echo reply budget: 100 replies per second in one window per
+    /// stack instance. A request over budget is dropped in silence.
+    /// This budget is separate from the generated-error budget above.
+    /// RFC 4443 section 2.5 asks nodes to rate-limit ICMPv6 replies.
+    /// [Ticket 3294993c24]
+    private bool allowIcmpv6Echo(ulong nowMs) pure
+    {
+        if (nowMs >= icmpEchoWindowMs + 1000UL || nowMs < icmpEchoWindowMs)
+        {
+            icmpEchoWindowMs = nowMs;
+            icmpEchoCount = 0;
+        }
+        if (icmpEchoCount >= 100)
+            return false;
+        icmpEchoCount++;
         return true;
     }
 
@@ -375,6 +395,10 @@ struct Ipv6Stack
             return res;
 
         case Icmpv6Action.sendReply:
+            // Past the echo budget, drop the request in silence.
+            // Send no reply and no error. [Ticket 3294993c24]
+            if (!allowIcmpv6Echo(nowMs))
+                return res;
             immutable size_t frameLen = ETH_HLEN + IPV6_HLEN + icmpRes.txLen;
             if (txFrameBuf.length < frameLen)
                 return res;

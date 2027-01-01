@@ -87,6 +87,8 @@ struct Ipv4Stack
         @safe @nogc nothrow pmtuQuoteValidator;
     private ulong icmpErrWindowMs;
     private uint icmpErrCount;
+    private ulong icmpEchoWindowMs;
+    private uint icmpEchoCount;
 
     private bool allowIcmpError(ulong nowMs) pure
     {
@@ -98,6 +100,24 @@ struct Ipv4Stack
         if (icmpErrCount >= 100)
             return false;
         icmpErrCount++;
+        return true;
+    }
+
+    /// Echo reply budget: 100 replies per second in one window per
+    /// stack instance. A request over budget is dropped in silence.
+    /// This budget is separate from the generated-error budget above.
+    /// RFC 4443 section 2.5 asks nodes to rate-limit ICMP replies.
+    /// [Ticket 3294993c24]
+    private bool allowIcmpEcho(ulong nowMs) pure
+    {
+        if (nowMs >= icmpEchoWindowMs + 1000UL || nowMs < icmpEchoWindowMs)
+        {
+            icmpEchoWindowMs = nowMs;
+            icmpEchoCount = 0;
+        }
+        if (icmpEchoCount >= 100)
+            return false;
+        icmpEchoCount++;
         return true;
     }
 
@@ -402,6 +422,10 @@ struct Ipv4Stack
                     || isZeroIp(ipHdr.srcAddr)
                     || isBroadcastIp(ipHdr.srcAddr)
                     || isMulticastIp(ipHdr.srcAddr))
+                return res;
+            // Past the echo budget, drop the request in silence.
+            // Send no reply and no error. [Ticket 3294993c24]
+            if (!allowIcmpEcho(nowMs))
                 return res;
             size_t txLen;
             immutable size_t frameLen = ETH_HLEN + IPV4_HLEN_MIN + icmpRes.txLen;
