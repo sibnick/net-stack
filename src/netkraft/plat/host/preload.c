@@ -26,6 +26,15 @@
  * target port, fails at once with ENODEV. ENODEV is the errno the shim
  * already uses for an unavailable runtime. Plain pass-through fds keep
  * working in the child.
+ *
+ * Ancillary data rule (ticket 390d75d0bc): the shim carries stream
+ * bytes only. It has no control-message channel. On a NetKraft fd,
+ * sendmsg refuses a well-formed cmsg with ENOTSUP and sends no data
+ * bytes, so the caller learns the cmsg did not travel. recvmsg sets
+ * MSG_CTRUNC when the caller reserved room for control data, then
+ * returns the data bytes as before. A caller with no control room
+ * keeps msg_flags clean. Non-NetKraft fds and candidate fds pass
+ * through to glibc unchanged.
  */
 #define _GNU_SOURCE
 #undef _FORTIFY_SOURCE
@@ -2061,6 +2070,10 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 		errno = EFAULT;
 		return -1;
 	}
+	/* The caller may have reserved room for control data. NetKraft
+	 * carries none, so a data read flags the drop with MSG_CTRUNC
+	 * instead of hiding it behind a silent zero (ticket 390d75d0bc). */
+	int wants_ctl = (msg->msg_control != NULL && msg->msg_controllen > 0);
 	msg->msg_flags = 0;
 	msg->msg_controllen = 0;
 
@@ -2143,6 +2156,8 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 		}
 	}
 done:
+	if (wants_ctl)
+		msg->msg_flags |= MSG_CTRUNC;
 	if (total > 0 && msg->msg_name && msg->msg_namelen > 0 && g_fds[fd].peer_port != 0) {
 		socklen_t nlen = msg->msg_namelen;
 		if (fill_sockaddr(&g_fds[fd], 1, (struct sockaddr *)msg->msg_name, &nlen) == 0)
@@ -2163,6 +2178,17 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 	if (msg->msg_iovlen > 0 && !msg->msg_iov) {
 		errno = EFAULT;
 		return -1;
+	}
+	if (msg->msg_control != NULL && msg->msg_controllen > 0) {
+		struct cmsghdr *cm = CMSG_FIRSTHDR(msg);
+		if (cm != NULL && cm->cmsg_len >= CMSG_LEN(0)) {
+			/* The cmsg needs a channel the shim does not
+			 * carry. Refuse the whole call rather than send
+			 * its data alone and hide the drop (ticket
+			 * 390d75d0bc). */
+			errno = ENOTSUP;
+			return -1;
+		}
 	}
 	ssize_t total = 0;
 	for (size_t i = 0; i < msg->msg_iovlen; i++) {
