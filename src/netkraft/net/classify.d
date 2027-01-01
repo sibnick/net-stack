@@ -1418,7 +1418,7 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
             return finalizeVerdict(policy, fTier, nowMs);
         }
         if (policy.synCookieEnabled && policy.loadLevel >= 2 && th.isAck()
-                && !th.isSyn() && !th.isRst())
+                && !th.isSyn() && !th.isRst() && !th.isFin())
         {
             ushort decodedMss;
             if (verifySynCookie(policy, tuple, th.seqNum() - 1U,
@@ -1428,7 +1428,9 @@ ClassifyVerdict classifyPacket(size_t MaxFlows)(ref PolicyStateT!MaxFlows policy
                 return finalizeVerdict(policy, ClassifyVerdict.high, nowMs);
             }
             // The ACK carried no cookie this policy can accept: count the
-            // failed validation. [Ticket 56ec4bfb84]
+            // failed validation. [Ticket 56ec4bfb84] A FIN-bearing ACK is a
+            // flag-mix input the socket layer answers with a reset, never a
+            // cookie attempt, so it is excluded here too. [Ticket ead1c4c2e8]
             policy.stats.synCookieInvalid += 1;
         }
         if (policy.loadLevel >= 2 && th.isSyn() && !th.isAck())
@@ -1729,7 +1731,7 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
             return finalizeVerdict(policy, fTier, nowMs);
         }
         if (policy.synCookieEnabled && policy.loadLevel >= 2 && th.isAck()
-                && !th.isSyn() && !th.isRst())
+                && !th.isSyn() && !th.isRst() && !th.isFin())
         {
             ushort decodedMss;
             if (verifySynCookie(policy, tuple, th.seqNum() - 1U,
@@ -1738,6 +1740,8 @@ private ClassifyVerdict classifyIpv6Packet(size_t MaxFlows)(ref PolicyStateT!Max
                 policy.stats.synCookieValid += 1;
                 return finalizeVerdict(policy, ClassifyVerdict.high, nowMs);
             }
+            // Matches the v4 branch: a FIN-bearing ACK is a flag-mix
+            // input, not a cookie attempt. [Ticket ead1c4c2e8]
             policy.stats.synCookieInvalid += 1;
         }
         if (policy.loadLevel >= 2 && th.isSyn() && !th.isAck())

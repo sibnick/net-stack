@@ -7,9 +7,10 @@ module netkraft.classify_audit;
 import netkraft.net.classify : ClassifyVerdict, PolicyState, UDP_TOKEN_LEN,
     buildStatelessQuicRetryFrame, classifyPacket, generateSynCookie, writeUdpToken;
 import netkraft.net.flow_table : FlowTuple;
-import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, IPV4_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, TCP_ACK, UDP_HLEN,
-    EthHeader, Ipv4Header, TcpHeader, UdpHeader, writeEthHeader,
-    writeIpv4Header, writeTcpHeader, writeUdpHeader;
+import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IP, ETH_P_IPV6, IPV4_HLEN_MIN, IPPROTO_TCP,
+    IPPROTO_UDP, TCP_ACK, TCP_FIN, TCP_HLEN_MIN, UDP_HLEN, EthHeader, Ipv4Header, TcpHeader,
+    UdpHeader, writeEthHeader, writeIpv4Header, writeTcpHeader, writeUdpHeader;
+import netkraft.net.wire.ipv6 : IPV6_HLEN, Ipv6Header, writeIpv6Header;
 import netkraft.net.wire.slice : MutPacketSlice;
 
 @safe @nogc nothrow:
@@ -42,6 +43,7 @@ private void writeUdpPacketHeader(ubyte[] buf, const ref ubyte[4] srcIp,
     assert(writeIpv4Header(is_, ih));
     import netkraft.net.wire.checksum : internetChecksum;
     import netkraft.net.wire.endian : writeU16BE;
+
     writeU16BE(buf[ETH_HLEN + 10 .. ETH_HLEN + 12],
             internetChecksum(buf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
 
@@ -81,7 +83,7 @@ private size_t writeQuicInitialFrame(ubyte[] buf, const ref ubyte[4] srcIp,
 }
 
 private size_t buildAckFrame(ubyte[] buf, const ref ubyte[4] srcIp, ushort sport,
-        const ref ubyte[4] dstIp, ushort dport, uint seq, uint ack)
+        const ref ubyte[4] dstIp, ushort dport, uint seq, uint ack, ubyte flags = TCP_ACK)
 {
     immutable size_t total = ETH_HLEN + IPV4_HLEN_MIN + 20;
     EthHeader eh;
@@ -100,6 +102,7 @@ private size_t buildAckFrame(ubyte[] buf, const ref ubyte[4] srcIp, ushort sport
     assert(writeIpv4Header(is_, ih));
     import netkraft.net.wire.checksum : internetChecksum;
     import netkraft.net.wire.endian : writeU16BE;
+
     writeU16BE(buf[ETH_HLEN + 10 .. ETH_HLEN + 12],
             internetChecksum(buf[ETH_HLEN .. ETH_HLEN + IPV4_HLEN_MIN]));
 
@@ -107,10 +110,43 @@ private size_t buildAckFrame(ubyte[] buf, const ref ubyte[4] srcIp, ushort sport
     th.srcPort(sport);
     th.dstPort(dport);
     th.setDataOffset(5);
-    th.flags = TCP_ACK;
+    th.flags = flags;
     th.seqNum(seq);
     th.ackNum(ack);
     auto ts = MutPacketSlice(buf[ETH_HLEN + IPV4_HLEN_MIN .. total]);
+    assert(writeTcpHeader(ts, th));
+    return total;
+}
+
+// v6 twin of buildAckFrame for the classify v6 cookie branch. The
+// classifier checks no transport checksum, so the checksum stays zero.
+private size_t buildAckFrame6(ubyte[] buf, const ref ubyte[16] srcIp, ushort sport,
+        const ref ubyte[16] dstIp, ushort dport, uint seq, uint ack, ubyte flags = TCP_ACK)
+{
+    immutable size_t total = ETH_HLEN + IPV6_HLEN + TCP_HLEN_MIN;
+    EthHeader eh;
+    eh.etherType(ETH_P_IPV6);
+    auto es = MutPacketSlice(buf[0 .. ETH_HLEN]);
+    assert(writeEthHeader(es, eh));
+
+    Ipv6Header ip6;
+    ip6.setVerTcFlow(6, 0, 0);
+    ip6.payloadLength = TCP_HLEN_MIN;
+    ip6.nextHeader = IPPROTO_TCP;
+    ip6.hopLimit = 64;
+    ip6.srcAddr = srcIp;
+    ip6.dstAddr = dstIp;
+    auto is_ = MutPacketSlice(buf[ETH_HLEN .. ETH_HLEN + IPV6_HLEN]);
+    assert(writeIpv6Header(is_, ip6));
+
+    TcpHeader th;
+    th.srcPort(sport);
+    th.dstPort(dport);
+    th.setDataOffset(5);
+    th.flags = flags;
+    th.seqNum(seq);
+    th.ackNum(ack);
+    auto ts = MutPacketSlice(buf[ETH_HLEN + IPV6_HLEN .. total]);
     assert(writeTcpHeader(ts, th));
     return total;
 }
@@ -263,4 +299,55 @@ unittest
     assert(classifyPacket(p, frame[0 .. len], len, 1_000) == ClassifyVerdict.high);
     assert(p.stats.synCookieValid == 1);
     assert(p.stats.synCookieInvalid == 1);
+}
+
+@("classifyPacket skips FIN-bearing ACKs in the cookie counters (v4 and v6)")
+unittest
+{
+    // Ticket ead1c4c2e8: the socket-layer cookie gate requires !isFin,
+    // so an ACK+FIN segment is a flag-mix input answered with a reset,
+    // never a cookie completion attempt. The classifier counters must
+    // agree: no increment for the mix, unchanged meaning otherwise.
+    static PolicyState p;
+    p = PolicyState.init;
+    p.synCookieEnabled = true;
+    p.setLoadLevel(2);
+    static immutable ubyte[16] key = [
+        0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c,
+        0x3d, 0x3e, 0x3f, 0x40
+    ];
+    p.installKey(9, key);
+
+    static immutable ubyte[4] srcIp = [10, 0, 2, 2];
+    static immutable ubyte[4] dstIp = [10, 0, 2, 15];
+    static immutable ubyte[16] srcIp6 = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2
+    ];
+    static immutable ubyte[16] dstIp6 = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    ];
+
+    // v4 ACK+FIN with a made-up cookie: silent counter, normal verdict.
+    ubyte[128] frame;
+    size_t len = buildAckFrame(frame[], srcIp, 50001, dstIp, 80, 900_001U,
+            0xDEADBEEFU + 1U, TCP_ACK | TCP_FIN);
+    assert(classifyPacket(p, frame[0 .. len], len, 1_000) == ClassifyVerdict.normal);
+    assert(p.stats.synCookieInvalid == 0);
+    assert(p.stats.synCookieValid == 0);
+
+    // v6 ACK+FIN: same rule on the v6 branch.
+    len = buildAckFrame6(frame[], srcIp6, 50002, dstIp6, 80, 900_002U,
+            0xFEEDFACEU + 1U, TCP_ACK | TCP_FIN);
+    assert(classifyPacket(p, frame[0 .. len], len, 1_000) == ClassifyVerdict.normal);
+    assert(p.stats.synCookieInvalid == 0);
+    assert(p.stats.synCookieValid == 0);
+
+    // The counter keeps its meaning: a pure ACK with no accepted cookie
+    // still counts exactly one invalid attempt on each family.
+    len = buildAckFrame(frame[], srcIp, 50001, dstIp, 80, 900_001U, 0xDEADBEEFU + 1U);
+    assert(classifyPacket(p, frame[0 .. len], len, 1_000) == ClassifyVerdict.normal);
+    assert(p.stats.synCookieInvalid == 1);
+    len = buildAckFrame6(frame[], srcIp6, 50002, dstIp6, 80, 900_002U, 0xFEEDFACEU + 1U);
+    assert(classifyPacket(p, frame[0 .. len], len, 1_000) == ClassifyVerdict.normal);
+    assert(p.stats.synCookieInvalid == 2);
 }

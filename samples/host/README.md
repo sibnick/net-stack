@@ -74,7 +74,8 @@ it in place of the `NETKRAFT_*` variables. On that path the file
 carries the full key set. It adds `connect_targets`, `ip6`,
 `tx_csum`, `connect_timeout_ms`, `pcap_snaplen`, and `pcap_max_mb`.
 There the environment wins per key over the file, and the file wins
-over the built-in default.
+over the built-in default. See `docs/config-file.md` for the full
+reference with types, ranges, defaults, and samples.
 
 ## IPv6 connect targets
 
