@@ -544,6 +544,67 @@ static void test_ipv6_policy_child(void)
 	}
 }
 
+/* Init banner clean-stream pin (ticket d47a674c43).
+ *
+ * The TCP-only notice must reach a terminal stderr only. Output-
+ * sensitive tool harnesses compare captured stderr verbatim, so one
+ * extra line fails them. The parent re-execs this binary in a child
+ * whose stderr is a temp file. The child forces init with one
+ * trivial socket() call, so init runs with the backend active and a
+ * non-terminal stderr. The file must carry no banner line. The pin
+ * runs only in stages that set NETKRAFT_BACKEND. */
+static void test_tty_pin_child(void)
+{
+	/* One trivial shim call forces init. The notice fires there. */
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	assert(fd >= 0);
+	assert(close(fd) == 0);
+}
+
+static void run_tty_pin_child(char **argv)
+{
+	if (!getenv("NETKRAFT_BACKEND"))
+		return; /* passthrough stage: init writes no banner */
+
+	char path[] = "/tmp/netkraft-tty-pin-XXXXXX";
+	int logfd = mkstemp(path);
+	assert(logfd >= 0);
+
+	pid_t kid = fork();
+	assert(kid >= 0);
+	if (kid == 0) {
+		if (dup2(logfd, STDERR_FILENO) != STDERR_FILENO)
+			_exit(124);
+		close(logfd);
+		if (setenv("NETKRAFT_TEST_TTY_PIN", "1", 1) != 0)
+			_exit(125);
+		execv("/proc/self/exe", argv);
+		_exit(127); /* exec failed: loud failure for the parent */
+	}
+	close(logfd); /* the child owns the file through stderr now */
+	int st = 0;
+	assert(waitpid(kid, &st, 0) == kid);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		fprintf(stderr,
+		        "preload_test: ticket d47a674c43: banner pin child misbehaved: status=%d exited=%d code=%d signal=%d\n",
+		        st, WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+		        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+		assert(0);
+	}
+
+	/* Reopen fresh: the child shared the mkstemp fd through fork,
+	 * so its writes left the shared offset at the file end. */
+	int rfd = open(path, O_RDONLY);
+	assert(rfd >= 0);
+	char buf[4096];
+	ssize_t n = read(rfd, buf, sizeof(buf) - 1);
+	assert(n >= 0);
+	buf[n] = '\0';
+	assert(close(rfd) == 0);
+	assert(unlink(path) == 0);
+	assert(strstr(buf, "TCP-only") == NULL);
+}
+
 /* Repeat connect() state fidelity (ticket 200c00b5a2).
  *
  * Linux reports the state of the socket, not the state of the call. A
@@ -1342,9 +1403,18 @@ int main(int argc, char **argv)
 		test_ipv6_policy_child();
 		return 0;
 	}
+	/* Selected by run_tty_pin_child in the re-execed child. */
+	if (getenv("NETKRAFT_TEST_TTY_PIN")) {
+		test_tty_pin_child();
+		return 0;
+	}
 	/* Pin the IPv6 connect policy in a re-execed child, before this
 	 * process touches port 3000. */
 	run_ipv6_policy_child(argv);
+
+	/* Pin the init banner off a captured stderr, also before this
+	 * process touches port 3000. */
+	run_tty_pin_child(argv);
 
 	test_exact_bind_accept();
 	test_ipv6_bind_passthrough();

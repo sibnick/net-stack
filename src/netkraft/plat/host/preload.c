@@ -49,7 +49,10 @@
  * It tracks a candidate socket only for SOCK_STREAM. A SOCK_DGRAM
  * socket and any other socket family stay on the glibc path and the
  * kernel. When NETKRAFT_BACKEND is set, the shim reports this
- * boundary once at init with one line on stderr.
+ * boundary once at init with one line on stderr. The notice goes to a
+ * terminal stderr only. Daemons and captured streams stay clean. The
+ * README and this comment carry the documentation for non-interactive
+ * runs.
  */
 #define _GNU_SOURCE
 #undef _FORTIFY_SOURCE
@@ -423,9 +426,12 @@ static void resolve_syms(void)
 		parse_connect_targets(getenv("NETKRAFT_CONNECT_TARGETS"));
 		g_enabled = (g_port_count > 0 || g_target_count > 0) ? 1 : 0;
 		/* State the TCP-only boundary once (ticket 53ed4ab9d5).
-		 * UDP and other families pass through to the kernel. */
-		fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
-		      stderr);
+		 * UDP and other families pass through to the kernel.
+		 * Print only on a terminal stderr (ticket d47a674c43).
+		 * Captured tool stderr must stay clean. */
+		if (isatty(2))
+			fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
+			      stderr);
 	}
 	/* Reset shim state in a child forked after this init. Forks
 	 * before init carry no shim state to reset. */
