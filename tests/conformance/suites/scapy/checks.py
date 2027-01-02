@@ -1090,6 +1090,94 @@ def check_tfo_bad_cookie(net):
         raise CheckFail("connection after a forged cookie does not echo")
 
 
+def _tfo_send_ctrl(net, cmd):
+    net.send(UDP(sport=50190, dport=9) / Raw(load=cmd))
+
+
+def _tfo_wait_from_stack(net, dport, want, wait=3.0):
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        for f in net.answers(0.25):
+            t = f[TCP] if TCP in f else None
+            if t is not None and t.dport == dport and want(f):
+                return f
+    raise CheckFail(f"no stack frame to dport {dport} within {wait} s")
+
+
+def check_tfo_client_cookie_early(net):
+    """Client TFO Stage B wire pin [Ticket b11a904f5e]:
+    1) tfo_connect with cold cache emits SYN with empty kind-34 option.
+    2) SYN,ACK with 8-octet cookie caches it and completes the handshake.
+    3) Second tfo_connect emits SYN with the cached 8-octet kind-34 cookie
+       plus the early payload bytes on the SYN.
+    """
+    cookie = bytes((0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88))
+    dport = 50200
+    payload = b"hello-tfo-client"
+
+    net.mark_now()
+    _tfo_send_ctrl(net, f"tfo_connect {PEER_IP} {dport} {payload.decode()}".encode())
+    syn1 = _tfo_wait_from_stack(net, dport, lambda f: "S" in str(f[TCP].flags) and "A" not in str(f[TCP].flags))
+    opt1 = _tfo_opt(syn1)
+    if opt1 != b"":
+        raise CheckFail(f"first client SYN did not carry empty kind-34 request: {opt1!r}")
+    if len(syn1[TCP].payload) != 0:
+        raise CheckFail("first client SYN carried payload without cached cookie")
+    sport1 = syn1[TCP].sport
+    ciss1 = syn1[TCP].seq
+    net.send(net.tcp(dport, sport1, "SA", 7000, ciss1 + 1, options=[(34, cookie)]))
+    _tfo_wait_from_stack(net, dport, lambda f: "A" in str(f[TCP].flags))
+    _tfo_send_ctrl(net, b"close")
+    time.sleep(0.15)
+
+    net.mark_now()
+    _tfo_send_ctrl(net, f"tfo_connect {PEER_IP} {dport} {payload.decode()}".encode())
+    syn2 = _tfo_wait_from_stack(net, dport, lambda f: "S" in str(f[TCP].flags) and "A" not in str(f[TCP].flags))
+    opt2 = _tfo_opt(syn2)
+    if opt2 != cookie:
+        raise CheckFail(f"second client SYN did not carry cached cookie: got {opt2!r}")
+    got_early = bytes(syn2[TCP].payload)
+    if got_early != payload:
+        raise CheckFail(f"second client SYN early payload mismatch: got {got_early!r}")
+    sport2 = syn2[TCP].sport
+    ciss2 = syn2[TCP].seq
+    net.send(net.tcp(dport, sport2, "SA", 8000, ciss2 + 1 + len(payload)))
+    _tfo_wait_from_stack(net, dport, lambda f: "A" in str(f[TCP].flags))
+    _tfo_send_ctrl(net, b"close")
+
+
+def check_tfo_client_fallback(net):
+    """Client TFO one-shot RTO fallback [Ticket b11a904f5e]:
+    After earning a cookie, a blackholed TFO SYN retransmits once as a plain
+    SYN with no kind-34 option and no payload, and forgets the cookie.
+    """
+    cookie = bytes((0xAA, 0xBB, 0xCC, 0xDD, 0x10, 0x20, 0x30, 0x40))
+    dport = 50201
+    payload = b"fallback-early"
+
+    net.mark_now()
+    _tfo_send_ctrl(net, f"tfo_connect {PEER_IP} {dport} {payload.decode()}".encode())
+    syn1 = _tfo_wait_from_stack(net, dport, lambda f: "S" in str(f[TCP].flags) and "A" not in str(f[TCP].flags))
+    net.send(net.tcp(dport, syn1[TCP].sport, "SA", 9000, syn1[TCP].seq + 1, options=[(34, cookie)]))
+    _tfo_wait_from_stack(net, dport, lambda f: "A" in str(f[TCP].flags))
+    _tfo_send_ctrl(net, b"close")
+    time.sleep(0.15)
+
+    net.mark_now()
+    _tfo_send_ctrl(net, f"tfo_connect {PEER_IP} {dport} {payload.decode()}".encode())
+    syn2 = _tfo_wait_from_stack(net, dport, lambda f: "S" in str(f[TCP].flags) and "A" not in str(f[TCP].flags))
+    if _tfo_opt(syn2) != cookie or bytes(syn2[TCP].payload) != payload:
+        raise CheckFail("second SYN did not start as TFO with cookie + payload")
+    # Drop syn2 silently; wait for RTO fallback plain SYN.
+    net.mark_now()
+    syn_fb = _tfo_wait_from_stack(net, dport, lambda f: "S" in str(f[TCP].flags) and "A" not in str(f[TCP].flags), wait=4.0)
+    if _tfo_opt(syn_fb) is not None:
+        raise CheckFail(f"fallback SYN still carried kind-34 option: {_tfo_opt(syn_fb)!r}")
+    if len(syn_fb[TCP].payload) != 0:
+        raise CheckFail("fallback SYN still carried early payload")
+    _tfo_send_ctrl(net, b"close")
+
+
 CHECKS = {
     "baseline_echo": check_baseline_echo,
     "rst_offedge_challenge": check_rst_offedge_challenge,
@@ -1115,6 +1203,8 @@ CHECKS = {
     "tfo_no_cookie": check_tfo_no_cookie,
     "tfo_valid_cookie": check_tfo_valid_cookie,
     "tfo_bad_cookie": check_tfo_bad_cookie,
+    "tfo_client_cookie_early": check_tfo_client_cookie_early,
+    "tfo_client_fallback": check_tfo_client_fallback,
 }
 
 

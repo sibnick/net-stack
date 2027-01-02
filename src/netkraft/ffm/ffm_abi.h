@@ -23,9 +23,11 @@ extern "C" {
 #define NK_FFM_VERSION_6       6u
 #define NK_FFM_VERSION_7       7u
 #define NK_FFM_VERSION_8       8u
-#define NK_FFM_VERSION         NK_FFM_VERSION_8
+#define NK_FFM_VERSION_9       9u
+#define NK_FFM_VERSION         NK_FFM_VERSION_9
 #define NK_FFM_V7_SIZE         304u
 #define NK_FFM_V8_SIZE         320u
+#define NK_FFM_V9_SIZE         328u
 
 /* nk_udp_meta.flags bits */
 #define NK_UDP_META_TRUNC      1u /* out: datagram was longer than the buffer */
@@ -41,6 +43,7 @@ extern "C" {
 #define NK_IPV6_V6ONLY         26
 #define NK_IPPROTO_TCP         6  /* set_sockopt level (ticket 2fea09befc) */
 #define NK_TCP_FASTOPEN        23 /* Linux TCP_FASTOPEN, int backlog value */
+#define NK_TCP_FASTOPEN_CONNECT 30 /* Linux TCP_FASTOPEN_CONNECT, int flag */
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 
@@ -59,6 +62,7 @@ extern "C" {
  * v6 (248 bytes): v5 + pending_bytes slot 28 (8B).
  * v7 (304 bytes): v6 + UDP slots 29..35 (56B).
  * v8 (320 bytes): v7 + connect6/local_addr6 slots 36..37 (16B).
+ * v9 (328 bytes): v8 + connect_fastopen slot 38 (8B).
  */
 
 /* Per-datagram UDP metadata, 48 bytes. peer is the remote endpoint,
@@ -194,11 +198,21 @@ struct netkraft_ffm_abi {
 	 * wildcard answers the stack's configured v6 address. An
 	 * unknown descriptor reports -22. */
 	int (*local_addr6)(int fd, uint8_t *ip6, int *port);
+
+	/* connect_fastopen (v9 slot 38, ticket b11a904f5e): active open
+	 * with TCP Fast Open (RFC 7413). ip points to 4 bytes (IPv4 wire
+	 * order) or 16 bytes (IPv6 wire order) according to is_ipv6.
+	 * On cache hit with len > 0, sends SYN with cookie + early data
+	 * and returns accepted bytes (>= 0). On cache miss or len == 0,
+	 * sends SYN with empty kind-34 request and returns -115
+	 * (-EINPROGRESS). Errors return negative errno. */
+	int64_t (*connect_fastopen)(int fd, const uint8_t *ip, int is_ipv6,
+				    int port, const uint8_t *data, size_t len);
 };
 
 #ifndef __cplusplus
 _Static_assert(sizeof(struct nk_udp_meta) == 48, "nk_udp_meta must be 48 bytes");
-_Static_assert(sizeof(struct netkraft_ffm_abi) == NK_FFM_V8_SIZE, "v8 table must be 320 bytes");
+_Static_assert(sizeof(struct netkraft_ffm_abi) == NK_FFM_V9_SIZE, "v9 table must be 328 bytes");
 #endif
 
 /* Registers the caller's FFM callback table inside libnetkraft.

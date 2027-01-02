@@ -8,9 +8,9 @@ module netkraft.ffm.registry;
 import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
 import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V1_SIZE,
     NK_FFM_V2_SIZE, NK_FFM_V3_SIZE, NK_FFM_V4_SIZE, NK_FFM_V5_SIZE,
-    NK_FFM_V6_SIZE, NK_FFM_V7_SIZE, NK_FFM_V8_SIZE, NK_FFM_VERSION_1,
+    NK_FFM_V6_SIZE, NK_FFM_V7_SIZE, NK_FFM_V8_SIZE, NK_FFM_V9_SIZE, NK_FFM_VERSION_1,
     NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5,
-    NK_FFM_VERSION_6, NK_FFM_VERSION_7, NK_FFM_VERSION_8;
+    NK_FFM_VERSION_6, NK_FFM_VERSION_7, NK_FFM_VERSION_8, NK_FFM_VERSION_9;
 
 @safe @nogc nothrow:
 
@@ -99,10 +99,15 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
             copySize = NK_FFM_V7_SIZE;
             effVersion = NK_FFM_VERSION_7;
         }
-        else if (ops.version_ == 0 || ops.version_ == NK_FFM_VERSION_8)
+        else if (ops.version_ == NK_FFM_VERSION_8)
         {
             copySize = NK_FFM_V8_SIZE;
             effVersion = NK_FFM_VERSION_8;
+        }
+        else if (ops.version_ == 0 || ops.version_ == NK_FFM_VERSION_9)
+        {
+            copySize = NK_FFM_V9_SIZE;
+            effVersion = NK_FFM_VERSION_9;
         }
         else
         {
@@ -133,6 +138,8 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
             effVersion = NK_FFM_VERSION_7;
         else if (ops.structSize == NK_FFM_V8_SIZE)
             effVersion = NK_FFM_VERSION_8;
+        else if (ops.structSize == NK_FFM_V9_SIZE)
+            effVersion = NK_FFM_VERSION_9;
         else
         {
             atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
@@ -339,8 +346,8 @@ version (unittest)
         FfmAbiTable v6;
         assert(netkraft_ffm_register(&v6) == 0);
         got = netkraft_ffm_get_abi();
-        assert(got.version_ == NK_FFM_VERSION_8);
-        assert(got.structSize == NK_FFM_V8_SIZE);
+        assert(got.version_ == NK_FFM_VERSION_9);
+        assert(got.structSize == NK_FFM_V9_SIZE);
 
         assert(netkraft_ffm_format_addr(smallBuf.ptr, 3) == -1);
         immutable int len = netkraft_ffm_format_addr(smallBuf.ptr, smallBuf.length);

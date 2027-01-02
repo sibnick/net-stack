@@ -21,8 +21,8 @@ import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.time : nanosleep, timespec;
 import core.sys.posix.unistd : close, ftruncate, getpid, read, unlink, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC, NK_FFM_V7_SIZE,
-    NK_FFM_V8_SIZE, NK_FFM_VERSION_7, NK_FFM_VERSION_8, FfmUdpMeta,
-    NK_UDP_META_NOFLUSH, beToIpv4, ipv4ToBe, NK_IPPROTO_TCP, NK_TCP_FASTOPEN;
+    NK_FFM_V8_SIZE, NK_FFM_V9_SIZE, NK_FFM_VERSION_7, NK_FFM_VERSION_8, NK_FFM_VERSION_9,
+    FfmUdpMeta, NK_UDP_META_NOFLUSH, beToIpv4, ipv4ToBe, NK_IPPROTO_TCP, NK_TCP_FASTOPEN;
 
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
@@ -840,6 +840,24 @@ private extern (C) @trusted @nogc nothrow
         if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
             return HostFfmOps.connect6(g_rt.shards[s], g_rt.xdpQueues[s], fd, ip6, port, nowMs, 1);
         return HostFfmOps.connect6(g_rt.shards[s], g_rt.fdQueues[s], fd, ip6, port, nowMs, 1);
+    }
+
+    /// Starts an active TCP Fast Open connection (FFM v9 slot 38, ticket b11a904f5e).
+    long host_ffm_connect_fastopen(int fd, const(ubyte)* ip, int isV6, int port,
+            const(ubyte)* data, size_t len)
+    {
+        if (!g_rt.running)
+            return -22;
+        immutable int s = shardOfFd(fd);
+        if (s < 0)
+            return -22;
+        immutable ulong nowMs = rtClockMs();
+        g_rt.shards[s].setClockUs(rtClockUs());
+        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+            return HostFfmOps.connectFastOpen(g_rt.shards[s], g_rt.xdpQueues[s], fd,
+                    ip, isV6, port, data, len, nowMs, 1);
+        return HostFfmOps.connectFastOpen(g_rt.shards[s], g_rt.fdQueues[s], fd,
+                ip, isV6, port, data, len, nowMs, 1);
     }
 
     /// Reports the sticky per-fd error as a positive errno (FFM v5 slot
@@ -1952,6 +1970,9 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
         g_rt.shards[s].attachArpBus(&g_rt.arpBus);
         g_rt.shards[s].setCongestionAlgo(ccAlgo);
         g_rt.shards[s].setConnectTimeoutMs(connEstMs);
+        immutable ulong epSeed = monotonicNs() ^ (cast(ulong) getpid() * 2654435761UL)
+            ^ (cast(ulong) s * 40503UL);
+        g_rt.shards[s].table.setEphemeralSeed(cast(uint)(epSeed ^ (epSeed >> 16)));
         if (enableIpv6)
         {
             if (!g_rt.shards[s].initV6(icfg6))
@@ -2103,8 +2124,8 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
 
     FfmAbiTable ops;
     ops.magic = NK_FFM_MAGIC;
-    ops.version_ = NK_FFM_VERSION_8;
-    ops.structSize = cast(uint) NK_FFM_V8_SIZE;
+    ops.version_ = NK_FFM_VERSION_9;
+    ops.structSize = cast(uint) NK_FFM_V9_SIZE;
     ops.ping = &host_ffm_ping;
     ops.sumBytes = &host_ffm_sum_bytes;
     ops.clockMs = &host_ffm_clock_ms;
@@ -2142,6 +2163,7 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
     ops.getMtu = &host_ffm_get_mtu;
     ops.connect6 = &host_ffm_connect6;
     ops.localAddr6 = &host_ffm_local_addr6;
+    ops.connectFastOpen = &host_ffm_connect_fastopen;
 
     if (netkraft_ffm_register(&ops) != 0)
     {

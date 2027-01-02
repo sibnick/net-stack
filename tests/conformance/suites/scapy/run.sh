@@ -51,7 +51,8 @@ checks=(baseline_echo rst_offedge_challenge rst_edge_reset
         paws_old_drop paws_wrap_accept syn_flood
         pmtu_forged_quote frag_policy_pin icmp_redirect_ignore
         echo_reply_flood sack_panic_shape
-        tfo_no_cookie tfo_valid_cookie tfo_bad_cookie)
+        tfo_no_cookie tfo_valid_cookie tfo_bad_cookie
+        tfo_client_cookie_early tfo_client_fallback)
 
 rm -rf "${art}"
 mkdir -p "${art}"

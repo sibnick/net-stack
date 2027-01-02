@@ -10,7 +10,8 @@ import core.sys.posix.stdlib : setenv, unsetenv;
 import core.sys.posix.pthread : pthread_create, pthread_join, pthread_t;
 import core.sys.posix.time : nanosleep, timespec;
 import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V7_SIZE,
-    NK_FFM_V8_SIZE, NK_FFM_VERSION_7, NK_FFM_VERSION_8, FfmUdpMeta, ipv4ToBe;
+    NK_FFM_V8_SIZE, NK_FFM_V9_SIZE, NK_FFM_VERSION_7, NK_FFM_VERSION_8,
+    NK_FFM_VERSION_9, FfmUdpMeta, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_is_active;
 import netkraft.plat.host.shard_runtime : HostFfmOps,
     NK_HOST_BACKEND_LOOPBACK, NetkraftHostConfig,
@@ -72,8 +73,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
     assert(abi !is null);
     assert(abi.magic == NK_FFM_MAGIC);
-    assert(abi.version_ == NK_FFM_VERSION_8);
-    assert(abi.structSize == NK_FFM_V8_SIZE);
+    assert(abi.version_ == NK_FFM_VERSION_9);
+    assert(abi.structSize == NK_FFM_V9_SIZE);
 
     // Double init refused while running.
     assert(netkraft_host_init(&cfg) is null);
@@ -282,7 +283,7 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
 
     const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
     assert(abi !is null);
-    assert(abi.version_ == NK_FFM_VERSION_8);
+    assert(abi.version_ == NK_FFM_VERSION_9);
     assert(abi.socketUdp !is null && abi.bindAddr !is null && abi.connectAddr !is null);
     assert(abi.sendtoMeta !is null && abi.recvfromMeta !is null);
     assert(abi.setSockopt !is null && abi.getMtu !is null);
@@ -1429,18 +1430,17 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.close(cfd) == 0);
 }
 
-@("HostShardRuntime: set_sockopt accepts TCP_FASTOPEN on the existing v7 slot")
+@("HostShardRuntime: set_sockopt accepts TCP_FASTOPEN and v9 connect_fastopen works")
 @trusted unittest
 {
-    // Ticket 2fea09befc no-bump proof: TCP Fast Open rides the v7
-    // set_sockopt slot as a new accepted (level, opt) pair. The table
-    // layout is unchanged, so a v8 consumer sees the same 320 bytes
-    // and v7 consumers keep their byte-exact contract.
+    // Ticket 2fea09befc armed server TCP_FASTOPEN on set_sockopt.
+    // Ticket b11a904f5e adds NK_TCP_FASTOPEN_CONNECT (30) and v9 slot 38
+    // connect_fastopen (328 bytes total).
     netkraft_host_shutdown();
     scope (exit)
         netkraft_host_shutdown();
 
-    static assert(FfmAbiTable.sizeof == 320); // v8 layout, unchanged
+    static assert(FfmAbiTable.sizeof == 328);
     NetkraftHostConfig cfg;
     cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
     cfg.backend = NK_HOST_BACKEND_LOOPBACK;
@@ -1449,7 +1449,8 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
 
     const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
     assert(abi !is null);
-    assert(abi.version_ == NK_FFM_VERSION_8);
+    assert(abi.version_ == NK_FFM_VERSION_9);
+    assert(abi.connectFastOpen !is null);
 
     immutable int lfd = abi.socketTcp();
     assert(lfd >= 0);
@@ -1473,5 +1474,72 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.setSockopt(999999, 6, 23, &backlog, backlog.sizeof) == -22); // bad fd
     backlog = 1;
     assert(abi.setSockopt(lfd, 1, 2, &backlog, backlog.sizeof) == 0); // still REUSEADDR
+
+    // Re-arm TFO on listener and verify two-connection client TFO round-trip.
+    backlog = 4;
+    assert(abi.setSockopt(lfd, 6, 23, &backlog, backlog.sizeof) == 0);
+    static immutable ubyte[4] selfIp = [10, 88, 0, 2];
+    static immutable ubyte[5] earlyMsg = ['h', 'e', 'l', 'l', 'o'];
+    int[16] ev;
+
+    // Connection 1: cookie miss -> -EINPROGRESS (-115), earns cookie in SYN,ACK.
+    immutable int c1 = abi.socketTcp();
+    assert(c1 >= 0);
+    int one = 1;
+    assert(abi.setSockopt(c1, 6, 30, &one, one.sizeof) == 0);
+    assert(abi.connectFastOpen(c1, selfIp.ptr, 0, 4231, earlyMsg.ptr, earlyMsg.length) == -115);
+    bool c1Est = false;
+    int a1 = -1;
+    foreach (_; 0 .. 2000)
+    {
+        immutable int n = abi.pollEventsShard(0, ev.ptr, 8);
+        foreach (int k; 0 .. n)
+        {
+            if (ev[k * 2] == c1 && (ev[k * 2 + 1] & 2) != 0)
+                c1Est = true;
+            if (ev[k * 2] == lfd && (ev[k * 2 + 1] & 1) != 0 && a1 < 0)
+                a1 = abi.accept(lfd, null, null);
+        }
+        if (c1Est && a1 >= 0)
+            break;
+        sleepMs(1);
+    }
+    assert(c1Est && a1 >= 0);
+    assert(abi.close(c1) == 0);
+    assert(abi.close(a1) == 0);
+
+    // Connection 2: cookie hit -> returns earlyMsg.length (>= 0), server reads early data.
+    immutable int c2 = abi.socketTcp();
+    assert(c2 >= 0);
+    assert(abi.connectFastOpen(c2, selfIp.ptr, 0, 4231, earlyMsg.ptr, earlyMsg.length) == 5);
+    int a2 = -1;
+    ubyte[16] rx;
+    long got = -1;
+    foreach (_; 0 .. 2000)
+    {
+        immutable int n = abi.pollEventsShard(0, ev.ptr, 8);
+        foreach (int k; 0 .. n)
+        {
+            if (ev[k * 2] == lfd && (ev[k * 2 + 1] & 1) != 0 && a2 < 0)
+                a2 = abi.accept(lfd, null, null);
+        }
+        if (a2 >= 0)
+        {
+            got = abi.recv(a2, rx.ptr, rx.length);
+            if (got == 5)
+                break;
+        }
+        sleepMs(1);
+    }
+    assert(a2 >= 0 && got == 5 && rx[0 .. 5] == earlyMsg[]);
+
+    // Argument validation for v9 slot 38.
+    assert(abi.connectFastOpen(999999, selfIp.ptr, 0, 4231, null, 0) == -22);
+    assert(abi.connectFastOpen(c2, null, 0, 4231, null, 0) == -22);
+    assert(abi.connectFastOpen(c2, selfIp.ptr, 0, 70000, null, 0) == -22);
+    assert(abi.connectFastOpen(c2, selfIp.ptr, 0, 4231, null, 5) == -14);
+
+    assert(abi.close(c2) == 0);
+    assert(abi.close(a2) == 0);
     assert(abi.close(lfd) == 0);
 }
