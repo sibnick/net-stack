@@ -9,7 +9,9 @@ module netkraft.posix_shims;
 import netkraft.net.ipv4.arp : buildArpRequest;
 import netkraft.net.ipv4.dispatch : Ipv4Config, Ipv4Stack;
 import netkraft.meta.config : CongestionAlgo, RuntimeLimits, SocketLimits, TestLimits;
-import netkraft.net.classify : PolicyState;
+import netkraft.net.classify : PolicyState, generateTfoCookieDefault,
+    tfoCookieToBytes, tfoCookieFromBytes;
+import netkraft.net.flow_table : FlowTuple;
 import netkraft.net.tcp.endpoint : TcpEndpoint, TcpEndpointT;
 import netkraft.net.tcp.tcb : TCPTV_2MSL_TICKS, TCPTV_KEEP_INIT_TICKS;
 import netkraft.net.udp.endpoint : UdpEndpoint, UdpEndpointT, UDP_MAX_DATAGRAM, UDP_RX_QUEUE_LEN;
@@ -4942,4 +4944,389 @@ unittest
     assert(e.tbl.softError(cli) == SocketError.connRefused);
 
     assert(e.tbl.close(cli, 1056, txBuf[], txLen) == SocketError.ok);
+}
+
+/// Scans a frame's TCP option area for kind 34 (Fast Open). Returns the
+/// option Length, or 0 when absent. cookie carries the option value
+/// octets when present. (ticket 2fea09befc)
+private ubyte tfoOptOf(const(ubyte)[] f, out ubyte[8] cookie) pure @nogc nothrow
+{
+    cookie = 0;
+    immutable size_t ts = ETH_HLEN + IPV4_HLEN_MIN;
+    immutable size_t hlen = cast(size_t)(f[ts + 12] >> 4) * 4;
+    for (size_t o = ts + TCP_HLEN_MIN; o + 2 <= ts + hlen;)
+    {
+        immutable ubyte kind = f[o];
+        if (kind == 0)
+            break;
+        if (kind == 1)
+        {
+            o += 1;
+            continue;
+        }
+        immutable ubyte len = f[o + 1];
+        if (len < 2)
+            break;
+        if (kind == 34)
+        {
+            immutable size_t vlen = len - 2;
+            if (vlen > 0 && vlen <= 8)
+                cookie[0 .. vlen] = f[o + 2 .. o + 2 + vlen];
+            return len;
+        }
+        o += len;
+    }
+    return 0;
+}
+
+@(
+        "TCP Fast Open: request grants kind 34, valid cookie opens early, forgery and malformed fall back")
+unittest
+{
+    // Ticket 2fea09befc (RFC 7413 server stage): every branch of the
+    // listener arm answers with the exact wire shape the RFC demands.
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] f, r;
+    uint seq, ack;
+    ubyte flags;
+    ubyte[8] got;
+    int srv = listenSrv(e);
+    assert(srv >= 0);
+
+    // Option round trip on the table: unset reads 0, set reads back,
+    // 0 disables, a negative backlog is rejected.
+    assert(e.tbl.fastOpenBacklog(srv) == 0);
+    assert(e.tbl.setFastOpen(srv, 3) == SocketError.ok);
+    assert(e.tbl.fastOpenBacklog(srv) == 3);
+    assert(e.tbl.setFastOpen(srv, 0) == SocketError.ok);
+    assert(e.tbl.fastOpenBacklog(srv) == 0);
+    assert(e.tbl.setFastOpen(srv, -1) == SocketError.invalid);
+    assert(e.tbl.setFastOpen(srv, 3) == SocketError.ok);
+
+    immutable ulong t0 = 64_000UL; // cookie epoch 1
+
+    // (A) Cookie request: SYN with kind 34 Length 2. The SYN,ACK
+    // option area gains kind 34 Length 10 (RFC 7413 4.2.1), and the
+    // value equals the stateless cookie for this tuple and epoch.
+    static immutable ubyte[4] TFO_REQ = [34, 2, 1, 1];
+    size_t n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp,
+            30100, 80, 1000, 0, TCP_SYN, 16384, TFO_REQ[], null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], t0, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK) && ack == 1001);
+    assert(tfoOptOf(r[], got) == 10);
+    immutable FlowTuple tup1 = FlowTuple.fromBytes(e.localIp, 80, e.peerIp, 30100, IPPROTO_TCP);
+    assert(tfoCookieFromBytes(got[]) == generateTfoCookieDefault(tup1, t0));
+    assert(e.tbl.tfoStats.cookieIssued == 1);
+    int acc;
+    ubyte[4] pip;
+    ushort pp;
+    assert(e.tbl.accept(srv, acc, pip, pp) == SocketError.ok);
+    assert(pp == 30100);
+
+    // (B) Valid cookie + 64-octet request: early ESTABLISHED child.
+    // The SYN,ACK acknowledges the delivered octets and carries no
+    // cookie (RFC 7413 4.1.1.1), and the reader sees the data before
+    // the handshake's final ACK (the whole point of the stage).
+    immutable FlowTuple tup2 = FlowTuple.fromBytes(e.localIp, 80, e.peerIp, 30101, IPPROTO_TCP);
+    ubyte[8] cwire;
+    tfoCookieToBytes(generateTfoCookieDefault(tup2, t0), cwire);
+    ubyte[12] tfoOpt;
+    tfoOpt[0] = 34;
+    tfoOpt[1] = 10;
+    tfoOpt[2 .. 10] = cwire[];
+    tfoOpt[10] = 1;
+    tfoOpt[11] = 1;
+    ubyte[64] hello;
+    foreach (i, ref b; hello)
+        b = cast(ubyte)(i ^ 0x5A);
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30101,
+            80, 5000, 0, TCP_SYN, 16384, tfoOpt[], hello[], f[]);
+    assert(e.tbl.ingest(f[0 .. n], t0 + 1, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK) && ack == 5000 + 1 + 64);
+    assert(tfoOptOf(r[], got) == 0); // no cookie on a granted open
+    assert(e.tbl.accept(srv, acc, pip, pp) == SocketError.ok);
+    assert(pp == 30101);
+    TcpState st;
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.ESTABLISHED);
+    ubyte[300] buf;
+    size_t rn;
+    assert(e.tbl.recv(acc, buf[], rn) == SocketError.ok);
+    assert(rn == 64 && buf[0 .. 64] == hello[]);
+    assert(e.tbl.recv(acc, buf[], rn) == SocketError.wouldBlock);
+    assert(e.tbl.tfoStats.earlyAccepted == 1);
+    assert(e.tbl.tfoStats.earlyDataBytes == 64);
+
+    // (C) Forged cookie: the MAC does not authenticate this tuple.
+    // The stack completes the plain handshake, carries no option in
+    // the SYN,ACK, and discards the early data (RFC 7413 3.2.2).
+    static immutable ubyte[8] FORGED = [
+        0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33
+    ];
+    ubyte[12] forged;
+    forged[0] = 34;
+    forged[1] = 10;
+    forged[2 .. 10] = FORGED[];
+    forged[10] = 1;
+    forged[11] = 1;
+    ubyte[32] junk;
+    junk[] = 0x77;
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30102,
+            80, 7000, 0, TCP_SYN, 16384, forged[], junk[], f[]);
+    assert(e.tbl.ingest(f[0 .. n], t0 + 2, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK));
+    assert(tfoOptOf(r[], got) == 0);
+    assert(e.tbl.tfoStats.cookieRejected == 1);
+    assert(e.tbl.accept(srv, acc, pip, pp) == SocketError.ok);
+    assert(pp == 30102);
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.SYN_RECEIVED);
+    assert(e.tbl.recv(acc, buf[], rn) == SocketError.wouldBlock); // data dropped
+
+    // (D) Malformed kind 34 (odd Length): the option is ignored and
+    // the SYN rides the plain path. No grant, no early child.
+    static immutable ubyte[8] ODD_OPT = [34, 5, 1, 2, 3, 0, 1, 1];
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30103,
+            80, 9000, 0, TCP_SYN, 16384, ODD_OPT[], null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], t0 + 3, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK));
+    assert(tfoOptOf(r[], got) == 0);
+    assert(e.tbl.tfoStats.earlyAccepted == 1 && e.tbl.tfoStats.cookieRejected == 1);
+    assert(e.tbl.accept(srv, acc, pip, pp) == SocketError.ok);
+    assert(pp == 30103);
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.SYN_RECEIVED);
+
+    // (E) 32-bit-truncated cookie (Length 6): verifies on its high
+    // prefix (RFC 7413 4.1.1) and opens early with no data.
+    immutable FlowTuple tup5 = FlowTuple.fromBytes(e.localIp, 80, e.peerIp, 30104, IPPROTO_TCP);
+    ubyte[8] c5;
+    tfoCookieToBytes(generateTfoCookieDefault(tup5, t0), c5);
+    ubyte[8] truncOpt = [34, 6, 0, 0, 0, 0, 1, 1];
+    truncOpt[2 .. 6] = c5[0 .. 4];
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30104,
+            80, 1200, 0, TCP_SYN, 16384, truncOpt[], null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], t0 + 4, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK) && ack == 1201);
+    assert(e.tbl.accept(srv, acc, pip, pp) == SocketError.ok);
+    assert(pp == 30104);
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.ESTABLISHED);
+    assert(e.tbl.tfoStats.earlyAccepted == 2);
+
+    // (F) Per-connection cap: the SYN offers MSS 100 and carries 200
+    // octets. The child ring holds one MSS, and the SYN,ACK
+    // acknowledges only the delivered hundred octets. The client
+    // retransmits the rest once the connection is writable.
+    immutable FlowTuple tup6 = FlowTuple.fromBytes(e.localIp, 80, e.peerIp, 30105, IPPROTO_TCP);
+    ubyte[8] c6;
+    tfoCookieToBytes(generateTfoCookieDefault(tup6, t0), c6);
+    ubyte[16] mssOpt;
+    mssOpt[0] = 2;
+    mssOpt[1] = 4;
+    mssOpt[2] = 0;
+    mssOpt[3] = 100;
+    mssOpt[4] = 34;
+    mssOpt[5] = 10;
+    mssOpt[6 .. 14] = c6[];
+    mssOpt[14] = 1;
+    mssOpt[15] = 1;
+    ubyte[200] long200;
+    foreach (i, ref b; long200)
+        b = cast(ubyte)(i & 0xFF);
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30105,
+            80, 4000, 0, TCP_SYN, 16384, mssOpt[], long200[], f[]);
+    assert(e.tbl.ingest(f[0 .. n], t0 + 5, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK) && ack == 4000 + 1 + 100);
+    assert(e.tbl.accept(srv, acc, pip, pp) == SocketError.ok);
+    assert(pp == 30105);
+    assert(e.tbl.stateOf(acc, st) && st == TcpState.ESTABLISHED);
+    assert(e.tbl.recv(acc, buf[], rn) == SocketError.ok);
+    assert(rn == 100 && buf[0 .. 100] == long200[0 .. 100]);
+    assert(e.tbl.recv(acc, buf[], rn) == SocketError.wouldBlock);
+    assert(e.tbl.tfoStats.earlyDataBytes == 164);
+
+    // (G) A plain SYN with no kind 34 at all still rides the plain
+    // path (RFC 7413 4.1.1: the option is optional).
+    n = makeTcpFrame(e.localMac, e.localMac, e.peerIp, e.localIp, 30106, 80,
+            300, 0, TCP_SYN, 16384, null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], t0 + 6, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK));
+    assert(tfoOptOf(r[], got) == 0);
+    // (B), (E), and (F) opened early. (A) issued the one cookie.
+    assert(e.tbl.tfoStats.earlyAccepted == 3 && e.tbl.tfoStats.cookieIssued == 1);
+}
+
+@(
+        "TCP Fast Open: the table early-data budget drops the first SYN over the cap and recovers next window")
+unittest
+{
+    // Ticket 2fea09befc, shaped after the ICMP echo budget (ticket
+    // 3294993c24): early data flows until the table has taken
+    // TFO_EARLY_BUDGET_BYTES inside a window. The connection that
+    // crosses the cap still opens early, but its payload waits for
+    // the client retransmission, so one spoofed flood cannot push
+    // unbounded bytes into sockets. The table under test uses the
+    // runtime profile so dozens of connections fit the slot budget.
+    enum BLimits = SocketLimits(16, 64, 32, 16384, 16384, 256, false, 32);
+    static SocketTableT!BLimits big;
+    static Ipv4Stack bstack;
+    static UdpEndpointT!BLimits budp;
+    static TcpEndpointT!BLimits btcp;
+    Ipv4Config cfg;
+    cfg.localIp = ShimEnv.localIp;
+    cfg.netmask = [255, 255, 255, 0];
+    cfg.gateway = ShimEnv.peerIp;
+    cfg.localMac = ShimEnv.localMac;
+    assert(bstack.init(cfg));
+    bstack.arp.update(ShimEnv.localIp, ShimEnv.localMac, 1);
+    bstack.arp.update(ShimEnv.peerIp, ShimEnv.localMac, 1);
+    assert(big.link(&bstack, &budp, &btcp));
+
+    int srv = big.socket(SocketType.stream);
+    assert(srv >= 0);
+    assert(big.bind(srv, ShimEnv.localIp, 80) == SocketError.ok);
+    assert(big.listen(srv, 32) == SocketError.ok);
+    assert(big.setFastOpen(srv, 8) == SocketError.ok);
+
+    ubyte[1514] f, r;
+    uint seq, ack;
+    ubyte flags;
+    immutable ulong t0 = 128_000UL;
+    enum size_t PAY = 1400; // below the default MSS: full take each time
+    enum size_t FULL = SocketTableT!BLimits.TFO_EARLY_BUDGET_BYTES / PAY; // takes that fit
+    int accepted = 0, dropped = 0;
+    for (int i = 0; i < cast(int) FULL + 2; i++)
+    {
+        immutable ushort sport = cast(ushort)(31000 + i);
+        immutable FlowTuple tup = FlowTuple.fromBytes(ShimEnv.localIp, 80,
+                ShimEnv.peerIp, sport, IPPROTO_TCP);
+        ubyte[8] cw;
+        tfoCookieToBytes(generateTfoCookieDefault(tup, t0), cw);
+        ubyte[12] opt = [34, 10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+        opt[2 .. 10] = cw[];
+        ubyte[PAY] pay;
+        pay[] = cast(ubyte)(i & 0xFF);
+        size_t n = makeTcpFrameOpts(ShimEnv.localMac, ShimEnv.localMac,
+                ShimEnv.peerIp, ShimEnv.localIp, sport, 80,
+                cast(uint)(1000 + i), 0, TCP_SYN, 16384, opt[], pay[], f[]);
+        assert(big.ingest(f[0 .. n], t0 + cast(ulong) i, r[]) > 0);
+        tcpOf(r[], seq, ack, flags);
+        assert(flags == (TCP_SYN | TCP_ACK));
+        if (ack == 1000 + cast(uint) i + 1 + PAY)
+            accepted++;
+        else
+        {
+            // Over budget: the SYN,ACK acknowledges only the SYN, and
+            // the child opens with an empty ring.
+            assert(ack == 1000 + cast(uint) i + 1);
+            dropped++;
+        }
+        int acc;
+        ubyte[4] pip;
+        ushort pp;
+        assert(big.accept(srv, acc, pip, pp) == SocketError.ok);
+    }
+    assert(accepted == cast(int) FULL);
+    assert(dropped == 2);
+    assert(big.tfoStats.earlyDataBytes == FULL * PAY);
+    assert(big.tfoStats.earlyDataDropped == 2);
+    assert(big.tfoStats.earlyAccepted == FULL + 2);
+
+    // Next window (one second later): budget resets, data flows again.
+    immutable FlowTuple tupN = FlowTuple.fromBytes(ShimEnv.localIp, 80,
+            ShimEnv.peerIp, 31500, IPPROTO_TCP);
+    ubyte[8] cw;
+    tfoCookieToBytes(generateTfoCookieDefault(tupN, t0 + 2_000), cw);
+    ubyte[12] opt = [34, 10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+    opt[2 .. 10] = cw[];
+    ubyte[PAY] pay;
+    pay[] = 0xEE;
+    size_t n = makeTcpFrameOpts(ShimEnv.localMac, ShimEnv.localMac,
+            ShimEnv.peerIp, ShimEnv.localIp, 31500, 80, 5000, 0, TCP_SYN,
+            16384, opt[], pay[], f[]);
+    assert(big.ingest(f[0 .. n], t0 + 2_000, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(ack == 5000 + 1 + PAY);
+    assert(big.tfoStats.earlyDataBytes == FULL * PAY + PAY);
+
+    // The last dropped child still opened early with an empty ring:
+    // the connection is usable, only its first payload waits.
+    immutable ushort lastSport = cast(ushort)(31000 + FULL + 1);
+    int found = -1;
+    foreach (fd; srv + 1 .. srv + 60)
+    {
+        ubyte[4] lip;
+        ushort lp;
+        if (big.localOf(fd, lip, lp) && lp == 80)
+        {
+            ubyte[4] pip2;
+            ushort pp2;
+            if (big.peerOf(fd, pip2, pp2) && pp2 == lastSport)
+            {
+                found = fd;
+                break;
+            }
+        }
+    }
+    assert(found >= 0);
+    TcpState st;
+    assert(big.stateOf(found, st) && st == TcpState.ESTABLISHED);
+    ubyte[PAY] buf;
+    size_t rn;
+    assert(big.recv(found, buf[], rn) == SocketError.wouldBlock);
+}
+
+@("TCP Fast Open: the arm steps aside at cookie load level and resumes below it")
+unittest
+{
+    // Ticket 2fea09befc: load fallback. Past the cookie load level
+    // the listener answers handshakes the way the load-adaptive
+    // defense decides, and the Fast Open arm stays out of the way.
+    static ShimEnv e;
+    assert(e.setup());
+    ubyte[1514] f, r;
+    uint seq, ack;
+    ubyte flags;
+    ubyte[8] got;
+    int srv = listenSrv(e);
+    assert(srv >= 0);
+    assert(e.tbl.setFastOpen(srv, 4) == SocketError.ok);
+
+    static PolicyState pol;
+    immutable ubyte[16] key = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+        0xDD, 0xEE, 0xFF, 0x00
+    ];
+    pol = PolicyState.init;
+    pol.installKey(9, key);
+    pol.synCookieEnabled = true;
+    pol.setLoadLevel(3);
+    e.tbl.attachPolicy(&pol);
+
+    // Cookie load: a cookie-request SYN gets the stateless cookie
+    // handshake, not a Fast Open grant.
+    static immutable ubyte[4] TFO_REQ = [34, 2, 1, 1];
+    size_t n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp,
+            30300, 80, 1000, 0, TCP_SYN, 16384, TFO_REQ[], null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 700, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK));
+    assert(tfoOptOf(r[], got) == 0); // no kind 34 under cookie load
+    assert(pol.stats.synCookieSent == 1);
+    assert(e.tbl.tfoStats.cookieIssued == 0);
+
+    // Load relaxes: the Fast Open arm serves grants again.
+    pol.setLoadLevel(1);
+    n = makeTcpFrameOpts(e.localMac, e.localMac, e.peerIp, e.localIp, 30301,
+            80, 2000, 0, TCP_SYN, 16384, TFO_REQ[], null, f[]);
+    assert(e.tbl.ingest(f[0 .. n], 701, r[]) > 0);
+    tcpOf(r[], seq, ack, flags);
+    assert(flags == (TCP_SYN | TCP_ACK));
+    assert(tfoOptOf(r[], got) == 10);
+    assert(e.tbl.tfoStats.cookieIssued == 1);
 }

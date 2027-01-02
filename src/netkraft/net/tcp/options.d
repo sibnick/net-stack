@@ -26,6 +26,7 @@ enum ubyte TCPOPT_WS = 3; // window scale, RFC 1323
 enum ubyte TCPOPT_SACKOK = 4; // sack-permitted, RFC 2018
 enum ubyte TCPOPT_SACK = 5; // sack, RFC 2018
 enum ubyte TCPOPT_TS = 8; // timestamp, RFC 1323 / RFC 7323
+enum ubyte TCPOPT_TFO = 34; // TCP Fast Open cookie, RFC 7413 section 4.1.1
 
 /// Expected option lengths (RFC 1323 section 4.2.1, RFC 2018 section 3).
 enum ubyte TCPWS_LEN = 3;
@@ -64,6 +65,19 @@ struct RcvOptions
     bool wsIgnored; // present but malformed or above 14
     bool tsIgnored; // present but malformed (RFC 7323 4.2.3)
     bool sackIgnored; // present but malformed (RFC 2018 3)
+
+    // RFC 7413 section 4.1.1 Fast Open option, recorded verbatim for
+    // the listener arm (ticket 2fea09befc). A cookie of 8 octets or
+    // less lands in tfoCookie. A longer cookie records only its
+    // length, so verification fails and the SYN completes as a plain
+    // handshake. tfoIgnored marks an option whose length is not on
+    // the RFC grid (odd, or below 2): the scan ignores the option.
+    bool hasTfo; // kind 34 with a legal length (2 to 18, even)
+    bool tfoRequest; // Length 2: the peer asks for a cookie
+    bool tfoCookieSet; // cookie octets present in the option
+    ubyte tfoCookieLen; // cookie octet count on the wire, 1 to 16
+    ubyte[8] tfoCookie; // first 8 wire octets of the cookie
+    bool tfoIgnored; // kind 34 present with an invalid length
 
     /// True when the option bytes ended early on malformed data.
     bool stoppedEarly;
@@ -160,6 +174,27 @@ bool parseOptions(const(ubyte)[] opts, ref RcvOptions rcv) pure @nogc nothrow
             else
                 rcv.tsIgnored = true;
             break;
+        case TCPOPT_TFO: // RFC 7413 4.1.1 with erratum 4238: Length is even,
+            // 2 to 18, and the cookie is 0 or 4 to 16 octets. An option
+            // off that grid is ignored. It never stops the scan and
+            // never panics the parser (ticket 2fea09befc).
+            if (len >= 2 && (len & 1) == 0 && len <= 18)
+            {
+                immutable ubyte clen = cast(ubyte)(len - 2);
+                rcv.hasTfo = true;
+                if (clen == 0)
+                    rcv.tfoRequest = true;
+                else
+                {
+                    rcv.tfoCookieSet = true;
+                    rcv.tfoCookieLen = clen;
+                    if (clen <= 8)
+                        rcv.tfoCookie[0 .. clen] = o[2 .. len];
+                }
+            }
+            else
+                rcv.tfoIgnored = true;
+            break;
         default:
             break; // unknown kind: skip len bytes and keep scanning
         }
@@ -175,9 +210,8 @@ bool parseOptions(const(ubyte)[] opts, ref RcvOptions rcv) pure @nogc nothrow
 /// once it reaches `ageLimitTicks` (four minutes in model ticks).
 /// Returns true when the segment may be processed, and updates
 /// `recentSeq` / the window per the RFC when it is acceptable.
-bool pawsAccept(ref uint recentSeq, ref bool recentOpen, ref ulong recentOpenedAt,
-        bool hasTs, uint tsval, ulong nowTicks, ulong ageLimitTicks,
-        bool tsNegotiated = false, bool seqAllowsUpdate = true) pure @nogc nothrow
+bool pawsAccept(ref uint recentSeq, ref bool recentOpen, ref ulong recentOpenedAt, bool hasTs, uint tsval,
+        ulong nowTicks, ulong ageLimitTicks, bool tsNegotiated = false, bool seqAllowsUpdate = true) pure @nogc nothrow
 {
     if (!hasTs)
         return !tsNegotiated; // RFC 7323 3.2: drop when timestamps negotiated
@@ -561,4 +595,82 @@ unittest
     assert(scaleWindow(1000, 14) == 1000u << 14);
     assert(scaleWindow(65_535, 14) == 65_535u << 14); // 1073676288 fits
     assert(scaleWindow(1, 15) == 1u << 14); // capped at TCP_MAXWINSCALE
+}
+
+@("parseOptions records the RFC 7413 Fast Open option and ignores bad shapes")
+unittest
+{
+    // Ticket 2fea09befc: kind 34 never stops the scan and never
+    // panics the parser. Only lengths on the RFC grid (even, 2 to 18)
+    // carry meaning. Everything else records tfoIgnored.
+    RcvOptions rcv;
+
+    // A cookie request: Length 2, no value.
+    immutable ubyte[2] req = [34, 2];
+    assert(parseOptions(req[], rcv));
+    assert(rcv.hasTfo && rcv.tfoRequest && !rcv.tfoCookieSet && !rcv.tfoIgnored);
+
+    // A full 8-byte cookie records the octets verbatim.
+    immutable ubyte[10] full = [34, 10, 1, 2, 3, 4, 5, 6, 7, 8];
+    assert(parseOptions(full[], rcv));
+    assert(rcv.hasTfo && !rcv.tfoRequest && rcv.tfoCookieSet);
+    assert(rcv.tfoCookieLen == 8);
+    assert(rcv.tfoCookie[0 .. 8] == [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // A 32-bit-truncated cookie keeps its 4 octets (RFC 7413 4.1.1).
+    immutable ubyte[6] trunc = [34, 6, 9, 8, 7, 6];
+    assert(parseOptions(trunc[], rcv));
+    assert(rcv.tfoCookieSet && rcv.tfoCookieLen == 4);
+    assert(rcv.tfoCookie[0 .. 4] == [9, 8, 7, 6]);
+
+    // Off-grid lengths: odd, or over 18. The option is ignored and the
+    // scan continues to the next option.
+    immutable ubyte[8] oddLen = [34, 5, 1, 2, 3, 0, 1, 1];
+    assert(parseOptions(oddLen[], rcv)); // odd length
+    assert(!rcv.hasTfo && rcv.tfoIgnored);
+    immutable ubyte[20] big = [
+        34, 20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+    ];
+    assert(parseOptions(big[], rcv)); // Length 20 is off the grid
+    assert(!rcv.hasTfo && rcv.tfoIgnored);
+    // Even lengths on the grid but off the 32-bit cookie grid (6 and 7
+    // cookie octets) still record their length. Verification rejects.
+    immutable ubyte[8] mid = [34, 8, 1, 2, 3, 4, 5, 6];
+    assert(parseOptions(mid[], rcv));
+    assert(rcv.tfoCookieSet && rcv.tfoCookieLen == 6);
+    // A 16-octet cookie is legal on the wire but not ours: the parse
+    // records the length and the cookie stays unusable.
+    immutable ubyte[18] max16 = [
+        34, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+    ];
+    assert(parseOptions(max16[], rcv));
+    assert(rcv.tfoCookieSet && rcv.tfoCookieLen == 16 && !rcv.tfoIgnored);
+
+    // Misplaced kinds: after MSS and window scale, before NOPs, and as
+    // the final option. The scan keeps its RFC 793 shape either way.
+    immutable ubyte[17] mixed = [
+        2, 4, 5, 144, 3, 3, 7, 34, 10, 1, 1, 1, 1, 1, 1, 1, 1
+    ];
+    assert(parseOptions(mixed[], rcv));
+    assert(rcv.hasMss && rcv.hasWs && rcv.tfoCookieSet && rcv.tfoCookieLen == 8);
+    assert(!rcv.stoppedEarly);
+
+    // A kind 34 whose length claims bytes past the option area stops
+    // the scan exactly like every other kind (RFC 793 3.1): the area
+    // is untrustworthy from there on, and no panic follows.
+    immutable ubyte[6] spill = [34, 10, 1, 2, 3, 4];
+    assert(!parseOptions(spill[], rcv) || rcv.stoppedEarly);
+    assert(!rcv.tfoCookieSet);
+
+    // Two requests in one option area: the second overwrites. Nothing
+    // else in the header changes.
+    immutable ubyte[4] twoReq = [34, 2, 34, 2];
+    assert(parseOptions(twoReq[], rcv));
+    assert(rcv.hasTfo && rcv.tfoRequest);
+
+    // A kind 34 alone in a non-SYN segment parses the same way: the
+    // parser records, and only the listener arm acts on it.
+    immutable ubyte[10] lone = [34, 10, 5, 5, 5, 5, 5, 5, 5, 5];
+    assert(parseOptions(lone[], rcv));
+    assert(rcv.tfoCookieLen == 8);
 }

@@ -650,6 +650,164 @@ bool verifySynCookie(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
     return false;
 }
 
+// -- TCP Fast Open server cookies (ticket 2fea09befc, RFC 7413) ----------
+
+/// RFC 7413 section 4.1.1 grants cookie byte counts of 0, or 4 to 16 with
+/// an even option Length. A client may truncate the cookie to the nearest
+/// 32 bits, so a SYN carries 4 or 8 bytes. NetKraft issues the 8-byte
+/// size that Linux names TCP_FASTOPEN_COOKIE_SIZE.
+enum size_t TFO_COOKIE_SIZE = 8;
+
+/// Cookie epoch, the secret-rotation window. The cookie carries the
+/// 5-bit epoch. Verification accepts the current epoch and the previous
+/// one, so an issued cookie stays usable for one to two windows and
+/// dies with the rotation, like the SYN cookie epoch (ticket 3d4afcaed1).
+enum ulong TFO_COOKIE_EPOCH_MS = 64_000UL;
+
+/// Built-in secret for stacks with no installed policy key. RFC 7413
+/// section 5.4.1 asks for a secret the attacker does not know, so real
+/// deployments install a policy key. While the classifier holds one,
+/// cookie generation and verification use that key. This fixed value
+/// keeps keyless host gates and trace replay byte-deterministic, the
+/// same role the legacy ISN counter step plays in keyedIss.
+enum ubyte[16] TFO_DEFAULT_SECRET = [
+        0x46, 0x3a, 0x91, 0x2c, 0x8d, 0x57, 0xbe, 0x04, 0xa2, 0x66, 0x1f, 0x73,
+        0xcb, 0x90, 0x5e, 0xd8
+    ];
+
+/// Computes the 64-bit Fast Open cookie for one peer address at one key
+/// epoch. Domain-separated: `"NKTF"` (11 B) for IPv4, `"NK6T"` (23 B)
+/// for IPv6. The cookie binds the peer address, the listener port, and
+/// the epoch (RFC 7413 section 5.4.1). The high 5 bits carry the epoch.
+/// The low 59 bits carry the SipHash-2-4 MAC.
+ulong computeTfoCookie(const FlowTuple tuple, ubyte epoch5, const ref ubyte[16] key) pure @nogc nothrow
+{
+    ulong mac;
+    if (tuple.isIpv6)
+    {
+        ubyte[23] input6;
+        input6[0] = cast(ubyte) 'N';
+        input6[1] = cast(ubyte) 'K';
+        input6[2] = cast(ubyte) '6';
+        input6[3] = cast(ubyte) 'T';
+        input6[4 .. 20] = tuple.peerIp6[];
+        writeU16BE(input6[20 .. 22], tuple.localPort);
+        input6[22] = cast(ubyte)(epoch5 & 0x1F);
+        mac = sipHash24(input6[], key);
+    }
+    else
+    {
+        ubyte[11] input;
+        input[0] = cast(ubyte) 'N';
+        input[1] = cast(ubyte) 'K';
+        input[2] = cast(ubyte) 'T';
+        input[3] = cast(ubyte) 'F';
+        writeU32BE(input[4 .. 8], tuple.peerIp);
+        writeU16BE(input[8 .. 10], tuple.localPort);
+        input[10] = cast(ubyte)(epoch5 & 0x1F);
+        mac = sipHash24(input[], key);
+    }
+    return (cast(ulong)(epoch5 & 0x1F) << 59) | (mac & 0x07FF_FFFF_FFFF_FFFFUL);
+}
+
+/// Writes a cookie as wire octets: the 8-byte option value, big-endian
+/// first octet like every other multi-octet field in this stack.
+void tfoCookieToBytes(ulong cookie, ref ubyte[TFO_COOKIE_SIZE] outBytes) pure @nogc nothrow
+{
+    writeU64BE(outBytes[0 .. 8], cookie);
+}
+
+/// The current cookie epoch at nowMs.
+ubyte tfoCookieEpoch(ulong nowMs) pure @nogc nothrow
+{
+    return cast(ubyte)((nowMs / TFO_COOKIE_EPOCH_MS) & 0x1F);
+}
+
+/// Generates a Fast Open cookie for one peer at nowMs. The policy's
+/// preferred active key is the secret. With no active key the built-in
+/// default secret stands in.
+ulong generateTfoCookie(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
+        const FlowTuple tuple, ulong nowMs) pure @safe @nogc nothrow
+{
+    ubyte[16] key = TFO_DEFAULT_SECRET;
+    ushort keyId;
+    ubyte[16] policyKey;
+    if (policy.firstActiveKey(nowMs, keyId, policyKey))
+        key = policyKey;
+    return computeTfoCookie(tuple, tfoCookieEpoch(nowMs), key);
+}
+
+/// Generates a Fast Open cookie with the built-in default secret. A
+/// shard with no installed policy calls this, so the server stage
+/// serves cookies with zero configuration (ticket 2fea09befc).
+ulong generateTfoCookieDefault(const FlowTuple tuple, ulong nowMs) pure @nogc nothrow
+{
+    immutable ubyte[16] def = TFO_DEFAULT_SECRET;
+    return computeTfoCookie(tuple, tfoCookieEpoch(nowMs), def);
+}
+
+/// Reads the wire octets of a received cookie into the 64-bit form. A
+/// 4-byte truncated cookie lands in the high four octets, matching the
+/// client's truncation to the nearest 32 bits (RFC 7413 section 4.1.1).
+ulong tfoCookieFromBytes(const(ubyte)[] wire) pure @nogc nothrow
+{
+    ubyte[8] padded = 0;
+    immutable size_t n = wire.length < 8 ? wire.length : 8;
+    padded[0 .. n] = wire[0 .. n];
+    return readU64BE(padded[]);
+}
+
+/// Verifies a received cookie for one peer at nowMs. A 4-byte
+/// truncated cookie must match the high 32 bits of the current or the
+/// previous epoch. Accepting the previous epoch keeps a cookie issued
+/// just before a rotation usable, exactly like verifySynCookie.
+bool verifyTfoCookie(size_t MaxFlows)(const ref PolicyStateT!MaxFlows policy,
+        const FlowTuple tuple, ulong cookie, size_t wireLen, ulong nowMs) pure @safe @nogc nothrow
+{
+    immutable ubyte epoch5 = cast(ubyte)((cookie >> 59) & 0x1F);
+    immutable ubyte curEpoch = tfoCookieEpoch(nowMs);
+    immutable bool epochOk = (epoch5 == curEpoch) || (epoch5 == cast(ubyte)((curEpoch - 1) & 0x1F));
+    if (!epochOk)
+        return false;
+    // Only the full 8-byte and the 32-bit-truncated sizes are valid
+    // (RFC 7413 section 4.1.1: truncation rounds to 32 bits).
+    if (wireLen != 4 && wireLen != 8)
+        return false;
+    immutable ulong mask = wireLen == 4 ? 0xFFFF_FFFF_0000_0000UL : 0xFFFF_FFFF_FFFF_FFFFUL;
+    immutable ulong want = cookie & mask;
+    bool hasKey = false;
+    foreach (ref k; policy.keys)
+    {
+        if (!k.active || (k.expiresMs != 0 && nowMs >= k.expiresMs))
+            continue;
+        hasKey = true;
+        if (ctEq64(computeTfoCookie(tuple, epoch5, k.key) & mask, want))
+            return true;
+    }
+    if (hasKey)
+        return false;
+    // No active key: the generator used the default secret, so the
+    // verifier checks the same secret.
+    immutable ubyte[16] def = TFO_DEFAULT_SECRET;
+    return ctEq64(computeTfoCookie(tuple, epoch5, def) & mask, want);
+}
+
+/// Verifies with the built-in default secret. A shard with no installed
+/// policy calls this.
+bool verifyTfoCookieDefault(const FlowTuple tuple, ulong cookie, size_t wireLen, ulong nowMs) pure @nogc nothrow
+{
+    immutable ubyte epoch5 = cast(ubyte)((cookie >> 59) & 0x1F);
+    immutable ubyte curEpoch = tfoCookieEpoch(nowMs);
+    immutable bool epochOk = (epoch5 == curEpoch) || (epoch5 == cast(ubyte)((curEpoch - 1) & 0x1F));
+    if (!epochOk)
+        return false;
+    if (wireLen != 4 && wireLen != 8)
+        return false;
+    immutable ulong mask = wireLen == 4 ? 0xFFFF_FFFF_0000_0000UL : 0xFFFF_FFFF_FFFF_FFFFUL;
+    immutable ubyte[16] def = TFO_DEFAULT_SECRET;
+    return ctEq64(computeTfoCookie(tuple, epoch5, def) & mask, cookie & mask);
+}
+
 private ushort parseSynMssOption(const(ubyte)[] opts) pure @safe @nogc nothrow
 {
     size_t i = 0;
@@ -2264,4 +2422,125 @@ unittest
     ubyte[16] v2Tag;
     computeQuicRetryIntegrityTag(QUIC_VERSION_2, origDcid[], v2Body[], v2Tag);
     assert(v2Tag == v2Expected);
+}
+
+@("TCP Fast Open cookies bind address and port, expire by epoch, and reject forgeries")
+unittest
+{
+    // Ticket 2fea09befc: the cookie authenticates the peer address, so
+    // an off-path spoof cannot obtain early data. RFC 7413 section 5.
+    static PolicyState p;
+    p = PolicyState.init;
+    immutable ubyte[16] k1 = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10
+    ];
+    p.installKey(7, k1);
+    immutable ubyte[4] LOCAL_IP = [10, 0, 0, 5];
+    immutable ubyte[4] PEER_IP = [192, 168, 1, 2];
+    immutable FlowTuple tup = FlowTuple.fromBytes(LOCAL_IP, 80, PEER_IP, 51000);
+
+    immutable ulong t0 = 10_000UL;
+    immutable ulong cookie = generateTfoCookie(p, tup, t0);
+    // A full 8-byte cookie verifies for the same tuple.
+    assert(verifyTfoCookie(p, tup, cookie, 8, t0));
+    // The epoch rides in the top 5 bits and matches the issuing window.
+    assert(cast(ubyte)((cookie >> 59) & 0x1F) == tfoCookieEpoch(t0));
+
+    // A spoofed peer address never matches (RFC 7413 5.2).
+    immutable ubyte[4] otherPeer = [192, 168, 1, 3];
+    immutable FlowTuple wrongPeer = FlowTuple.fromBytes(LOCAL_IP, 80, otherPeer, 51000);
+    assert(!verifyTfoCookie(p, wrongPeer, cookie, 8, t0));
+    // A different listener port never matches (RFC 7413 5.4.1).
+    immutable FlowTuple wrongPort = FlowTuple.fromBytes(LOCAL_IP, 81, PEER_IP, 51000);
+    assert(!verifyTfoCookie(p, wrongPort, cookie, 8, t0));
+
+    // The 32-bit-truncated cookie verifies on its high prefix
+    // (RFC 7413 4.1.1). A truncated foreign cookie still fails.
+    assert(verifyTfoCookie(p, tup, cookie & 0xFFFF_FFFF_0000_0000UL, 4, t0));
+    assert(!verifyTfoCookie(p, wrongPeer, cookie & 0xFFFF_FFFF_0000_0000UL, 4, t0));
+    // A 6-byte cookie is on the wire grid but not on the 32-bit
+    // truncation grid: verification rejects it.
+    assert(!verifyTfoCookie(p, tup, cookie, 6, t0));
+
+    // Epoch expiry: the previous epoch stays valid, two rotations
+    // expire the cookie (the two-epoch window of verifySynCookie).
+    assert(verifyTfoCookie(p, tup, cookie, 8, t0 + TFO_COOKIE_EPOCH_MS));
+    assert(!verifyTfoCookie(p, tup, cookie, 8, t0 + 2 * TFO_COOKIE_EPOCH_MS));
+
+    // Key rotation: the old key lives through its grace window and
+    // dies after it. The new key issues cookies the verifier accepts.
+    immutable ubyte[16] k2 = [
+        0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA, 0xF9, 0xF8,
+        0xF7, 0xF6, 0xF5, 0xF4, 0xF3, 0xF2, 0xF1, 0xF0
+    ];
+    p.rotateKey(8, k2, 20_000UL, 30_000UL); // grace until 50_000
+    assert(verifyTfoCookie(p, tup, cookie, 8, 45_000UL));
+    assert(!verifyTfoCookie(p, tup, cookie, 8, 55_000UL));
+    immutable ulong fresh = generateTfoCookie(p, tup, 55_000UL);
+    assert(verifyTfoCookie(p, tup, fresh, 8, 55_000UL));
+}
+
+@("TCP Fast Open cookies are dual-stack and domain-separated")
+unittest
+{
+    // Ticket 2fea09befc with the lesson of 305218a85d: the v6 cookie
+    // must hash the real v6 addresses on its own domain tag, never
+    // collapse onto the v4 form.
+    immutable ubyte[16] v6Peer = [
+        0x20, 0x01, 0x0D, 0xB8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05
+    ];
+    immutable ubyte[16] v6Local = [
+        0x20, 0x01, 0x0D, 0xB8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+    ];
+    immutable FlowTuple tup6 = FlowTuple.fromV6Bytes(v6Local, 80, v6Peer, 51000);
+    immutable ulong t0 = 33_000UL;
+    immutable ulong c6 = generateTfoCookieDefault(tup6, t0);
+    assert(verifyTfoCookieDefault(tup6, c6, 8, t0));
+    assert(verifyTfoCookieDefault(tup6, c6 & 0xFFFF_FFFF_0000_0000UL, 4, t0));
+
+    // A different v6 peer fails.
+    ubyte[16] other = v6Peer;
+    other[15] = 0x06;
+    immutable FlowTuple tup6b = FlowTuple.fromV6Bytes(v6Local, 80, other, 51000);
+    assert(!verifyTfoCookieDefault(tup6b, c6, 8, t0));
+
+    // The same address pair rendered as v4 must not collide with the
+    // v6 cookie: the domain tags differ.
+    immutable ubyte[4] mapped = [32, 1, 13, 184];
+    immutable FlowTuple tup4 = FlowTuple.fromBytes(mapped, 80, mapped, 51000);
+    immutable ulong c4 = generateTfoCookieDefault(tup4, t0);
+    assert(verifyTfoCookieDefault(tup4, c4, 8, t0));
+    assert(c4 != c6);
+    assert(!verifyTfoCookieDefault(tup6, c4, 8, t0));
+
+    // Epoch expiry applies to v6 the same way.
+    assert(verifyTfoCookieDefault(tup6, c6, 8, t0 + TFO_COOKIE_EPOCH_MS));
+    assert(!verifyTfoCookieDefault(tup6, c6, 8, t0 + 2 * TFO_COOKIE_EPOCH_MS));
+}
+
+@("TCP Fast Open cookies fall back to the default secret with no policy key")
+unittest
+{
+    static PolicyState p;
+    p = PolicyState.init; // no keys installed
+    immutable ubyte[4] LOCAL_IP = [10, 0, 0, 5];
+    immutable ubyte[4] CLT_IP = [10, 0, 0, 9];
+    immutable FlowTuple tup = FlowTuple.fromBytes(LOCAL_IP, 7, CLT_IP, 40000);
+    immutable ulong t0 = 128_000UL;
+    immutable ulong cookie = generateTfoCookie(p, tup, t0);
+    assert(cookie == generateTfoCookieDefault(tup, t0));
+    assert(verifyTfoCookie(p, tup, cookie, 8, t0));
+    assert(verifyTfoCookieDefault(tup, cookie, 8, t0));
+
+    // The wire encoding is big-endian and round-trips through the
+    // reader, so the option bytes the SYN,ACK carries verify back.
+    ubyte[TFO_COOKIE_SIZE] wire;
+    tfoCookieToBytes(cookie, wire);
+    assert(tfoCookieFromBytes(wire[]) == cookie);
+    ubyte[4] trunc = wire[0 .. 4];
+    assert(tfoCookieFromBytes(trunc[]) == (cookie & 0xFFFF_FFFF_0000_0000UL));
+    assert(verifyTfoCookieDefault(tup, tfoCookieFromBytes(trunc[]), 4, t0));
 }

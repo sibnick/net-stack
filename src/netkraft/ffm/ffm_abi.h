@@ -34,6 +34,8 @@ extern "C" {
 #define NK_SOL_SOCKET          1
 #define NK_SO_REUSEADDR        2
 #define NK_SO_REUSEPORT        15
+#define NK_IPPROTO_TCP         6  /* set_sockopt level (ticket 2fea09befc) */
+#define NK_TCP_FASTOPEN        23 /* Linux TCP_FASTOPEN, int backlog value */
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 #define NK_FFM_READY_READABLE  1
@@ -160,7 +162,9 @@ struct netkraft_ffm_abi {
 	 * reports -11. */
 	int64_t (*recvfrom_meta)(int fd, uint8_t *buf, size_t len,
 				 struct nk_udp_meta *meta);
-	/* set_sockopt: NK_SOL_SOCKET/NK_SO_REUSEADDR (int value). Other
+	/* set_sockopt: NK_SOL_SOCKET/NK_SO_REUSEADDR (int value), and
+	 * NK_IPPROTO_TCP/NK_TCP_FASTOPEN (int backlog, ticket 2fea09befc:
+	 * the slot's contract grows, its layout does not). Other
 	 * options report -92 (-ENOPROTOOPT). */
 	int (*set_sockopt)(int fd, int level, int opt, const void *val, size_t len);
 	/* get_mtu: the IP MTU of the stack in bytes. */

@@ -44,6 +44,8 @@ enum ubyte NK_UDP_META_TRUNC = 1;
 enum int NK_SOL_SOCKET = 1;
 enum int NK_SO_REUSEADDR = 2;
 enum int NK_SO_REUSEPORT = 15;
+enum int NK_IPPROTO_TCP = 6; // set_sockopt level (ticket 2fea09befc)
+enum int NK_TCP_FASTOPEN = 23; // Linux TCP_FASTOPEN, int backlog
 
 /// Binary-compatible D mirror of `struct nk_udp_meta` in ffm_abi.h (48 bytes).
 extern (C) struct FfmUdpMeta
@@ -486,7 +488,8 @@ struct FfmShardOpsT(SocketLimits L)
         return cast(long) n;
     }
 
-    /// Socket options: SOL_SOCKET/SO_REUSEADDR only. Others report -92.
+    /// Socket options: SOL_SOCKET/SO_REUSEADDR and TCP/TCP_FASTOPEN.
+    /// Others report -92.
     static int setSockopt(ref SocketShardT!L shard, int fd, int level, int opt,
             const(void)* val, size_t len) @trusted
     {
@@ -503,6 +506,16 @@ struct FfmShardOpsT(SocketLimits L)
             if (val is null || len < int.sizeof)
                 return -22;
             return mapFfmSocketError(shard.table.setReusePort(fd, *cast(const(int)*) val != 0));
+        }
+        // TCP Fast Open (ticket 2fea09befc): the v7 set_sockopt slot
+        // gains an accepted (level, opt) pair. Linux arms the option
+        // with the backlog argument and clears it with 0. No new slot:
+        // the v7 table layout stays byte-exact.
+        if (level == NK_IPPROTO_TCP && opt == NK_TCP_FASTOPEN)
+        {
+            if (val is null || len < int.sizeof)
+                return -22;
+            return mapFfmSocketError(shard.table.setFastOpen(fd, *cast(const(int)*) val));
         }
         return -92; // -ENOPROTOOPT
     }

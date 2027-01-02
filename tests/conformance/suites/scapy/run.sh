@@ -50,7 +50,8 @@ checks=(baseline_echo rst_offedge_challenge rst_edge_reset
         bad_checksums malformed_ipv4 seq_overlap flag_edges
         paws_old_drop paws_wrap_accept syn_flood
         pmtu_forged_quote frag_policy_pin icmp_redirect_ignore
-        echo_reply_flood sack_panic_shape)
+        echo_reply_flood sack_panic_shape
+        tfo_no_cookie tfo_valid_cookie tfo_bad_cookie)
 
 rm -rf "${art}"
 mkdir -p "${art}"
@@ -62,6 +63,20 @@ for name in "${checks[@]}"; do
     ready="${art}/${name}.ready"
     trace="${art}/${name}.frames.jsonl"
     runner_log="${art}/${name}.runner.log"
+
+    # TCP Fast Open checks (ticket 2fea09befc) run against a runner
+    # with --tfo on the tcp-echo listener. Guest mode is out of scope
+    # for this stage: skip when the stack boots through NK_START.
+    tfo_args=()
+    case "${name}" in
+        tfo_*)
+            if [ -n "${NK_START:-}" ]; then
+                echo "SKIP scapy/${name} (guest mode: no Fast Open stage yet)"
+                continue
+            fi
+            tfo_args=(--tfo 4)
+            ;;
+    esac
 
     # One stack per check: slots, ghosts, and ARP state must not bleed
     # from one hostile probe set into the next. Guest mode boots a fresh
@@ -75,6 +90,7 @@ for name in "${checks[@]}"; do
             --netmask 255.255.255.0 --mac "${stack_mac}" \
             --gw "${peer_ip}" --speed 1 \
             --ready "${ready}" --trace "${trace}" \
+            ${tfo_args[@]+"${tfo_args[@]}"} \
             >"${runner_log}" 2>&1 &
         rpid=$!
     fi

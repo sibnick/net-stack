@@ -1425,3 +1425,50 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.ready(cfd) & 1); // readable: drain the error
     assert(abi.close(cfd) == 0);
 }
+
+@("HostShardRuntime: set_sockopt accepts TCP_FASTOPEN on the existing v7 slot")
+@trusted unittest
+{
+    // Ticket 2fea09befc no-bump proof: TCP Fast Open rides the v7
+    // set_sockopt slot as a new accepted (level, opt) pair. The table
+    // layout is unchanged, so a v8 consumer sees the same 320 bytes
+    // and v7 consumers keep their byte-exact contract.
+    netkraft_host_shutdown();
+    scope (exit)
+        netkraft_host_shutdown();
+
+    static assert(FfmAbiTable.sizeof == 320); // v8 layout, unchanged
+    NetkraftHostConfig cfg;
+    cfg.struct_size = cast(uint) NetkraftHostConfig.sizeof;
+    cfg.backend = NK_HOST_BACKEND_LOOPBACK;
+    cfg.queues = 1;
+    cfg.spin_us = 10;
+
+    const(FfmAbiTable)* abi = netkraft_host_init(&cfg);
+    assert(abi !is null);
+    assert(abi.version_ == NK_FFM_VERSION_8);
+
+    immutable int lfd = abi.socketTcp();
+    assert(lfd >= 0);
+    assert(abi.bind(lfd, 0, 4231) == 0);
+    assert(abi.listen(lfd, 8) == 0);
+
+    int backlog = 3;
+    // NK_IPPROTO_TCP=6, NK_TCP_FASTOPEN=23.
+    assert(abi.setSockopt(lfd, 6, 23, &backlog, backlog.sizeof) == 0);
+    backlog = 0; // Linux clears the option with 0
+    assert(abi.setSockopt(lfd, 6, 23, &backlog, backlog.sizeof) == 0);
+    backlog = 3;
+    assert(abi.setSockopt(lfd, 6, 23, null, backlog.sizeof) == -22); // -EINVAL
+    assert(abi.setSockopt(lfd, 6, 23, &backlog, 3) == -22); // short value
+    backlog = -1;
+    assert(abi.setSockopt(lfd, 6, 23, &backlog, backlog.sizeof) == -22);
+    // Unknown pairs keep the honest -ENOPROTOOPT answer.
+    backlog = 1;
+    assert(abi.setSockopt(lfd, 6, 1, &backlog, backlog.sizeof) == -92); // TCP_NODELAY
+    assert(abi.setSockopt(lfd, 1, 23, &backlog, backlog.sizeof) == -92); // wrong level
+    assert(abi.setSockopt(999999, 6, 23, &backlog, backlog.sizeof) == -22); // bad fd
+    backlog = 1;
+    assert(abi.setSockopt(lfd, 1, 2, &backlog, backlog.sizeof) == 0); // still REUSEADDR
+    assert(abi.close(lfd) == 0);
+}

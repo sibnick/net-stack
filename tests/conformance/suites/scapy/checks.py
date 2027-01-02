@@ -911,6 +911,185 @@ def check_sack_panic_shape(net):
         raise CheckFail("MSS-48 echo broke after the SACK shape")
 
 
+def _tfo_opt(f):
+    """The kind-34 (Fast Open) option value of a received frame as raw
+    octets, or None when absent. Read the option area of the raw TCP
+    header directly: this scapy build dissects kind 34 natively, and
+    its field split returns ints or tuples, not wire octets. The raw
+    bytes are the contract the stack wrote. [Ticket 2fea09befc]"""
+    t = f[TCP] if TCP in f else None
+    if t is None:
+        return None
+    raw = bytes(t)
+    doff = (raw[12] >> 4) * 4
+    if doff < 20:
+        return None
+    i = 20
+    end = min(doff, len(raw))
+    while i + 2 <= end:
+        kind = raw[i]
+        if kind == 0:
+            break
+        if kind == 1:
+            i += 1
+            continue
+        ln = raw[i + 1]
+        if ln < 2:
+            break
+        if kind == 34:
+            return raw[i + 2 : i + ln]
+        i += ln
+    return None
+
+
+def _tfo_wait(net, sport, want, wait=SETTLE):
+    """One stack frame on the probe's port that passes want(f),
+    ignoring late or duplicated frames from other connections.
+    [Ticket 2fea09befc]"""
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        for f in net.answers(0.3):
+            t = f[TCP] if TCP in f else None
+            if t is not None and t.dport == sport and want(f):
+                return f
+    raise CheckFail(f"no frame for sport {sport} within {wait} s")
+
+
+def _tfo_want(flags):
+    return lambda f: flags in str(f[TCP].flags)
+
+
+def _tfo_echo(net, sport, timeout=3.0):
+    """Echoed payload on sport, collected across the wait window.
+    answers() does not consume frames, so each sequence number is
+    counted once. After the first byte, keep draining briefly so a
+    burst split across frames reassembles. [Ticket 2fea09befc]"""
+    out = b""
+    seen = set()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for f in net.answers(0.3):
+            t = f[TCP] if TCP in f else None
+            if t is not None and t.dport == sport and len(t.payload) > 0:
+                if t.seq not in seen:
+                    seen.add(t.seq)
+                    out += bytes(t.payload)
+        if out:
+            deadline = min(deadline, time.time() + 0.6)
+    return out
+
+
+def check_tfo_no_cookie(net):
+    """Fast Open cookie request (RFC 7413 4.2.1): a SYN whose kind-34
+    option carries no value earns a SYN,ACK whose kind-34 option holds
+    an 8-octet cookie, and the connection behaves like any other. A
+    malformed kind-34 length is ignored: the SYN,ACK stays cookie-free.
+    [Ticket 2fea09befc]"""
+    net.mark_now()
+    net.send(net.tcp(50180, ECHO_PORT, "S", 1000, 0, options=[(34, b"")]))
+    syn = _tfo_wait(net, 50180, _tfo_want("SA"), wait=2.0)
+    grant = _tfo_opt(syn)
+    if grant is None or len(grant) != 8:
+        raise CheckFail(
+            f"SYN,ACK carries no 8-octet Fast Open cookie ({describe(syn)})"
+        )
+    iss = syn[TCP].seq
+    net.send(net.tcp(50180, ECHO_PORT, "A", 1001, iss + 1))
+    time.sleep(0.15)  # one service loop to accept the child
+    send_data(net, 50180, 1001, b"cookie-conn")
+    if _tfo_echo(net, 50180) != b"cookie-conn":
+        raise CheckFail("cookie-request connection did not echo normally")
+
+    # Malformed shape: Length 3 is odd, off the RFC 7413 erratum 4238
+    # grid. The option is ignored; the SYN,ACK answers without a
+    # cookie and the handshake proceeds.
+    net.send(net.tcp(50181, ECHO_PORT, "S", 2000, 0, options=[(34, b"\xaa")]))
+    syn2 = _tfo_wait(net, 50181, _tfo_want("SA"), wait=2.0)
+    if _tfo_opt(syn2) is not None:
+        raise CheckFail("malformed kind-34 option earned a cookie")
+    iss2 = syn2[TCP].seq
+    if syn2[TCP].ack != 2001:
+        raise CheckFail(f"malformed-option SYN,ACK acks early data: {syn2[TCP].ack}")
+    net.send(net.tcp(50181, ECHO_PORT, "A", 2001, iss2 + 1))
+    time.sleep(0.15)
+    send_data(net, 50181, 2001, b"malformed-ok")
+    if _tfo_echo(net, 50181) != b"malformed-ok":
+        raise CheckFail("malformed-option connection did not echo normally")
+
+
+def check_tfo_valid_cookie(net):
+    """Fast Open early open (RFC 7413 4.2.1): the earned cookie plus a
+    request on a fresh SYN opens the connection early. The SYN,ACK
+    acknowledges the delivered octets, carries no new cookie
+    (4.1.1.1), and the request echoes back. A Fast Open child is
+    readable before the final ACK, so the echo may ride ahead of it.
+    [Ticket 2fea09befc]"""
+    # Phase 1: earn the cookie on one connection.
+    net.mark_now()
+    net.send(net.tcp(50182, ECHO_PORT, "S", 1000, 0, options=[(34, b"")]))
+    syn = _tfo_wait(net, 50182, _tfo_want("SA"), wait=2.0)
+    grant = _tfo_opt(syn)
+    if grant is None or len(grant) != 8:
+        raise CheckFail(f"no Fast Open cookie to earn ({describe(syn)})")
+    iss1 = syn[TCP].seq
+    net.send(net.tcp(50182, ECHO_PORT, "A", 1001, iss1 + 1))
+    time.sleep(0.1)
+
+    # Phase 2: same peer address, fresh port, cookie + request on the
+    # SYN. The stack authenticates the cookie against the peer address.
+    payload = b"GET /tfo HTTP/1.0\r\n\r\nearly-data-payload-0123456789"
+    net.mark_now()
+    net.send(
+        net.tcp(50183, ECHO_PORT, "S", 5000, 0, payload=payload, options=[(34, grant)])
+    )
+    syn2 = _tfo_wait(net, 50183, _tfo_want("SA"), wait=2.0)
+    t2 = syn2[TCP]
+    if t2.ack != 5000 + 1 + len(payload):
+        raise CheckFail(
+            f"early SYN,ACK does not acknowledge the request: want "
+            f"ack={5000 + 1 + len(payload)}, got {t2.ack}"
+        )
+    if _tfo_opt(syn2) is not None:
+        raise CheckFail("granted open re-offered a cookie (RFC 7413 4.1.1.1)")
+    iss2 = t2.seq
+    # Keep the mark set at the early-SYN send: the echo may already be
+    # in the capture while the final ACK travels.
+    net.send(net.tcp(50183, ECHO_PORT, "A", 5001 + len(payload), iss2 + 1))
+    got = _tfo_echo(net, 50183)
+    if got != payload:
+        raise CheckFail(f"early request not echoed exactly: got {got!r}")
+
+
+def check_tfo_bad_cookie(net):
+    """Forged cookie (RFC 7413 3.2.2 / 5.2): a kind-34 cookie the
+    stack never issued completes the plain handshake, acknowledges
+    only the SYN, carries no option, and its early bytes are silently
+    discarded. The connection echoes only data that arrives for real.
+    [Ticket 2fea09befc]"""
+    payload = b"early-bytes-that-must-be-discarded!"
+    forged = bytes((0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33))
+    net.mark_now()
+    net.send(
+        net.tcp(50184, ECHO_PORT, "S", 9000, 0, payload=payload, options=[(34, forged)])
+    )
+    syn = _tfo_wait(net, 50184, _tfo_want("SA"), wait=2.0)
+    t = syn[TCP]
+    if t.ack != 9001:
+        raise CheckFail(f"forged cookie acknowledged the early data: ack={t.ack}")
+    if _tfo_opt(syn) is not None:
+        raise CheckFail("forged cookie earned a Fast Open grant")
+    iss = t.seq
+    net.mark_now()
+    net.send(net.tcp(50184, ECHO_PORT, "A", 9001, iss + 1))
+    # The discarded early data must not surface now the connection is
+    # open (the discard must have happened, not just the ack).
+    if _tfo_echo(net, 50184, timeout=1.5):
+        raise CheckFail("discarded early data surfaced after the handshake")
+    send_data(net, 50184, 9001, payload)
+    if _tfo_echo(net, 50184) != payload:
+        raise CheckFail("connection after a forged cookie does not echo")
+
+
 CHECKS = {
     "baseline_echo": check_baseline_echo,
     "rst_offedge_challenge": check_rst_offedge_challenge,
@@ -933,6 +1112,9 @@ CHECKS = {
     "icmp_redirect_ignore": check_icmp_redirect_ignore,
     "echo_reply_flood": check_echo_reply_flood,
     "sack_panic_shape": check_sack_panic_shape,
+    "tfo_no_cookie": check_tfo_no_cookie,
+    "tfo_valid_cookie": check_tfo_valid_cookie,
+    "tfo_bad_cookie": check_tfo_bad_cookie,
 }
 
 

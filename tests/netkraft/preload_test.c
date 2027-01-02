@@ -1951,6 +1951,114 @@ static void test_json_bad_config(void)
 	printf("preload_test: json-bad-config stage PASS\n");
 }
 
+/* TCP Fast Open preload stage (ticket 2fea09befc). The listener
+ * promotes, arms TCP_FASTOPEN through the setsockopt wrapper, and
+ * reads the backlog back through the getsockopt wrapper. A kernel
+ * client then completes a plain handshake against the armed listener
+ * and echoes a byte: the armed option must never disturb ordinary
+ * accepts, and an unknown TCP option keeps its ENOPROTOOPT answer.
+ * Selected by the Makefile stage on a veth pair. */
+#define NK_TFO_PORT 3007
+
+static void test_tcp_fastopen_stage(void)
+{
+	const char *lip = getenv("NETKRAFT_TEST_LOCAL_IP");
+	const char *pip = getenv("NETKRAFT_TEST_PEER_IP");
+	if (!lip || !pip)
+		return;
+
+	int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(lfd >= 0);
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(NK_TFO_PORT);
+	assert(inet_pton(AF_INET, lip, &sa.sin_addr) == 1);
+	assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	assert(listen(lfd, 16) == 0);
+
+	/* Option round trip on the promoted listener fd: unset reads 0,
+	 * the armed backlog reads back, and an unknown TCP option stays
+	 * honest. [Ticket 2fea09befc] */
+	int backlog = 0;
+	socklen_t blen = sizeof(backlog);
+	assert(setsockopt(lfd, IPPROTO_TCP, TCP_FASTOPEN, &backlog, sizeof(backlog)) == 0);
+	assert(getsockopt(lfd, IPPROTO_TCP, TCP_FASTOPEN, &backlog, &blen) == 0);
+	assert(backlog == 0);
+	backlog = 5;
+	assert(setsockopt(lfd, IPPROTO_TCP, TCP_FASTOPEN, &backlog, sizeof(backlog)) == 0);
+	backlog = -1;
+	assert(getsockopt(lfd, IPPROTO_TCP, TCP_FASTOPEN, &backlog, &blen) == 0);
+	assert(backlog == 5);
+	errno = 0;
+	backlog = 1;
+	assert(setsockopt(lfd, IPPROTO_TCP, 200, &backlog, sizeof(backlog)) == -1);
+	assert(errno == ENOPROTOOPT);
+
+	/* Kernel client over the veth: a plain SYN (no kind 34) meets the
+	 * armed listener, handshakes normally, and the child echoes one
+	 * byte back through the stack. */
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(cfd >= 0);
+	int rc = connect(cfd, (struct sockaddr *)&sa, sizeof(sa));
+	int err = errno;
+	assert(rc == 0 || (rc < 0 && err == EINPROGRESS));
+
+	int afd = -1;
+	int soerr = (rc == 0) ? 0 : EINPROGRESS;
+	for (int i = 0; i < 200 && soerr == EINPROGRESS; i++) {
+		struct pollfd pfds[2] = {
+			{ .fd = cfd, .events = POLLOUT | POLLERR | POLLHUP },
+			{ .fd = lfd, .events = POLLIN },
+		};
+		assert(poll(pfds, 2, 100) >= 0);
+		if (afd < 0 && (pfds[1].revents & POLLIN) != 0) {
+			afd = accept(lfd, NULL, NULL);
+			assert(afd >= 0 || errno == EAGAIN || errno == EWOULDBLOCK);
+		}
+		if ((pfds[0].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP)) != 0) {
+			socklen_t slen = sizeof(soerr);
+			assert(getsockopt(cfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+		}
+	}
+	if (soerr != 0)
+		fprintf(stderr, "preload_test: ticket 2fea09befc: connect to TFO listener %s:%u failed: %s\n",
+		        lip, NK_TFO_PORT, strerror(soerr));
+	assert(soerr == 0);
+	for (int i = 0; i < 100 && afd < 0; i++) {
+		afd = accept(lfd, NULL, NULL);
+		if (afd < 0)
+			usleep(100000);
+	}
+	assert(afd >= 0);
+
+	struct pollfd wp = { .fd = afd, .events = POLLOUT };
+	for (int i = 0; i < 100; i++) {
+		if (poll(&wp, 1, 100) > 0)
+			break;
+	}
+	assert(write(afd, "T", 1) == 1);
+
+	char ch = 0;
+	struct pollfd rp = { .fd = cfd, .events = POLLIN };
+	for (int i = 0; i < 100; i++) {
+		if (poll(&rp, 1, 100) > 0)
+			break;
+	}
+	assert(read(cfd, &ch, 1) == 1 && ch == 'T');
+
+	/* Clearing the option succeeds (Linux semantics: backlog 0). */
+	backlog = 0;
+	assert(setsockopt(lfd, IPPROTO_TCP, TCP_FASTOPEN, &backlog, sizeof(backlog)) == 0);
+
+	assert(close(cfd) == 0);
+	assert(close(afd) == 0);
+	assert(close(lfd) == 0);
+	printf("preload: ticket 2fea09befc: TCP Fast Open stage ok\n");
+}
+
 int main(int argc, char **argv)
 {
 	(void)argc;
@@ -1963,6 +2071,12 @@ int main(int argc, char **argv)
 	 * ee381e295a). */
 	if (getenv("NETKRAFT_TEST_V6_DIAL")) {
 		test_v6_dial_child();
+		return 0;
+	}
+	/* Selected by the Makefile TCP Fast Open stage (ticket
+	 * 2fea09befc). */
+	if (getenv("NETKRAFT_TEST_TFO")) {
+		test_tcp_fastopen_stage();
 		return 0;
 	}
 	/* Selected by run_tty_pin_child in the re-execed child. */
