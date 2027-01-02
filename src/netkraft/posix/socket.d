@@ -46,7 +46,9 @@ import core.atomic : MemoryOrder, atomicFetchAdd, atomicLoad, atomicStore, cas;
 import netkraft.meta.config : CongestionAlgo, DeterminizationPolicy, SocketLimits, TestLimits,
     RuntimeLimits, isValidPolicy, isValidSocketLimits, defaultPolicy, shouldAckImmediately;
 import netkraft.net.classify : ClassifyVerdict, PolicyState, generateKeyedIsn,
-    generateSynCookie, verifySynCookie;
+    generateSynCookie, verifySynCookie, generateTfoCookie,
+    generateTfoCookieDefault, verifyTfoCookie, verifyTfoCookieDefault,
+    tfoCookieToBytes, tfoCookieFromBytes;
 import netkraft.net.flow_steer : DEFAULT_FLOW_STEER_SEED, FlowSteerConfig, FlowSteerMode,
     MAX_FLOW_SHARDS, pickSteeredEphemeralPortWithConfig, shardForDirectionalFlow, shardForTuple;
 import netkraft.net.flow_table : FlowHashMap, FlowTuple, SlotFreeList, nextPow2AtLeast;
@@ -65,7 +67,7 @@ import netkraft.net.tcp.reassembly : ReassemblyBuf;
 import netkraft.net.tcp.congestion : BbrMode, CcAck, CcState, onAck, onDupAck, onTimeout;
 import netkraft.net.tcp.seq : SeqForeign, SeqLocal, recvAcceptable;
 import netkraft.net.tcp.tcb : RexmtTimer, RttInf, TCPTV_2MSL_TICKS, TCPTV_KEEP_INIT_TICKS,
-    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, TcpCb, UnitTimer, startRexmtTimer;
+    TCPTV_MIN_TICKS, TCPTV_RTOBASE_TICKS, TCP_MAXRXTSHIFT, TcpCb, UnitTimer, startRexmtTimer;
 import netkraft.net.udp.endpoint : UDP_EPHEMERAL_FIRST, UDP_EPHEMERAL_LAST,
     UDP_MAX_DATAGRAM, UdpEndpoint, UdpEndpointT, UdpPacket;
 import netkraft.net.wire.checksum : ipv6TransportChecksum, partialChecksumSeed,
@@ -88,6 +90,11 @@ enum int POSIX_MAX_UDP_SOCKETS = cast(int) TestLimits.maxUdp;
 /// Concurrent TCP descriptors for the default TestLimits profile,
 /// listeners and accepted children together.
 enum int POSIX_MAX_TCP_SOCKETS = cast(int) TestLimits.maxTcp;
+
+/// Placeholder for the unacknowledged SYN octet at sendq index zero.
+/// The model bridge prepends it when a Fast Open child queues send
+/// bytes before its SYN,ACK is acknowledged. [Ticket 2fea09befc]
+private immutable ubyte[1] MODEL_SYN_OCTET = [0];
 
 /// First descriptor of each family for TestLimits.
 enum int POSIX_FD_UDP_BASE = 0;
@@ -499,6 +506,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         size_t blHead;
         size_t blCount;
         size_t backlogLimit; // listen backlog capped at LISTEN_BACKLOG_MAX
+        // TCP Fast Open server state (ticket 2fea09befc, RFC 7413). A
+        // LISTEN slot records the setsockopt(TCP_FASTOPEN) backlog. A
+        // child slot may carry a cookie grant for its SYN,ACK option.
+        int tfoBacklog; // setsockopt backlog; 0 disables TFO on the slot
+        bool tfoPendingSet; // listener: cookie queued for the next child
+        ubyte[8] tfoPendingValue; // the queued grant cookie
+        bool tfoGrantCookie; // child: answer the SYN,ACK with a cookie
+        ubyte[8] tfoGrantValue; // cookie value the grant emits
+        bool tfoEarly; // child born from a valid cookie: SYN,ACK unacked
         ulong sinceMs; // connect start, for connectTimeout
         RexmtTimer tt_rexmt; // RTO timer (tcpcb field 1, tcb.d)
         UnitTimer tt_persist; // zero-window persist timer (tcb.d record)
@@ -693,6 +709,45 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// never fire and every multi-segment request waits out the full
     /// delayed-ACK timeout. [Ticket 09ca57b694]
     private DeterminizationPolicy ackPolicy_ = defaultPolicy;
+
+    /// TCP Fast Open counters for diagnostics and the security pins
+    /// (ticket 2fea09befc). The names mirror the PolicyStats cookie
+    /// counters so the two stateless defenses read alike.
+    struct TfoStats
+    {
+        ulong cookieIssued; // cookie grants emitted in SYN,ACK options
+        ulong earlyAccepted; // SYNs whose cookie verified; children spawned
+        ulong cookieRejected; // invalid or expired cookies; plain path taken
+        ulong earlyDataBytes; // early-data octets copied into child rings
+        ulong earlyDataDropped; // SYNs whose early data fell to budget
+    }
+
+    TfoStats tfoStats;
+
+    /// Early-data budget: TFO_EARLY_BUDGET_BYTES total per
+    /// TFO_EARLY_WINDOW_MS window in one table instance. A SYN whose
+    /// payload does not fit the remaining budget completes the plain
+    /// handshake and the data waits for the client retransmission. The
+    /// budget bounds what a spoofed flood can push into sockets under
+    /// RFC 7413 section 5, and it has the shape of the ICMP echo reply
+    /// budget. [Ticket 2fea09befc, ticket 3294993c24]
+    enum ulong TFO_EARLY_WINDOW_MS = 1_000UL;
+    enum size_t TFO_EARLY_BUDGET_BYTES = 65_536;
+    private ulong tfoEarlyWindowMs;
+    private size_t tfoEarlyWindowBytes;
+
+    private bool tfoBudgetTake(size_t bytes, ulong nowMs) pure
+    {
+        if (nowMs >= tfoEarlyWindowMs + TFO_EARLY_WINDOW_MS || nowMs < tfoEarlyWindowMs)
+        {
+            tfoEarlyWindowMs = nowMs;
+            tfoEarlyWindowBytes = 0;
+        }
+        if (tfoEarlyWindowBytes + bytes > TFO_EARLY_BUDGET_BYTES)
+            return false;
+        tfoEarlyWindowBytes += bytes;
+        return true;
+    }
 
     /// Base descriptor number owned by this table.
     int descriptorBase() const pure
@@ -1152,8 +1207,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 ubyte[4] zero4;
                 if (queueUdpPending(true, uslots[idx].endpointSlot, zero4, dstIp6,
-                        dstPort, data, nowMs, tos, ttl, bypassPmtu))
-                    return SocketError.ok;
+                        dstPort, data, nowMs, tos, ttl, bypassPmtu))                    return SocketError.ok;
                 return SocketError.wouldBlock;
             }
             return SocketError.messageTooBig;
@@ -1616,8 +1670,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.invalid;
         int fresh = udp_.bind(port, u.reusePort); // port 0 picks an ephemeral port
         if (fresh < 0)
-            return udp_.isPortInUse(port, u.reusePort)
-                ? SocketError.addrInUse : SocketError.full;
+            return udp_.isPortInUse(port, u.reusePort) ? SocketError.addrInUse : SocketError.full;
         if (u.endpointSlot >= 0)
             udp_.close(u.endpointSlot); // replace the implicit bind
         u.endpointSlot = fresh;
@@ -1677,6 +1730,35 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.blHead = 0;
         s.blCount = 0;
         return SocketError.ok;
+    }
+
+    /// setsockopt(TCP_FASTOPEN). Linux semantics: the backlog argument
+    /// arms the fast-open path on the slot, and 0 disables it. A
+    /// backlog above the listen backlog still arms the path. The child
+    /// queue itself stays capped by listen(2). The flag survives a
+    /// re-listen, exactly as it survives one on Linux.
+    /// [Ticket 2fea09befc]
+    SocketError setFastOpen(int fd, int backlog)
+    {
+        int idx;
+        if (!resolveTcp(fd, idx))
+            return SocketError.invalid;
+        if (backlog < 0)
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[idx];
+        s.tfoBacklog = backlog;
+        return SocketError.ok;
+    }
+
+    /// getsockopt(TCP_FASTOPEN): the armed backlog, or 0 when the
+    /// socket does not carry the option. -1 for a non-TCP descriptor.
+    /// [Ticket 2fea09befc]
+    int fastOpenBacklog(int fd)
+    {
+        int idx;
+        if (!resolveTcp(fd, idx))
+            return -1;
+        return tslots[idx].tfoBacklog;
     }
 
     /// connect(2). UDP records the default peer and binds a local
@@ -2027,8 +2109,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 {
                     ubyte[16] zero16;
                     if (queueUdpPending(false, u.endpointSlot, ip, zero16,
-                            port, data, nowMs, tos, ttl, bypassPmtu))
-                    {
+                            port, data, nowMs, tos, ttl, bypassPmtu))                    {
                         written = data.length;
                         return SocketError.ok;
                     }
@@ -3187,7 +3268,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
             if (d6.event == Ipv6RxEvent.deliverTcp)
                 return handleTcpV6(d6, nowMs, txFrameBuf);
-            if ((d6.event == Ipv6RxEvent.icmpv6ErrorRecv || d6.event == Ipv6RxEvent.pmtuUpdated)
+            if ((d6.event == Ipv6RxEvent.icmpv6ErrorRecv
+                    || d6.event == Ipv6RxEvent.pmtuUpdated)
                     && d6.icmpResult.origProtocol == IPPROTO_UDP)
             {
                 immutable int ep = udp_.findConnectedV6(d6.icmpResult.origSrcPort,
@@ -3697,7 +3779,6 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
     }
 
-
     /// Number of UDP datagrams currently held waiting on ARP/NDP.
     size_t udpPendingTxCount() const pure
     {
@@ -3711,10 +3792,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
     }
 
     /// Queues one UDP datagram for replay once its neighbor resolves.
-    private bool queueUdpPending(bool isIpv6, int endpointSlot,
-            const ref ubyte[4] dstIp, const ref ubyte[16] dstIp6,
-            ushort dstPort, const(ubyte)[] data, ulong nowMs,
-            ubyte tos = 0, ubyte ttl = 0, bool bypassPmtu = false)
+    private bool queueUdpPending(bool isIpv6, int endpointSlot, const ref ubyte[4] dstIp,
+            const ref ubyte[16] dstIp6, ushort dstPort, const(ubyte)[] data,
+            ulong nowMs, ubyte tos = 0, ubyte ttl = 0, bool bypassPmtu = false)
     {
         if (endpointSlot < 0 || data.length > UDP_MAX_DATAGRAM)
             return false;
@@ -3792,9 +3872,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (e.isIpv6)
             {
                 if (stack6_ !is null)
-                    ok = udp_.sendV6(*stack6_, e.endpointSlot, e.dstIp6, e.dstPort,
-                            e.data[0 .. e.length], nowMs, txFrameBuf, flen, pending,
-                            e.tos, e.ttl, e.bypassPmtu);
+                    ok = udp_.sendV6(*stack6_, e.endpointSlot, e.dstIp6,
+                            e.dstPort, e.data[0 .. e.length], nowMs, txFrameBuf,
+                            flen, pending, e.tos, e.ttl, e.bypassPmtu);
             }
             else if (stack_ !is null)
             {
@@ -3809,9 +3889,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 if (udpPendingCount == 0)
                     udpPendingReady = false;
                 txLen = flen;
-                txSeedPending = e.isIpv6
-                    ? (stack6_ !is null && stack6_.config.txChecksumOffload)
-                    : (stack_ !is null && stack_.config.txChecksumOffload);
+                txSeedPending = e.isIpv6 ? (stack6_ !is null
+                        && stack6_.config.txChecksumOffload) : (stack_ !is null
+                        && stack_.config.txChecksumOffload);
                 return true;
             }
             if (!pending)
@@ -3993,11 +4073,30 @@ struct SocketTableT(SocketLimits L = TestLimits)
             }
         }
         q.probe = probe;
+        // A Fast Open child (ticket 2fea09befc) can queue send bytes
+        // while its SYN,ACK is still unacknowledged. The model numbers
+        // the sendq from snd_una and drops the in-flight prefix, so
+        // its octet zero is the SYN octet. The child ring starts at
+        // the first data byte. Prepend one placeholder octet for the
+        // SYN to align both sides. A wrapped child ring would need a
+        // third sendq part, so the caller declines the model for that
+        // shape and reads the run off the ring directly.
+        if (!s.synAcked && q.sndq.length > 0 && q.sndq2.length == 0)
+        {
+            q.sndq2 = q.sndq;
+            q.sndq = MODEL_SYN_OCTET[];
+        }
         return q;
     }
 
     private bool modelSegment(ref TcpSlot s, ulong nowMs, bool probe, out ModelSegment ms)
     {
+        // Decline the model for a wrapped child ring behind an
+        // unacknowledged SYN. flushSegment then takes its direct ring
+        // fallback, which carries the same seq and bytes without the
+        // sendq bridge. [Ticket 2fea09befc]
+        if (!s.synAcked && s.txCount > 0 && s.txHead + s.txCount > s.txRing.length)
+            return false;
         ModelSockState q = makeModelSockState(s, nowMs, probe);
         return modelOutputSegmentForState(q, s.state, ms);
     }
@@ -4034,6 +4133,11 @@ struct SocketTableT(SocketLimits L = TestLimits)
         immutable bool isSyn = (flags & TCP_SYN) != 0;
         immutable ushort wnd = advertisedWindow(s, isSyn);
         immutable ubyte optWscale = (withOpts && isSyn) ? s.rcvScale : 0;
+        // A child holding a Fast Open cookie grant emits kind 34 in its
+        // SYN,ACK (ticket 2fea09befc, RFC 7413 4.2.1). Only the
+        // handshake SYN,ACK carries it. Data segments never do.
+        const(ubyte)[] tfoCookie = (withOpts && isSyn && (flags & TCP_ACK) != 0 && s.tfoGrantCookie) ? s
+            .tfoGrantValue[] : null;
         SegSend res;
         if (s.peerIsIpv6)
         {
@@ -4046,7 +4150,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (isZeroIp6(srcIp6))
                 srcIp6 = stack6_.config.localIp;
             res = buildTcpSegmentV6(srcIp6, s.peerIp6, s.localPort, s.peerPort,
-                    seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf, frameLen, optWscale);
+                    seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf,
+                    frameLen, optWscale, tfoCookie);
         }
         else
         {
@@ -4054,8 +4159,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (isWildcardIp(srcIp))
                 srcIp = stack_.config.localIp;
             res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
-                    seq, ack, flags, wnd, withOpts, data, gsoSize, nowMs,
-                    txFrameBuf, frameLen, &tslots[slotIndexOf(s)], optWscale); // the cache lives in the table slot
+                    seq, ack, flags, wnd, withOpts, data, gsoSize, nowMs, txFrameBuf,
+                    frameLen, &tslots[slotIndexOf(s)], optWscale, tfoCookie); // the cache lives in the table slot
         }
         // Ticket c2c1669fc1: commit-after-accept. With a shard sink
         // installed the table owns frame delivery: hand the built
@@ -4116,18 +4221,25 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private SegSend buildTcpSegment(const(ubyte)[4] srcIp, const(ubyte)[4] dstIp,
             ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
             bool withOpts, const(ubyte)[] data, ushort gsoSize, ulong nowMs, ubyte[] txFrameBuf,
-            out size_t frameLen, TcpSlot* macCache = null, ubyte optWscale = 0)
+            out size_t frameLen, TcpSlot* macCache = null, ubyte optWscale = 0,
+            const(ubyte)[] tfoCookie = null)
     {
         frameLen = 0;
         immutable size_t dataCap = gsoSize != 0 ? POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS
             : POSIX_TCP_MSS;
         if (data.length > dataCap)
             return SegSend.failed;
-        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) : 0;
+        immutable bool withTfo = tfoCookie.length == 8;
+        // The kind 34 grant adds NOP + option (10 octets) + NOP: 12
+        // octets, keeping the header on the 32-bit grid (ticket
+        // 2fea09befc).
+        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) + (withTfo ? 12 : 0) : 0;
         immutable size_t hlen = TCP_HLEN_MIN + optBytes;
         // Sized for a full GSO frame; the plain path only uses the
-        // head of it. [Ticket 81e97e63fb]
-        ubyte[TCP_HLEN_MIN + 8 + POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS] seg;
+        // head of it. [Ticket 81e97e63fb] The 20-octet option room
+        // covers MSS + window scale + the kind 34 grant (ticket
+        // 2fea09befc).
+        ubyte[TCP_HLEN_MIN + 20 + POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS] seg;
 
         TcpHeader th;
         th.srcPort(sp);
@@ -4158,6 +4270,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 seg[len + 2] = 3;
                 seg[len + 3] = optWscale > 14 ? 14 : optWscale;
                 len += 4;
+            }
+            if (withTfo)
+            {
+                seg[len + 0] = 1; // NOP align before kind 34
+                seg[len + 1] = 34; // RFC 7413 4.1.1 Fast Open cookie
+                seg[len + 2] = 10; // Length: 2 + 8 cookie octets
+                seg[len + 3 .. len + 11] = tfoCookie[];
+                seg[len + 11] = 1; // NOP pad to the 32-bit boundary
+                len += 12;
             }
         }
         seg[len .. len + data.length] = data[];
@@ -4238,14 +4359,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
     private SegSend buildTcpSegmentV6(const ref ubyte[16] srcIp6,
             const ref ubyte[16] dstIp6, ushort sp, ushort dp, uint seq, uint ack,
             ubyte flags, ushort wnd, bool withOpts, const(ubyte)[] data, ulong nowMs,
-            ubyte[] txFrameBuf, out size_t frameLen, ubyte optWscale = 0)
+            ubyte[] txFrameBuf, out size_t frameLen, ubyte optWscale = 0,
+            const(ubyte)[] tfoCookie = null)
     {
         frameLen = 0;
         if (stack6_ is null || data.length > POSIX_TCP6_MSS)
             return SegSend.failed;
-        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) : 0;
+        immutable bool withTfo = tfoCookie.length == 8;
+        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) + (withTfo ? 12 : 0) : 0;
         immutable size_t hlen = TCP_HLEN_MIN + optBytes;
-        ubyte[TCP_HLEN_MIN + 8 + POSIX_TCP6_MSS] seg;
+        ubyte[TCP_HLEN_MIN + 20 + POSIX_TCP6_MSS] seg;
 
         TcpHeader th;
         th.srcPort(sp);
@@ -4276,6 +4399,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 seg[len + 2] = 3;
                 seg[len + 3] = optWscale > 14 ? 14 : optWscale;
                 len += 4;
+            }
+            if (withTfo)
+            {
+                seg[len + 0] = 1; // NOP align before kind 34
+                seg[len + 1] = 34; // RFC 7413 4.1.1 Fast Open cookie
+                seg[len + 2] = 10; // Length: 2 + 8 cookie octets
+                seg[len + 3 .. len + 11] = tfoCookie[];
+                seg[len + 11] = 1; // NOP pad to the 32-bit boundary
+                len += 12;
             }
         }
         seg[len .. len + data.length] = data[];
@@ -4739,9 +4871,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         frameLen = 0;
         if (!s.synAcked)
         {
-            if (s.state == TcpState.SYN_RECEIVED)
+            if (s.state == TcpState.SYN_RECEIVED || (s.state == TcpState.ESTABLISHED && s.tfoEarly))
             {
-                // Child: the SYN,ACK is outstanding; repeat it.
+                // Child: the SYN,ACK is outstanding. Repeat it. A Fast
+                // Open child sits in ESTABLISHED before the handshake
+                // ACK lands (ticket 2fea09befc), so it joins the
+                // SYN_RECEIVED repeat here and re-emits the same
+                // SYN,ACK, cookie grant included.
                 return sendSlotSegment(s, TCP_SYN | TCP_ACK, s.sndNxt.raw - 1,
                         s.rcvNxt.raw, true, null, nowMs, txFrameBuf, frameLen);
             }
@@ -4817,6 +4953,41 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (s.rstPending)
             {
                 sendPendingRst(idx, nowMs, txFrameBuf, txLen);
+                return 1;
+            }
+            // A Fast Open child sits in ESTABLISHED while its SYN,ACK
+            // is unacked (ticket 2fea09befc). No model retransmit rule
+            // covers that state pair, so the shim repeats the SYN,ACK
+            // itself, backs off through the pinned BSD list, and drops
+            // the child at the TCP_MAXRXTSHIFT boundary the model
+            // enforces for handshake children.
+            if (s.tfoEarly && !s.synAcked && s.state == TcpState.ESTABLISHED)
+            {
+                immutable SegSend tfoRes = rexmitSlot(*s, nowMs, txFrameBuf, flen);
+                if (tfoRes == SegSend.sinkBusy)
+                {
+                    txLen = 0;
+                    if (sinkBusyTimedOut(*s, nowMs))
+                    {
+                        dropTimedOut(idx);
+                        return 1;
+                    }
+                    s.tt_rexmt.arm(s.tt_rexmt.mode, s.tt_rexmt.shift,
+                            nowMs + POSIX_TX_BUSY_RETRY_MS);
+                    noteDeadline(s.tt_rexmt.deadline);
+                    syncTimerBit(idx);
+                    return 1;
+                }
+                txLen = flen;
+                if (s.tt_rexmt.shift >= TCP_MAXRXTSHIFT)
+                {
+                    dropTimedOut(idx);
+                    return 1;
+                }
+                startRexmtTimer(s.tt_rexmt, ri, RexmtMode.RexmtSyn,
+                        cast(ubyte)(s.tt_rexmt.shift + 1), nowMs);
+                noteDeadline(s.tt_rexmt.deadline);
+                syncTimerBit(idx);
                 return 1;
             }
             ModelSockState q = makeModelSockState(*s, nowMs, false);
@@ -5565,6 +5736,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         }
         c.used = true;
         c.state = TcpState.SYN_RECEIVED;
+        // A cookie grant queued by the Fast Open arm on a cookie-request
+        // SYN rides to this child's SYN,ACK option (ticket 2fea09befc).
+        // The listener consumes one grant per request.
+        if (s.tfoPendingSet)
+        {
+            c.tfoGrantCookie = true;
+            c.tfoGrantValue = s.tfoPendingValue;
+            s.tfoPendingSet = false;
+        }
         c.localIp = s.localIp;
         c.localPort = s.localPort;
         writeU16BE(c.peerIp[0 .. 2], cast(ushort)(childFs.peerIp >> 16));
@@ -5719,6 +5899,104 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return flen;
     }
 
+    /// Opens an ESTABLISHED child descriptor directly from a SYN whose
+    /// Fast Open cookie verified (ticket 2fea09befc, RFC 7413). The
+    /// cookie authenticates the peer address, so the child may exist and
+    /// carry the SYN data in its receive ring before the handshake's
+    /// final ACK arrives. Unlike a cookie-completed child, this child
+    /// has an outstanding SYN,ACK: synAcked stays false and the
+    /// retransmit arm repeats the SYN,ACK until the ACK lands or the
+    /// establishment clock gives up.
+    ///
+    /// data is the caller-capped prefix of the SYN payload: the
+    /// one-MSS per-connection cap and the table early-data budget are
+    /// already applied. The SYN,ACK acknowledges the delivered octets,
+    /// so the client retransmits only what the caps left out.
+    private size_t spawnTfoChild(int listenIdx, const ref Ipv4Header ipHdr,
+            const ref TcpHeader th, const(ubyte)[] data, ulong nowMs,
+            ubyte[] txFrameBuf, bool isV6, ubyte[16] localIp6,
+            ubyte[16] peerIp6, const FlowTuple tuple)
+    {
+        TcpSlot* s = &tslots[listenIdx];
+        immutable int childIdx = findFreeTcpIdx();
+        if (childIdx < 0)
+            return 0;
+        TcpSlot* c = &tslots[childIdx];
+        *c = TcpSlot.init;
+        if (!acquireRings(*c))
+        {
+            tcpFree.release(childIdx);
+            return 0;
+        }
+        c.used = true;
+        c.state = TcpState.ESTABLISHED;
+        c.tfoEarly = true;
+        c.localIp = s.localIp;
+        c.localPort = s.localPort;
+        c.peerIp = ipHdr.srcAddr;
+        c.peerPort = th.srcPort();
+        c.hasPeer = true;
+        if (isV6)
+        {
+            c.isIpv6 = true;
+            c.peerIsIpv6 = true;
+            c.localIp6 = localIp6;
+            c.peerIp6 = peerIp6;
+        }
+        else if (s.isIpv6)
+        {
+            c.isIpv6 = true;
+            c.localIp6 = s.localIp6;
+        }
+        // The RFC 1948 keyed seed of the passive open (ticket
+        // 3d4afcaed1): the same tuple hashes to the same ISN.
+        c.iss = keyedIss(tuple, nowMs);
+        c.sndUna = SeqLocal(c.iss);
+        c.sndNxt = SeqLocal(c.iss + 1);
+        c.rcvNxt = SeqForeign(th.seqNum() + 1); // the SYN occupied one number
+        c.sndWnd = th.window();
+        // The SYN that opened this child is its first window image, as
+        // in spawnPassiveChild (ticket deffa899f5).
+        c.sndWl1 = th.seqNum() + 1;
+        c.sndWl2 = c.iss;
+        c.sndWlValid = true;
+        c.sinceMs = nowMs;
+        addPortRef(c.localPort);
+        if (isV6)
+            tcpConnMap.insert(connKey6(c.localIp6, c.localPort, c.peerIp6, c.peerPort), childIdx);
+        else
+            tcpConnMap.insert(connKey(c.localIp, c.localPort, c.peerIp, c.peerPort), childIdx);
+        ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) childIdx);
+        if (rb !is null)
+            rb.reset(c.rcvNxt);
+        if (data.length > 0 && rb !is null)
+        {
+            immutable size_t free = c.rxRing.length > c.rxCount ? c.rxRing.length - c.rxCount : 0;
+            RxRingSink sink;
+            sink.slot = &tslots[childIdx];
+            rb.insert(c.rcvNxt, data, cast(uint) free, &sink.put);
+            c.rcvNxt = rb.rcvNxt;
+        }
+        size_t flen;
+        immutable SegSend synAckRes = sendSlotSegment(*c, TCP_SYN | TCP_ACK,
+                c.iss, c.rcvNxt.raw, true, null, nowMs, txFrameBuf, flen);
+        armShimRexmt(c.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
+        noteDeadline(c.tt_rexmt.deadline);
+        if (synAckRes == SegSend.sinkBusy)
+        {
+            c.synBusyRetry = true;
+            armTxBusyRetry(*c, nowMs);
+        }
+        c.tt_keep.arm(nowMs + POSIX_KEEP_IDLE_MS);
+        noteDeadline(nowMs + POSIX_KEEP_IDLE_MS);
+        syncTimerBit(childIdx);
+        s.backlog[(s.blHead + s.blCount) & LISTEN_BACKLOG_MASK] = childIdx;
+        s.blCount += 1;
+        markEvent(FD_TCP_BASE + slotIndexOf(*s)); // backlog grew
+        markEvent(FD_TCP_BASE + childIdx); // the child may already be readable
+        return flen;
+    }
+
     /// Picks the seq, ack, and flags fields for the reset that answers
     /// a segment that matches no connection, or a non-SYN or
     /// ACK-bearing input at a listener (tickets a88e963834 and
@@ -5851,6 +6129,96 @@ struct SocketTableT(SocketLimits L = TestLimits)
         // LISTEN: under loadLevel >= 2 with synCookieEnabled, gate SYNs and cookie ACKs statelessly.
         if (isListener)
         {
+            // TCP Fast Open server arm (ticket 2fea09befc, RFC 7413).
+            // Like the cookie gate below, this is an explicit extension
+            // arm beside the generated Netsem transitions: the pinned
+            // model does not synthesize option kind 34. The arm acts on
+            // a bare SYN that lands on a listener armed with
+            // setsockopt(TCP_FASTOPEN). Past the cookie load level the
+            // arm steps aside, so the plain or cookie handshake answers
+            // exactly as the load-adaptive cookie listener decides.
+            // RFC 7413 4.1.1: a Fast Open option outside a SYN is
+            // ignored. Only this bare-SYN test reads the parse.
+            if (s.tfoBacklog > 0 && th.isSyn() && !th.isAck() && !th.isFin()
+                    && !(policy_ !is null && policy_.loadLevel >= 2))
+            {
+                auto tfoTuple = isV6 ? connKey6(v6Local, th.dstPort(), v6Peer, th.srcPort()) : connKey(ipHdr.dstAddr,
+                        th.dstPort(), ipHdr.srcAddr, th.srcPort());
+                // One grant per request SYN. A stale grant must never
+                // ride a later child: clear before this SYN's decision
+                // (ticket 2fea09befc).
+                s.tfoPendingSet = false;
+                if (ro.tfoRequest)
+                {
+                    // A cookie request: the plain model spawn below
+                    // opens the child, and the child answers the SYN,ACK
+                    // with the stateless cookie (RFC 7413 4.2.1). The
+                    // grant rides the listener slot through the spawn.
+                    // One SYN, one grant.
+                    immutable ulong grant = policy_ !is null ? generateTfoCookie(*policy_,
+                            tfoTuple, nowMs) : generateTfoCookieDefault(tfoTuple, nowMs);
+                    tfoCookieToBytes(grant, s.tfoPendingValue);
+                    s.tfoPendingSet = true;
+                    tfoStats.cookieIssued += 1;
+                }
+                else if (ro.tfoCookieSet)
+                {
+                    // The parser keeps at most 8 cookie octets. Longer
+                    // cookies record their length only, and length
+                    // verification rejects them (RFC 7413 4.1.1).
+                    immutable size_t wireLen = ro.tfoCookieLen;
+                    immutable size_t kept = wireLen > 8 ? 8 : wireLen;
+                    immutable ulong cookie = tfoCookieFromBytes(ro.tfoCookie[0 .. kept]);
+                    immutable bool cookieOk = policy_ !is null ? verifyTfoCookie(*policy_,
+                            tfoTuple, cookie, ro.tfoCookieLen, nowMs) : verifyTfoCookieDefault(tfoTuple,
+                            cookie, ro.tfoCookieLen, nowMs);
+                    if (!cookieOk)
+                    {
+                        // Invalid or expired cookie: complete the normal
+                        // handshake and discard the early data
+                        // (RFC 7413 3.2.2). The model path below answers
+                        // the SYN, and it never carries the SYN payload
+                        // into the child.
+                        tfoStats.cookieRejected += 1;
+                    }
+                    else
+                    {
+                        // A full queue or slot exhaustion is not a cookie
+                        // failure: the plain path below answers exactly as
+                        // it answers any SYN over the backlog.
+                        if (s.blCount >= s.backlogLimit)
+                            purgeDeadBacklog(s);
+                        if (s.blCount < s.backlogLimit)
+                        {
+                            // The per-connection cap is one MSS: the SYN
+                            // payload above the negotiated (or family
+                            // default) MSS leaves the early path and waits
+                            // for the client retransmission, so the child
+                            // ring keeps its ordinary flow-control shape.
+                            immutable ushort tfoMss = ro.hasMss ? ro.mss
+                                : cast(ushort)(isV6 ? POSIX_TCP6_MSS : POSIX_TCP_MSS);
+                            size_t take = data.length < tfoMss ? data.length : tfoMss;
+                            if (take > 0 && !tfoBudgetTake(take, nowMs))
+                            {
+                                tfoStats.earlyDataDropped += 1;
+                                take = 0;
+                            }
+                            immutable size_t flen = spawnTfoChild(idx, ipHdr, th, data[0 .. take],
+                                    nowMs, txFrameBuf, isV6, v6Local, v6Peer, tfoTuple);
+                            if (flen > 0)
+                            {
+                                tfoStats.earlyAccepted += 1;
+                                tfoStats.earlyDataBytes += take;
+                                return flen;
+                            }
+                        }
+                    }
+                }
+                // No option, or an ignored kind-34 shape: the SYN rides
+                // the plain listener path below, exactly as a Fast
+                // Open-unaware client sent it.
+            }
+
             // A SYN,ACK is never a cookie request and never a cookie
             // completion. It leaves the gate to the shared RST rule
             // below (ticket 7b37cd9e5b).
@@ -6806,6 +7174,8 @@ struct PosixGlueOps
             ushort dstPort, const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen) @trusted sendToV6Fn;
     SocketError function(void* ctx, int fd, ubyte[] buf, out size_t nread,
             out ubyte[16] srcIp6, out ushort srcPort) @trusted recvFromV6Fn;
+    SocketError function(void* ctx, int fd, int backlog) @trusted setFastOpenFn;
+    int function(void* ctx, int fd) @trusted getFastOpenFn;
 }
 
 /// Returns the PosixGlueOps table for SocketTableT!L.
@@ -6882,6 +7252,10 @@ immutable(PosixGlueOps)* posixGlueOpsFor(SocketLimits L)() @trusted @nogc nothro
     }, function SocketError(void* ctx, int fd, ubyte[] buf, out size_t nread,
             out ubyte[16] srcIp6, out ushort srcPort) @trusted {
         return (cast(Tbl*) ctx).recvFromV6(fd, buf, nread, srcIp6, srcPort);
+    }, function SocketError(void* ctx, int fd, int backlog) @trusted {
+        return (cast(Tbl*) ctx).setFastOpen(fd, backlog);
+    }, function int(void* ctx, int fd) @trusted {
+        return (cast(Tbl*) ctx).fastOpenBacklog(fd);
     },);
     return &ops;
 }
@@ -7810,6 +8184,26 @@ int bridgeSetV6Only(int fd, int v6only) @trusted @nogc nothrow
     return errOf(b.ops.setV6OnlyFn(b.ctx, fd, v6only != 0));
 }
 
+/// setsockopt(TCP_FASTOPEN) for the Unikraft shim glue (ticket
+/// 2fea09befc). 0 on success, negative errno otherwise.
+int bridgeSetFastOpen(int fd, int backlog) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    return errOf(b.ops.setFastOpenFn(b.ctx, fd, backlog));
+}
+
+/// getsockopt(TCP_FASTOPEN) for the Unikraft shim glue: the armed
+/// backlog, 0 when unset, negative errno on failure.
+int bridgeGetFastOpen(int fd) @trusted @nogc nothrow
+{
+    PosixShardBinding* b = bindingForFd(fd);
+    if (b is null)
+        return -E_BADF;
+    return b.ops.getFastOpenFn(b.ctx, fd);
+}
+
 int bridgeGetV6Only(int fd) @trusted @nogc nothrow
 {
     PosixShardBinding* b = bindingForFd(fd);
@@ -8329,6 +8723,20 @@ version (Unikraft)
     extern (C) int netkraft_posix_get_v6only(int fd) @trusted
     {
         return bridgeGetV6Only(fd);
+    }
+
+    /// TCP Fast Open backlog set for the Unikraft shim (ticket
+    /// 2fea09befc). 0 on success, negative errno otherwise.
+    extern (C) int netkraft_posix_set_fastopen(int fd, int backlog) @trusted
+    {
+        return bridgeSetFastOpen(fd, backlog);
+    }
+
+    /// TCP Fast Open backlog query: the armed backlog, 0 when unset,
+    /// negative errno on failure.
+    extern (C) int netkraft_posix_get_fastopen(int fd) @trusted
+    {
+        return bridgeGetFastOpen(fd);
     }
 }
 

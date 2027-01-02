@@ -36,6 +36,7 @@ import netkraft.net.wire.slice : MutPacketSlice;
 import netkraft.plat.host.device : NetDevice, openLoopback;
 import netkraft.plat.host.runtime : HostRuntime;
 import netkraft.posix.socket : POSIX_TCP6_MSS, SocketError, SocketTable, SocketType;
+import netkraft.proto.types : TcpState;
 
 @safe @nogc nothrow:
 
@@ -933,4 +934,202 @@ unittest
     assert(probe(52140, 1002, cookie + 1, TCP_ACK, null, DATA[], 1031));
     assert(ans.isAck() && !ans.isRst() && !ans.isSyn());
     assert(ans.ackNum() == 1003);
+}
+
+@("IPv6 TCP: the Fast Open server stage serves v6 listeners with stateless cookies")
+@trusted unittest
+{
+    // Ticket 2fea09befc with the lesson of 305218a85d: every Fast Open
+    // answer must be built in the input family on a true v6 tuple.
+    // Pins: the grant option, early open with data before the final
+    // ACK, the 32-bit-truncated cookie, and the forged-cookie
+    // fallback to the plain handshake.
+    import netkraft.net.classify : generateTfoCookieDefault, tfoCookieToBytes,
+        tfoCookieFromBytes;
+    import netkraft.net.wire.headers : parseTcpHeader;
+    import netkraft.net.wire.slice : PacketSlice;
+
+    static immutable ubyte[6] LOCAL_MAC = [0x02, 0, 0, 0, 0, 0x06];
+    static immutable ubyte[6] PEER_MAC = [0x02, 0, 0, 0, 0, 0x05];
+    static immutable ubyte[16] LOCAL_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8
+    ];
+    static immutable ubyte[16] PEER_IP6 = [
+        0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7
+    ];
+
+    size_t makeTcp6(ushort srcPort, uint seq, uint ack, ubyte flags,
+            const(ubyte)[] opts, const(ubyte)[] payload, ubyte[] frame)
+    {
+        immutable size_t tcpLen = TCP_HLEN_MIN + opts.length + payload.length;
+        EthHeader eth;
+        eth.dstMac = LOCAL_MAC;
+        eth.srcMac = PEER_MAC;
+        eth.etherType = ETH_P_IPV6;
+        Ipv6Header ip6;
+        ip6.setVerTcFlow(6, 0, 0);
+        ip6.payloadLength = cast(ushort) tcpLen;
+        ip6.nextHeader = IPPROTO_TCP;
+        ip6.hopLimit = 64;
+        ip6.srcAddr = PEER_IP6;
+        ip6.dstAddr = LOCAL_IP6;
+        TcpHeader th;
+        th.srcPort = srcPort;
+        th.dstPort = 443;
+        th.seqNum = seq;
+        th.ackNum = ack;
+        th.setDataOffset(cast(ubyte)((TCP_HLEN_MIN + opts.length) / 4));
+        th.flags = flags;
+        th.window = 16384;
+        th.checksum = 0;
+        th.urgentPtr = 0;
+        auto fs = MutPacketSlice(frame[0 .. ETH_HLEN + IPV6_HLEN + tcpLen]);
+        assert(writeEthHeader(fs, eth) && writeIpv6Header(fs, ip6));
+        immutable size_t off = ETH_HLEN + IPV6_HLEN;
+        auto ts = MutPacketSlice(frame[off .. off + tcpLen]);
+        assert(writeTcpHeader(ts, th));
+        ts.writeBytes(opts);
+        ts.writeBytes(payload);
+        writeU16BE(frame[off + 16 .. off + 18], ipv6TransportChecksum(PEER_IP6,
+                LOCAL_IP6, IPPROTO_TCP, frame[off .. off + tcpLen]));
+        return off + tcpLen;
+    }
+
+    // Kind 34 Length in a replied frame, 0 when absent, plus its value.
+    ubyte tfoOptOf(const(ubyte)[] f, out ubyte[8] cookie) pure @nogc nothrow
+    {
+        cookie = 0;
+        immutable size_t ts = ETH_HLEN + IPV6_HLEN;
+        immutable size_t hlen = cast(size_t)(f[ts + 12] >> 4) * 4;
+        for (size_t o = ts + TCP_HLEN_MIN; o + 2 <= ts + hlen;)
+        {
+            immutable ubyte kind = f[o];
+            if (kind == 0)
+                break;
+            if (kind == 1)
+            {
+                o += 1;
+                continue;
+            }
+            immutable ubyte len = f[o + 1];
+            if (len < 2)
+                break;
+            if (kind == 34)
+            {
+                immutable size_t vlen = len - 2;
+                if (vlen > 0 && vlen <= 8)
+                    cookie[0 .. vlen] = f[o + 2 .. o + 2 + vlen];
+                return len;
+            }
+            o += len;
+        }
+        return 0;
+    }
+
+    static Ipv4Stack st4;
+    static Ipv6Stack st6;
+    static UdpEndpoint udp;
+    static TcpEndpoint tcp;
+    static SocketTable tbl;
+
+    Ipv4Config c4;
+    c4.localIp = [10, 88, 0, 8];
+    c4.netmask = [255, 255, 255, 0];
+    c4.localMac = LOCAL_MAC;
+    assert(st4.init(c4));
+
+    Ipv6Config c6;
+    c6.localIp = LOCAL_IP6;
+    c6.localMac = LOCAL_MAC;
+    assert(st6.init(c6));
+    st6.ndp.insertStatic(PEER_IP6, PEER_MAC, 100);
+    assert(tbl.link(&st4, &udp, &tcp));
+    assert(tbl.linkV6(&st6));
+
+    ubyte[16] anyIp6;
+    int srv = tbl.socketV6(SocketType.stream);
+    assert(srv >= 0);
+    assert(tbl.bindV6(srv, anyIp6, 443) == SocketError.ok);
+    assert(tbl.listen(srv, 4) == SocketError.ok);
+    assert(tbl.setFastOpen(srv, 2) == SocketError.ok);
+    assert(tbl.fastOpenBacklog(srv) == 2);
+
+    ubyte[256] rx, tx;
+    ubyte[8] got;
+    TcpHeader ans;
+    immutable ulong t0 = 64_000UL;
+
+    // (A) Cookie request: the SYN,ACK gains kind 34 Length 10, the
+    // value is the v6-domain stateless cookie, and the frame is v6.
+    static immutable ubyte[4] TFO_REQ = [34, 2, 1, 1];
+    size_t m = makeTcp6(53100, 1000, 0, TCP_SYN, TFO_REQ[], null, rx[]);
+    size_t outLen = tbl.ingest(rx[0 .. m], t0, tx[]);
+    assert(outLen > 0 && tx[12] == 0x86 && tx[13] == 0xDD);
+    auto ps = PacketSlice(tx[ETH_HLEN + IPV6_HLEN .. outLen]);
+    assert(parseTcpHeader(ps, ans) && ans.isSyn() && ans.isAck());
+    assert(ans.ackNum() == 1001);
+    assert(tfoOptOf(tx[0 .. outLen], got) == 10);
+    immutable FlowTuple tup1 = FlowTuple.fromV6Bytes(LOCAL_IP6, 443, PEER_IP6,
+            53100, IPPROTO_TCP);
+    assert(tfoCookieFromBytes(got[]) == generateTfoCookieDefault(tup1, t0));
+    assert(tbl.tfoStats.cookieIssued == 1);
+    int acc;
+    ubyte[16] pip6;
+    ushort pp;
+    assert(tbl.acceptV6(srv, acc, pip6, pp) == SocketError.ok);
+    assert(pp == 53100 && pip6[] == PEER_IP6[]);
+
+    // (B) Valid cookie + data: early ESTABLISHED child, data readable
+    // pre-ACK, no option on the granted SYN,ACK.
+    immutable FlowTuple tup2 = FlowTuple.fromV6Bytes(LOCAL_IP6, 443, PEER_IP6,
+            53101, IPPROTO_TCP);
+    ubyte[8] cwire;
+    tfoCookieToBytes(generateTfoCookieDefault(tup2, t0), cwire);
+    ubyte[12] tfoOpt;
+    tfoOpt[0] = 34;
+    tfoOpt[1] = 10;
+    tfoOpt[2 .. 10] = cwire[];
+    tfoOpt[10] = 1;
+    tfoOpt[11] = 1;
+    ubyte[64] hello;
+    foreach (i, ref b; hello)
+        b = cast(ubyte)(i ^ 0x3C);
+    m = makeTcp6(53101, 5000, 0, TCP_SYN, tfoOpt[], hello[], rx[]);
+    outLen = tbl.ingest(rx[0 .. m], t0 + 1, tx[]);
+    assert(outLen > 0 && tx[12] == 0x86 && tx[13] == 0xDD);
+    ps = PacketSlice(tx[ETH_HLEN + IPV6_HLEN .. outLen]);
+    assert(parseTcpHeader(ps, ans) && ans.isSyn() && ans.isAck());
+    assert(ans.ackNum() == 5000 + 1 + 64);
+    assert(tfoOptOf(tx[0 .. outLen], got) == 0);
+    assert(tbl.acceptV6(srv, acc, pip6, pp) == SocketError.ok);
+    assert(pp == 53101);
+    TcpState st;
+    assert(tbl.stateOf(acc, st) && st == TcpState.ESTABLISHED);
+    ubyte[128] buf;
+    size_t rn;
+    assert(tbl.recv(acc, buf[], rn) == SocketError.ok);
+    assert(rn == 64 && buf[0 .. 64] == hello[]);
+    assert(tbl.tfoStats.earlyAccepted == 1);
+    assert(tbl.tfoStats.earlyDataBytes == 64);
+
+    // (C) Forged cookie: plain handshake, discarded data, counter up.
+    static immutable ubyte[8] FORGED = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    ubyte[12] forged;
+    forged[0] = 34;
+    forged[1] = 10;
+    forged[2 .. 10] = FORGED[];
+    forged[10] = 1;
+    forged[11] = 1;
+    ubyte[16] junk;
+    junk[] = 0x11;
+    m = makeTcp6(53102, 8000, 0, TCP_SYN, forged[], junk[], rx[]);
+    outLen = tbl.ingest(rx[0 .. m], t0 + 2, tx[]);
+    assert(outLen > 0);
+    ps = PacketSlice(tx[ETH_HLEN + IPV6_HLEN .. outLen]);
+    assert(parseTcpHeader(ps, ans) && ans.isSyn() && ans.isAck());
+    assert(tfoOptOf(tx[0 .. outLen], got) == 0);
+    assert(tbl.tfoStats.cookieRejected == 1);
+    assert(tbl.acceptV6(srv, acc, pip6, pp) == SocketError.ok);
+    assert(tbl.stateOf(acc, st) && st == TcpState.SYN_RECEIVED);
+    assert(tbl.recv(acc, buf[], rn) == SocketError.wouldBlock);
 }

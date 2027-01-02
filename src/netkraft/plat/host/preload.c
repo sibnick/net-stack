@@ -246,6 +246,7 @@ struct nk_fd_info {
 	int so_reuseaddr;
 	int so_reuseport;
 	int tcp_nodelay;
+	int tcp_fastopen; /* setsockopt(TCP_FASTOPEN) backlog, ticket 2fea09befc */
 	int so_keepalive;
 	int so_rcvbuf;
 	int so_sndbuf;
@@ -4120,6 +4121,12 @@ int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
 /* Socket metadata and options                                               */
 /* ------------------------------------------------------------------------- */
 
+/* TCP Fast Open (ticket 2fea09befc). glibc names this option since 2.7.
+ * The fallback keeps old build hosts compiling. */
+#ifndef TCP_FASTOPEN
+#define TCP_FASTOPEN 23
+#endif
+
 int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen)
 {
 	ensure_init();
@@ -4218,6 +4225,22 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 			else if (g_fds[fd].is_nk) refused = 1;
 		} else if (level == IPPROTO_TCP) {
 			if (optname == TCP_NODELAY) g_fds[fd].tcp_nodelay = val;
+			else if (optname == TCP_FASTOPEN) {
+				/* TCP Fast Open: hand the backlog to the stack
+				 * through the v7 set_sockopt slot, then cache it
+				 * so getsockopt answers without a slot.
+				 * [Ticket 2fea09befc] */
+				g_fds[fd].tcp_fastopen = val;
+				if (g_fds[fd].is_nk && g_abi != NULL && g_abi->set_sockopt != NULL) {
+					int rc = g_abi->set_sockopt(g_fds[fd].nk_fd, IPPROTO_TCP,
+					            TCP_FASTOPEN, &val, sizeof(val));
+					if (rc != 0) {
+						pthread_mutex_unlock(&g_nk_mu);
+						errno = rc < 0 ? -rc : EINVAL;
+						return -1;
+					}
+				}
+			}
 			else if (g_fds[fd].is_nk) refused = 1;
 		} else if (level == IPPROTO_IPV6 && g_fds[fd].is_nk) {
 			refused = 1;
@@ -4375,6 +4398,10 @@ int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
 		}
 	} else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
 		out = g_fds[fd].tcp_nodelay;
+		handled = 1;
+	} else if (level == IPPROTO_TCP && optname == TCP_FASTOPEN) {
+		/* The backlog cached at setsockopt time (ticket 2fea09befc). */
+		out = g_fds[fd].tcp_fastopen;
 		handled = 1;
 	}
 	if (!handled) {

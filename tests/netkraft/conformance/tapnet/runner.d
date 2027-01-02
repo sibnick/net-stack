@@ -101,6 +101,7 @@ private struct COption
     bool wantIpv6;
     ubyte[6] mac = [0x02, 0, 0, 0, 0, 2];
     uint speed = 1;
+    int tfoBacklog = 0; // --tfo: arm TCP Fast Open on the tcp-echo/7 listener
     COption scenarioPath, tracePath, readyPath;
 
     for (size_t i = 1; i < args.length; i += 2)
@@ -156,6 +157,18 @@ private struct COption
             enforce(tracePath.set(val), "bad --trace");
         else if (opt == "--ready")
             enforce(readyPath.set(val), "bad --ready");
+        else if (opt == "--tfo")
+        {
+            enforce(val.length > 0 && val.length <= 5, "bad --tfo");
+            uint v = 0;
+            foreach (c; val)
+            {
+                enforce(c >= '0' && c <= '9', "bad --tfo");
+                v = v * 10 + (c - '0');
+            }
+            enforce(v > 0 && v <= 4096, "bad --tfo");
+            tfoBacklog = cast(int) v;
+        }
         else
             die("unknown option");
     }
@@ -207,6 +220,13 @@ private struct COption
     }
     if (!r.svc.setup(&r.tbl))
         die("service listeners failed");
+    if (tfoBacklog > 0)
+    {
+        // TCP Fast Open server gate (ticket 2fea09befc): arm the
+        // tcp-echo/7 listener. The scapy checks drive the wire.
+        if (r.tbl.setFastOpen(r.svc.tcpListenFd, tfoBacklog) != SocketError.ok)
+            die("setFastOpen failed");
+    }
 
     log3("runner up device=", device.z(), " ip=", ip);
     log1("services tcp-echo/7 udp-echo/7 http/80 ctrl/9 speed=", speed);

@@ -49,6 +49,9 @@ void *netkraft_posix_current_thread(void)
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
 #endif
+#ifndef TCP_FASTOPEN
+#define TCP_FASTOPEN 23 /* Linux constant; ticket 2fea09befc */
+#endif
 
 /* Host-endian to network byte order for a 16-bit port. The unikraft
  * libc here has no arpa/inet.h, and the guest is little-endian. */
@@ -81,6 +84,8 @@ extern int netkraft_posix_getsockname6(int fd, unsigned char *ip6, int *port);
 extern int netkraft_posix_getpeername6(int fd, unsigned char *ip6, int *port);
 extern int netkraft_posix_set_v6only(int fd, int v6only);
 extern int netkraft_posix_get_v6only(int fd);
+extern int netkraft_posix_set_fastopen(int fd, int backlog);
+extern int netkraft_posix_get_fastopen(int fd);
 extern int netkraft_posix_autobind_shard(void);
 
 /* SO_REUSEPORT support [Ticket b121c32b13].
@@ -1743,6 +1748,19 @@ static long op_set_v6only(void *p)
 	return rc;
 }
 
+/* TCP Fast Open backlog set on the stack table (ticket 2fea09befc).
+ * The query rides op_getsockopt, which already owns the track and the
+ * optval/optlen copies. */
+static long op_set_tfo(void *p)
+{
+	struct nk_v6only_args *a = p;
+	uk_pollevent ev = nk_track_locked(a->sock);
+	long rc = netkraft_posix_set_fastopen(nk_fd(a->sock), a->val);
+
+	nk_publish_unlocked(a->sock, ev);
+	return rc;
+}
+
 static int nk_getpeername(posix_sock *sock, struct sockaddr *restrict addr,
                           socklen_t *restrict addr_len)
 {
@@ -1872,6 +1890,14 @@ static long op_getsockopt(void *p)
 		}
 	} else if (a->level == IPPROTO_TCP && a->optname == TCP_NODELAY) {
 		value = 1;
+	} else if (a->level == IPPROTO_TCP && a->optname == TCP_FASTOPEN) {
+		/* The backlog the stack holds for this socket
+		 * (ticket 2fea09befc). */
+		value = netkraft_posix_get_fastopen(nk_fd(a->sock));
+		if (value < 0) {
+			rc = -EINVAL;
+			goto out;
+		}
 	} else {
 		rc = -EINVAL;
 		goto out;
@@ -1934,6 +1960,18 @@ static int nk_setsockopt(posix_sock *sock, int level, int optname,
 		struct nk_v6only_args va = { sock, *(const int *) optval };
 
 		return (int) nk_shard_run(nk_shard(sock), op_set_v6only, &va);
+	}
+	if (level == IPPROTO_TCP && optname == TCP_FASTOPEN) {
+		/* TCP Fast Open backlog reaches the stack table
+		 * (ticket 2fea09befc). 0 clears the option, like
+		 * Linux. */
+		if (optval == NULL)
+			return -EFAULT;
+		if (optlen < (socklen_t) sizeof(int))
+			return -EINVAL;
+		struct nk_v6only_args ta = { sock, *(const int *) optval };
+
+		return (int) nk_shard_run(nk_shard(sock), op_set_tfo, &ta);
 	}
 	if (level == SOL_SOCKET && optname == SO_REUSEPORT) {
 		/* Table bookkeeping only, safe on the caller thread.

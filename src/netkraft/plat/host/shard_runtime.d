@@ -22,7 +22,8 @@ import core.sys.posix.time : nanosleep, timespec;
 import core.sys.posix.unistd : close, ftruncate, getpid, read, unlink, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC, NK_FFM_V7_SIZE,
     NK_FFM_V8_SIZE, NK_FFM_VERSION_7, NK_FFM_VERSION_8, FfmUdpMeta,
-    NK_UDP_META_NOFLUSH, beToIpv4, ipv4ToBe;
+    NK_UDP_META_NOFLUSH, beToIpv4, ipv4ToBe, NK_IPPROTO_TCP, NK_TCP_FASTOPEN;
+
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
 import netkraft.meta.config : CongestionAlgo, ScaleLimits, ServeLimits, SocketLimits;
@@ -783,7 +784,14 @@ private extern (C) @trusted @nogc nothrow
                     HostFfmOps.setSockopt(g_rt.shards[sec], rfd, level, opt, val, len);
             }
         }
+        // TCP_FASTOPEN on a listener extends to the endpoint's replicas
+        // on the other shards (ticket 2fea09befc). nginx arms fast open
+        // after listen(), when the replicas already exist.
+        if (rc == 0 && level == NK_IPPROTO_TCP && opt == NK_TCP_FASTOPEN
+                && val !is null && len >= int.sizeof)
+            propagateFastOpen(s, fd, *cast(const(int)*) val);
         return rc;
+
     }
 
     int host_ffm_get_mtu(int fd)
@@ -1270,8 +1278,12 @@ private int listenExtra(int fd, int backlog) @trusted @nogc nothrow
 
     if (g_rt.activeShards > 1)
     {
+        // Carry a fast-open backlog set before listen() onto the new
+        // replicas, so an app that arms TCP_FASTOPEN first keeps TFO
+        // on every queue (ticket 2fea09befc).
+        immutable int tfoB = g_rt.shards[0].table.fastOpenBacklog(fd);
         immutable int rrc = replicateExtraListener(lip, lip6, hasV6Local,
-                useV6Any, lport, backlog);
+                useV6Any, lport, backlog, tfoB);
         if (rrc != 0)
             return rrc;
     }
@@ -1293,7 +1305,7 @@ private int listenExtra(int fd, int backlog) @trusted @nogc nothrow
 /// the same backlog. On failure, closeCreatedReplicas closes every replica
 /// made during this call and the helper returns the first negative code.
 private int replicateExtraListener(const ref ubyte[4] lip, const ref ubyte[16] lip6,
-        bool hasV6Local, bool useV6Any, ushort lport, int backlog) @trusted @nogc nothrow
+        bool hasV6Local, bool useV6Any, ushort lport, int backlog, int tfoBacklog = 0) @trusted @nogc nothrow
 {
     immutable uint ipBe = useV6Any ? 0u : ipv4ToBe(lip);
     immutable int port = cast(int) lport;
@@ -1322,6 +1334,8 @@ private int replicateExtraListener(const ref ubyte[4] lip, const ref ubyte[16] l
             closeCreatedReplicas(created);
             return lrc;
         }
+        if (tfoBacklog > 0)
+            g_rt.shards[s].table.setFastOpen(lfd, tfoBacklog);
     }
     return 0;
 }
@@ -1505,6 +1519,102 @@ private void closeListenReplicas(int fd) @trusted
     }
     if (first)
         g_rt.listenFds[0] = -1;
+}
+
+/// Propagates TCP_FASTOPEN from a listening socket to the per-shard
+/// replicas of its endpoint (ticket 2fea09befc). listenExtra gives
+/// every listener a LISTEN replica on shards 1..activeShards-1, and
+/// nginx arms fast open after listen(), when those replicas already
+/// exist. Without this step an RSS-steered SYN would meet a plain
+/// listener on a secondary shard and fall to the slow path. The match
+/// is the same endpoint rule closeListenReplicas uses. A non-listener
+/// fd returns after one stateOf query. A backlog of 0 propagates too:
+/// it clears the option on every replica, like Linux clearing it on
+/// the socket.
+private void propagateFastOpen(int srcShard, int fd, int backlog) @trusted
+{
+    TcpState st;
+    if (!g_rt.shards[srcShard].table.stateOf(fd, st) || st != TcpState.LISTEN)
+        return;
+    ushort srcPort;
+    ubyte[4] lip;
+    ubyte[16] lip6;
+    bool hasV6Local = false;
+    bool useV6Any = false;
+    if (g_rt.ipv6Active && g_rt.shards[srcShard].table.localOfV6(fd, lip6, srcPort))
+    {
+        hasV6Local = true;
+        useV6Any = isZeroIp6(lip6);
+    }
+    else
+    {
+        ushort p4 = 0;
+        g_rt.shards[srcShard].table.localOf(fd, lip, p4);
+        srcPort = p4;
+    }
+    if (srcPort == 0)
+        return;
+    for (int s = 0; s < cast(int) g_rt.activeShards; s++)
+    {
+        if (s == srcShard)
+            continue;
+        int target = -1;
+        immutable int tracked = g_rt.listenFds[s];
+        if (tracked >= 0)
+        {
+            ubyte[4] tlip;
+            ubyte[16] tlip6;
+            ushort tport = 0;
+            bool tMatch = false;
+            if (hasV6Local)
+            {
+                if (g_rt.shards[s].table.localOfV6(tracked, tlip6, tport))
+                    tMatch = tport == srcPort && (useV6Any || tlip6[] == lip6[]);
+            }
+            else
+            {
+                if (g_rt.shards[s].table.localOf(tracked, tlip, tport))
+                    tMatch = tport == srcPort && tlip[] == lip[];
+            }
+            if (tMatch)
+                target = tracked;
+        }
+        if (target < 0)
+        {
+            // The replica is the single LISTEN socket with this local
+            // endpoint, exactly as netkraft_host_listen_replica finds it.
+            immutable int base = s * HostFfmOps.FD_STRIDE;
+            foreach (int idx; 0 .. HostFfmOps.FD_STRIDE)
+            {
+                immutable int rfd = base + idx;
+                TcpState rst;
+                if (!g_rt.shards[s].table.stateOf(rfd, rst) || rst != TcpState.LISTEN)
+                    continue;
+                bool match = false;
+                if (hasV6Local)
+                {
+                    ubyte[16] r6;
+                    ushort rp = 0;
+                    if (g_rt.shards[s].table.localOfV6(rfd, r6, rp))
+                        match = rp == srcPort && (useV6Any || r6[] == lip6[]);
+                }
+                else
+                {
+                    ubyte[4] r4;
+                    ushort rp = 0;
+                    if (g_rt.shards[s].table.localOf(rfd, r4, rp))
+                        match = rp == srcPort && r4[] == lip[];
+                }
+                if (match)
+                {
+                    target = rfd;
+                    break;
+                }
+            }
+        }
+        if (target >= 0)
+            g_rt.shards[s].table.setFastOpen(target, backlog);
+    }
 }
 
 // ---------------------------------------------------------------------------

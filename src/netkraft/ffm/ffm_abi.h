@@ -39,7 +39,10 @@ extern "C" {
 #define NK_SO_REUSEPORT        15
 #define NK_IPPROTO_IPV6        41
 #define NK_IPV6_V6ONLY         26
+#define NK_IPPROTO_TCP         6  /* set_sockopt level (ticket 2fea09befc) */
+#define NK_TCP_FASTOPEN        23 /* Linux TCP_FASTOPEN, int backlog value */
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
+
 
 #define NK_FFM_READY_READABLE  1
 #define NK_FFM_READY_WRITABLE  2
@@ -165,9 +168,12 @@ struct netkraft_ffm_abi {
 	 * in meta->flags to read without popping. An empty queue reports -11. */
 	int64_t (*recvfrom_meta)(int fd, uint8_t *buf, size_t len,
 				 struct nk_udp_meta *meta);
-	/* set_sockopt: NK_SOL_SOCKET/{NK_SO_REUSEADDR,NK_SO_REUSEPORT} and
-	 * NK_IPPROTO_IPV6/NK_IPV6_V6ONLY (int value). Other options report
-	 * -92 (-ENOPROTOOPT). */
+	/* set_sockopt: NK_SOL_SOCKET/{NK_SO_REUSEADDR,NK_SO_REUSEPORT},
+	 * NK_IPPROTO_IPV6/NK_IPV6_V6ONLY (int value), and
+	 * NK_IPPROTO_TCP/NK_TCP_FASTOPEN (int backlog, ticket 2fea09befc:
+	 * the slot's contract grows, its layout does not). Other options
+	 * report -92 (-ENOPROTOOPT). */
+
 	int (*set_sockopt)(int fd, int level, int opt, const void *val, size_t len);
 	/* get_mtu: the IP MTU of the stack in bytes. */
 	int (*get_mtu)(int fd);

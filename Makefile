@@ -508,6 +508,23 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	else \
 		echo "SKIP test-preload exact-bind stage (unshare -Urn unavailable)"; \
 	fi
+	# TCP Fast Open server stage (ticket 2fea09befc). The promoted
+	# listener arms TCP_FASTOPEN through the preload wrappers and
+	# reads the backlog back; a kernel peer then handshakes normally
+	# with the armed listener and echoes a byte. Requires unshare -Urn.
+	@if unshare -Urn true 2>/dev/null; then \
+		unshare -Urn bash -c 'ip link add nkr0 type veth peer name nkr1 \
+			&& ip addr add 10.88.0.1/24 dev nkr1 \
+			&& ip link set nkr1 up && ip link set nkr0 up \
+			&& LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=raw \
+				NETKRAFT_DEV=nkr0 NETKRAFT_IP=10.88.0.2 \
+				NETKRAFT_MASK=255.255.255.0 NETKRAFT_GW=10.88.0.1 \
+				NETKRAFT_MAC=02:00:00:00:00:02 NETKRAFT_PORTS=3007 \
+				NETKRAFT_TEST_LOCAL_IP=10.88.0.2 NETKRAFT_TEST_PEER_IP=10.88.0.1 \
+				NETKRAFT_TEST_TFO=1 $(CURDIR)/$(PRELOAD_TEST_BIN)'; \
+	else \
+		echo "SKIP test-preload TCP-Fast-Open stage (unshare -Urn unavailable)"; \
+	fi
 	# JSON config file (ticket 014f621ccc). NETKRAFT_CONFIG selects a
 	# flat file. The shim activates on it alone, without
 	# NETKRAFT_BACKEND. NETKRAFT_PORTS and NETKRAFT_SPIN_US override
