@@ -21,9 +21,9 @@ fossil git export "$MIRROR" --mainbranch main --autopush "$URL"
 
 # Step 3: verify tags (ticket a213ab93d4). A batch export can skip a
 # fossil tag attached in the same run as the tagged check-in. An
-# incremental export does convert a tag attached later. Find fossil
-# tags with no git tag, re-attach them with cancel plus add, and
-# export once more.
+# incremental export does convert a tag attached later. Query only
+# non-branch check-in tags (tagtype=1, event type='ci') so branch tags
+# (tagtype=2) and tech-note tags (type='e') are never touched.
 git_tags="$(git -C "$MIRROR" tag -l)"
 missing=""
 while IFS= read -r tag; do
@@ -32,13 +32,14 @@ while IFS= read -r tag; do
         *$'\n'"${tag}"$'\n'*) ;;
         *) missing="${missing} ${tag}" ;;
     esac
-done < <(fossil tag list)
+done < <(fossil sql --readonly \
+  "SELECT DISTINCT substr(t.tagname, 5) FROM tag t JOIN tagxref tx ON tx.tagid=t.tagid JOIN event e ON e.objid=tx.rid WHERE t.tagname LIKE 'sym-%' AND tx.tagtype=1 AND e.type='ci' ORDER BY 1;")
 
 if [ -n "${missing}" ]; then
     echo "tags missing in the mirror:${missing}; re-attaching" >&2
     for tag in ${missing}; do
         rev="$(fossil sql --readonly \
-"SELECT uuid FROM blob WHERE rid=(SELECT rid FROM tagxref WHERE tagid=(SELECT tagid FROM tag WHERE tagname='sym-${tag}') AND tagtype=1 LIMIT 1);")"
+"SELECT b.uuid FROM blob b JOIN tagxref tx ON tx.rid=b.rid JOIN tag t ON t.tagid=tx.tagid JOIN event e ON e.objid=tx.rid WHERE t.tagname='sym-${tag}' AND tx.tagtype=1 AND e.type='ci' ORDER BY tx.mtime DESC LIMIT 1;")"
         if [ -z "${rev}" ]; then
             echo "warning: no check-in found for tag ${tag}" >&2
             continue
