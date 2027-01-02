@@ -27,7 +27,9 @@
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -3065,9 +3067,312 @@ static void test_tcp_fastopen_stage(void)
 	printf("preload: ticket 2fea09befc: TCP Fast Open stage ok\n");
 }
 
+/* AF_UNIX inert pins (ticket 4e8e811a13).
+ *
+ * Runtime init must start only for INET work. Chrome's crashpad
+ * handler opens AF_UNIX sockets before any INET dial. The old shim
+ * let that socket() read NETKRAFT_CONFIG, open the backend device,
+ * and create the stats file, so the unix helper stole the exclusive
+ * datapath from the real dialer process. This stage re-execs this
+ * binary in two children with NETKRAFT_CONFIG and
+ * NETKRAFT_STATS_PATH set. Child one runs only AF_UNIX stream
+ * traffic: the stats file must stay absent and the captured stderr
+ * must carry no banner line. Child two runs the same unix traffic,
+ * then promotes an INET policy pair: connect and echo must still
+ * work, and the stats file may appear only on the INET phase. */
+
+static int file_exists(const char *path)
+{
+	struct stat st;
+	return stat(path, &st) == 0;
+}
+
+/* Drive socket, bind, connect, and every pass-through wrapper a unix
+ * helper process hits. No INET call may happen here. */
+static void afunix_unix_traffic(void)
+{
+	char upath[] = "/tmp/nk-afunix-XXXXXX";
+	int tfd = mkstemp(upath);
+	assert(tfd >= 0);
+	assert(close(tfd) == 0);
+	assert(unlink(upath) == 0); /* the socket may bind a free path */
+
+	struct sockaddr_un un;
+	memset(&un, 0, sizeof(un));
+	un.sun_family = AF_UNIX;
+	snprintf(un.sun_path, sizeof(un.sun_path), "%s", upath);
+
+	int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(lfd >= 0);
+	assert(bind(lfd, (struct sockaddr *)&un, sizeof(un)) == 0);
+	assert(listen(lfd, 4) == 0);
+	int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(cfd >= 0);
+	assert(connect(cfd, (struct sockaddr *)&un, sizeof(un)) == 0);
+	int afd = accept(lfd, NULL, NULL);
+	assert(afd >= 0);
+
+	char rb[8];
+	assert(write(cfd, "u1", 2) == 2);
+	assert(read(afd, rb, 2) == 2 && memcmp(rb, "u1", 2) == 0);
+	assert(send(afd, "u2", 2, 0) == 2);
+	assert(recv(cfd, rb, 2, 0) == 2 && memcmp(rb, "u2", 2) == 0);
+
+	struct sockaddr_un gs;
+	socklen_t gl = sizeof(gs);
+	assert(getsockname(cfd, (struct sockaddr *)&gs, &gl) == 0);
+	assert(gs.sun_family == AF_UNIX);
+	gl = sizeof(gs);
+	assert(getpeername(afd, (struct sockaddr *)&gs, &gl) == 0);
+	assert(gs.sun_family == AF_UNIX);
+
+	/* An unconnected unix datagram round trip exercises the
+	 * sendto and sendmsg family gates with an AF_UNIX name. */
+	char dpath[64];
+	snprintf(dpath, sizeof(dpath), "%s.d", upath);
+	struct sockaddr_un dun;
+	memset(&dun, 0, sizeof(dun));
+	dun.sun_family = AF_UNIX;
+	snprintf(dun.sun_path, sizeof(dun.sun_path), "%s", dpath);
+	int dafd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	assert(dafd >= 0);
+	assert(bind(dafd, (struct sockaddr *)&dun, sizeof(dun)) == 0);
+	int dsnd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	assert(dsnd >= 0);
+	assert(sendto(dsnd, "u3", 1, 0, (const struct sockaddr *)&dun,
+	              sizeof(dun)) == 1);
+	assert(recvfrom(dafd, rb, 1, 0, NULL, NULL) == 1 && rb[0] == 'u');
+	struct iovec siov = { .iov_base = (void *)"u4", .iov_len = 2 };
+	struct iovec riov = { .iov_base = rb, .iov_len = 2 };
+	char ctl[64];
+	memset(ctl, 0, sizeof(ctl));
+	struct msghdr mh;
+	memset(&mh, 0, sizeof(mh));
+	mh.msg_name = &dun;
+	mh.msg_namelen = sizeof(dun);
+	mh.msg_iov = &siov;
+	mh.msg_iovlen = 1;
+	assert(sendmsg(dsnd, &mh, 0) == 2);
+	memset(&mh, 0, sizeof(mh));
+	mh.msg_iov = &riov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = ctl;
+	mh.msg_controllen = 0;
+	assert(recvmsg(dafd, &mh, 0) == 2 && memcmp(rb, "u4", 2) == 0);
+	assert(close(dsnd) == 0);
+	assert(close(dafd) == 0);
+	assert(unlink(dpath) == 0);
+
+	int fl = fcntl(cfd, F_GETFL);
+	assert(fl >= 0);
+	assert(fcntl(cfd, F_SETFL, fl) == 0);
+	int pending = -1;
+	assert(ioctl(cfd, FIONREAD, &pending) == 0 && pending == 0);
+
+	struct pollfd pf = { .fd = afd, .events = POLLIN };
+	assert(poll(&pf, 1, 0) == 0);
+	fd_set rfds;
+	FD_ZERO(&rfds);
+	FD_SET(afd, &rfds);
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+	assert(select(afd + 1, &rfds, NULL, NULL, &tv) == 0);
+	int epfd = epoll_create1(0);
+	assert(epfd >= 0);
+	struct epoll_event ev;
+	memset(&ev, 0, sizeof(ev));
+	ev.events = EPOLLIN;
+	ev.data.fd = afd;
+	assert(epoll_ctl(epfd, EPOLL_CTL_ADD, afd, &ev) == 0);
+	assert(epoll_wait(epfd, &ev, 1, 0) == 0);
+	assert(close(epfd) == 0);
+
+	assert(shutdown(cfd, SHUT_WR) == 0);
+	char drain[8];
+	assert(read(afd, drain, sizeof(drain)) == 0); /* EOF after SHUT_WR */
+	assert(close(afd) == 0);
+	assert(close(cfd) == 0);
+	assert(close(lfd) == 0);
+	assert(unlink(upath) == 0);
+}
+
+/* Pin one body: unix-only traffic. The child asserts the stats file
+ * stayed absent, then leaves through _exit: the library destructor
+ * would unlink the stats file, hiding the evidence from the parent
+ * when the gate fails. */
+static void test_afunix_unix_child(void)
+{
+	const char *sp = getenv("NETKRAFT_STATS_PATH");
+	assert(sp != NULL);
+	afunix_unix_traffic();
+	assert(!file_exists(sp));
+	printf("preload_test: ticket 4e8e811a13: afunix-inert child PASS\n");
+	fflush(NULL);
+	_exit(0);
+}
+
+/* Pin two body: unix traffic first, then an INET policy flow. The
+ * later INET socket must still activate the runtime and promote. */
+static void test_afunix_inet_child(void)
+{
+	const char *sp = getenv("NETKRAFT_STATS_PATH");
+	assert(sp != NULL);
+	afunix_unix_traffic();
+	assert(!file_exists(sp)); /* the unix phase must stay inert */
+
+	int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(lfd >= 0);
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa.sin_port = htons(3012);
+	assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	assert(listen(lfd, 8) == 0);
+	int (*sym_nk_fd)(int) = dlsym(RTLD_DEFAULT, "netkraft_preload_nk_fd");
+	assert(sym_nk_fd != NULL);
+	assert(sym_nk_fd(lfd) >= 0); /* the INET call activated and promoted */
+	assert(file_exists(sp));     /* init ran on the INET phase only */
+
+	struct sockaddr_in lb = {0};
+	socklen_t lb_len = sizeof(lb);
+	assert(getsockname(lfd, (struct sockaddr *)&lb, &lb_len) == 0);
+	char lip[64];
+	assert(inet_ntop(AF_INET, &lb.sin_addr, lip, sizeof(lip)) != NULL);
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(cfd >= 0);
+	assert(dial(cfd, lip, 3012) == 0);
+	int afd = -1;
+	for (int i = 0; i < 100 && afd < 0; i++) {
+		afd = accept(lfd, NULL, NULL);
+		if (afd < 0)
+			usleep(2000);
+	}
+	assert(afd >= 0);
+	assert(write(cfd, "go", 2) == 2);
+	char rb[8] = {0};
+	ssize_t rn = 0;
+	for (int i = 0; i < 100 && rn < 2; i++) {
+		rn = read(afd, rb + rn, sizeof(rb) - (size_t)rn);
+		if (rn < 0)
+			usleep(2000);
+	}
+	assert(rn == 2 && memcmp(rb, "go", 2) == 0);
+	assert(write(afd, "ok", 2) == 2);
+	rn = 0;
+	for (int i = 0; i < 100 && rn < 2; i++) {
+		ssize_t r = read(cfd, rb + rn, sizeof(rb) - (size_t)rn);
+		if (r > 0)
+			rn += r;
+		else
+			usleep(2000);
+	}
+	assert(rn == 2 && memcmp(rb, "ok", 2) == 0);
+	assert(close(afd) == 0);
+	assert(close(cfd) == 0);
+	assert(close(lfd) == 0);
+	printf("preload_test: ticket 4e8e811a13: afunix-then-inet child PASS\n");
+	fflush(NULL);
+	_exit(0); /* keep the stats file on disk for the parent check */
+}
+
+/* Re-exec this binary as one stage child with a captured stderr and
+ * the given selector flag. The parent checks the exit status, the
+ * stats file against expect_stats, and the silent stderr. */
+static void run_afunix_stage_child(char **argv, const char *flag,
+                                   const char *stats_path, int expect_stats,
+                                   const char *label)
+{
+	char logpath[] = "/tmp/nk-afunix-log-XXXXXX";
+	int logfd = mkstemp(logpath);
+	assert(logfd >= 0);
+
+	pid_t kid = fork();
+	assert(kid >= 0);
+	if (kid == 0) {
+		if (dup2(logfd, STDERR_FILENO) != STDERR_FILENO)
+			_exit(124);
+		close(logfd);
+		if (setenv("NETKRAFT_STATS_PATH", stats_path, 1) != 0
+		    || setenv(flag, "1", 1) != 0)
+			_exit(125);
+		execv("/proc/self/exe", argv);
+		_exit(127); /* exec failed: loud failure for the parent */
+	}
+	close(logfd); /* the child owns the file through stderr now */
+	int st = 0;
+	assert(waitpid(kid, &st, 0) == kid);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		fprintf(stderr,
+		        "preload_test: ticket 4e8e811a13: %s child failed: status=%d exited=%d code=%d signal=%d\n",
+		        label, st, WIFEXITED(st), WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+		        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+		assert(0);
+	}
+
+	/* Reopen fresh: the child shared the mkstemp fd through fork,
+	 * so its writes left the shared offset at the file end. */
+	int rfd = open(logpath, O_RDONLY);
+	assert(rfd >= 0);
+	char buf[4096];
+	ssize_t n = read(rfd, buf, sizeof(buf) - 1);
+	assert(n >= 0);
+	buf[n] = '\0';
+	assert(close(rfd) == 0);
+	assert(unlink(logpath) == 0);
+	assert(strstr(buf, "netkraft-preload:") == NULL);
+
+	int have = file_exists(stats_path);
+	if (have != expect_stats) {
+		fprintf(stderr,
+		        "preload_test: ticket 4e8e811a13: %s stats file %s, expected %s\n",
+		        label, have ? "exists" : "absent",
+		        expect_stats ? "present" : "absent");
+		assert(0);
+	}
+}
+
+/* Stage body, run directly by the Makefile. The Makefile exports
+ * NETKRAFT_CONFIG alone. This process makes no socket call. It
+ * pre-deletes one stats path, then re-execs two children on it: the
+ * unix-only child must leave the file absent, and the unix-then-INET
+ * child must see it appear. */
+static void run_afunix_inert_stage(char **argv)
+{
+	char stats[] = "/tmp/nk-afunix-stats-XXXXXX";
+	int sfd = mkstemp(stats);
+	assert(sfd >= 0);
+	assert(close(sfd) == 0);
+	assert(unlink(stats) == 0); /* pre-deleted: absence is the signal */
+
+	run_afunix_stage_child(argv, "NETKRAFT_TEST_AFUNIX_UNIX", stats, 0,
+	                       "afunix-inert");
+	run_afunix_stage_child(argv, "NETKRAFT_TEST_AFUNIX_INET", stats, 1,
+	                       "afunix-then-inet");
+	(void)unlink(stats);
+	printf("preload_test: ticket 4e8e811a13: afunix pins PASS\n");
+}
+
 int main(int argc, char **argv)
 {
 	(void)argc;
+	/* Selected by run_afunix_inert_stage in the re-execed children
+	 * (ticket 4e8e811a13). */
+	if (getenv("NETKRAFT_TEST_AFUNIX_UNIX")) {
+		test_afunix_unix_child();
+		return 0;
+	}
+	if (getenv("NETKRAFT_TEST_AFUNIX_INET")) {
+		test_afunix_inet_child();
+		return 0;
+	}
+	/* Selected by the Makefile AF_UNIX inert stage (ticket
+	 * 4e8e811a13). The children must run before this process
+	 * touches any port. */
+	if (getenv("NETKRAFT_TEST_AFUNIX")) {
+		run_afunix_inert_stage(argv);
+		return 0;
+	}
 	/* Selected by run_ipv6_policy_child in the re-execed child. */
 	if (getenv("NETKRAFT_TEST_IPV6_CONNECT")) {
 		test_ipv6_policy_child();

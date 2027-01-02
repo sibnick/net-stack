@@ -69,6 +69,19 @@
  * keeps msg_flags clean. Non-NetKraft fds and candidate fds pass
  * through to glibc unchanged.
  *
+ * Family activation rule (ticket 4e8e811a13): the shim starts the
+ * runtime only for INET work. socket(), bind(), connect(), sendto(),
+ * sendmsg(), and sendmmsg() run the full init only when the address
+ * family is AF_INET or AF_INET6. Every other call resolves the real
+ * entry points and passes through to glibc with zero side effects:
+ * no config read, no backend device open, no stats file, no banner.
+ * A process that only opens AF_UNIX sockets stays inert until its
+ * first INET call, which then activates and promotes like any other
+ * INET socket. Before this rule, any socket() ran full init, so a
+ * unix-socket helper process (for example Chrome's crashpad handler)
+ * opened the exclusive backend device first and blocked the real
+ * dialer process from promoting.
+ *
  * TCP-only rule (ticket 53ed4ab9d5): the shim accelerates TCP only.
  * It tracks a candidate socket only for SOCK_STREAM. A SOCK_DGRAM
  * socket and any other socket family stay on the glibc path and the
@@ -656,21 +669,10 @@ static void resolve_syms(void)
 		}
 	}
 
-	const char *backend = getenv("NETKRAFT_BACKEND");
-	if (backend && backend[0] != '\0') {
-		parse_target_ports(getenv("NETKRAFT_PORTS"));
-		parse_connect_targets(getenv("NETKRAFT_CONNECT_TARGETS"));
-		parse_udp_ports(getenv("NETKRAFT_UDP_PORTS"));
-		parse_udp_targets(getenv("NETKRAFT_UDP_TARGETS"));
-		g_enabled = (g_port_count > 0 || g_target_count > 0 || udp_policy_active()) ? 1 : 0;
-		if (isatty(2)) {
-			if (udp_policy_active())
-				fputs("netkraft-preload: TCP and UDP acceleration enabled.\n", stderr);
-			else
-				fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
-				      stderr);
-		}
-	}
+	/* Policy and runtime activation run late, in ensure_activation,
+	 * gated on the address family. This body is inside pthread_once:
+	 * it must not call a wrapper that runs init, and it opens no
+	 * device and reads no config. */
 	/* Track fork state in a child forked after this init. Forks
 	 * before init carry no shim state to track. */
 	pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
@@ -678,18 +680,52 @@ static void resolve_syms(void)
 }
 
 static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_cfg_done = 0; /* set by ensure_config_runtime, cleared in a contended fork child */
+static int g_cfg_done = 0; /* set by ensure_activation, cleared in a contended fork child */
 
-/* Late activation for the JSON config path (ticket 014f621ccc). The
- * runtime parses the file, so the shim starts it and reads the
- * resolved policy. Run this only after the once-init finished, and
+/* Family gate for activation (ticket 4e8e811a13). NetKraft policy
+ * covers AF_INET and AF_INET6 only. Runtime init reads
+ * NETKRAFT_CONFIG, opens the backend device, and creates the stats
+ * file. A process that only opens AF_UNIX sockets must never pay
+ * that cost: Chrome's crashpad handler inited first, opened the
+ * exclusive tap device, and left NetworkService unable to promote.
+ * Non-INET calls resolve the real entry points and pass through to
+ * glibc with zero side effects. */
+static inline int family_is_inet(int family)
+{
+	return (family == AF_INET || family == AF_INET6) ? 1 : 0;
+}
+
+/* The same gate for a caller-supplied address. A NULL or short
+ * address carries no family. */
+static inline int sockaddr_is_inet(const struct sockaddr *addr, socklen_t addrlen)
+{
+	if (addr == NULL || addrlen < (socklen_t)sizeof(sa_family_t))
+		return 0;
+	return family_is_inet((int)addr->sa_family);
+}
+
+/* Resolve the real entry points. Every hook runs this. It never
+ * activates the runtime, so a non-INET call stays side-effect-free. */
+static inline void ensure_syms(void)
+{
+	pthread_once(&g_init_once, resolve_syms);
+}
+
+/* Late activation (tickets 014f621ccc and 4e8e811a13). The caller
+ * runs it only for INET work, only after the once-init finished, and
  * never inside resolve_syms: the runtime open path calls fcntl() and
- * close(), and every shim wrapper runs ensure_init() first. Reenter-
+ * close(), and every shim wrapper resolves symbols first. Reenter-
  * ing pthread_once from the same thread inside its own init blocks
  * forever. g_in_preload keeps the calls made during this init on the
  * glibc path. A failed init leaves the shim in full passthrough,
- * with no notice. */
-static void ensure_config_runtime(void)
+ * with no notice. NETKRAFT_CONFIG names one flat JSON file. The
+ * runtime parses it, so this path starts the runtime and reads the
+ * resolved policy from netkraft_host_config_policy(). Per key, an
+ * environment value wins over a file value. Without that variable,
+ * the NETKRAFT_* environment policy applies here. The backend device
+ * then opens lazily at the first promotion through
+ * ensure_runtime_locked. Before this ran, the shim is fully inert. */
+static void ensure_activation(void)
 {
 	pthread_mutex_lock(&g_cfg_mu);
 	if (g_cfg_done) {
@@ -697,9 +733,9 @@ static void ensure_config_runtime(void)
 		return;
 	}
 	g_cfg_done = 1;
+	g_in_preload = 1;
 	const char *cfg_path = getenv("NETKRAFT_CONFIG");
 	if (cfg_path != NULL) {
-		g_in_preload = 1;
 		g_abi = netkraft_host_init_from_env();
 		if (g_abi != NULL) {
 			int ns = (g_abi->shard_count != NULL) ? g_abi->shard_count() : 1;
@@ -721,16 +757,35 @@ static void ensure_config_runtime(void)
 					      stderr);
 			}
 		}
-		g_in_preload = 0;
+	} else {
+		const char *backend = getenv("NETKRAFT_BACKEND");
+		if (backend && backend[0] != '\0') {
+			parse_target_ports(getenv("NETKRAFT_PORTS"));
+			parse_connect_targets(getenv("NETKRAFT_CONNECT_TARGETS"));
+			parse_udp_ports(getenv("NETKRAFT_UDP_PORTS"));
+			parse_udp_targets(getenv("NETKRAFT_UDP_TARGETS"));
+			g_enabled = (g_port_count > 0 || g_target_count > 0 || udp_policy_active()) ? 1 : 0;
+			if (isatty(2)) {
+				if (udp_policy_active())
+					fputs("netkraft-preload: TCP and UDP acceleration enabled.\n", stderr);
+				else
+					fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
+					      stderr);
+			}
+		}
 	}
+	g_in_preload = 0;
 	pthread_mutex_unlock(&g_cfg_mu);
 }
 
+/* Full activation: symbol resolution plus the one-time policy and
+ * runtime start. Call it only behind the family gate above (ticket
+ * 4e8e811a13). Bookkeeping paths call ensure_syms() instead. */
 static inline void ensure_init(void)
 {
 	pthread_once(&g_init_once, resolve_syms);
 	if (!g_in_preload && !g_cfg_done)
-		ensure_config_runtime();
+		ensure_activation();
 }
 
 static int ensure_runtime_locked(void)
@@ -814,9 +869,10 @@ static void atfork_child(void)
 	 * no lock, no malloc, no syscall, so it stays safe here. */
 	netkraft_host_forget_runtime();
 	g_abi = NULL;
-	/* Re-arm activation. The config path re-runs ensure_config_runtime
-	 * on the child's first shim call and re-reads the resolved policy,
-	 * exactly like the parent did at init. The env path starts the
+	/* Re-arm activation. The child's first INET shim call re-runs
+	 * ensure_activation and re-reads the resolved policy from the
+	 * JSON file or the environment, exactly like the parent did at
+	 * init. The env path starts the
 	 * fresh runtime lazily through ensure_runtime_locked, in the
 	 * caller context, where locks and malloc are usable again. */
 	pthread_mutex_init(&g_cfg_mu, NULL);
@@ -1816,7 +1872,12 @@ static int promote_udp_fd_locked(int fd, const uint8_t *bind_ip16, int bind_is_v
 
 int socket(int domain, int type, int protocol)
 {
-	ensure_init();
+	/* Only INET domains may start the runtime (ticket 4e8e811a13).
+	 * A unix, netlink, or packet socket passes through untouched. */
+	if (family_is_inet(domain))
+		ensure_init();
+	else
+		ensure_syms();
 	int fd = real_socket(domain, type, protocol);
 	if (fd < 0 || g_in_preload || !g_enabled)
 		return fd;
@@ -1847,7 +1908,12 @@ int socket(int domain, int type, int protocol)
 
 int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
-	ensure_init();
+	/* Policy binds are INET binds: gate the runtime start on the
+	 * address family (ticket 4e8e811a13). */
+	if (sockaddr_is_inet(addr, addrlen))
+		ensure_init();
+	else
+		ensure_syms();
 	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS || !addr)
 		return real_bind(fd, addr, addrlen);
 	pthread_mutex_lock(&g_nk_mu);
@@ -2031,7 +2097,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 
 int listen(int fd, int backlog)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_listen(fd, backlog);
 
@@ -2241,7 +2307,12 @@ static int connect_started_locked(int fd, int nk_fd, int fresh_nk,
 
 int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
-	ensure_init();
+	/* Policy dials are INET dials: gate the runtime start on the
+	 * address family (ticket 4e8e811a13). */
+	if (sockaddr_is_inet(addr, addrlen))
+		ensure_init();
+	else
+		ensure_syms();
 	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS || !addr)
 		return real_connect(fd, addr, addrlen);
 
@@ -2714,7 +2785,7 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 
 int accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_accept(fd, addr, addrlen);
 	return do_accept(fd, addr, addrlen, 0);
@@ -2722,7 +2793,7 @@ int accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
 
 int accept4(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_accept4(fd, addr, addrlen, flags);
 	if ((flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != 0) {
@@ -2837,7 +2908,7 @@ static void nk_register_dup(int oldfd, int newfd)
 
 int dup(int oldfd)
 {
-	ensure_init();
+	ensure_syms();
 	int nfd = real_dup(oldfd);
 	if (nfd >= 0 && !g_in_preload && g_enabled)
 		nk_register_dup(oldfd, nfd);
@@ -2846,7 +2917,7 @@ int dup(int oldfd)
 
 int dup2(int oldfd, int newfd)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled)
 		return real_dup2(oldfd, newfd);
 	if (oldfd == newfd)
@@ -2868,7 +2939,7 @@ int dup2(int oldfd, int newfd)
 
 int dup3(int oldfd, int newfd, int flags)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled)
 		return real_dup3(oldfd, newfd, flags);
 	if (oldfd == newfd) {
@@ -2896,7 +2967,7 @@ int dup3(int oldfd, int newfd, int flags)
 
 int close(int fd)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload)
 		return real_close(fd);
 	if (g_enabled) {
@@ -2932,7 +3003,7 @@ int close(int fd)
 
 int close_range(unsigned int first, unsigned int last, int flags)
 {
-	ensure_init();
+	ensure_syms();
 	if (!real_close_range) {
 		errno = ENOSYS;
 		return -1;
@@ -3011,7 +3082,7 @@ int close_range(unsigned int first, unsigned int last, int flags)
 
 int shutdown(int fd, int how)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_shutdown(fd, how);
 	g_in_preload = 1;
@@ -3894,7 +3965,7 @@ static ssize_t udp_sendmsg_impl(int fd, const struct msghdr *msg, int flags, int
 
 ssize_t read(int fd, void *buf, size_t count)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_read(fd, buf, count);
 	if (is_nk_udp_fd(fd))
@@ -3904,7 +3975,7 @@ ssize_t read(int fd, void *buf, size_t count)
 
 ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd)) {
 		if (real___read_chk)
 			return real___read_chk(fd, buf, nbytes, buflen);
@@ -3921,7 +3992,7 @@ ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen)
 
 ssize_t recv(int fd, void *buf, size_t len, int flags)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_recv(fd, buf, len, flags);
 	if (is_nk_udp_fd(fd)) {
@@ -3937,7 +4008,7 @@ ssize_t recv(int fd, void *buf, size_t len, int flags)
 
 ssize_t __recv_chk(int fd, void *buf, size_t n, size_t buflen, int flags)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd)) {
 		if (real___recv_chk)
 			return real___recv_chk(fd, buf, n, buflen, flags);
@@ -3952,7 +4023,7 @@ ssize_t __recv_chk(int fd, void *buf, size_t n, size_t buflen, int flags)
 
 ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src, socklen_t *srclen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_recvfrom(fd, buf, len, flags, src, srclen);
 	if (is_nk_udp_fd(fd)) {
@@ -3985,7 +4056,7 @@ ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src,
 ssize_t __recvfrom_chk(int fd, void *buf, size_t n, size_t buflen, int flags,
                        struct sockaddr *src, socklen_t *srclen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd)) {
 		if (real___recvfrom_chk)
 			return real___recvfrom_chk(fd, buf, n, buflen, flags, src, srclen);
@@ -4000,7 +4071,7 @@ ssize_t __recvfrom_chk(int fd, void *buf, size_t n, size_t buflen, int flags,
 
 ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_readv(fd, iov, iovcnt);
 	if (is_nk_udp_fd(fd)) {
@@ -4029,7 +4100,7 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
 
 ssize_t write(int fd, const void *buf, size_t count)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_write(fd, buf, count);
 	if (is_nk_udp_fd(fd))
@@ -4208,7 +4279,7 @@ static ssize_t tfo_msg_fastopen_connect(int fd, const void *buf, size_t len, int
 
 ssize_t send(int fd, const void *buf, size_t len, int flags)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled)
 		return real_send(fd, buf, len, flags);
 	if (!is_nk_fd(fd)) {
@@ -4243,7 +4314,12 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
 
 ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *dst, socklen_t dstlen)
 {
-	ensure_init();
+	/* A UDP destination may drive promotion: gate the runtime
+	 * start on the destination family (ticket 4e8e811a13). */
+	if (sockaddr_is_inet(dst, dstlen))
+		ensure_init();
+	else
+		ensure_syms();
 	if (g_in_preload || !g_enabled)
 		return real_sendto(fd, buf, len, flags, dst, dstlen);
 	if ((flags & MSG_FASTOPEN) != 0) {
@@ -4272,7 +4348,7 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sock
 
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_writev(fd, iov, iovcnt);
 	if (is_nk_udp_fd(fd)) {
@@ -4301,7 +4377,7 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 
 ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_recvmsg(fd, msg, flags);
 	if (is_nk_udp_fd(fd))
@@ -4412,7 +4488,13 @@ done:
 
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 {
-	ensure_init();
+	/* The same gate as sendto: msg_name is the destination
+	 * (ticket 4e8e811a13). */
+	if (msg != NULL && sockaddr_is_inet((const struct sockaddr *)msg->msg_name,
+	                                    msg->msg_namelen))
+		ensure_init();
+	else
+		ensure_syms();
 	if (g_in_preload || !g_enabled)
 		return real_sendmsg(fd, msg, flags);
 	if (!is_nk_fd(fd)) {
@@ -4540,7 +4622,14 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 
 int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags)
 {
-	ensure_init();
+	/* The same gate as sendmsg, read from the first message
+	 * (ticket 4e8e811a13). */
+	if (msgvec != NULL && vlen > 0
+	    && sockaddr_is_inet((const struct sockaddr *)msgvec[0].msg_hdr.msg_name,
+	                        msgvec[0].msg_hdr.msg_namelen))
+		ensure_init();
+	else
+		ensure_syms();
 	if (g_in_preload || !g_enabled || !msgvec || vlen == 0)
 		return real_sendmmsg(fd, msgvec, vlen, flags);
 	if (!is_nk_fd(fd)) {
@@ -4582,7 +4671,7 @@ int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags)
 int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
              struct timespec *timeout)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_recvmmsg(fd, msgvec, vlen, flags, timeout);
 	if (!msgvec || vlen == 0)
@@ -4630,7 +4719,7 @@ int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
 
 int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS)
 		return real_setsockopt(fd, level, optname, optval, optlen);
 	int val = (optval && optlen >= sizeof(int)) ? *(const int *)optval : 0;
@@ -4780,7 +4869,7 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 
 int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_getsockopt(fd, level, optname, optval, optlen);
 	if (!optval || !optlen) {
@@ -4978,7 +5067,7 @@ static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockadd
 
 int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_getsockname(fd, addr, addrlen);
 	pthread_mutex_lock(&g_nk_mu);
@@ -5024,7 +5113,7 @@ int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen)
 
 int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_getpeername(fd, addr, addrlen);
 	pthread_mutex_lock(&g_nk_mu);
@@ -5066,7 +5155,7 @@ static int do_fcntl(int fd, int cmd, unsigned long arg, int (*real_fn)(int, int,
 
 int fcntl(int fd, int cmd, ...)
 {
-	ensure_init();
+	ensure_syms();
 	va_list ap;
 	va_start(ap, cmd);
 	unsigned long arg = va_arg(ap, unsigned long);
@@ -5076,7 +5165,7 @@ int fcntl(int fd, int cmd, ...)
 
 int fcntl64(int fd, int cmd, ...)
 {
-	ensure_init();
+	ensure_syms();
 	va_list ap;
 	va_start(ap, cmd);
 	unsigned long arg = va_arg(ap, unsigned long);
@@ -5086,7 +5175,7 @@ int fcntl64(int fd, int cmd, ...)
 
 int ioctl(int fd, unsigned long request, ...)
 {
-	ensure_init();
+	ensure_syms();
 	va_list ap;
 	va_start(ap, request);
 	void *argp = va_arg(ap, void *);
@@ -5174,19 +5263,19 @@ int ioctl(int fd, unsigned long request, ...)
 
 int epoll_create(int size)
 {
-	ensure_init();
+	ensure_syms();
 	return real_epoll_create(size);
 }
 
 int epoll_create1(int flags)
 {
-	ensure_init();
+	ensure_syms();
 	return real_epoll_create1(flags);
 }
 
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled)
 		return real_epoll_ctl(epfd, op, fd, event);
 	if (is_nk_fd(fd))
@@ -5319,7 +5408,7 @@ static int do_epoll_wait(int epfd, struct epoll_event *events, int maxevents,
 
 int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled)
 		return real_epoll_wait(epfd, events, maxevents, timeout);
 	return do_epoll_wait(epfd, events, maxevents, timeout, NULL, 0);
@@ -5327,7 +5416,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 
 int epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int timeout, const sigset_t *sigmask)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled)
 		return real_epoll_pwait(epfd, events, maxevents, timeout, sigmask);
 	return do_epoll_wait(epfd, events, maxevents, timeout, sigmask, 1);
@@ -5555,7 +5644,7 @@ static int do_poll_ns(struct pollfd *fds, nfds_t nfds, int64_t timeout_ns,
 
 int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !fds || nfds == 0)
 		return real_poll(fds, nfds, timeout);
 	int64_t tns = (timeout < 0) ? -1 : (int64_t)timeout * 1000000LL;
@@ -5564,7 +5653,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 
 int __poll_chk(struct pollfd *fds, nfds_t nfds, int timeout, size_t fdslen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled) {
 		if (real___poll_chk)
 			return real___poll_chk(fds, nfds, timeout, fdslen);
@@ -5593,7 +5682,7 @@ static int64_t timeval_to_ns(time_t sec, suseconds_t usec)
 
 int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const sigset_t *sigmask)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || !fds || nfds == 0)
 		return real_ppoll(fds, nfds, tmo_p, sigmask);
 	int64_t tns = -1;
@@ -5610,7 +5699,7 @@ int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const s
 int __ppoll_chk(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p,
                 const sigset_t *sigmask, size_t fdslen)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled) {
 		if (real___ppoll_chk)
 			return real___ppoll_chk(fds, nfds, tmo_p, sigmask, fdslen);
@@ -5710,7 +5799,7 @@ static int select_has_nk(int nfds, const fd_set *rfds, const fd_set *wfds, const
 
 int select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *tv)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || nfds <= 0 || !select_has_nk(nfds, rfds, wfds, efds))
 		return real_select(nfds, rfds, wfds, efds, tv);
 	int64_t tns = -1;
@@ -5727,7 +5816,7 @@ int select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, struct timeval *t
 int pselect(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds,
             const struct timespec *ts, const sigset_t *sigmask)
 {
-	ensure_init();
+	ensure_syms();
 	if (g_in_preload || !g_enabled || nfds <= 0 || !select_has_nk(nfds, rfds, wfds, efds))
 		return real_pselect(nfds, rfds, wfds, efds, ts, sigmask);
 	int64_t tns = -1;

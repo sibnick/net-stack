@@ -578,6 +578,18 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	else \
 		echo "SKIP test-preload UDP raw veth stage (unshare -Urn unavailable)"; \
 	fi
+	# AF_UNIX inert pins (ticket 4e8e811a13). A child that only
+	# does AF_UNIX traffic with NETKRAFT_CONFIG active must not
+	# read the config, open a backend, create the stats file, or
+	# print the banner. A later INET socket in the same flow must
+	# still activate the runtime and promote: connect plus echo.
+	# The stats file may appear only on that INET phase. The
+	# loopback backend keeps the stage hermetic.
+	@printf '%s' '{"backend": "loopback", "ports": [3012], "connect_targets": ["10.88.0.0/24"], "spin_us": 42}' > $(BUILD_DIR)/nk_afunix_cfg.json
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) \
+		NETKRAFT_CONFIG=$(abspath $(BUILD_DIR)/nk_afunix_cfg.json) \
+		NETKRAFT_TEST_AFUNIX=1 $(PRELOAD_TEST_BIN)
+	@rm -f $(BUILD_DIR)/nk_afunix_cfg.json
 
 test-preload-tsan: $(SHARED_TARGET) $(PRELOAD_SRC) tests/netkraft/preload_test.c tests/netkraft/preload_tsan.supp src/netkraft/plat/host/host_abi.h src/netkraft/ffm/ffm_abi.h src/netkraft/plat/host/preload_sud.h
 	@mkdir -p $(BUILD_DIR)
