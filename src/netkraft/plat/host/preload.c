@@ -4263,6 +4263,18 @@ int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
 		*optlen = sizeof(tv);
 		return 0;
 	}
+#ifdef SO_COOKIE
+	if (is_nk_udp_fd(fd) && level == SOL_SOCKET && optname == SO_COOKIE) {
+		if (*optlen < sizeof(uint64_t)) {
+			errno = EINVAL;
+			return -1;
+		}
+		uint64_t cookie = (uint64_t)fd + 1ULL;
+		memcpy(optval, &cookie, sizeof(cookie));
+		*optlen = sizeof(cookie);
+		return 0;
+	}
+#endif
 	if (*optlen < sizeof(int)) {
 		errno = EINVAL;
 		return -1;

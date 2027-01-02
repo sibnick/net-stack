@@ -67,3 +67,16 @@ curl_version=8.24.0
 curl_tarball_url=https://curl.se/download/curl-8.24.0.tar.gz
 curl_tarball_sha256=879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4
 curl_image_name=netkraft-tapnet-curl:phase7
+
+# HTTP/3 E2E gate (ticket fac72b85f7): OpenSSL 3.5.0 provides QUIC TLS
+# and nghttp3 provides HTTP/3 framing for nginx 1.28.0 and curl 8.24.0.
+openssl_version=3.5.0
+openssl_tarball_url=https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz
+openssl_tarball_sha256=344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0
+nghttp3_version=1.9.0
+nghttp3_tarball_url=https://github.com/ngtcp2/nghttp3/releases/download/v1.9.0/nghttp3-1.9.0.tar.xz
+nghttp3_tarball_sha256=b1b531cf6ae5c9366abea2d3319e4ac932fd64c072c8aafd69cf6295733ce12a
+ngtcp2_version=1.27.1
+ngtcp2_tarball_url=https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.1/ngtcp2-1.27.1.tar.xz
+ngtcp2_tarball_sha256=efca0b48921a3228f09d902680779654e3b0f96d8bd171f3d38107936d6067b4
+http3_image_name=netkraft-tapnet-http3:phase7

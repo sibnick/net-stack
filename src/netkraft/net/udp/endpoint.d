@@ -120,6 +120,11 @@ struct UdpSocketT(size_t QLEN, bool ext = false)
     bool bound;
     ushort localPort;
     bool reusePort;
+    bool isIpv6;
+    bool v6Only;
+    bool hasLocalIp;
+    ubyte[4] localIp;
+    ubyte[16] localIp6;
     bool hasPeer;
     bool peerIsIpv6;
     ubyte[4] peerIp;
@@ -447,14 +452,43 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
 
     /// Selects the receiving slot for an IPv4 datagram: prefers a connected
     /// 4-tuple match, otherwise hashes across SO_REUSEPORT wildcard slots.
+    /// Records family, IPV6_V6ONLY, and bound local IP filter for RX demux.
+    void setBindFilter(int socketIndex, bool isIpv6, bool v6Only,
+            const ref ubyte[4] ip4, const ref ubyte[16] ip6) pure @nogc nothrow
+    {
+        if (socketIndex < 0 || socketIndex >= MAX_SOCKETS || !sockets[socketIndex].bound)
+            return;
+        auto s = &sockets[socketIndex];
+        s.isIpv6 = isIpv6;
+        s.v6Only = v6Only;
+        if (isIpv6)
+        {
+            s.localIp6 = ip6;
+            s.localIp = [0, 0, 0, 0];
+            s.hasLocalIp = !isZeroIp6(ip6);
+        }
+        else
+        {
+            s.localIp = ip4;
+            s.localIp6 = ubyte16Zero;
+            s.hasLocalIp = !isZeroIp(ip4);
+        }
+    }
+
     int selectSocketForRx(ushort dstPort, const ref ubyte[4] srcIp, ushort srcPort,
             const ref ubyte[4] dstIp) const pure
     {
+        int[MAX_SOCKETS] exact;
+        size_t exactCount = 0;
         int[MAX_SOCKETS] wild;
         size_t wildCount = 0;
         foreach (i, ref s; sockets)
         {
             if (!s.bound || s.localPort != dstPort)
+                continue;
+            if (s.isIpv6 && s.v6Only)
+                continue;
+            if (s.hasLocalIp && (s.isIpv6 || s.localIp != dstIp))
                 continue;
             if (s.hasPeer)
             {
@@ -462,7 +496,23 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
                     return cast(int) i;
                 continue;
             }
-            wild[wildCount++] = cast(int) i;
+            if (s.hasLocalIp)
+                exact[exactCount++] = cast(int) i;
+            else
+                wild[wildCount++] = cast(int) i;
+        }
+        if (exactCount == 1)
+            return exact[0];
+        if (exactCount > 1)
+        {
+            uint h = 2166136261u;
+            foreach (b; srcIp)
+                h = (h ^ b) * 16777619u;
+            foreach (b; dstIp)
+                h = (h ^ b) * 16777619u;
+            h = (h ^ srcPort) * 16777619u;
+            h = (h ^ dstPort) * 16777619u;
+            return exact[h % exactCount];
         }
         if (wildCount == 0)
             return -1;
@@ -483,11 +533,15 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
     int selectSocketForRxV6(ushort dstPort, const ref ubyte[16] srcIp6, ushort srcPort,
             const ref ubyte[16] dstIp6) const pure
     {
+        int[MAX_SOCKETS] exact;
+        size_t exactCount = 0;
         int[MAX_SOCKETS] wild;
         size_t wildCount = 0;
         foreach (i, ref s; sockets)
         {
-            if (!s.bound || s.localPort != dstPort)
+            if (!s.bound || s.localPort != dstPort || !s.isIpv6)
+                continue;
+            if (s.hasLocalIp && s.localIp6 != dstIp6)
                 continue;
             if (s.hasPeer)
             {
@@ -495,7 +549,23 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
                     return cast(int) i;
                 continue;
             }
-            wild[wildCount++] = cast(int) i;
+            if (s.hasLocalIp)
+                exact[exactCount++] = cast(int) i;
+            else
+                wild[wildCount++] = cast(int) i;
+        }
+        if (exactCount == 1)
+            return exact[0];
+        if (exactCount > 1)
+        {
+            uint h = 2166136261u;
+            foreach (b; srcIp6)
+                h = (h ^ b) * 16777619u;
+            foreach (b; dstIp6)
+                h = (h ^ b) * 16777619u;
+            h = (h ^ srcPort) * 16777619u;
+            h = (h ^ dstPort) * 16777619u;
+            return exact[h % exactCount];
         }
         if (wildCount == 0)
             return -1;
@@ -908,6 +978,11 @@ struct UdpEndpointT(SocketLimits L = TestLimits)
         s.bound = false;
         s.localPort = 0;
         s.reusePort = false;
+        s.isIpv6 = false;
+        s.v6Only = false;
+        s.hasLocalIp = false;
+        s.localIp = [0, 0, 0, 0];
+        s.localIp6 = ubyte16Zero;
         s.hasPeer = false;
         s.peerIsIpv6 = false;
         s.peerIp = [0, 0, 0, 0];
@@ -1071,6 +1146,10 @@ unittest
     int sA = ua.bind(4000);
     int sB = ub.bind(5000);
     assert(sA >= 0 && sB >= 0);
+    ubyte[4] z4;
+    ubyte[16] z6;
+    ua.setBindFilter(sA, true, false, z4, z6);
+    ub.setBindFilter(sB, true, false, z4, z6);
 
     ubyte[1518] frame;
     ubyte[1518] reply;
