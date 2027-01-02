@@ -265,6 +265,8 @@ private struct UdpSlot
     bool isIpv6;
     bool v6Only;
     ubyte[16] localIp6;
+    bool peerIsIpv6;
+    ubyte[16] peerIp6;
 }
 
 /// Timer snapshot of one TCP descriptor, for tests and glue. A
@@ -1102,7 +1104,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// Sends one UDP datagram from an AF_INET6 socket to a 16-byte IPv6 destination
     /// (or IPv4-mapped ::ffff:a.b.c.d when IPV6_V6ONLY is false).
     SocketError sendToV6(int fd, const ref ubyte[16] dstIp6, ushort dstPort,
-            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen)
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t txLen,
+            const ubyte tos = 0, const ubyte ttl = 0, const bool bypassPmtu = false)
     {
         txLen = 0;
         int idx;
@@ -1117,7 +1120,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ubyte[4] v4Dst;
             dst.extractIpv4Mapped(v4Dst);
             size_t written;
-            return sendTo(fd, v4Dst, dstPort, data, nowMs, txFrameBuf, written, txLen);
+            return sendTo(fd, v4Dst, dstPort, data, nowMs, txFrameBuf, written, txLen,
+                    tos, ttl, bypassPmtu);
         }
 
         if (stack6_ is null)
@@ -1134,13 +1138,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
             return SocketError.messageTooBig;
         bool ndpPending;
         if (!udp_.sendV6(*stack6_, uslots[idx].endpointSlot, dstIp6, dstPort,
-                data, nowMs, txFrameBuf, txLen, ndpPending))
+                data, nowMs, txFrameBuf, txLen, ndpPending, tos, ttl, bypassPmtu))
         {
             if (ndpPending)
             {
                 ubyte[4] zero4;
                 if (queueUdpPending(true, uslots[idx].endpointSlot, zero4, dstIp6,
-                        dstPort, data, nowMs))
+                        dstPort, data, nowMs, tos, ttl, bypassPmtu))
                     return SocketError.ok;
                 return SocketError.wouldBlock;
             }
@@ -1681,17 +1685,12 @@ struct SocketTableT(SocketLimits L = TestLimits)
             UdpSlot* u = &uslots[uidx];
             // connect(AF_UNSPEC): clear remote peer association.
             if (ip == [0, 0, 0, 0] && port == 0)
-            {
-                u.hasPeer = false;
-                u.peerIp = [0, 0, 0, 0];
-                u.peerPort = 0;
-                if (u.endpointSlot >= 0)
-                    udp_.clearPeer(u.endpointSlot);
-                return SocketError.ok;
-            }
+                return disconnectUdp(fd);
             if (u.endpointSlot < 0 && bindUdpImplicit(*u, ip, port) < 0)
                 return SocketError.full;
             u.peerIp = ip;
+            u.peerIp6 = (ubyte[16]).init;
+            u.peerIsIpv6 = false;
             u.peerPort = port;
             u.hasPeer = true;
             udp_.setPeer(u.endpointSlot, ip, port);
@@ -1998,7 +1997,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// without an implicit or explicit bind gets an ephemeral bind.
     SocketError sendTo(int fd, const ref ubyte[4] ip, ushort port,
             const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf, out size_t written,
-            out size_t txLen)
+            out size_t txLen, const ubyte tos = 0, const ubyte ttl = 0,
+            const bool bypassPmtu = false)
     {
         written = 0;
         txLen = 0;
@@ -2012,13 +2012,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 return SocketError.messageTooBig;
             bool arpPending;
             if (!udp_.send(*stack_, u.endpointSlot, ip, port, data, nowMs,
-                    txFrameBuf, txLen, arpPending))
+                    txFrameBuf, txLen, arpPending, tos, ttl, bypassPmtu))
             {
                 if (arpPending)
                 {
                     ubyte[16] zero16;
                     if (queueUdpPending(false, u.endpointSlot, ip, zero16,
-                            port, data, nowMs))
+                            port, data, nowMs, tos, ttl, bypassPmtu))
                     {
                         written = data.length;
                         return SocketError.ok;
@@ -2124,6 +2124,105 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (udp_.queued(u.endpointSlot) == 0)
             u.wakeDipRx = true;
         return SocketError.ok;
+    }
+
+    /// Peeks the oldest queued UDP datagram without removing it (MSG_PEEK).
+    SocketError peekPacket(int fd, ubyte[] buf, out size_t n, out UdpPacket pkt,
+            out ushort localPort, out bool truncated) const
+    {
+        n = 0;
+        localPort = 0;
+        truncated = false;
+        int uidx;
+        if (!resolveUdp(fd, uidx))
+            return SocketError.invalid;
+        const UdpSlot* u = &uslots[uidx];
+        if (u.endpointSlot < 0 || !udp_.peek(u.endpointSlot, pkt))
+            return SocketError.wouldBlock;
+        if (!pkt.isIpv6 && u.isIpv6 && u.v6Only)
+            return SocketError.wouldBlock;
+        immutable size_t m = pkt.length < buf.length ? pkt.length : buf.length;
+        buf[0 .. m] = pkt.data[0 .. m];
+        n = m;
+        truncated = pkt.length > buf.length;
+        localPort = u.localPort;
+        return SocketError.ok;
+    }
+
+    /// Connects a UDP descriptor to an IPv6 peer (4-tuple RX filter).
+    SocketError connectV6(int fd, const ref ubyte[16] ip6, ushort port)
+    {
+        int uidx;
+        if (!resolveUdp(fd, uidx))
+            return SocketError.invalid;
+        UdpSlot* u = &uslots[uidx];
+        if (isZeroIp6(ip6) && port == 0)
+            return disconnectUdp(fd);
+        immutable IpAddr dst = IpAddr.v6(ip6);
+        if (dst.isIpv4Mapped())
+        {
+            if (u.v6Only)
+                return SocketError.invalid;
+            ubyte[4] v4Dst;
+            dst.extractIpv4Mapped(v4Dst);
+            if (u.endpointSlot < 0 && bindUdpImplicit(*u, v4Dst, port) < 0)
+                return SocketError.full;
+            u.peerIp = v4Dst;
+            u.peerIp6 = (ubyte[16]).init;
+            u.peerIsIpv6 = false;
+            u.peerPort = port;
+            u.hasPeer = true;
+            udp_.setPeer(u.endpointSlot, v4Dst, port);
+            return SocketError.ok;
+        }
+        if (u.endpointSlot < 0)
+        {
+            int ep = udp_.bind(0, u.reusePort);
+            if (ep < 0)
+                return SocketError.full;
+            u.endpointSlot = ep;
+            u.localPort = udp_.localPortAt(ep);
+        }
+        u.peerIp = [0, 0, 0, 0];
+        u.peerIp6 = ip6;
+        u.peerIsIpv6 = true;
+        u.peerPort = port;
+        u.hasPeer = true;
+        udp_.setPeerV6(u.endpointSlot, ip6, port);
+        return SocketError.ok;
+    }
+
+    /// Clears the peer association on a UDP descriptor (connect AF_UNSPEC).
+    SocketError disconnectUdp(int fd)
+    {
+        int uidx;
+        if (!resolveUdp(fd, uidx))
+            return SocketError.invalid;
+        UdpSlot* u = &uslots[uidx];
+        u.hasPeer = false;
+        u.peerIsIpv6 = false;
+        u.peerIp = [0, 0, 0, 0];
+        u.peerIp6 = (ubyte[16]).init;
+        u.peerPort = 0;
+        if (u.endpointSlot >= 0)
+            udp_.clearPeer(u.endpointSlot);
+        return SocketError.ok;
+    }
+
+    /// True when fd names an open UDP descriptor.
+    bool isUdpDescriptor(int fd) const
+    {
+        int uidx;
+        return resolveUdp(fd, uidx);
+    }
+
+    /// Queries the stored SO_REUSEPORT flag on a UDP descriptor.
+    bool udpReusePortOf(int fd) const
+    {
+        int uidx;
+        if (!resolveUdp(fd, uidx))
+            return false;
+        return uslots[uidx].reusePort;
     }
 
     /// recvfrom(2). The source address applies to UDP (truncated to
@@ -2757,7 +2856,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
         int a, b;
         if (resolveUdp(fd, a))
         {
-            peerIp6 = IpAddr.v4(uslots[a].peerIp).toIpv4Mapped().asV6();
+            peerIp6 = uslots[a].peerIsIpv6 ? uslots[a].peerIp6
+                : IpAddr.v4(uslots[a].peerIp).toIpv4Mapped().asV6();
             peerPort = uslots[a].peerPort;
             return uslots[a].hasPeer;
         }

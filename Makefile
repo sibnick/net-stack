@@ -520,12 +520,41 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) \
 		NETKRAFT_CONFIG=/nonexistent-netkraft-config.json \
 		NETKRAFT_TEST_JSON_BAD=1 $(PRELOAD_TEST_BIN)
+	# UDP and QUIC preload stages (ticket b8ae182400).
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback \
+		NETKRAFT_UDP_PORTS=5300 NETKRAFT_UDP_TARGETS=10.88.0.0/24 \
+		NETKRAFT_TEST_UDP=1 $(PRELOAD_TEST_BIN)
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback \
+		NETKRAFT_IP6=fd00::5 NETKRAFT_UDP_PORTS=5300 \
+		NETKRAFT_UDP_TARGETS=fd00::/64 \
+		NETKRAFT_TEST_UDP_V6=1 $(PRELOAD_TEST_BIN)
+	LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=loopback \
+		NETKRAFT_QUEUES=4 NETKRAFT_UDP_PORTS=5300 \
+		NETKRAFT_UDP_TARGETS=10.88.0.0/24 \
+		NETKRAFT_TEST_UDP_MQ=1 $(PRELOAD_TEST_BIN)
+	@if unshare -Urn true 2>/dev/null; then \
+		unshare -Urn bash -c 'ip link add nku0 type veth peer name nku1 \
+			&& ip addr add 10.88.0.1/24 dev nku1 \
+			&& ip -6 addr add fd00:88::1/64 dev nku1 nodad \
+			&& ip link set nku1 up && ip link set nku0 up \
+			&& LD_PRELOAD=$(abspath $(PRELOAD_TARGET)) NETKRAFT_BACKEND=raw \
+				NETKRAFT_DEV=nku0 NETKRAFT_IP=10.88.0.2 \
+				NETKRAFT_MASK=255.255.255.0 NETKRAFT_GW=10.88.0.1 \
+				NETKRAFT_IP6=fd00:88::2 \
+				NETKRAFT_MAC=02:00:00:00:00:02 \
+				NETKRAFT_UDP_PORTS=5300 \
+				NETKRAFT_TEST_UDP_RAW=1 \
+				$(CURDIR)/$(PRELOAD_TEST_BIN)'; \
+	else \
+		echo "SKIP test-preload UDP raw veth stage (unshare -Urn unavailable)"; \
+	fi
 
 test-preload-tsan: $(SHARED_TARGET) $(PRELOAD_SRC) tests/netkraft/preload_test.c tests/netkraft/preload_tsan.supp src/netkraft/plat/host/host_abi.h src/netkraft/ffm/ffm_abi.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c17 -O1 -g -fPIC -shared -fsanitize=thread -Wall -Wextra -Werror -Isrc $(PRELOAD_SRC) -L$(BUILD_DIR) -lnetkraft -Wl,-rpath,'$$ORIGIN' -ldl -lpthread -o $(BUILD_DIR)/libnetkraft_preload_tsan.so
 	$(CC) -std=c17 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(BUILD_DIR)/netkraft_preload_test_tsan
 	TSAN_OPTIONS="halt_on_error=1 suppressions=tests/netkraft/preload_tsan.supp" setarch $$(uname -m) -R env LD_PRELOAD=$(abspath $(BUILD_DIR)/libnetkraft_preload_tsan.so) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 $(BUILD_DIR)/netkraft_preload_test_tsan
+	TSAN_OPTIONS="halt_on_error=1 suppressions=tests/netkraft/preload_tsan.supp" setarch $$(uname -m) -R env LD_PRELOAD=$(abspath $(BUILD_DIR)/libnetkraft_preload_tsan.so) NETKRAFT_BACKEND=loopback NETKRAFT_UDP_PORTS=5300 NETKRAFT_UDP_TARGETS=10.88.0.0/24 NETKRAFT_TEST_UDP=1 $(BUILD_DIR)/netkraft_preload_test_tsan
 
 # Hermetic Linux netns + veth AF_XDP integration test (ticket a4707b49e4).
 $(AF_XDP_VETH_BIN): $(SRCS) tests/netkraft/af_xdp_veth.d

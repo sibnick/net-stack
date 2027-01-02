@@ -37,13 +37,18 @@ enum size_t NK_FFM_V6_SIZE = 16 + 29 * (void*).sizeof;
 enum size_t NK_FFM_V7_SIZE = 16 + 36 * (void*).sizeof;
 enum size_t NK_FFM_V8_SIZE = 16 + 38 * (void*).sizeof;
 
-/// nk_udp_meta.flags: datagram was longer than the receive buffer.
+/// nk_udp_meta.flags bits matching ffm_abi.h.
 enum ubyte NK_UDP_META_TRUNC = 1;
+enum ubyte NK_UDP_META_PEEK = 2;
+enum ubyte NK_UDP_META_BYPASS_PMTU = 4;
+enum ubyte NK_UDP_META_NOFLUSH = 8;
 
 /// setsockopt identifiers accepted by set_sockopt (Linux values).
 enum int NK_SOL_SOCKET = 1;
 enum int NK_SO_REUSEADDR = 2;
 enum int NK_SO_REUSEPORT = 15;
+enum int NK_IPPROTO_IPV6 = 41;
+enum int NK_IPV6_V6ONLY = 26;
 
 /// Binary-compatible D mirror of `struct nk_udp_meta` in ffm_abi.h (48 bytes).
 extern (C) struct FfmUdpMeta
@@ -389,14 +394,28 @@ struct FfmShardOpsT(SocketLimits L)
         return mapFfmSocketError(shard.table.bind(fd, ip4, cast(ushort) port));
     }
 
-    /// Sets the default UDP peer. IPv6 peers report -EAFNOSUPPORT (-97).
+    /// Sets or clears the default UDP peer (IPv4 or IPv6).
+    /// Zero ip and port 0 clears the peer association (AF_UNSPEC).
     static int connectAddr(ref SocketShardT!L shard, int fd, const(ubyte)* ip,
             int isV6, int port, ulong nowMs) @trusted
     {
         if (ip is null || port < 0 || port > 65535)
             return -22;
+        if (port == 0)
+        {
+            bool allZero = true;
+            immutable size_t nbytes = isV6 != 0 ? 16 : 4;
+            foreach (i; 0 .. nbytes)
+                if (ip[i] != 0)
+                    allZero = false;
+            if (allZero)
+                return mapFfmSocketError(shard.table.disconnectUdp(fd));
+        }
         if (isV6 != 0)
-            return -97;
+        {
+            ubyte[16] ip6 = ip[0 .. 16];
+            return mapFfmSocketError(shard.table.connectV6(fd, ip6, cast(ushort) port));
+        }
         ubyte[4] ip4 = ip[0 .. 4];
         size_t txLen;
         return mapFfmSocketError(shard.table.connect(fd, ip4, cast(ushort) port,
@@ -404,14 +423,17 @@ struct FfmShardOpsT(SocketLimits L)
     }
 
     /// Sends one datagram to the peer named in meta. Returns the byte count
-    /// or a negative errno. tos, ttl, and flags must be 0 for now (-95).
+    /// or a negative errno. Forwards tos, ttl, BYPASS_PMTU, and NOFLUSH.
     static long sendToMeta(Q)(ref SocketShardT!L shard, ref Q queue, int fd,
             const(ubyte)* data, size_t len, const(FfmUdpMeta)* meta, ulong nowMs, int flushNow) @trusted
     {
         if (meta is null || (data is null && len > 0) || len > cast(size_t) int.max)
             return -22;
-        if (meta.tos != 0 || meta.ttl != 0 || meta.flags != 0)
+        enum ubyte ALLOWED_FLAGS = NK_UDP_META_BYPASS_PMTU | NK_UDP_META_NOFLUSH;
+        if ((meta.flags & ~ALLOWED_FLAGS) != 0)
             return -95;
+        immutable bool bypassPmtu = (meta.flags & NK_UDP_META_BYPASS_PMTU) != 0;
+        immutable int effFlush = (meta.flags & NK_UDP_META_NOFLUSH) != 0 ? 0 : flushNow;
         if (shard.txHoldLen > 0)
         {
             queue.flushAllTx();
@@ -425,41 +447,43 @@ struct FfmShardOpsT(SocketLimits L)
         {
             ubyte[16] dst6 = meta.peerIp;
             err = shard.table.sendToV6(fd, dst6, meta.peerPort, slice, nowMs,
-                    shard.txBuf[], txLen);
+                    shard.txBuf[], txLen, meta.tos, meta.ttl, bypassPmtu);
         }
         else
         {
             ubyte[4] dst4 = meta.peerIp[0 .. 4];
             size_t written;
             err = shard.table.sendTo(fd, dst4, meta.peerPort, slice, nowMs,
-                    shard.txBuf[], written, txLen);
+                    shard.txBuf[], written, txLen, meta.tos, meta.ttl, bypassPmtu);
         }
         // A cold ARP or NDP miss still leaves the resolution request in txBuf.
         if (txLen > 0)
             shard.stageTxOrHold(queue, txLen);
         if (err == SocketError.ok && shard.txHoldLen == 0)
             shard.drainPendingTx(queue, nowMs, 64);
-        if ((flushNow != 0 && queue.txPending() > 0) || queue.txPending() >= 16)
+        if ((effFlush != 0 && queue.txPending() > 0) || queue.txPending() >= 16)
             queue.flushAllTx();
         if (err != SocketError.ok)
             return mapFfmSocketError(err);
         return cast(long) len;
     }
 
-    /// Receives one datagram and fills meta. Returns the bytes copied or
-    /// a negative errno (-11 on an empty queue).
+    /// Receives (or peeks with NK_UDP_META_PEEK) one datagram and fills meta.
+    /// Returns the bytes copied or a negative errno (-11 on an empty queue).
     static long recvFromMeta(ref SocketShardT!L shard, int fd, ubyte* buf,
             size_t len, FfmUdpMeta* meta) @trusted
     {
         if ((buf is null && len > 0) || len > cast(size_t) long.max)
             return -22;
+        immutable bool isPeek = meta !is null && (meta.flags & NK_UDP_META_PEEK) != 0;
         size_t n;
         UdpPacket pkt;
         ushort localPort;
         bool truncated;
         ubyte[] slice = len > 0 ? buf[0 .. len] : null;
-        immutable SocketError err = shard.table.recvPacket(fd, slice, n, pkt,
-                localPort, truncated);
+        immutable SocketError err = isPeek
+            ? shard.table.peekPacket(fd, slice, n, pkt, localPort, truncated)
+            : shard.table.recvPacket(fd, slice, n, pkt, localPort, truncated);
         if (err != SocketError.ok)
             return mapFfmSocketError(err);
         if (meta !is null)
@@ -486,7 +510,7 @@ struct FfmShardOpsT(SocketLimits L)
         return cast(long) n;
     }
 
-    /// Socket options: SOL_SOCKET/SO_REUSEADDR only. Others report -92.
+    /// Socket options: SO_REUSEADDR, SO_REUSEPORT, IPV6_V6ONLY. Others report -92.
     static int setSockopt(ref SocketShardT!L shard, int fd, int level, int opt,
             const(void)* val, size_t len) @trusted
     {
@@ -503,6 +527,12 @@ struct FfmShardOpsT(SocketLimits L)
             if (val is null || len < int.sizeof)
                 return -22;
             return mapFfmSocketError(shard.table.setReusePort(fd, *cast(const(int)*) val != 0));
+        }
+        if (level == NK_IPPROTO_IPV6 && opt == NK_IPV6_V6ONLY)
+        {
+            if (val is null || len < int.sizeof)
+                return -22;
+            return mapFfmSocketError(shard.table.setIpv6V6Only(fd, *cast(const(int)*) val != 0));
         }
         return -92; // -ENOPROTOOPT
     }

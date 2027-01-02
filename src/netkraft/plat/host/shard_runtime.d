@@ -21,7 +21,8 @@ import core.sys.posix.poll : poll, pollfd, POLLIN;
 import core.sys.posix.time : nanosleep, timespec;
 import core.sys.posix.unistd : close, ftruncate, getpid, read, unlink, write;
 import netkraft.ffm.abi : FfmAbiTable, FfmShardOpsT, NK_FFM_MAGIC, NK_FFM_V7_SIZE,
-    NK_FFM_V8_SIZE, NK_FFM_VERSION_7, NK_FFM_VERSION_8, FfmUdpMeta, beToIpv4, ipv4ToBe;
+    NK_FFM_V8_SIZE, NK_FFM_VERSION_7, NK_FFM_VERSION_8, FfmUdpMeta,
+    NK_UDP_META_NOFLUSH, beToIpv4, ipv4ToBe;
 import netkraft.ffm.registry : netkraft_ffm_get_abi, netkraft_ffm_publish_env,
     netkraft_ffm_register, netkraft_ffm_unregister;
 import netkraft.meta.config : CongestionAlgo, ScaleLimits, ServeLimits, SocketLimits;
@@ -38,10 +39,10 @@ import netkraft.plat.host.netlink_sync : NetlinkEvent, NetlinkSync, NetlinkSyncB
 import netkraft.plat.host.pcap_tap : PCAP_DEFAULT_MAX_BYTES, PCAP_DEFAULT_SNAPLEN, PcapTap;
 import netkraft.plat.host.time : monotonicNs;
 import netkraft.plat.host.xdp_steer : DEFAULT_XDP_BPF_OBJ, HostIfInfo,
-    XdpAttachBackend, XdpSteer, discoverHostIf;
+    NK_XDP_CFG_ENABLED, XdpAttachBackend, XdpSteer, discoverHostIf;
 import netkraft.posix.shard : ArpPropagationBus, NdpPropagationBus, SocketShardT;
 import netkraft.net.udp.endpoint : isValidUdpRingPkts;
-import netkraft.posix.socket : TcpState;
+import netkraft.posix.socket : SocketError, TcpState;
 
 @safe @nogc nothrow:
 
@@ -309,6 +310,8 @@ private __gshared JsonConfig g_fileCfg;
 private __gshared bool g_fileCfgLoaded;
 private __gshared ushort[NK_CFG_MAX_PORTS] g_policyPorts;
 private __gshared uint g_policyPortCount;
+private __gshared ushort[NK_CFG_MAX_PORTS] g_policyUdpPorts;
+private __gshared uint g_policyUdpPortCount;
 private __gshared bool g_policySpinSet;
 private __gshared uint g_policySpinUs;
 private __gshared uint[NK_CFG_MAX_TARGETS] g_target4IpBe;
@@ -643,7 +646,10 @@ private extern (C) @trusted @nogc nothrow
         // replicas before the primary slot dies, so the endpoint
         // match can still read the primary's local address.
         if (s == 0)
+        {
             closeListenReplicas(fd);
+            closeUdpReplicas(fd);
+        }
         if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
             return HostFfmOps.close(g_rt.shards[s], g_rt.xdpQueues[s], fd, nowMs);
         return HostFfmOps.close(g_rt.shards[s], g_rt.fdQueues[s], fd, nowMs);
@@ -699,26 +705,8 @@ private extern (C) @trusted @nogc nothrow
         immutable int rc = HostFfmOps.bindAddr(g_rt.shards[s], fd, ip, isV6, port);
         if (rc != 0)
             return rc;
-        if (s == 0 && port > 0)
-        {
-            ubyte[4] lip;
-            ushort lport = 0;
-            if (g_rt.shards[0].table.localOf(fd, lip, lport) && lport != 0)
-            {
-                foreach (int sec; 1 .. cast(int) g_rt.activeShards)
-                {
-                    immutable int rfd = HostFfmOps.socketUdp(g_rt.shards[sec], isV6);
-                    if (rfd >= 0)
-                    {
-                        if (HostFfmOps.bindAddr(g_rt.shards[sec], rfd, ip, isV6, lport) != 0)
-                            closeFdOnShard(sec, rfd);
-                    }
-                }
-                if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.steer.isAttached())
-                    g_rt.steer.addUdpPort(lport);
-                atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 1u);
-            }
-        }
+        if (s == 0 && g_rt.shards[0].table.isUdpDescriptor(fd))
+            replicateUdpSocket(fd, ip, isV6);
         return 0;
     }
 
@@ -729,7 +717,20 @@ private extern (C) @trusted @nogc nothrow
         immutable int s = shardOfFd(fd);
         if (s < 0)
             return -22;
-        return HostFfmOps.connectAddr(g_rt.shards[s], fd, ip, isV6, port, rtClockMs());
+        immutable ulong nowMs = rtClockMs();
+        immutable int rc = HostFfmOps.connectAddr(g_rt.shards[s], fd, ip, isV6, port, nowMs);
+        if (rc == 0 && s == 0 && g_rt.shards[0].table.isUdpDescriptor(fd))
+        {
+            // Implicit bind may have assigned a port during connect_addr.
+            replicateUdpSocket(fd, null, isV6);
+            foreach (int sec; 1 .. cast(int) g_rt.activeShards)
+            {
+                immutable int rfd = netkraft_host_udp_replica(fd, sec);
+                if (rfd >= 0)
+                    HostFfmOps.connectAddr(g_rt.shards[sec], rfd, ip, isV6, port, nowMs);
+            }
+        }
+        return rc;
     }
 
     long host_ffm_sendto_meta(int fd, const(ubyte)* data, size_t len, const(FfmUdpMeta)* meta)
@@ -739,13 +740,20 @@ private extern (C) @trusted @nogc nothrow
         immutable int s = shardOfFd(fd);
         if (s < 0)
             return -22;
+        immutable ushort portBefore = (s == 0 && g_rt.shards[0].table.isUdpDescriptor(fd))
+            ? g_rt.shards[0].table.localPortOf(fd) : 0;
+        immutable int flushNow = (meta !is null && (meta.flags & NK_UDP_META_NOFLUSH) != 0) ? 0 : 1;
         immutable ulong nowMs = rtClockMs();
         g_rt.shards[s].setClockUs(rtClockUs());
-        if (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
-            return HostFfmOps.sendToMeta(g_rt.shards[s], g_rt.xdpQueues[s], fd,
-                    data, len, meta, nowMs, 1);
-        return HostFfmOps.sendToMeta(g_rt.shards[s], g_rt.fdQueues[s], fd,
-                data, len, meta, nowMs, 1);
+        immutable long rc = (g_rt.backend == NK_HOST_BACKEND_AF_XDP)
+            ? HostFfmOps.sendToMeta(g_rt.shards[s], g_rt.xdpQueues[s], fd,
+                    data, len, meta, nowMs, flushNow)
+            : HostFfmOps.sendToMeta(g_rt.shards[s], g_rt.fdQueues[s], fd,
+                    data, len, meta, nowMs, flushNow);
+        if (s == 0 && portBefore == 0 && g_rt.shards[0].table.isUdpDescriptor(fd)
+                && g_rt.shards[0].table.localPortOf(fd) != 0)
+            replicateUdpSocket(fd, null, meta !is null ? meta.isIpv6 : 0);
+        return rc;
     }
 
     long host_ffm_recvfrom_meta(int fd, ubyte* buf, size_t len, FfmUdpMeta* meta)
@@ -765,7 +773,17 @@ private extern (C) @trusted @nogc nothrow
         immutable int s = shardOfFd(fd);
         if (s < 0)
             return -22;
-        return HostFfmOps.setSockopt(g_rt.shards[s], fd, level, opt, val, len);
+        immutable int rc = HostFfmOps.setSockopt(g_rt.shards[s], fd, level, opt, val, len);
+        if (rc == 0 && s == 0 && g_rt.shards[0].table.isUdpDescriptor(fd))
+        {
+            foreach (int sec; 1 .. cast(int) g_rt.activeShards)
+            {
+                immutable int rfd = netkraft_host_udp_replica(fd, sec);
+                if (rfd >= 0)
+                    HostFfmOps.setSockopt(g_rt.shards[sec], rfd, level, opt, val, len);
+            }
+        }
+        return rc;
     }
 
     int host_ffm_get_mtu(int fd)
@@ -1322,6 +1340,68 @@ private void closeCreatedReplicas(ref int[HOST_MAX_SHARDS] created) @trusted @no
     }
 }
 
+/// Replicates a bound shard-0 UDP socket onto secondary shards,
+/// arms AF_XDP UDP steering, and enables secondary shard polling.
+private void replicateUdpSocket(int fd, const(ubyte)* bindIp, int isV6) @trusted
+{
+    ubyte[4] lip4;
+    ubyte[16] lip6;
+    ushort lport = 0;
+    bool hasV6 = false;
+    if (g_rt.ipv6Active && g_rt.shards[0].table.localOfV6(fd, lip6, lport) && lport != 0)
+        hasV6 = (isV6 != 0);
+    else if (!g_rt.shards[0].table.localOf(fd, lip4, lport) || lport == 0)
+        return;
+
+    immutable bool reusePort = g_rt.shards[0].table.udpReusePortOf(fd);
+    bool v6Only = false;
+    immutable bool hasV6Only = g_rt.shards[0].table.getIpv6V6Only(fd, v6Only) == SocketError.ok;
+    ubyte[16] addr16;
+    if (bindIp !is null)
+        addr16[0 .. (hasV6 ? 16 : 4)] = bindIp[0 .. (hasV6 ? 16 : 4)];
+    else if (hasV6)
+        addr16 = lip6;
+    else
+        addr16[0 .. 4] = lip4[];
+
+    foreach (int sec; 1 .. cast(int) g_rt.activeShards)
+    {
+        if (netkraft_host_udp_replica(fd, sec) >= 0)
+            continue;
+        immutable int rfd = HostFfmOps.socketUdp(g_rt.shards[sec], hasV6 ? 1 : 0);
+        if (rfd < 0)
+            continue;
+        if (reusePort)
+            g_rt.shards[sec].table.setReusePort(rfd, true);
+        if (hasV6Only)
+            g_rt.shards[sec].table.setIpv6V6Only(rfd, v6Only);
+        if (HostFfmOps.bindAddr(g_rt.shards[sec], rfd, addr16.ptr, hasV6 ? 1 : 0, lport) != 0)
+            closeFdOnShard(sec, rfd);
+    }
+    if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.steer.isAttached())
+        g_rt.steer.addUdpPort(lport);
+    atomicStore!(MemoryOrder.rel)(g_rt.shardsReady, 1u);
+}
+
+/// Closes secondary-shard replicas of a shard-0 UDP socket and drops
+/// one AF_XDP UDP port reference. [Ticket b8ae182400]
+private void closeUdpReplicas(int fd) @trusted
+{
+    if (!g_rt.shards[0].table.isUdpDescriptor(fd))
+        return;
+    immutable ushort lport = g_rt.shards[0].table.localPortOf(fd);
+    if (lport == 0)
+        return;
+    foreach (int sec; 1 .. cast(int) g_rt.activeShards)
+    {
+        immutable int rfd = netkraft_host_udp_replica(fd, sec);
+        if (rfd >= 0)
+            closeFdOnShard(sec, rfd);
+    }
+    if (g_rt.backend == NK_HOST_BACKEND_AF_XDP && g_rt.steer.isAttached())
+        g_rt.steer.removeUdpPort(lport);
+}
+
 /// Propagates the close of a shard-0 listener to its per-shard replicas
 /// (ticket f51d0f4df6). listenExtra replicates every listener onto
 /// shards 1..activeShards-1, and until now only the failed-listen paths
@@ -1827,6 +1907,14 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
             netkraft_host_shutdown();
             return null;
         }
+        if (enableIpv6 && !isZeroIp6(ip6))
+        {
+            if (!g_rt.steer.setConfig(g_rt.localIpBe, NK_XDP_CFG_ENABLED, &g_rt.localIp6))
+            {
+                netkraft_host_shutdown();
+                return null;
+            }
+        }
         g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ATTACHED;
         if (g_rt.steer.backend() == XdpAttachBackend.libbpfNetlink)
             g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_NETLINK;
@@ -1839,6 +1927,18 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init(const(NetkraftHostConfi
                     g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
                     fprintf(stderr, "netkraft: failed to arm XDP steer for TCP port %u\n",
                             cast(uint) cfg.ports[i]);
+                }
+            }
+        }
+        if (cfg.struct_size >= NK_HOST_CONFIG_V3_SIZE && cfg.udp_ports !is null && cfg.udp_port_count > 0)
+        {
+            foreach (i; 0 .. cfg.udp_port_count)
+            {
+                if (!g_rt.steer.addUdpPort(cfg.udp_ports[i]))
+                {
+                    g_rt.activeFlags |= NK_HOST_STATS_FLAG_XDP_STEER_ARM_FAILED;
+                    fprintf(stderr, "netkraft: failed to arm XDP steer for UDP port %u\n",
+                            cast(uint) cfg.udp_ports[i]);
                 }
             }
         }
@@ -1953,6 +2053,8 @@ private void resetConfigFileState() @trusted
     g_fileCfgLoaded = false;
     g_policyPorts[] = 0;
     g_policyPortCount = 0;
+    g_policyUdpPorts[] = 0;
+    g_policyUdpPortCount = 0;
     g_policySpinSet = false;
     g_policySpinUs = 0;
     g_target4IpBe[] = 0;
@@ -2272,6 +2374,22 @@ export extern (C) const(FfmAbiTable)* netkraft_host_init_from_env() @trusted @no
         g_policyPortCount = g_fileCfg.portCount;
         cfg.ports = g_policyPorts.ptr;
         cfg.port_count = g_policyPortCount;
+    }
+
+    if (const(char)* s = getenv("NETKRAFT_UDP_PORTS"))
+    {
+        if (!parseEnvPorts(s[0 .. strlen(s)], g_policyUdpPorts[], g_policyUdpPortCount))
+            return null;
+        cfg.udp_ports = g_policyUdpPorts.ptr;
+        cfg.udp_port_count = g_policyUdpPortCount;
+    }
+
+    if (const(char)* s = getenv("NETKRAFT_UDP_RING_PKTS"))
+    {
+        uint pkts;
+        if (!parseEnvUint(s[0 .. strlen(s)], pkts) || !isValidUdpRingPkts(pkts))
+            return null;
+        cfg.udp_ring_pkts = pkts;
     }
 
     if (const(char)* s = getenv("NETKRAFT_CONNECT_TARGETS"))

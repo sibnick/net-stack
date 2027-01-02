@@ -83,6 +83,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netinet/udp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -108,11 +109,36 @@
 #define NK_MAX_TARGETS 64
 #define NK_MAX_EPOLLS  128
 #define NK_MAX_EP_FDS  4096
+#define NK_MAX_CAND_EPS 1024
 /* Shard cap matches NK_HOST_STATS_MAX_SHARDS and HOST_MAX_SHARDS. */
 #define NK_MAX_SHARDS  16
 #define NK_MAX_SPIN_US 10000u
 #define NK_PEEK_CAP    4096u
+#define NK_UDP_STACK_BUF 4096u
+#define NK_UDP_MAX_GSO 65535u
 #define NK_KERN_WORDS  (NK_MAX_FDS / 64)
+
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+#ifndef IP_PMTUDISC_PROBE
+#define IP_PMTUDISC_PROBE 3
+#endif
+#ifndef IPV6_PMTUDISC_PROBE
+#define IPV6_PMTUDISC_PROBE 3
+#endif
+#ifndef IP_PMTUDISC_WANT
+#define IP_PMTUDISC_WANT 1
+#endif
+#ifndef IPV6_PMTUDISC_WANT
+#define IPV6_PMTUDISC_WANT 1
+#endif
 
 /* connect(2) state of one tracked fd. The shim tracks it so a repeat
  * connect() reports the errno Linux reports for that state
@@ -166,6 +192,8 @@ static int (*real_select)(int, fd_set *, fd_set *, fd_set *, struct timeval *);
 static int (*real_pselect)(int, fd_set *, fd_set *, fd_set *, const struct timespec *, const sigset_t *);
 static ssize_t (*real_recvmsg)(int, struct msghdr *, int);
 static ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
+static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int);
+static int (*real_recvmmsg)(int, struct mmsghdr *, unsigned int, int, struct timespec *);
 
 struct nk_fd_info {
 	uint8_t is_candidate;
@@ -177,7 +205,29 @@ struct nk_fd_info {
 	uint8_t conn_state; /* connect(2) state: NK_CONNECT_* */
 	uint8_t peer_is_v6; /* peer_ip6 holds a true IPv6 peer address */
 	uint8_t local_is_v6; /* local_ip6 holds a true IPv6 local address */
-	uint8_t reserved;
+	uint8_t is_udp;
+	uint8_t udp_connected;
+	uint8_t wr_shutdown;
+	uint8_t ipv6_v6only;
+	uint8_t ip_pktinfo;
+	uint8_t ipv6_recvpktinfo;
+	uint8_t ip_recvtos;
+	uint8_t ipv6_recvtclass;
+	uint8_t ip_recvttl;
+	uint8_t ipv6_recvhoplimit;
+	uint8_t ip_recverr;
+	uint8_t ipv6_recverr;
+	uint8_t ip_tos;
+	uint8_t ipv6_tclass;
+	uint8_t ip_ttl;
+	uint8_t rr_shard;
+	uint8_t udp_explicit_bind;
+	int ipv6_hoplimit;
+	int ip_mtu_discover;
+	int ipv6_mtu_discover;
+	int udp_segment;
+	struct timeval rcvtimeo;
+	struct timeval sndtimeo;
 	int nk_fd;
 	/* local_ip_be and peer_ip_be store IPv4 in FFM ABI numeric form:
 	 * MSB = first octet. Convert with htonl() before writing a sockaddr. */
@@ -241,6 +291,17 @@ static pthread_mutex_t g_nk_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_ep_mu = PTHREAD_MUTEX_INITIALIZER;
 static __thread int g_in_preload = 0;
 
+struct nk_cand_ep {
+	int used;
+	int epfd;
+	int fd;
+	uint32_t events;
+	epoll_data_t data;
+};
+
+static struct nk_cand_ep g_cand_eps[NK_MAX_CAND_EPS];
+static int g_cand_ep_count = 0;
+
 static int g_enabled = 0;
 static uint32_t g_spin_us = 50;
 static uint16_t g_ports[NK_MAX_PORTS];
@@ -251,6 +312,15 @@ static size_t g_target_count = 0;
 static struct in6_addr g_target6[NK_MAX_TARGETS]; /* IPv6 policy entries */
 static uint32_t g_target6_len[NK_MAX_TARGETS];    /* CIDR prefix bits */
 static size_t g_target6_count = 0;
+/* Separate UDP opt-in policy: never shares NETKRAFT_CONNECT_TARGETS. */
+static uint16_t g_udp_ports[NK_MAX_PORTS];
+static size_t g_udp_port_count = 0;
+static uint32_t g_udp_target_ip[NK_MAX_TARGETS];
+static uint32_t g_udp_target_len[NK_MAX_TARGETS];
+static size_t g_udp_target_count = 0;
+static struct in6_addr g_udp_target6[NK_MAX_TARGETS];
+static uint32_t g_udp_target6_len[NK_MAX_TARGETS];
+static size_t g_udp_target6_count = 0;
 static const struct netkraft_ffm_abi *g_abi = NULL;
 static int g_runtime_dead = 0; /* 1 in a contended fork child: never call or restart */
 static int g_null_fd = -1;
@@ -266,6 +336,8 @@ static int g_nk_replica_of[NK_MAX_NK_FDS];
 
 static struct nk_fd_info g_fds[NK_MAX_FDS];
 static uint8_t g_is_nk[NK_MAX_FDS];
+static uint8_t g_is_udp[NK_MAX_FDS];
+static uint8_t g_is_cand_udp[NK_MAX_FDS];
 static int g_nk_to_pfd[NK_MAX_NK_FDS];
 static int g_nk_refcnt[NK_MAX_NK_FDS];
 static uint8_t g_nk_rd_shutdown[NK_MAX_NK_FDS];
@@ -282,13 +354,13 @@ static inline void note_tracked_fd(int fd)
 		;
 }
 
-static void parse_target_ports(const char *s)
+static void parse_port_list(const char *s, uint16_t *out, size_t *out_count)
 {
-	g_port_count = 0;
+	*out_count = 0;
 	if (!s || s[0] == '\0')
 		return;
 	const char *p = s;
-	while (*p && g_port_count < NK_MAX_PORTS) {
+	while (*p && *out_count < NK_MAX_PORTS) {
 		while (*p == ' ' || *p == '\t' || *p == ',')
 			p++;
 		if (!*p)
@@ -297,13 +369,23 @@ static void parse_target_ports(const char *s)
 		unsigned long v = strtoul(p, &end, 10);
 		if (end == p || v == 0 || v > 65535UL)
 			break;
-		g_ports[g_port_count++] = (uint16_t)v;
+		out[(*out_count)++] = (uint16_t)v;
 		p = end;
 		while (*p == ' ' || *p == '\t')
 			p++;
 		if (*p == ',')
 			p++;
 	}
+}
+
+static void parse_target_ports(const char *s)
+{
+	parse_port_list(s, g_ports, &g_port_count);
+}
+
+static void parse_udp_ports(const char *s)
+{
+	parse_port_list(s, g_udp_ports, &g_udp_port_count);
 }
 
 static int port_is_target(uint16_t port)
@@ -315,17 +397,32 @@ static int port_is_target(uint16_t port)
 	return 0;
 }
 
-/* Parse NETKRAFT_CONNECT_TARGETS: a comma list of IPv4 or IPv6 CIDRs
- * or plain addresses, for example "10.88.0.0/16, 2001:db8::/32,
- * 10.9.1.5". A malformed entry is skipped like before. */
-static void parse_connect_targets(const char *s)
+static int udp_port_is_target(uint16_t port)
 {
-	g_target_count = 0;
-	g_target6_count = 0;
+	for (size_t i = 0; i < g_udp_port_count; i++) {
+		if (g_udp_ports[i] == port)
+			return 1;
+	}
+	return 0;
+}
+
+static int udp_policy_active(void)
+{
+	return (g_udp_port_count > 0 || g_udp_target_count > 0 || g_udp_target6_count > 0) ? 1 : 0;
+}
+
+/* Parse a comma list of IPv4 or IPv6 CIDRs or plain addresses.
+ * A malformed entry is skipped. */
+static void parse_target_list(const char *s,
+                              uint32_t *ip4, uint32_t *len4, size_t *cnt4,
+                              struct in6_addr *ip6, uint32_t *len6, size_t *cnt6)
+{
+	*cnt4 = 0;
+	*cnt6 = 0;
 	if (!s || s[0] == '\0')
 		return;
 	const char *p = s;
-	while (*p && g_target_count + g_target6_count < NK_MAX_TARGETS) {
+	while (*p && *cnt4 + *cnt6 < NK_MAX_TARGETS) {
 		while (*p == ' ' || *p == '\t' || *p == ',')
 			p++;
 		if (!*p)
@@ -349,58 +446,86 @@ static void parse_connect_targets(const char *s)
 		if (inet_pton(AF_INET, item, &ia) == 1) {
 			if (len > 32)
 				continue;
-			g_target_ip[g_target_count] = ntohl(ia.s_addr);
-			g_target_len[g_target_count] = (len < 0) ? 32u : (uint32_t)len;
-			g_target_count++;
+			ip4[*cnt4] = ntohl(ia.s_addr);
+			len4[*cnt4] = (len < 0) ? 32u : (uint32_t)len;
+			(*cnt4)++;
 			continue;
 		}
 		struct in6_addr a6;
 		if (inet_pton(AF_INET6, item, &a6) == 1) {
 			if (len > 128)
 				continue;
-			g_target6[g_target6_count] = a6;
-			g_target6_len[g_target6_count] = (len < 0) ? 128u : (uint32_t)len;
-			g_target6_count++;
+			ip6[*cnt6] = a6;
+			len6[*cnt6] = (len < 0) ? 128u : (uint32_t)len;
+			(*cnt6)++;
 			continue;
 		}
 		/* Neither family parses: malformed, skipped. */
 	}
 }
 
-/* True when the host-order IPv4 destination matches a policy entry.
- * IPv6 entries never match an IPv4 destination. */
-static int target_matches_ip(uint32_t ip_host)
+static void parse_connect_targets(const char *s)
 {
-	for (size_t i = 0; i < g_target_count; i++) {
-		uint32_t mask = (g_target_len[i] == 0)
-		                ? 0u : (0xFFFFFFFFu << (32 - g_target_len[i]));
-		if ((ip_host & mask) == (g_target_ip[i] & mask))
+	parse_target_list(s, g_target_ip, g_target_len, &g_target_count,
+	                  g_target6, g_target6_len, &g_target6_count);
+}
+
+static void parse_udp_targets(const char *s)
+{
+	parse_target_list(s, g_udp_target_ip, g_udp_target_len, &g_udp_target_count,
+	                  g_udp_target6, g_udp_target6_len, &g_udp_target6_count);
+}
+
+static int target_list_matches_ip(const uint32_t *ips, const uint32_t *lens, size_t cnt,
+                                  uint32_t ip_host)
+{
+	for (size_t i = 0; i < cnt; i++) {
+		uint32_t mask = (lens[i] == 0) ? 0u : (0xFFFFFFFFu << (32 - lens[i]));
+		if ((ip_host & mask) == (ips[i] & mask))
 			return 1;
 	}
 	return 0;
 }
 
-/* True when the IPv6 destination matches a policy IPv6 entry by
- * prefix compare over 0-128 bits. IPv4 entries never match a true
- * IPv6 destination; an IPv4-mapped destination matches the IPv4
- * entries on its embedded address instead. */
-static int target_matches_ip6(const struct in6_addr *a6)
+static int target_list_matches_ip6(const struct in6_addr *ips, const uint32_t *lens, size_t cnt,
+                                   const struct in6_addr *a6)
 {
-	for (size_t i = 0; i < g_target6_count; i++) {
-		uint32_t len = g_target6_len[i];
+	for (size_t i = 0; i < cnt; i++) {
+		uint32_t len = lens[i];
 		size_t full = len / 8;
-		if (memcmp(a6->s6_addr, g_target6[i].s6_addr, full) != 0)
+		if (memcmp(a6->s6_addr, ips[i].s6_addr, full) != 0)
 			continue;
 		uint32_t rest = len % 8;
 		if (rest != 0) {
 			uint8_t mask = (uint8_t)(0xFFu << (8 - rest));
-			if ((a6->s6_addr[full] & mask)
-			    != (g_target6[i].s6_addr[full] & mask))
+			if ((a6->s6_addr[full] & mask) != (ips[i].s6_addr[full] & mask))
 				continue;
 		}
 		return 1;
 	}
 	return 0;
+}
+
+/* True when the host-order IPv4 destination matches a policy entry. */
+static int target_matches_ip(uint32_t ip_host)
+{
+	return target_list_matches_ip(g_target_ip, g_target_len, g_target_count, ip_host);
+}
+
+/* True when the IPv6 destination matches a policy IPv6 entry. */
+static int target_matches_ip6(const struct in6_addr *a6)
+{
+	return target_list_matches_ip6(g_target6, g_target6_len, g_target6_count, a6);
+}
+
+static int udp_target_matches_ip(uint32_t ip_host)
+{
+	return target_list_matches_ip(g_udp_target_ip, g_udp_target_len, g_udp_target_count, ip_host);
+}
+
+static int udp_target_matches_ip6(const struct in6_addr *a6)
+{
+	return target_list_matches_ip6(g_udp_target6, g_udp_target6_len, g_udp_target6_count, a6);
 }
 
 static void atfork_prepare(void);
@@ -443,7 +568,7 @@ static void apply_config_policy(void)
 		uint32_t sv = (pol->spin_us > NK_MAX_SPIN_US) ? NK_MAX_SPIN_US : pol->spin_us;
 		g_spin_us = sv;
 	}
-	g_enabled = (g_port_count > 0 || g_target_count > 0) ? 1 : 0;
+	g_enabled = (g_port_count > 0 || g_target_count > 0 || udp_policy_active()) ? 1 : 0;
 }
 
 static void resolve_syms(void)
@@ -493,6 +618,8 @@ static void resolve_syms(void)
 	LOAD_SYM(pselect);
 	LOAD_SYM(recvmsg);
 	LOAD_SYM(sendmsg);
+	LOAD_SYM(sendmmsg);
+	LOAD_SYM(recvmmsg);
 #undef LOAD_SYM
 
 	const char *spin_env = getenv("NETKRAFT_SPIN_US");
@@ -511,14 +638,16 @@ static void resolve_syms(void)
 	if (backend && backend[0] != '\0') {
 		parse_target_ports(getenv("NETKRAFT_PORTS"));
 		parse_connect_targets(getenv("NETKRAFT_CONNECT_TARGETS"));
-		g_enabled = (g_port_count > 0 || g_target_count > 0) ? 1 : 0;
-		/* State the TCP-only boundary once (ticket 53ed4ab9d5).
-		 * UDP and other families pass through to the kernel.
-		 * Print only on a terminal stderr (ticket d47a674c43).
-		 * Captured tool stderr must stay clean. */
-		if (isatty(2))
-			fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
-			      stderr);
+		parse_udp_ports(getenv("NETKRAFT_UDP_PORTS"));
+		parse_udp_targets(getenv("NETKRAFT_UDP_TARGETS"));
+		g_enabled = (g_port_count > 0 || g_target_count > 0 || udp_policy_active()) ? 1 : 0;
+		if (isatty(2)) {
+			if (udp_policy_active())
+				fputs("netkraft-preload: TCP and UDP acceleration enabled.\n", stderr);
+			else
+				fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
+				      stderr);
+		}
 	}
 	/* Track fork state in a child forked after this init. Forks
 	 * before init carry no shim state to track. */
@@ -559,10 +688,16 @@ static void ensure_config_runtime(void)
 			g_nk_shards = ns;
 			int st = (g_abi->fd_stride != NULL) ? g_abi->fd_stride() : 0;
 			g_nk_fd_stride = (st > 0) ? st : 1;
+			parse_udp_ports(getenv("NETKRAFT_UDP_PORTS"));
+			parse_udp_targets(getenv("NETKRAFT_UDP_TARGETS"));
 			apply_config_policy();
-			if (isatty(2))
-				fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
-				      stderr);
+			if (isatty(2)) {
+				if (udp_policy_active())
+					fputs("netkraft-preload: TCP and UDP acceleration enabled.\n", stderr);
+				else
+					fputs("netkraft-preload: TCP-only acceleration. UDP and other socket families pass through to the kernel.\n",
+					      stderr);
+			}
 		}
 		g_in_preload = 0;
 	}
@@ -656,9 +791,13 @@ static void atfork_child(void)
 	/* Demote every inherited fd. Data-path calls then pass to glibc
 	 * and the kernel backing fd, which the child owns. */
 	memset(g_is_nk, 0, sizeof(g_is_nk));
+	memset(g_is_udp, 0, sizeof(g_is_udp));
+	memset(g_is_cand_udp, 0, sizeof(g_is_cand_udp));
 	memset(g_nk_to_pfd, 0, sizeof(g_nk_to_pfd));
 	memset(g_nk_refcnt, 0, sizeof(g_nk_refcnt));
 	memset(g_nk_rd_shutdown, 0, sizeof(g_nk_rd_shutdown));
+	memset(g_cand_eps, 0, sizeof(g_cand_eps));
+	g_cand_ep_count = 0;
 	g_max_nk_pfd = -1;
 	int max_fd = __atomic_load_n(&g_max_tracked_fd, __ATOMIC_RELAXED);
 	if (max_fd >= NK_MAX_FDS)
@@ -692,9 +831,13 @@ static void preload_cleanup(void)
 		g_null_fd = -1;
 	}
 	memset(g_is_nk, 0, sizeof(g_is_nk));
+	memset(g_is_udp, 0, sizeof(g_is_udp));
+	memset(g_is_cand_udp, 0, sizeof(g_is_cand_udp));
 	memset(g_nk_to_pfd, 0, sizeof(g_nk_to_pfd));
 	memset(g_nk_refcnt, 0, sizeof(g_nk_refcnt));
 	memset(g_nk_rd_shutdown, 0, sizeof(g_nk_rd_shutdown));
+	memset(g_cand_eps, 0, sizeof(g_cand_eps));
+	g_cand_ep_count = 0;
 	g_max_nk_pfd = -1;
 	__atomic_store_n(&g_max_tracked_fd, -1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&g_nk_mu);
@@ -721,6 +864,20 @@ static inline int is_nk_fd(int fd)
 {
 	return (fd >= 0 && fd < NK_MAX_FDS
 	        && __atomic_load_n(&g_is_nk[fd], __ATOMIC_ACQUIRE) != 0);
+}
+
+static inline int is_nk_udp_fd(int fd)
+{
+	return (fd >= 0 && fd < NK_MAX_FDS
+	        && __atomic_load_n(&g_is_nk[fd], __ATOMIC_ACQUIRE) != 0
+	        && __atomic_load_n(&g_is_udp[fd], __ATOMIC_ACQUIRE) != 0);
+}
+
+static inline int is_cand_udp_fd(int fd)
+{
+	return (fd >= 0 && fd < NK_MAX_FDS
+	        && __atomic_load_n(&g_is_nk[fd], __ATOMIC_ACQUIRE) == 0
+	        && __atomic_load_n(&g_is_cand_udp[fd], __ATOMIC_ACQUIRE) != 0);
 }
 
 static uint64_t now_ns(void)
@@ -992,11 +1149,72 @@ static struct nk_ep_table *ep_find_locked(int epfd, int create)
 	return t;
 }
 
+static void cand_ep_remove_fd_locked(int fd)
+{
+	if (g_cand_ep_count == 0)
+		return;
+	for (int i = 0; i < NK_MAX_CAND_EPS; i++) {
+		if (g_cand_eps[i].used && g_cand_eps[i].fd == fd) {
+			g_cand_eps[i].used = 0;
+			if (g_cand_ep_count > 0)
+				g_cand_ep_count--;
+		}
+	}
+}
+
+static void cand_ep_remove_epfd_locked(int epfd)
+{
+	if (g_cand_ep_count == 0)
+		return;
+	for (int i = 0; i < NK_MAX_CAND_EPS; i++) {
+		if (g_cand_eps[i].used && g_cand_eps[i].epfd == epfd) {
+			g_cand_eps[i].used = 0;
+			if (g_cand_ep_count > 0)
+				g_cand_ep_count--;
+		}
+	}
+}
+
+static void cand_ep_update_locked(int epfd, int op, int fd, const struct epoll_event *ev)
+{
+	int match = -1;
+	int free_idx = -1;
+	for (int i = 0; i < NK_MAX_CAND_EPS; i++) {
+		if (g_cand_eps[i].used && g_cand_eps[i].epfd == epfd && g_cand_eps[i].fd == fd) {
+			match = i;
+			break;
+		}
+		if (!g_cand_eps[i].used && free_idx < 0)
+			free_idx = i;
+	}
+	if (op == EPOLL_CTL_DEL) {
+		if (match >= 0) {
+			g_cand_eps[match].used = 0;
+			if (g_cand_ep_count > 0)
+				g_cand_ep_count--;
+		}
+		return;
+	}
+	if (!ev)
+		return;
+	int idx = (match >= 0) ? match : free_idx;
+	if (idx < 0)
+		return;
+	if (match < 0)
+		g_cand_ep_count++;
+	g_cand_eps[idx].used = 1;
+	g_cand_eps[idx].epfd = epfd;
+	g_cand_eps[idx].fd = fd;
+	g_cand_eps[idx].events = ev->events;
+	g_cand_eps[idx].data = ev->data;
+}
+
 static void ep_remove_fd_all(int fd)
 {
 	if (fd < 0 || fd >= NK_MAX_FDS)
 		return;
 	pthread_mutex_lock(&g_ep_mu);
+	cand_ep_remove_fd_locked(fd);
 	for (int i = 0; i <= g_max_ep_idx; i++) {
 		struct nk_ep_table *t = &g_epolls[i];
 		if (!t->used)
@@ -1032,6 +1250,7 @@ static void ep_remove_fd_all(int fd)
 static void ep_drop_epfd(int epfd)
 {
 	pthread_mutex_lock(&g_ep_mu);
+	cand_ep_remove_epfd_locked(epfd);
 	for (int i = 0; i <= g_max_ep_idx; i++) {
 		if (g_epolls[i].used && g_epolls[i].epfd == epfd) {
 			if (g_epolls[i].entries) {
@@ -1263,9 +1482,271 @@ static int collect_nk_epoll_events(struct nk_ep_table *t, struct epoll_event *ou
 	return count;
 }
 
+/* Late epoll migration: caller holds g_nk_mu (NOT g_ep_mu) with
+ * g_in_preload == 1. Moves any candidate epoll registrations for fd
+ * from the kernel epfd into the shim's nk_ep_table after promotion. */
+static void ep_migrate_promoted_fd_locked(int fd)
+{
+	if (fd < 0 || fd >= NK_MAX_FDS)
+		return;
+	for (;;) {
+		struct nk_cand_ep batch[16];
+		int n = 0;
+		pthread_mutex_lock(&g_ep_mu);
+		if (g_cand_ep_count == 0) {
+			pthread_mutex_unlock(&g_ep_mu);
+			break;
+		}
+		for (int i = 0; i < NK_MAX_CAND_EPS && n < 16; i++) {
+			if (g_cand_eps[i].used && g_cand_eps[i].fd == fd) {
+				batch[n++] = g_cand_eps[i];
+				g_cand_eps[i].used = 0;
+				if (g_cand_ep_count > 0)
+					g_cand_ep_count--;
+			}
+		}
+		if (n == 0) {
+			pthread_mutex_unlock(&g_ep_mu);
+			break;
+		}
+		for (int k = 0; k < n; k++) {
+			int epfd = batch[k].epfd;
+			struct nk_ep_table *t = ep_find_locked(epfd, 1);
+			if (!t)
+				continue;
+			if (t->kern_bits) {
+				int w = fd / 64;
+				uint64_t m = 1ULL << (fd & 63);
+				if (t->kern_bits[w] & m) {
+					t->kern_bits[w] &= ~m;
+					if (t->kernel_fds > 0)
+						t->kernel_fds--;
+				}
+			}
+			(void)real_epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+			if (!t->entries) {
+				struct nk_ep_entry *entries = calloc(NK_MAX_EP_FDS, sizeof(struct nk_ep_entry));
+				int *fd_slot = calloc(NK_MAX_FDS, sizeof(int));
+				int *ready_q = calloc(NK_MAX_EP_FDS, sizeof(int));
+				if (!entries || !fd_slot || !ready_q) {
+					free(entries);
+					free(fd_slot);
+					free(ready_q);
+					continue;
+				}
+				t->entries = entries;
+				t->fd_slot = fd_slot;
+				t->ready_q = ready_q;
+				t->ready_head = 0;
+				t->ready_tail = 0;
+				t->ready_count = 0;
+			}
+			if (t->fd_slot[fd] > 0)
+				continue;
+			int free_slot = -1;
+			for (int j = 0; j < NK_MAX_EP_FDS; j++) {
+				if (!t->entries[j].used) {
+					free_slot = j;
+					break;
+				}
+			}
+			if (free_slot < 0)
+				continue;
+			uint8_t was_in_ready = t->entries[free_slot].in_ready;
+			t->entries[free_slot].used = 1;
+			t->entries[free_slot].fd = fd;
+			t->entries[free_slot].events = batch[k].events | EPOLLERR | EPOLLHUP;
+			t->entries[free_slot].data = batch[k].data;
+			t->entries[free_slot].last_ready = 0;
+			t->entries[free_slot].oneshot_armed = 1;
+			t->entries[free_slot].in_ready = was_in_ready;
+			t->fd_slot[fd] = free_slot + 1;
+			if (free_slot > t->max_slot)
+				t->max_slot = free_slot;
+			t->nk_fds++;
+			__atomic_fetch_add(&g_fds[fd].epoll_refs, 1, __ATOMIC_RELEASE);
+			if (g_abi && is_nk_fd(fd)) {
+				uint32_t cur = nk_epoll_ready(fd);
+				if ((cur & t->entries[free_slot].events) != 0)
+					ep_push_ready_locked(t, free_slot);
+			}
+		}
+		pthread_mutex_unlock(&g_ep_mu);
+		if (n < 16)
+			break;
+	}
+}
+
 /* ------------------------------------------------------------------------- */
 /* Socket lifecycle                                                          */
 /* ------------------------------------------------------------------------- */
+
+/* Parse AF_INET / AF_INET6 / AF_UNSPEC sockaddr into FFM UDP byte order
+ * (wire order in ip16) and host-order numeric IPv4 (ip4_be). */
+static int parse_sockaddr_ex(const struct sockaddr *addr, socklen_t addrlen,
+                             uint8_t ip16[16], uint32_t *ip4_be, uint16_t *port,
+                             int *is_v6, int *is_unspec)
+{
+	memset(ip16, 0, 16);
+	if (ip4_be)
+		*ip4_be = 0;
+	if (port)
+		*port = 0;
+	if (is_v6)
+		*is_v6 = 0;
+	if (is_unspec)
+		*is_unspec = 0;
+	if (!addr)
+		return -1;
+	if (addr->sa_family == AF_UNSPEC) {
+		if (is_unspec)
+			*is_unspec = 1;
+		return 0;
+	}
+	if (addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+		memcpy(ip16, &sin->sin_addr.s_addr, 4);
+		if (ip4_be)
+			*ip4_be = ntohl(sin->sin_addr.s_addr);
+		if (port)
+			*port = ntohs(sin->sin_port);
+		return 0;
+	}
+	if (addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+		const struct in6_addr *a6 = &sin6->sin6_addr;
+		if (port)
+			*port = ntohs(sin6->sin6_port);
+		if (IN6_IS_ADDR_V4MAPPED(a6)) {
+			uint32_t v4_net;
+			memcpy(&v4_net, a6->s6_addr + 12, 4);
+			memcpy(ip16, &v4_net, 4);
+			if (ip4_be)
+				*ip4_be = ntohl(v4_net);
+			return 0;
+		}
+		memcpy(ip16, a6->s6_addr, 16);
+		if (is_v6)
+			*is_v6 = 1;
+		return 0;
+	}
+	return -1;
+}
+
+static void refresh_udp_local_locked(int fd)
+{
+	if (g_abi == NULL || g_fds[fd].nk_fd < 0)
+		return;
+	if (g_fds[fd].is_ipv6 && g_abi->local_addr6 != NULL) {
+		uint8_t ip6[16];
+		int port = 0;
+		if (g_abi->local_addr6(g_fds[fd].nk_fd, ip6, &port) == 0 && port > 0) {
+			memcpy(g_fds[fd].local_ip6, ip6, 16);
+			g_fds[fd].local_is_v6 = 1;
+			g_fds[fd].local_port = (uint16_t)port;
+			return;
+		}
+	}
+	if (g_abi->local_addr != NULL) {
+		uint32_t ip_be = 0;
+		int port = 0;
+		if (g_abi->local_addr(g_fds[fd].nk_fd, &ip_be, &port) == 0 && port > 0) {
+			g_fds[fd].local_ip_be = ip_be;
+			g_fds[fd].local_port = (uint16_t)port;
+		}
+	}
+}
+
+static void register_udp_replicas_locked(int fd)
+{
+	if (g_nk_shards <= 1 || g_fds[fd].replica_count > 0 || g_fds[fd].nk_fd < 0)
+		return;
+	if (g_fds[fd].local_port == 0)
+		refresh_udp_local_locked(fd);
+	if (g_fds[fd].local_port == 0)
+		return;
+	int *rl = (int *)malloc(sizeof(int) * (size_t)(g_nk_shards - 1));
+	if (!rl)
+		return;
+	int cnt = 0;
+	for (int s = 1; s < g_nk_shards; s++) {
+		int rfd = netkraft_host_udp_replica(g_fds[fd].nk_fd, s);
+		if (rfd < 0 || rfd >= NK_MAX_NK_FDS)
+			continue;
+		rl[cnt++] = rfd;
+		g_nk_replica_of[rfd] = g_fds[fd].nk_fd + 1;
+	}
+	if (cnt > 0) {
+		g_fds[fd].replica_fds = rl;
+		g_fds[fd].replica_count = (uint8_t)cnt;
+	} else {
+		free(rl);
+	}
+}
+
+/* Promotes a candidate UDP socket into the runtime. Caller holds g_nk_mu
+ * with g_in_preload == 1. Returns 0 on success or a negative errno. */
+static int promote_udp_fd_locked(int fd, const uint8_t *bind_ip16, int bind_is_v6,
+                                 uint16_t bind_port, int do_bind)
+{
+	if (ensure_runtime_locked() != 0)
+		return -ENODEV;
+	if (g_abi->socket_udp == NULL || g_abi->bind_addr == NULL
+	    || g_abi->sendto_meta == NULL || g_abi->recvfrom_meta == NULL)
+		return -EAFNOSUPPORT;
+	int nk_is_v6 = g_fds[fd].is_ipv6 ? 1 : 0;
+	int nk_fd = g_abi->socket_udp(nk_is_v6);
+	if (nk_fd < 0)
+		return nk_fd;
+	if (g_abi->set_sockopt != NULL) {
+		int one = 1;
+		if (g_fds[fd].so_reuseaddr)
+			g_abi->set_sockopt(nk_fd, NK_SOL_SOCKET, NK_SO_REUSEADDR, &one, sizeof(one));
+		if (g_fds[fd].so_reuseport)
+			g_abi->set_sockopt(nk_fd, NK_SOL_SOCKET, NK_SO_REUSEPORT, &one, sizeof(one));
+		if (nk_is_v6 && g_fds[fd].ipv6_v6only)
+			g_abi->set_sockopt(nk_fd, NK_IPPROTO_IPV6, NK_IPV6_V6ONLY, &one, sizeof(one));
+	}
+	if (do_bind) {
+		uint8_t zero16[16];
+		memset(zero16, 0, sizeof(zero16));
+		const uint8_t *ip_arg = bind_ip16 ? bind_ip16 : zero16;
+		int rc = g_abi->bind_addr(nk_fd, ip_arg, bind_is_v6, (int)bind_port);
+		if (rc != 0) {
+			g_abi->close(nk_fd);
+			return rc;
+		}
+		if (bind_is_v6) {
+			memcpy(g_fds[fd].local_ip6, ip_arg, 16);
+			g_fds[fd].local_is_v6 = 1;
+			g_fds[fd].local_ip_be = 0;
+		} else {
+			uint32_t net = 0;
+			memcpy(&net, ip_arg, 4);
+			g_fds[fd].local_ip_be = ntohl(net);
+			g_fds[fd].local_is_v6 = 0;
+		}
+		g_fds[fd].local_port = bind_port;
+		g_fds[fd].udp_explicit_bind = 1;
+	}
+	g_fds[fd].is_nk = 1;
+	g_fds[fd].nk_fd = nk_fd;
+	if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS) {
+		g_nk_to_pfd[nk_fd] = fd + 1;
+		g_nk_refcnt[nk_fd] = 1;
+		__atomic_store_n(&g_nk_rd_shutdown[nk_fd], 0, __ATOMIC_RELEASE);
+	}
+	if (fd > g_max_nk_pfd)
+		g_max_nk_pfd = fd;
+	__atomic_store_n(&g_is_udp[fd], 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
+	note_tracked_fd(fd);
+	if (do_bind)
+		register_udp_replicas_locked(fd);
+	ep_migrate_promoted_fd_locked(fd);
+	return 0;
+}
 
 int socket(int domain, int type, int protocol)
 {
@@ -1273,15 +1754,23 @@ int socket(int domain, int type, int protocol)
 	int fd = real_socket(domain, type, protocol);
 	if (fd < 0 || g_in_preload || !g_enabled)
 		return fd;
-	if (fd < NK_MAX_FDS && (domain == AF_INET || domain == AF_INET6)
-	    && ((type & 0xFF) == SOCK_STREAM)
-	    && (protocol == 0 || protocol == IPPROTO_TCP)) {
+	int stype = type & 0xFF;
+	int is_tcp = (stype == SOCK_STREAM) && (protocol == 0 || protocol == IPPROTO_TCP);
+	int is_udp = (stype == SOCK_DGRAM) && (protocol == 0 || protocol == IPPROTO_UDP)
+	             && udp_policy_active();
+	if (fd < NK_MAX_FDS && (domain == AF_INET || domain == AF_INET6) && (is_tcp || is_udp)) {
 		pthread_mutex_lock(&g_nk_mu);
 		memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
 		g_fds[fd].is_candidate = 1;
+		g_fds[fd].is_udp = is_udp ? 1 : 0;
 		g_fds[fd].is_ipv6 = (domain == AF_INET6) ? 1 : 0;
 		g_fds[fd].is_nonblock = (type & SOCK_NONBLOCK) ? 1 : 0;
+		g_fds[fd].ipv6_hoplimit = -1;
+		g_fds[fd].ip_mtu_discover = IP_PMTUDISC_WANT;
+		g_fds[fd].ipv6_mtu_discover = IPV6_PMTUDISC_WANT;
 		g_fds[fd].nk_fd = -1;
+		__atomic_store_n(&g_is_udp[fd], is_udp ? 1 : 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_is_cand_udp[fd], is_udp ? 1 : 0, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_is_nk[fd], 0, __ATOMIC_RELEASE);
 		note_tracked_fd(fd);
 		pthread_mutex_unlock(&g_nk_mu);
@@ -1296,9 +1785,94 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		return real_bind(fd, addr, addrlen);
 	pthread_mutex_lock(&g_nk_mu);
 	int is_cand = g_fds[fd].is_candidate && !g_fds[fd].is_nk;
+	int is_udp = g_fds[fd].is_udp;
+	int is_nk_udp = g_fds[fd].is_nk && g_fds[fd].is_udp;
 	pthread_mutex_unlock(&g_nk_mu);
+	if (is_nk_udp) {
+		uint8_t ip16[16];
+		uint32_t ip_be = 0;
+		uint16_t port = 0;
+		int is_v6 = 0;
+		int is_unspec = 0;
+		if (parse_sockaddr_ex(addr, addrlen, ip16, &ip_be, &port, &is_v6, &is_unspec) != 0 || is_unspec) {
+			errno = EINVAL;
+			return -1;
+		}
+		g_in_preload = 1;
+		pthread_mutex_lock(&g_nk_mu);
+		int rc = g_abi->bind_addr(g_fds[fd].nk_fd, ip16, is_v6, (int)port);
+		if (rc == 0) {
+			if (is_v6) {
+				memcpy(g_fds[fd].local_ip6, ip16, 16);
+				g_fds[fd].local_is_v6 = 1;
+			} else {
+				g_fds[fd].local_ip_be = ip_be;
+				g_fds[fd].local_is_v6 = 0;
+			}
+			g_fds[fd].local_port = port;
+			g_fds[fd].udp_explicit_bind = 1;
+			refresh_udp_local_locked(fd);
+			register_udp_replicas_locked(fd);
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		if (rc != 0) {
+			errno = -rc;
+			return -1;
+		}
+		return 0;
+	}
 	if (!is_cand)
 		return real_bind(fd, addr, addrlen);
+
+	if (is_udp) {
+		uint8_t ip16[16];
+		uint32_t ip_be = 0;
+		uint16_t port = 0;
+		int is_v6 = 0;
+		int is_unspec = 0;
+		if (parse_sockaddr_ex(addr, addrlen, ip16, &ip_be, &port, &is_v6, &is_unspec) != 0 || is_unspec)
+			return real_bind(fd, addr, addrlen);
+		if (!udp_port_is_target(port)) {
+			if (port != 0) {
+				/* Explicit non-target UDP port: demote to kernel. */
+				pthread_mutex_lock(&g_nk_mu);
+				g_fds[fd].is_candidate = 0;
+				__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
+				pthread_mutex_unlock(&g_nk_mu);
+				pthread_mutex_lock(&g_ep_mu);
+				cand_ep_remove_fd_locked(fd);
+				pthread_mutex_unlock(&g_ep_mu);
+			}
+			return real_bind(fd, addr, addrlen);
+		}
+		if (g_runtime_dead) {
+			errno = ENODEV;
+			return -1;
+		}
+		g_in_preload = 1;
+		pthread_mutex_lock(&g_nk_mu);
+		int rc = promote_udp_fd_locked(fd, ip16, is_v6, port, 1);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		if (rc == -EAFNOSUPPORT) {
+			pthread_mutex_lock(&g_nk_mu);
+			g_fds[fd].is_candidate = 0;
+			__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
+			pthread_mutex_unlock(&g_nk_mu);
+			pthread_mutex_lock(&g_ep_mu);
+			cand_ep_remove_fd_locked(fd);
+			pthread_mutex_unlock(&g_ep_mu);
+			return real_bind(fd, addr, addrlen);
+		}
+		if (rc != 0) {
+			errno = -rc;
+			return -1;
+		}
+		return 0;
+	}
 
 	uint16_t port = 0;
 	uint32_t ip_be = 0;
@@ -1395,6 +1969,12 @@ int listen(int fd, int backlog)
 
 	g_in_preload = 1;
 	pthread_mutex_lock(&g_nk_mu);
+	if (g_fds[fd].is_udp) {
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = EOPNOTSUPP;
+		return -1;
+	}
 	int rc = g_abi->listen(g_fds[fd].nk_fd, backlog);
 	if (rc == 0) {
 		g_fds[fd].is_listener = 1;
@@ -1539,6 +2119,100 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	if (g_in_preload || !g_enabled || fd < 0 || fd >= NK_MAX_FDS || !addr)
 		return real_connect(fd, addr, addrlen);
 
+	pthread_mutex_lock(&g_nk_mu);
+	int is_nk = g_fds[fd].is_nk;
+	int is_cand = g_fds[fd].is_candidate;
+	int is_udp = g_fds[fd].is_udp;
+	pthread_mutex_unlock(&g_nk_mu);
+
+	if (is_udp && (is_nk || is_cand)) {
+		uint8_t dst16[16];
+		uint32_t udp_dst_be = 0;
+		uint16_t udp_dst_port = 0;
+		int udp_v6 = 0;
+		int is_unspec = 0;
+		if (parse_sockaddr_ex(addr, addrlen, dst16, &udp_dst_be, &udp_dst_port,
+		                      &udp_v6, &is_unspec) != 0)
+			return real_connect(fd, addr, addrlen);
+		if (is_unspec) {
+			if (!is_nk)
+				return real_connect(fd, addr, addrlen);
+			g_in_preload = 1;
+			pthread_mutex_lock(&g_nk_mu);
+			uint8_t zero16[16];
+			memset(zero16, 0, sizeof(zero16));
+			int rc = g_abi->connect_addr(g_fds[fd].nk_fd, zero16,
+			                             g_fds[fd].is_ipv6 ? 1 : 0, 0);
+			if (rc == 0) {
+				g_fds[fd].udp_connected = 0;
+				g_fds[fd].conn_state = NK_CONNECT_NONE;
+				g_fds[fd].peer_port = 0;
+				g_fds[fd].peer_ip_be = 0;
+				g_fds[fd].peer_is_v6 = 0;
+				memset(g_fds[fd].peer_ip6, 0, 16);
+			}
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			if (rc != 0) {
+				errno = -rc;
+				return -1;
+			}
+			return 0;
+		}
+		if (!is_nk) {
+			struct in6_addr a6;
+			memcpy(a6.s6_addr, dst16, 16);
+			int in_udp = udp_v6 ? udp_target_matches_ip6(&a6)
+			                    : udp_target_matches_ip(udp_dst_be);
+			if (!in_udp)
+				return real_connect(fd, addr, addrlen);
+			if (g_runtime_dead) {
+				errno = ENODEV;
+				return -1;
+			}
+			g_in_preload = 1;
+			pthread_mutex_lock(&g_nk_mu);
+			int prc = promote_udp_fd_locked(fd, NULL, 0, 0, 0);
+			if (prc == -EAFNOSUPPORT) {
+				pthread_mutex_unlock(&g_nk_mu);
+				g_in_preload = 0;
+				return real_connect(fd, addr, addrlen);
+			}
+			if (prc != 0) {
+				pthread_mutex_unlock(&g_nk_mu);
+				g_in_preload = 0;
+				errno = -prc;
+				return -1;
+			}
+		} else {
+			g_in_preload = 1;
+			pthread_mutex_lock(&g_nk_mu);
+		}
+		int rc = g_abi->connect_addr(g_fds[fd].nk_fd, dst16, udp_v6, (int)udp_dst_port);
+		if (rc == 0) {
+			g_fds[fd].udp_connected = 1;
+			g_fds[fd].conn_state = NK_CONNECT_DONE;
+			g_fds[fd].peer_port = udp_dst_port;
+			if (udp_v6) {
+				memcpy(g_fds[fd].peer_ip6, dst16, 16);
+				g_fds[fd].peer_is_v6 = 1;
+				g_fds[fd].peer_ip_be = 0;
+			} else {
+				g_fds[fd].peer_ip_be = udp_dst_be;
+				g_fds[fd].peer_is_v6 = 0;
+			}
+			refresh_udp_local_locked(fd);
+			register_udp_replicas_locked(fd);
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		if (rc != 0) {
+			errno = -rc;
+			return -1;
+		}
+		return 0;
+	}
+
 	/* Resolve the destination. AF_INET is the ABI's native shape. An
 	 * IPv4-mapped AF_INET6 destination carries that same numeric IPv4
 	 * and takes the identical dial path. A true IPv6 destination
@@ -1572,11 +2246,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		return real_connect(fd, addr, addrlen);
 	}
 
-	pthread_mutex_lock(&g_nk_mu);
-	int is_nk = g_fds[fd].is_nk;
-	int is_cand = g_fds[fd].is_candidate;
 	int stream = is_nk || is_cand;
-	pthread_mutex_unlock(&g_nk_mu);
 	if (!stream)
 		return real_connect(fd, addr, addrlen);
 
@@ -1726,6 +2396,11 @@ static int do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen, int flag
 	if (!g_fds[fd].is_nk) {
 		pthread_mutex_unlock(&g_nk_mu);
 		errno = EBADF;
+		return -1;
+	}
+	if (g_fds[fd].is_udp) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EOPNOTSUPP;
 		return -1;
 	}
 	int listener_nb = g_fds[fd].is_nonblock;
@@ -1878,6 +2553,8 @@ static void nk_close_fd_slot(int fd)
 	uint8_t old_rep_cnt = g_fds[fd].replica_count;
 	memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
 	__atomic_store_n(&g_is_nk[fd], 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
 	if (old_nk >= 0 && old_nk < NK_MAX_NK_FDS) {
 		if (g_nk_refcnt[old_nk] > 0)
 			g_nk_refcnt[old_nk]--;
@@ -1922,8 +2599,11 @@ static void nk_register_dup(int oldfd, int newfd)
 	if (!is_nk_fd(oldfd)) {
 		if (is_nk_fd(newfd))
 			nk_close_fd_slot(newfd);
-		else
+		else {
 			memset(&g_fds[newfd], 0, sizeof(g_fds[newfd]));
+			__atomic_store_n(&g_is_udp[newfd], 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_is_cand_udp[newfd], 0, __ATOMIC_RELEASE);
+		}
 		return;
 	}
 	if (is_nk_fd(newfd))
@@ -1954,6 +2634,8 @@ static void nk_register_dup(int oldfd, int newfd)
 		g_nk_refcnt[nk_fd]++;
 	if (newfd > g_max_nk_pfd)
 		g_max_nk_pfd = newfd;
+	__atomic_store_n(&g_is_udp[newfd], g_fds[newfd].is_udp, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_is_cand_udp[newfd], 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_nk[newfd], 1, __ATOMIC_RELEASE);
 	note_tracked_fd(newfd);
 	pthread_mutex_unlock(&g_nk_mu);
@@ -2035,8 +2717,11 @@ int close(int fd)
 		if (fd >= 0 && fd < NK_MAX_FDS) {
 			ep_remove_fd_all(fd);
 			pthread_mutex_lock(&g_nk_mu);
-			if (!g_fds[fd].is_nk)
+			if (!g_fds[fd].is_nk) {
 				memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
+				__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
+			}
 			pthread_mutex_unlock(&g_nk_mu);
 		}
 	}
@@ -2114,8 +2799,11 @@ int close_range(unsigned int first, unsigned int last, int flags)
 				nk_close_fd_slot((int)fd);
 			} else {
 				pthread_mutex_lock(&g_nk_mu);
-				if (!g_fds[fd].is_nk)
+				if (!g_fds[fd].is_nk) {
 					memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
+					__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
+					__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
+				}
 				pthread_mutex_unlock(&g_nk_mu);
 			}
 		}
@@ -2138,6 +2826,21 @@ int shutdown(int fd, int how)
 		g_in_preload = 0;
 		errno = EBADF;
 		return -1;
+	}
+	if (g_fds[fd].is_udp) {
+		if (!g_fds[fd].udp_connected) {
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = ENOTCONN;
+			return -1;
+		}
+		if (how == SHUT_RD || how == SHUT_RDWR)
+			__atomic_store_n(&g_fds[fd].rd_shutdown, 1, __ATOMIC_RELEASE);
+		if (how == SHUT_WR || how == SHUT_RDWR)
+			__atomic_store_n(&g_fds[fd].wr_shutdown, 1, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		return 0;
 	}
 	int nk_fd = g_fds[fd].nk_fd;
 	if (how == SHUT_RD || how == SHUT_RDWR) {
@@ -2335,11 +3038,641 @@ static ssize_t do_send(int fd, const void *buf, size_t len, int flags)
 	}
 }
 
+static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockaddr *addr, socklen_t *addrlen);
+
+static void fill_udp_sockaddr(const struct nk_fd_info *info, const struct nk_udp_meta *meta,
+                              struct sockaddr *addr, socklen_t *addrlen)
+{
+	if (!addr || !addrlen)
+		return;
+	if (info->is_ipv6 && *addrlen >= sizeof(struct sockaddr_in6)) {
+		struct sockaddr_in6 sin6;
+		memset(&sin6, 0, sizeof(sin6));
+		sin6.sin6_family = AF_INET6;
+		sin6.sin6_port = htons(meta->peer_port);
+		if (meta->is_ipv6) {
+			memcpy(sin6.sin6_addr.s6_addr, meta->peer_ip, 16);
+		} else {
+			sin6.sin6_addr.s6_addr[10] = 0xFF;
+			sin6.sin6_addr.s6_addr[11] = 0xFF;
+			memcpy(&sin6.sin6_addr.s6_addr[12], meta->peer_ip, 4);
+		}
+		memcpy(addr, &sin6, sizeof(sin6));
+		*addrlen = sizeof(sin6);
+		return;
+	}
+	if (!meta->is_ipv6 && *addrlen >= sizeof(struct sockaddr_in)) {
+		struct sockaddr_in sin;
+		memset(&sin, 0, sizeof(sin));
+		sin.sin_family = AF_INET;
+		sin.sin_port = htons(meta->peer_port);
+		memcpy(&sin.sin_addr.s_addr, meta->peer_ip, 4);
+		memcpy(addr, &sin, sizeof(sin));
+		*addrlen = sizeof(sin);
+		return;
+	}
+	/* Truncated name buffer: copy what fits, report full size. */
+	if (meta->is_ipv6) {
+		struct sockaddr_in6 sin6;
+		memset(&sin6, 0, sizeof(sin6));
+		sin6.sin6_family = AF_INET6;
+		sin6.sin6_port = htons(meta->peer_port);
+		memcpy(sin6.sin6_addr.s6_addr, meta->peer_ip, 16);
+		memcpy(addr, &sin6, *addrlen);
+		*addrlen = sizeof(sin6);
+	} else {
+		struct sockaddr_in sin;
+		memset(&sin, 0, sizeof(sin));
+		sin.sin_family = AF_INET;
+		sin.sin_port = htons(meta->peer_port);
+		memcpy(&sin.sin_addr.s_addr, meta->peer_ip, 4);
+		memcpy(addr, &sin, *addrlen);
+		*addrlen = sizeof(sin);
+	}
+}
+
+static uint64_t timeval_deadline_ns(const struct timeval *tv)
+{
+	if (!tv || (tv->tv_sec == 0 && tv->tv_usec == 0))
+		return 0;
+	if (tv->tv_sec < 0 || tv->tv_usec < 0)
+		return 0;
+	return now_ns() + (uint64_t)tv->tv_sec * 1000000000ULL
+	       + (uint64_t)tv->tv_usec * 1000ULL;
+}
+
+static int udp_try_promote_for_dest(int fd, const struct sockaddr *dst, socklen_t dstlen)
+{
+	if (!dst || dstlen == 0)
+		return 0;
+	uint8_t ip16[16];
+	uint32_t ip4_be = 0;
+	uint16_t port = 0;
+	int is_v6 = 0;
+	int is_unspec = 0;
+	if (parse_sockaddr_ex(dst, dstlen, ip16, &ip4_be, &port, &is_v6, &is_unspec) != 0 || is_unspec)
+		return 0;
+	struct in6_addr a6;
+	memcpy(a6.s6_addr, ip16, 16);
+	int match = is_v6 ? udp_target_matches_ip6(&a6) : udp_target_matches_ip(ip4_be);
+	if (!match)
+		return 0;
+	if (g_runtime_dead)
+		return -ENODEV;
+	g_in_preload = 1;
+	pthread_mutex_lock(&g_nk_mu);
+	int rc = 0;
+	if (!g_fds[fd].is_nk)
+		rc = promote_udp_fd_locked(fd, NULL, 0, 0, 0);
+	pthread_mutex_unlock(&g_nk_mu);
+	g_in_preload = 0;
+	if (rc == -EAFNOSUPPORT)
+		return 0;
+	if (rc != 0)
+		return rc;
+	return 1;
+}
+
+static ssize_t udp_send_one(int fd, const void *buf, size_t len,
+                            const struct nk_udp_meta *meta, int flags)
+{
+	pthread_mutex_lock(&g_nk_mu);
+	if (!g_fds[fd].is_nk) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EBADF;
+		return -1;
+	}
+	if (g_fds[fd].wr_shutdown) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EPIPE;
+		return -1;
+	}
+	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
+	uint64_t deadline = nonblock ? 0 : timeval_deadline_ns(&g_fds[fd].sndtimeo);
+	pthread_mutex_unlock(&g_nk_mu);
+
+	g_in_preload = 1;
+	for (;;) {
+		pthread_mutex_lock(&g_nk_mu);
+		if (!g_fds[fd].is_nk) {
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = EBADF;
+			return -1;
+		}
+		int64_t n = g_abi->sendto_meta(g_fds[fd].nk_fd, (const uint8_t *)buf, len, meta);
+		if (n == -EAGAIN) {
+			pump_nk_locked();
+			n = g_abi->sendto_meta(g_fds[fd].nk_fd, (const uint8_t *)buf, len, meta);
+		}
+		if (n >= 0) {
+			if (g_fds[fd].local_port == 0) {
+				refresh_udp_local_locked(fd);
+				register_udp_replicas_locked(fd);
+			}
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			return (ssize_t)n;
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+		if (n != -EAGAIN) {
+			ep_latch_so_error(fd, (int)(-n));
+			g_in_preload = 0;
+			errno = (int)(-n);
+			return -1;
+		}
+		ep_clear_edge_bit(fd, EPOLLOUT);
+		if (nonblock || (deadline != 0 && now_ns() >= deadline)) {
+			g_in_preload = 0;
+			errno = EAGAIN;
+			return -1;
+		}
+		if (sleep_us(200) < 0) {
+			g_in_preload = 0;
+			errno = EINTR;
+			return -1;
+		}
+	}
+}
+
+static ssize_t udp_send_buf(int fd, const void *buf, size_t len, int flags,
+                            const struct sockaddr *dst, socklen_t dstlen,
+                            const struct nk_udp_meta *override_meta,
+                            uint16_t seg_size, int defer_flush)
+{
+	struct nk_udp_meta meta;
+	if (override_meta) {
+		meta = *override_meta;
+	} else {
+		memset(&meta, 0, sizeof(meta));
+	}
+
+	pthread_mutex_lock(&g_nk_mu);
+	if (!g_fds[fd].is_nk) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EBADF;
+		return -1;
+	}
+	int have_dst = 0;
+	if (dst && dstlen > 0) {
+		uint8_t ip16[16];
+		uint32_t ip4_be = 0;
+		uint16_t port = 0;
+		int is_v6 = 0;
+		int is_unspec = 0;
+		if (parse_sockaddr_ex(dst, dstlen, ip16, &ip4_be, &port, &is_v6, &is_unspec) != 0 || is_unspec) {
+			pthread_mutex_unlock(&g_nk_mu);
+			errno = EINVAL;
+			return -1;
+		}
+		meta.is_ipv6 = is_v6 ? 1 : 0;
+		memcpy(meta.peer_ip, ip16, 16);
+		meta.peer_port = port;
+		have_dst = 1;
+	} else if (g_fds[fd].udp_connected) {
+		meta.is_ipv6 = g_fds[fd].peer_is_v6 ? 1 : 0;
+		if (meta.is_ipv6) {
+			memcpy(meta.peer_ip, g_fds[fd].peer_ip6, 16);
+		} else {
+			uint32_t net = htonl(g_fds[fd].peer_ip_be);
+			memcpy(meta.peer_ip, &net, 4);
+		}
+		meta.peer_port = g_fds[fd].peer_port;
+		have_dst = 1;
+	}
+	if (!have_dst) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EDESTADDRREQ;
+		return -1;
+	}
+	if (!override_meta || meta.tos == 0)
+		meta.tos = meta.is_ipv6 ? g_fds[fd].ipv6_tclass : g_fds[fd].ip_tos;
+	if (!override_meta || meta.ttl == 0) {
+		if (meta.is_ipv6)
+			meta.ttl = (g_fds[fd].ipv6_hoplimit > 0) ? (uint8_t)g_fds[fd].ipv6_hoplimit : 0;
+		else
+			meta.ttl = g_fds[fd].ip_ttl;
+	}
+	int pmtu = meta.is_ipv6 ? g_fds[fd].ipv6_mtu_discover : g_fds[fd].ip_mtu_discover;
+	if (pmtu == (meta.is_ipv6 ? IPV6_PMTUDISC_PROBE : IP_PMTUDISC_PROBE))
+		meta.flags |= NK_UDP_META_BYPASS_PMTU;
+	if (seg_size == 0 && g_fds[fd].udp_segment > 0)
+		seg_size = (uint16_t)g_fds[fd].udp_segment;
+	pthread_mutex_unlock(&g_nk_mu);
+
+	/* Software GSO segmentation for QUIC UDP_SEGMENT batches. */
+	if (seg_size > 0 && len > (size_t)seg_size) {
+		const uint8_t *ptr = (const uint8_t *)buf;
+		size_t off = 0;
+		while (off < len) {
+			size_t chunk = len - off;
+			if (chunk > (size_t)seg_size)
+				chunk = (size_t)seg_size;
+			struct nk_udp_meta cm = meta;
+			int is_last = (off + chunk >= len);
+			if (!is_last || defer_flush)
+				cm.flags |= NK_UDP_META_NOFLUSH;
+			else
+				cm.flags &= (uint8_t)~NK_UDP_META_NOFLUSH;
+			ssize_t n = udp_send_one(fd, ptr + off, chunk, &cm,
+			                         off > 0 ? (flags | MSG_DONTWAIT) : flags);
+			if (n < 0) {
+				if (off > 0 && errno == EAGAIN)
+					return (ssize_t)off;
+				return -1;
+			}
+			off += (size_t)n;
+			if ((size_t)n < chunk)
+				break;
+		}
+		return (ssize_t)off;
+	}
+
+	if (defer_flush)
+		meta.flags |= NK_UDP_META_NOFLUSH;
+	else
+		meta.flags &= (uint8_t)~NK_UDP_META_NOFLUSH;
+	return udp_send_one(fd, buf, len, &meta, flags);
+}
+
+static ssize_t udp_recv_meta(int fd, void *buf, size_t len, int flags,
+                             struct nk_udp_meta *meta_out, uint64_t ext_deadline_ns)
+{
+	if (flags & MSG_ERRQUEUE) {
+		errno = EAGAIN;
+		return -1;
+	}
+	if (flags & MSG_OOB) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	int peek = (flags & MSG_PEEK) != 0;
+
+	pthread_mutex_lock(&g_nk_mu);
+	if (!g_fds[fd].is_nk) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EBADF;
+		return -1;
+	}
+	if (__atomic_load_n(&g_fds[fd].rd_shutdown, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_unlock(&g_nk_mu);
+		return 0;
+	}
+	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
+	uint64_t deadline = ext_deadline_ns;
+	if (!nonblock && deadline == 0)
+		deadline = timeval_deadline_ns(&g_fds[fd].rcvtimeo);
+	pthread_mutex_unlock(&g_nk_mu);
+
+	g_in_preload = 1;
+	for (;;) {
+		pthread_mutex_lock(&g_nk_mu);
+		if (!g_fds[fd].is_nk) {
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = EBADF;
+			return -1;
+		}
+		int total_slots = 1 + (int)g_fds[fd].replica_count;
+		int start = (int)g_fds[fd].rr_shard % total_slots;
+		int64_t n = -EAGAIN;
+		struct nk_udp_meta m;
+		memset(&m, 0, sizeof(m));
+		int got_slot = -1;
+		for (int attempt = 0; attempt < 2; attempt++) {
+			for (int k = 0; k < total_slots; k++) {
+				int idx = (start + k) % total_slots;
+				int nk_id = (idx == 0) ? g_fds[fd].nk_fd : g_fds[fd].replica_fds[idx - 1];
+				memset(&m, 0, sizeof(m));
+				if (peek)
+					m.flags = NK_UDP_META_PEEK;
+				n = g_abi->recvfrom_meta(nk_id, (uint8_t *)buf, len, &m);
+				if (n != -EAGAIN) {
+					got_slot = idx;
+					break;
+				}
+			}
+			if (n != -EAGAIN)
+				break;
+			if (attempt == 0)
+				pump_nk_locked();
+		}
+		if (n >= 0) {
+			if (!peek && got_slot >= 0 && total_slots > 1)
+				g_fds[fd].rr_shard = (uint8_t)((got_slot + 1) % total_slots);
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			if (meta_out)
+				*meta_out = m;
+			return (ssize_t)n;
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+		if (n != -EAGAIN) {
+			ep_latch_so_error(fd, (int)(-n));
+			g_in_preload = 0;
+			errno = (int)(-n);
+			return -1;
+		}
+		ep_clear_edge_bit(fd, EPOLLIN);
+		if (nonblock || (deadline != 0 && now_ns() >= deadline)) {
+			g_in_preload = 0;
+			errno = EAGAIN;
+			return -1;
+		}
+		if (sleep_us(200) < 0) {
+			g_in_preload = 0;
+			errno = EINTR;
+			return -1;
+		}
+	}
+}
+
+static void append_cmsg(struct msghdr *msg, size_t *used, int *trunc,
+                        int level, int type, const void *data, size_t data_len)
+{
+	size_t need = CMSG_SPACE(data_len);
+	if (*used + need > msg->msg_controllen) {
+		*trunc = 1;
+		return;
+	}
+	struct cmsghdr *cm = (struct cmsghdr *)((uint8_t *)msg->msg_control + *used);
+	memset(cm, 0, need);
+	cm->cmsg_level = level;
+	cm->cmsg_type = type;
+	cm->cmsg_len = CMSG_LEN(data_len);
+	if (data_len > 0 && data)
+		memcpy(CMSG_DATA(cm), data, data_len);
+	*used += need;
+}
+
+static ssize_t udp_recvmsg_impl(int fd, struct msghdr *msg, int flags, uint64_t ext_deadline_ns)
+{
+	if (!msg) {
+		errno = EFAULT;
+		return -1;
+	}
+	if (msg->msg_iovlen > 0 && !msg->msg_iov) {
+		errno = EFAULT;
+		return -1;
+	}
+	size_t total_cap = 0;
+	for (size_t i = 0; i < msg->msg_iovlen; i++)
+		total_cap += msg->msg_iov[i].iov_len;
+
+	uint8_t stack_buf[NK_UDP_STACK_BUF];
+	uint8_t *rx_buf = NULL;
+	uint8_t *heap_buf = NULL;
+	if (msg->msg_iovlen == 1) {
+		rx_buf = (uint8_t *)msg->msg_iov[0].iov_base;
+	} else if (total_cap > 0) {
+		if (total_cap <= sizeof(stack_buf)) {
+			rx_buf = stack_buf;
+		} else {
+			size_t alloc_sz = (total_cap > NK_UDP_MAX_GSO) ? NK_UDP_MAX_GSO : total_cap;
+			heap_buf = (uint8_t *)malloc(alloc_sz);
+			if (!heap_buf) {
+				errno = ENOMEM;
+				return -1;
+			}
+			rx_buf = heap_buf;
+			total_cap = alloc_sz;
+		}
+	}
+
+	struct nk_udp_meta meta;
+	memset(&meta, 0, sizeof(meta));
+	ssize_t n = udp_recv_meta(fd, rx_buf, total_cap, flags, &meta, ext_deadline_ns);
+	if (n < 0) {
+		free(heap_buf);
+		return -1;
+	}
+	if (msg->msg_iovlen > 1 && n > 0) {
+		size_t left = (size_t)n;
+		size_t off = 0;
+		for (size_t i = 0; i < msg->msg_iovlen && left > 0; i++) {
+			size_t ilen = msg->msg_iov[i].iov_len;
+			if (ilen == 0)
+				continue;
+			size_t take = (left < ilen) ? left : ilen;
+			memcpy(msg->msg_iov[i].iov_base, rx_buf + off, take);
+			off += take;
+			left -= take;
+		}
+	}
+	free(heap_buf);
+
+	msg->msg_flags = 0;
+	if (meta.flags & NK_UDP_META_TRUNC)
+		msg->msg_flags |= MSG_TRUNC;
+	if (msg->msg_name && msg->msg_namelen > 0) {
+		pthread_mutex_lock(&g_nk_mu);
+		struct nk_fd_info view = g_fds[fd];
+		pthread_mutex_unlock(&g_nk_mu);
+		socklen_t nlen = msg->msg_namelen;
+		fill_udp_sockaddr(&view, &meta, (struct sockaddr *)msg->msg_name, &nlen);
+		msg->msg_namelen = nlen;
+	}
+
+	size_t cused = 0;
+	int ctrunc = 0;
+	if (msg->msg_control && msg->msg_controllen > 0) {
+		pthread_mutex_lock(&g_nk_mu);
+		uint8_t want_pktinfo = g_fds[fd].ip_pktinfo;
+		uint8_t want_tos = g_fds[fd].ip_recvtos;
+		uint8_t want_ttl = g_fds[fd].ip_recvttl;
+		uint8_t want_pktinfo6 = g_fds[fd].ipv6_recvpktinfo;
+		uint8_t want_tclass = g_fds[fd].ipv6_recvtclass;
+		uint8_t want_hl = g_fds[fd].ipv6_recvhoplimit;
+		pthread_mutex_unlock(&g_nk_mu);
+
+		if (meta.is_ipv6) {
+			if (want_pktinfo6) {
+				struct in6_pktinfo pi6;
+				memset(&pi6, 0, sizeof(pi6));
+				memcpy(pi6.ipi6_addr.s6_addr, meta.local_ip, 16);
+				pi6.ipi6_ifindex = 1;
+				append_cmsg(msg, &cused, &ctrunc, IPPROTO_IPV6, IPV6_PKTINFO, &pi6, sizeof(pi6));
+			}
+			if (want_tclass) {
+				int tc = (int)meta.tos;
+				append_cmsg(msg, &cused, &ctrunc, IPPROTO_IPV6, IPV6_TCLASS, &tc, sizeof(tc));
+			}
+			if (want_hl) {
+				int hl = (int)meta.ttl;
+				append_cmsg(msg, &cused, &ctrunc, IPPROTO_IPV6, IPV6_HOPLIMIT, &hl, sizeof(hl));
+			}
+		} else {
+			if (want_pktinfo) {
+				struct in_pktinfo pi;
+				memset(&pi, 0, sizeof(pi));
+				pi.ipi_ifindex = 1;
+				memcpy(&pi.ipi_spec_dst.s_addr, meta.local_ip, 4);
+				memcpy(&pi.ipi_addr.s_addr, meta.local_ip, 4);
+				append_cmsg(msg, &cused, &ctrunc, IPPROTO_IP, IP_PKTINFO, &pi, sizeof(pi));
+			}
+			if (want_tos) {
+				uint8_t tos = meta.tos;
+				append_cmsg(msg, &cused, &ctrunc, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+			}
+			if (want_ttl) {
+				int ttl = (int)meta.ttl;
+				append_cmsg(msg, &cused, &ctrunc, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
+			}
+		}
+		if (ctrunc)
+			msg->msg_flags |= MSG_CTRUNC;
+	}
+	msg->msg_controllen = cused;
+
+	if ((flags & MSG_TRUNC) && (meta.flags & NK_UDP_META_TRUNC))
+		return (ssize_t)meta.orig_len;
+	return n;
+}
+
+static ssize_t udp_sendmsg_impl(int fd, const struct msghdr *msg, int flags, int defer_flush)
+{
+	if (!msg) {
+		errno = EFAULT;
+		return -1;
+	}
+	if (msg->msg_iovlen > 0 && !msg->msg_iov) {
+		errno = EFAULT;
+		return -1;
+	}
+	struct nk_udp_meta meta;
+	memset(&meta, 0, sizeof(meta));
+	int has_meta = 0;
+	uint16_t seg_size = 0;
+	if (msg->msg_control != NULL && msg->msg_controllen > 0) {
+		for (struct cmsghdr *cm = CMSG_FIRSTHDR(msg); cm != NULL;
+		     cm = CMSG_NXTHDR((struct msghdr *)msg, cm)) {
+			if (cm->cmsg_len < CMSG_LEN(0))
+				continue;
+			size_t dlen = cm->cmsg_len - CMSG_LEN(0);
+			if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO) {
+				if (dlen < sizeof(struct in_pktinfo)) {
+					errno = EINVAL;
+					return -1;
+				}
+				const struct in_pktinfo *pi = (const struct in_pktinfo *)CMSG_DATA(cm);
+				if (pi->ipi_spec_dst.s_addr != 0)
+					memcpy(meta.local_ip, &pi->ipi_spec_dst.s_addr, 4);
+				has_meta = 1;
+			} else if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_TOS) {
+				if (dlen >= sizeof(int)) {
+					int v = 0;
+					memcpy(&v, CMSG_DATA(cm), sizeof(v));
+					meta.tos = (uint8_t)v;
+				} else if (dlen >= 1) {
+					meta.tos = *(const uint8_t *)CMSG_DATA(cm);
+				} else {
+					errno = EINVAL;
+					return -1;
+				}
+				has_meta = 1;
+			} else if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_TTL) {
+				if (dlen < sizeof(int)) {
+					errno = EINVAL;
+					return -1;
+				}
+				int v = 0;
+				memcpy(&v, CMSG_DATA(cm), sizeof(v));
+				if (v > 0 && v <= 255)
+					meta.ttl = (uint8_t)v;
+				has_meta = 1;
+			} else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO) {
+				if (dlen < sizeof(struct in6_pktinfo)) {
+					errno = EINVAL;
+					return -1;
+				}
+				const struct in6_pktinfo *pi6 = (const struct in6_pktinfo *)CMSG_DATA(cm);
+				memcpy(meta.local_ip, pi6->ipi6_addr.s6_addr, 16);
+				has_meta = 1;
+			} else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_TCLASS) {
+				if (dlen < sizeof(int)) {
+					errno = EINVAL;
+					return -1;
+				}
+				int v = 0;
+				memcpy(&v, CMSG_DATA(cm), sizeof(v));
+				meta.tos = (uint8_t)v;
+				has_meta = 1;
+			} else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_HOPLIMIT) {
+				if (dlen < sizeof(int)) {
+					errno = EINVAL;
+					return -1;
+				}
+				int v = 0;
+				memcpy(&v, CMSG_DATA(cm), sizeof(v));
+				if (v > 0 && v <= 255)
+					meta.ttl = (uint8_t)v;
+				has_meta = 1;
+			} else if (cm->cmsg_level == SOL_UDP && cm->cmsg_type == UDP_SEGMENT) {
+				if (dlen < sizeof(uint16_t)) {
+					errno = EINVAL;
+					return -1;
+				}
+				memcpy(&seg_size, CMSG_DATA(cm), sizeof(seg_size));
+				if (seg_size == 0) {
+					errno = EINVAL;
+					return -1;
+				}
+			} else {
+				errno = ENOTSUP;
+				return -1;
+			}
+		}
+	}
+
+	size_t total = 0;
+	for (size_t i = 0; i < msg->msg_iovlen; i++)
+		total += msg->msg_iov[i].iov_len;
+
+	if (msg->msg_iovlen == 1) {
+		return udp_send_buf(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len,
+		                    flags, (const struct sockaddr *)msg->msg_name, msg->msg_namelen,
+		                    has_meta ? &meta : NULL, seg_size, defer_flush);
+	}
+	uint8_t stack_buf[NK_UDP_STACK_BUF];
+	uint8_t *tx_buf = NULL;
+	uint8_t *heap_buf = NULL;
+	if (total > 0) {
+		if (total > NK_UDP_MAX_GSO) {
+			errno = EMSGSIZE;
+			return -1;
+		}
+		if (total <= sizeof(stack_buf)) {
+			tx_buf = stack_buf;
+		} else {
+			heap_buf = (uint8_t *)malloc(total);
+			if (!heap_buf) {
+				errno = ENOMEM;
+				return -1;
+			}
+			tx_buf = heap_buf;
+		}
+		size_t off = 0;
+		for (size_t i = 0; i < msg->msg_iovlen; i++) {
+			if (msg->msg_iov[i].iov_len == 0)
+				continue;
+			memcpy(tx_buf + off, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len);
+			off += msg->msg_iov[i].iov_len;
+		}
+	}
+	ssize_t ret = udp_send_buf(fd, tx_buf, total, flags,
+	                           (const struct sockaddr *)msg->msg_name, msg->msg_namelen,
+	                           has_meta ? &meta : NULL, seg_size, defer_flush);
+	free(heap_buf);
+	return ret;
+}
+
 ssize_t read(int fd, void *buf, size_t count)
 {
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_read(fd, buf, count);
+	if (is_nk_udp_fd(fd))
+		return udp_recv_meta(fd, buf, count, 0, NULL, 0);
 	return do_recv(fd, buf, count, 0);
 }
 
@@ -2355,6 +3688,8 @@ ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen)
 	}
 	if (nbytes > buflen)
 		abort();
+	if (is_nk_udp_fd(fd))
+		return udp_recv_meta(fd, buf, nbytes, 0, NULL, 0);
 	return do_recv(fd, buf, nbytes, 0);
 }
 
@@ -2363,6 +3698,14 @@ ssize_t recv(int fd, void *buf, size_t len, int flags)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_recv(fd, buf, len, flags);
+	if (is_nk_udp_fd(fd)) {
+		struct nk_udp_meta meta;
+		memset(&meta, 0, sizeof(meta));
+		ssize_t n = udp_recv_meta(fd, buf, len, flags, &meta, 0);
+		if (n >= 0 && (flags & MSG_TRUNC) && (meta.flags & NK_UDP_META_TRUNC))
+			return (ssize_t)meta.orig_len;
+		return n;
+	}
 	return do_recv(fd, buf, len, flags);
 }
 
@@ -2378,7 +3721,7 @@ ssize_t __recv_chk(int fd, void *buf, size_t n, size_t buflen, int flags)
 	}
 	if (n > buflen)
 		abort();
-	return do_recv(fd, buf, n, flags);
+	return recv(fd, buf, n, flags);
 }
 
 ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src, socklen_t *srclen)
@@ -2386,6 +3729,20 @@ ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src,
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_recvfrom(fd, buf, len, flags, src, srclen);
+	if (is_nk_udp_fd(fd)) {
+		struct nk_udp_meta meta;
+		memset(&meta, 0, sizeof(meta));
+		ssize_t n = udp_recv_meta(fd, buf, len, flags, &meta, 0);
+		if (n >= 0 && src && srclen) {
+			pthread_mutex_lock(&g_nk_mu);
+			struct nk_fd_info view = g_fds[fd];
+			pthread_mutex_unlock(&g_nk_mu);
+			fill_udp_sockaddr(&view, &meta, src, srclen);
+		}
+		if (n >= 0 && (flags & MSG_TRUNC) && (meta.flags & NK_UDP_META_TRUNC))
+			return (ssize_t)meta.orig_len;
+		return n;
+	}
 	ssize_t n = do_recv(fd, buf, len, flags);
 	if (n >= 0 && src && srclen && *srclen >= sizeof(struct sockaddr_in)) {
 		struct sockaddr_in sin;
@@ -2420,6 +3777,13 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_readv(fd, iov, iovcnt);
+	if (is_nk_udp_fd(fd)) {
+		struct msghdr mh;
+		memset(&mh, 0, sizeof(mh));
+		mh.msg_iov = (struct iovec *)iov;
+		mh.msg_iovlen = (size_t)(iovcnt > 0 ? iovcnt : 0);
+		return udp_recvmsg_impl(fd, &mh, 0, 0);
+	}
 	ssize_t total = 0;
 	for (int i = 0; i < iovcnt; i++) {
 		if (iov[i].iov_len == 0)
@@ -2442,6 +3806,8 @@ ssize_t write(int fd, const void *buf, size_t count)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_write(fd, buf, count);
+	if (is_nk_udp_fd(fd))
+		return udp_send_buf(fd, buf, count, 0, NULL, 0, NULL, 0, 0);
 	return do_send(fd, buf, count, 0);
 }
 
@@ -2450,14 +3816,30 @@ ssize_t send(int fd, const void *buf, size_t len, int flags)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_send(fd, buf, len, flags);
+	if (is_nk_udp_fd(fd))
+		return udp_send_buf(fd, buf, len, flags, NULL, 0, NULL, 0, 0);
 	return do_send(fd, buf, len, flags);
 }
 
 ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *dst, socklen_t dstlen)
 {
 	ensure_init();
-	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+	if (g_in_preload || !g_enabled)
 		return real_sendto(fd, buf, len, flags, dst, dstlen);
+	if (!is_nk_fd(fd)) {
+		if (is_cand_udp_fd(fd)) {
+			int pr = udp_try_promote_for_dest(fd, dst, dstlen);
+			if (pr < 0) {
+				errno = -pr;
+				return -1;
+			}
+			if (pr > 0)
+				return udp_send_buf(fd, buf, len, flags, dst, dstlen, NULL, 0, 0);
+		}
+		return real_sendto(fd, buf, len, flags, dst, dstlen);
+	}
+	if (is_nk_udp_fd(fd))
+		return udp_send_buf(fd, buf, len, flags, dst, dstlen, NULL, 0, 0);
 	return do_send(fd, buf, len, flags);
 }
 
@@ -2466,6 +3848,13 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_writev(fd, iov, iovcnt);
+	if (is_nk_udp_fd(fd)) {
+		struct msghdr mh;
+		memset(&mh, 0, sizeof(mh));
+		mh.msg_iov = (struct iovec *)iov;
+		mh.msg_iovlen = (size_t)(iovcnt > 0 ? iovcnt : 0);
+		return udp_sendmsg_impl(fd, &mh, 0, 0);
+	}
 	ssize_t total = 0;
 	for (int i = 0; i < iovcnt; i++) {
 		if (iov[i].iov_len == 0)
@@ -2483,13 +3872,13 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 	return total;
 }
 
-static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockaddr *addr, socklen_t *addrlen);
-
 ssize_t recvmsg(int fd, struct msghdr *msg, int flags)
 {
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_recvmsg(fd, msg, flags);
+	if (is_nk_udp_fd(fd))
+		return udp_recvmsg_impl(fd, msg, flags, 0);
 	if (!msg) {
 		errno = EFAULT;
 		return -1;
@@ -2597,8 +3986,23 @@ done:
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 {
 	ensure_init();
-	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+	if (g_in_preload || !g_enabled)
 		return real_sendmsg(fd, msg, flags);
+	if (!is_nk_fd(fd)) {
+		if (is_cand_udp_fd(fd) && msg && msg->msg_name && msg->msg_namelen > 0) {
+			int pr = udp_try_promote_for_dest(fd, (const struct sockaddr *)msg->msg_name,
+			                                  msg->msg_namelen);
+			if (pr < 0) {
+				errno = -pr;
+				return -1;
+			}
+			if (pr > 0)
+				return udp_sendmsg_impl(fd, msg, flags, 0);
+		}
+		return real_sendmsg(fd, msg, flags);
+	}
+	if (is_nk_udp_fd(fd))
+		return udp_sendmsg_impl(fd, msg, flags, 0);
 	if (!msg) {
 		errno = EFAULT;
 		return -1;
@@ -2636,6 +4040,86 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 	return total;
 }
 
+int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !msgvec || vlen == 0)
+		return real_sendmmsg(fd, msgvec, vlen, flags);
+	if (!is_nk_fd(fd)) {
+		if (is_cand_udp_fd(fd) && msgvec[0].msg_hdr.msg_name
+		    && msgvec[0].msg_hdr.msg_namelen > 0) {
+			int pr = udp_try_promote_for_dest(
+				fd, (const struct sockaddr *)msgvec[0].msg_hdr.msg_name,
+				msgvec[0].msg_hdr.msg_namelen);
+			if (pr < 0) {
+				errno = -pr;
+				return -1;
+			}
+			if (pr == 0)
+				return real_sendmmsg(fd, msgvec, vlen, flags);
+		} else {
+			return real_sendmmsg(fd, msgvec, vlen, flags);
+		}
+	}
+	unsigned int sent = 0;
+	for (unsigned int i = 0; i < vlen; i++) {
+		int cur_flags = (i > 0) ? (flags | MSG_DONTWAIT) : flags;
+		ssize_t n;
+		if (is_nk_udp_fd(fd))
+			n = udp_sendmsg_impl(fd, &msgvec[i].msg_hdr, cur_flags,
+			                     (i + 1 < vlen) ? 1 : 0);
+		else
+			n = sendmsg(fd, &msgvec[i].msg_hdr, cur_flags);
+		if (n < 0) {
+			if (sent > 0)
+				return (int)sent;
+			return -1;
+		}
+		msgvec[i].msg_len = (unsigned int)n;
+		sent++;
+	}
+	return (int)sent;
+}
+
+int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
+             struct timespec *timeout)
+{
+	ensure_init();
+	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+		return real_recvmmsg(fd, msgvec, vlen, flags, timeout);
+	if (!msgvec || vlen == 0)
+		return 0;
+	uint64_t deadline = 0;
+	if (timeout) {
+		if (timeout->tv_sec < 0 || timeout->tv_nsec < 0
+		    || timeout->tv_nsec >= 1000000000L) {
+			errno = EINVAL;
+			return -1;
+		}
+		deadline = now_ns() + (uint64_t)timeout->tv_sec * 1000000000ULL
+		           + (uint64_t)timeout->tv_nsec;
+	}
+	unsigned int got = 0;
+	for (unsigned int i = 0; i < vlen; i++) {
+		int cur_flags = flags;
+		if (i > 0 && (flags & MSG_WAITFORONE))
+			cur_flags |= MSG_DONTWAIT;
+		ssize_t n;
+		if (is_nk_udp_fd(fd))
+			n = udp_recvmsg_impl(fd, &msgvec[i].msg_hdr, cur_flags, deadline);
+		else
+			n = recvmsg(fd, &msgvec[i].msg_hdr, cur_flags);
+		if (n < 0) {
+			if (got > 0)
+				return (int)got;
+			return -1;
+		}
+		msgvec[i].msg_len = (unsigned int)n;
+		got++;
+	}
+	return (int)got;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Socket metadata and options                                               */
 /* ------------------------------------------------------------------------- */
@@ -2648,6 +4132,81 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 	int val = (optval && optlen >= sizeof(int)) ? *(const int *)optval : 0;
 	pthread_mutex_lock(&g_nk_mu);
 	if (g_fds[fd].is_candidate || g_fds[fd].is_nk) {
+		if (g_fds[fd].is_udp) {
+			int handled = 0;
+			int refused = 0;
+			int fwd_abi = 0;
+			if (level == SOL_SOCKET) {
+				if (optname == SO_REUSEADDR) { g_fds[fd].so_reuseaddr = val; handled = 1; fwd_abi = 1; }
+				else if (optname == SO_REUSEPORT) { g_fds[fd].so_reuseport = val; handled = 1; fwd_abi = 1; }
+				else if (optname == SO_RCVBUF || optname == SO_RCVBUFFORCE) { g_fds[fd].so_rcvbuf = val; handled = 1; }
+				else if (optname == SO_SNDBUF || optname == SO_SNDBUFFORCE) { g_fds[fd].so_sndbuf = val; handled = 1; }
+				else if (optname == SO_RCVTIMEO && optval && optlen >= sizeof(struct timeval)) {
+					memcpy(&g_fds[fd].rcvtimeo, optval, sizeof(struct timeval));
+					handled = 1;
+				} else if (optname == SO_SNDTIMEO && optval && optlen >= sizeof(struct timeval)) {
+					memcpy(&g_fds[fd].sndtimeo, optval, sizeof(struct timeval));
+					handled = 1;
+				} else if (g_fds[fd].is_nk) refused = 1;
+			} else if (level == IPPROTO_IP) {
+				if (optname == IP_PKTINFO) { g_fds[fd].ip_pktinfo = val ? 1 : 0; handled = 1; }
+				else if (optname == IP_RECVTOS) { g_fds[fd].ip_recvtos = val ? 1 : 0; handled = 1; }
+				else if (optname == IP_TOS) { g_fds[fd].ip_tos = (uint8_t)val; handled = 1; }
+				else if (optname == IP_RECVTTL) { g_fds[fd].ip_recvttl = val ? 1 : 0; handled = 1; }
+				else if (optname == IP_TTL) { g_fds[fd].ip_ttl = (uint8_t)(val > 0 && val <= 255 ? val : 0); handled = 1; }
+				else if (optname == IP_MTU_DISCOVER) { g_fds[fd].ip_mtu_discover = val; handled = 1; }
+				else if (optname == IP_RECVERR) { g_fds[fd].ip_recverr = val ? 1 : 0; handled = 1; }
+				else if (g_fds[fd].is_nk) refused = 1;
+			} else if (level == IPPROTO_IPV6) {
+				if (optname == IPV6_V6ONLY) { g_fds[fd].ipv6_v6only = val ? 1 : 0; handled = 1; fwd_abi = 1; }
+				else if (optname == IPV6_RECVPKTINFO) { g_fds[fd].ipv6_recvpktinfo = val ? 1 : 0; handled = 1; }
+				else if (optname == IPV6_RECVTCLASS) { g_fds[fd].ipv6_recvtclass = val ? 1 : 0; handled = 1; }
+				else if (optname == IPV6_TCLASS) { g_fds[fd].ipv6_tclass = (uint8_t)val; handled = 1; }
+				else if (optname == IPV6_RECVHOPLIMIT) { g_fds[fd].ipv6_recvhoplimit = val ? 1 : 0; handled = 1; }
+				else if (optname == IPV6_HOPLIMIT) { g_fds[fd].ipv6_hoplimit = (val >= 0 && val <= 255) ? val : -1; handled = 1; }
+				else if (optname == IPV6_MTU_DISCOVER) { g_fds[fd].ipv6_mtu_discover = val; handled = 1; }
+				else if (optname == IPV6_RECVERR) { g_fds[fd].ipv6_recverr = val ? 1 : 0; handled = 1; }
+				else if (g_fds[fd].is_nk) refused = 1;
+			} else if (level == SOL_UDP) {
+				if (optname == UDP_SEGMENT) {
+					if (val < 0 || val > 65535) {
+						pthread_mutex_unlock(&g_nk_mu);
+						errno = EINVAL;
+						return -1;
+					}
+					g_fds[fd].udp_segment = val;
+					handled = 1;
+				} else if (optname == UDP_GRO) {
+					pthread_mutex_unlock(&g_nk_mu);
+					errno = ENOPROTOOPT;
+					return -1;
+				} else if (g_fds[fd].is_nk) {
+					refused = 1;
+				}
+			} else if (g_fds[fd].is_nk) {
+				refused = 1;
+			}
+			if (refused) {
+				pthread_mutex_unlock(&g_nk_mu);
+				errno = ENOPROTOOPT;
+				return -1;
+			}
+			if (g_fds[fd].is_nk) {
+				int rc = 0;
+				if (fwd_abi && g_abi != NULL && g_abi->set_sockopt != NULL)
+					rc = g_abi->set_sockopt(g_fds[fd].nk_fd, level, optname,
+					                        optval, (size_t)optlen);
+				pthread_mutex_unlock(&g_nk_mu);
+				if (rc != 0) {
+					errno = -rc;
+					return -1;
+				}
+				return 0;
+			}
+			(void)handled;
+			pthread_mutex_unlock(&g_nk_mu);
+			return real_setsockopt(fd, level, optname, optval, optlen);
+		}
 		/* On a promoted fd the stack owns the socket. Options the shim
 		 * does not track cannot take effect there, so refuse them with
 		 * ENOPROTOOPT instead of hiding them behind a false success
@@ -2686,12 +4245,88 @@ int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_getsockopt(fd, level, optname, optval, optlen);
-	if (!optval || !optlen || *optlen < sizeof(int)) {
+	if (!optval || !optlen) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (is_nk_udp_fd(fd) && level == SOL_SOCKET
+	    && (optname == SO_RCVTIMEO || optname == SO_SNDTIMEO)) {
+		if (*optlen < sizeof(struct timeval)) {
+			errno = EINVAL;
+			return -1;
+		}
+		pthread_mutex_lock(&g_nk_mu);
+		struct timeval tv = (optname == SO_RCVTIMEO)
+		                    ? g_fds[fd].rcvtimeo : g_fds[fd].sndtimeo;
+		pthread_mutex_unlock(&g_nk_mu);
+		memcpy(optval, &tv, sizeof(tv));
+		*optlen = sizeof(tv);
+		return 0;
+	}
+	if (*optlen < sizeof(int)) {
 		errno = EINVAL;
 		return -1;
 	}
 	int out = 0;
 	int handled = 0;
+	if (is_nk_udp_fd(fd)) {
+		pthread_mutex_lock(&g_nk_mu);
+		if (level == SOL_SOCKET) {
+			if (optname == SO_ERROR) {
+				out = __atomic_exchange_n(&g_fds[fd].so_error, 0, __ATOMIC_ACQ_REL);
+				handled = 1;
+			} else if (optname == SO_TYPE) { out = SOCK_DGRAM; handled = 1; }
+			else if (optname == SO_REUSEADDR) { out = g_fds[fd].so_reuseaddr; handled = 1; }
+			else if (optname == SO_REUSEPORT) { out = g_fds[fd].so_reuseport; handled = 1; }
+			else if (optname == SO_RCVBUF) { out = g_fds[fd].so_rcvbuf ? g_fds[fd].so_rcvbuf : 65536; handled = 1; }
+			else if (optname == SO_SNDBUF) { out = g_fds[fd].so_sndbuf ? g_fds[fd].so_sndbuf : 65536; handled = 1; }
+#ifdef SO_DOMAIN
+			else if (optname == SO_DOMAIN) { out = g_fds[fd].is_ipv6 ? AF_INET6 : AF_INET; handled = 1; }
+#endif
+#ifdef SO_PROTOCOL
+			else if (optname == SO_PROTOCOL) { out = IPPROTO_UDP; handled = 1; }
+#endif
+#ifdef SO_ACCEPTCONN
+			else if (optname == SO_ACCEPTCONN) { out = 0; handled = 1; }
+#endif
+		} else if (level == IPPROTO_IP) {
+			if (optname == IP_PKTINFO) { out = g_fds[fd].ip_pktinfo; handled = 1; }
+			else if (optname == IP_RECVTOS) { out = g_fds[fd].ip_recvtos; handled = 1; }
+			else if (optname == IP_TOS) { out = g_fds[fd].ip_tos; handled = 1; }
+			else if (optname == IP_RECVTTL) { out = g_fds[fd].ip_recvttl; handled = 1; }
+			else if (optname == IP_TTL) { out = g_fds[fd].ip_ttl ? g_fds[fd].ip_ttl : 64; handled = 1; }
+			else if (optname == IP_MTU_DISCOVER) { out = g_fds[fd].ip_mtu_discover; handled = 1; }
+			else if (optname == IP_MTU) {
+				int mtu = (g_abi && g_abi->get_mtu) ? g_abi->get_mtu(g_fds[fd].nk_fd) : 1500;
+				out = (mtu > 0) ? mtu : 1500;
+				handled = 1;
+			} else if (optname == IP_RECVERR) { out = g_fds[fd].ip_recverr; handled = 1; }
+		} else if (level == IPPROTO_IPV6) {
+			if (optname == IPV6_V6ONLY) { out = g_fds[fd].ipv6_v6only; handled = 1; }
+			else if (optname == IPV6_RECVPKTINFO) { out = g_fds[fd].ipv6_recvpktinfo; handled = 1; }
+			else if (optname == IPV6_RECVTCLASS) { out = g_fds[fd].ipv6_recvtclass; handled = 1; }
+			else if (optname == IPV6_TCLASS) { out = g_fds[fd].ipv6_tclass; handled = 1; }
+			else if (optname == IPV6_RECVHOPLIMIT) { out = g_fds[fd].ipv6_recvhoplimit; handled = 1; }
+			else if (optname == IPV6_HOPLIMIT) { out = (g_fds[fd].ipv6_hoplimit >= 0) ? g_fds[fd].ipv6_hoplimit : 64; handled = 1; }
+			else if (optname == IPV6_MTU_DISCOVER) { out = g_fds[fd].ipv6_mtu_discover; handled = 1; }
+			else if (optname == IPV6_MTU) {
+				int mtu = (g_abi && g_abi->get_mtu) ? g_abi->get_mtu(g_fds[fd].nk_fd) : 1500;
+				out = (mtu > 0) ? mtu : 1500;
+				handled = 1;
+			} else if (optname == IPV6_RECVERR) { out = g_fds[fd].ipv6_recverr; handled = 1; }
+		} else if (level == SOL_UDP && optname == UDP_SEGMENT) {
+			out = g_fds[fd].udp_segment;
+			handled = 1;
+		}
+		pthread_mutex_unlock(&g_nk_mu);
+		if (!handled) {
+			errno = ENOPROTOOPT;
+			return -1;
+		}
+		memcpy(optval, &out, sizeof(int));
+		*optlen = sizeof(int);
+		return 0;
+	}
 	if (level == SOL_SOCKET) {
 		if (optname == SO_ERROR) {
 			out = __atomic_exchange_n(&g_fds[fd].so_error, 0, __ATOMIC_ACQ_REL);
@@ -2835,7 +4470,15 @@ int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen)
 	ensure_init();
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_getpeername(fd, addr, addrlen);
-	return fill_sockaddr(&g_fds[fd], 1, addr, addrlen);
+	pthread_mutex_lock(&g_nk_mu);
+	if (g_fds[fd].is_udp && !g_fds[fd].udp_connected) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = ENOTCONN;
+		return -1;
+	}
+	struct nk_fd_info view = g_fds[fd];
+	pthread_mutex_unlock(&g_nk_mu);
+	return fill_sockaddr(&view, 1, addr, addrlen);
 }
 
 static int do_fcntl(int fd, int cmd, unsigned long arg, int (*real_fn)(int, int, ...))
@@ -2920,6 +4563,24 @@ int ioctl(int fd, unsigned long request, ...)
 			errno = EBADF;
 			return -1;
 		}
+		if (g_fds[fd].is_udp && g_abi != NULL && g_abi->recvfrom_meta != NULL) {
+			struct nk_udp_meta m;
+			memset(&m, 0, sizeof(m));
+			m.flags = NK_UDP_META_PEEK;
+			int64_t rc = g_abi->recvfrom_meta(g_fds[fd].nk_fd, NULL, 0, &m);
+			if (rc == -EAGAIN && g_fds[fd].replica_count > 0) {
+				for (uint8_t i = 0; i < g_fds[fd].replica_count; i++) {
+					memset(&m, 0, sizeof(m));
+					m.flags = NK_UDP_META_PEEK;
+					rc = g_abi->recvfrom_meta(g_fds[fd].replica_fds[i], NULL, 0, &m);
+					if (rc != -EAGAIN)
+						break;
+				}
+			}
+			pthread_mutex_unlock(&g_nk_mu);
+			*(int *)argp = (rc >= 0) ? (int)m.orig_len : 0;
+			return 0;
+		}
 		size_t peek_avail = 0;
 		if (g_fds[fd].peek_buf && g_fds[fd].peek_off < g_fds[fd].peek_len)
 			peek_avail = g_fds[fd].peek_len - g_fds[fd].peek_off;
@@ -2976,7 +4637,11 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
 
 	int rc = real_epoll_ctl(epfd, op, fd, event);
 	if (rc == 0 && fd >= 0 && fd < NK_MAX_FDS) {
+		pthread_mutex_lock(&g_nk_mu);
+		int is_cand = (!g_fds[fd].is_nk && g_fds[fd].is_candidate) ? 1 : 0;
 		pthread_mutex_lock(&g_ep_mu);
+		if (is_cand)
+			cand_ep_update_locked(epfd, op, fd, event);
 		struct nk_ep_table *t = ep_find_locked(epfd, op == EPOLL_CTL_ADD);
 		if (t) {
 			int w = fd / 64;
@@ -2995,6 +4660,7 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
 			}
 		}
 		pthread_mutex_unlock(&g_ep_mu);
+		pthread_mutex_unlock(&g_nk_mu);
 	}
 	return rc;
 }
@@ -3557,6 +5223,23 @@ int netkraft_preload_listen_replica(int fd, int index)
 	int r = -1;
 	if (g_fds[fd].is_listener && g_fds[fd].replica_fds != NULL
 	    && (uint8_t) index < g_fds[fd].replica_count)
+		r = g_fds[fd].replica_fds[index];
+	pthread_mutex_unlock(&g_nk_mu);
+	return r;
+}
+
+/* Replica UDP fd that the shim registered for shard index+1 of the
+ * bound UDP socket behind fd, or -1 if absent. [Ticket b8ae182400] */
+int netkraft_preload_udp_replica(int fd, int index)
+{
+	if (fd < 0 || fd >= NK_MAX_FDS || index < 0)
+		return -1;
+	if (!g_enabled || g_abi == NULL || !is_nk_fd(fd))
+		return -1;
+	pthread_mutex_lock(&g_nk_mu);
+	int r = -1;
+	if (g_fds[fd].is_udp && g_fds[fd].replica_fds != NULL
+	    && (uint8_t)index < g_fds[fd].replica_count)
 		r = g_fds[fd].replica_fds[index];
 	pthread_mutex_unlock(&g_nk_mu);
 	return r;
