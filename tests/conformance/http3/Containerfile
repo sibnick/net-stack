@@ -1,0 +1,113 @@
+# Live QUIC/HTTP/3 E2E gate image (ticket fac72b85f7).
+# Derived from the Phase 7 harness image. Builds OpenSSL 3.5.0, nghttp3,
+# nginx 1.28.0 (--with-http_v3_module), and curl 8.24.0 (--with-openssl-quic)
+# from pinned release tarballs. libnetkraft.so stays host-built and preload.c
+# compiles inside the container at run time against the image glibc.
+
+ARG HARNESS_IMAGE
+
+FROM ${HARNESS_IMAGE} AS h3build
+
+ARG OPENSSL_VERSION
+ARG OPENSSL_TARBALL_URL
+ARG OPENSSL_TARBALL_SHA256
+ARG NGHTTP3_VERSION
+ARG NGHTTP3_TARBALL_URL
+ARG NGHTTP3_TARBALL_SHA256
+ARG NGINX_VERSION
+ARG NGINX_TARBALL_URL
+ARG NGINX_TARBALL_SHA256
+ARG CURL_VERSION
+ARG CURL_TARBALL_URL
+ARG CURL_TARBALL_SHA256
+ARG NGTCP2_VERSION
+ARG NGTCP2_TARBALL_URL
+ARG NGTCP2_TARBALL_SHA256
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl perl pkg-config xz-utils \
+        libpcre3-dev zlib1g-dev libnghttp2-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    curl -fsSL "${OPENSSL_TARBALL_URL}" -o /tmp/openssl.tar.gz; \
+    echo "${OPENSSL_TARBALL_SHA256}  /tmp/openssl.tar.gz" | sha256sum -c -; \
+    tar xzf /tmp/openssl.tar.gz -C /opt; \
+    rm /tmp/openssl.tar.gz; \
+    cd "/opt/openssl-${OPENSSL_VERSION}"; \
+    ./Configure --prefix=/opt/h3 --libdir=lib shared no-tests; \
+    make -j"$(nproc)" build_sw; \
+    make install_sw
+
+RUN set -eux; \
+    curl -fsSL "${NGHTTP3_TARBALL_URL}" -o /tmp/nghttp3.tar.xz; \
+    echo "${NGHTTP3_TARBALL_SHA256}  /tmp/nghttp3.tar.xz" | sha256sum -c -; \
+    tar xJf /tmp/nghttp3.tar.xz -C /opt; \
+    rm /tmp/nghttp3.tar.xz; \
+    cd "/opt/nghttp3-${NGHTTP3_VERSION}"; \
+    ./configure --prefix=/opt/h3 --enable-lib-only --disable-static; \
+    make -j"$(nproc)"; \
+    make install
+
+RUN set -eux; \
+    curl -fsSL "${NGINX_TARBALL_URL}" -o /tmp/nginx.tar.gz; \
+    echo "${NGINX_TARBALL_SHA256}  /tmp/nginx.tar.gz" | sha256sum -c -; \
+    tar xzf /tmp/nginx.tar.gz -C /opt; \
+    rm /tmp/nginx.tar.gz; \
+    cd "/opt/nginx-${NGINX_VERSION}"; \
+    ./configure \
+        --with-http_ssl_module \
+        --with-http_v2_module \
+        --with-http_v3_module \
+        --with-pcre-jit \
+        --with-cc-opt="-I/opt/h3/include" \
+        --with-ld-opt="-L/opt/h3/lib -Wl,-rpath,/opt/h3/lib"; \
+    make -j"$(nproc)"; \
+    make install
+
+RUN set -eux; \
+    curl -fsSL "${NGTCP2_TARBALL_URL}" -o /tmp/ngtcp2.tar.xz; \
+    echo "${NGTCP2_TARBALL_SHA256}  /tmp/ngtcp2.tar.xz" | sha256sum -c -; \
+    tar xJf /tmp/ngtcp2.tar.xz -C /opt; \
+    rm /tmp/ngtcp2.tar.xz; \
+    cd "/opt/ngtcp2-${NGTCP2_VERSION}"; \
+    PKG_CONFIG_PATH=/opt/h3/lib/pkgconfig \
+    LDFLAGS="-Wl,-rpath,/opt/h3/lib" \
+    ./configure --prefix=/opt/h3 --enable-lib-only --disable-static --with-openssl=/opt/h3; \
+    make -j"$(nproc)"; \
+    make install
+
+RUN set -eux; \
+    curl -fsSL "${CURL_TARBALL_URL}" -o /tmp/curl.tar.gz; \
+    echo "${CURL_TARBALL_SHA256}  /tmp/curl.tar.gz" | sha256sum -c -; \
+    tar xzf /tmp/curl.tar.gz -C /opt; \
+    rm /tmp/curl.tar.gz; \
+    cd "/opt/curl-${CURL_VERSION}"; \
+    PKG_CONFIG_PATH=/opt/h3/lib/pkgconfig \
+    LDFLAGS="-Wl,-rpath,/opt/h3/lib" \
+    ./configure \
+        --prefix=/opt/h3 \
+        --with-openssl=/opt/h3 \
+        --with-openssl-quic \
+        --with-ngtcp2=/opt/h3 \
+        --with-nghttp3=/opt/h3 \
+        --with-nghttp2 \
+        --without-libpsl \
+        --without-libidn2 \
+        --without-brotli \
+        --without-zstd \
+        --disable-manual; \
+    make -j"$(nproc)"; \
+    make install
+
+FROM ${HARNESS_IMAGE}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libpcre3 zlib1g libnghttp2-14 gcc libc6-dev openssl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=h3build /opt/h3 /opt/h3
+COPY --from=h3build /usr/local/nginx /usr/local/nginx
+ENV PATH=/opt/h3/bin:/usr/local/nginx/sbin:$PATH

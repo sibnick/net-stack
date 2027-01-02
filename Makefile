@@ -105,7 +105,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared preload test-preload test-preload-tsan test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test-raw-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite test-curl-suite host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release pgo-train pgo-build pgo-store clean
+.PHONY: all shared preload test-preload test-preload-tsan test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test-raw-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite test-curl-suite test-http3-e2e host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release pgo-train pgo-build pgo-store clean
 
 all: $(LIB_TARGET)
 
@@ -389,6 +389,11 @@ test-nginx-suite: $(PRELOAD_TARGET)
 # TUN node, or the image.
 test-curl-suite: $(PRELOAD_TARGET)
 	@bash tests/conformance/suites/curl-sw/gate.sh
+
+# Live QUIC/HTTP/3 E2E gate (ticket fac72b85f7): unmodified nginx HTTP/3
+# and curl --http3-only over raw (and AF_XDP when root/CAP_BPF is set).
+test-http3-e2e: $(PRELOAD_TARGET) $(XDP_BPF_OBJ)
+	@bash tests/conformance/suites/http3-e2e/gate.sh
 
 # ---------------------------------------------------------------------------
 # Host platform (ticket 890759119f)

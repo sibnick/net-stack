@@ -1038,6 +1038,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
             if (!uslots[idx].isIpv6)
                 return SocketError.invalid;
             uslots[idx].v6Only = v6Only;
+            if (uslots[idx].endpointSlot >= 0)
+                udp_.setBindFilter(uslots[idx].endpointSlot, true, v6Only,
+                        uslots[idx].localIp, uslots[idx].localIp6);
             return SocketError.ok;
         }
         if (resolveTcp(fd, idx))
@@ -1092,6 +1095,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             uslots[idx].isIpv6 = true;
             uslots[idx].localIp6 = localIp6;
+            if (uslots[idx].endpointSlot >= 0)
+                udp_.setBindFilter(uslots[idx].endpointSlot, true, uslots[idx].v6Only,
+                        uslots[idx].localIp, localIp6);
         }
         else if (resolveTcp(fd, idx))
         {
@@ -1133,6 +1139,8 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 return SocketError.full;
             uslots[idx].endpointSlot = ep;
             uslots[idx].localPort = udp_.localPortAt(ep);
+            udp_.setBindFilter(ep, true, uslots[idx].v6Only,
+                    uslots[idx].localIp, uslots[idx].localIp6);
         }
         if (data.length > UDP_MAX_DATAGRAM - 20)
             return SocketError.messageTooBig;
@@ -1616,6 +1624,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         u.boundOnce = true;
         u.localIp = ip;
         u.localPort = udp_.localPortAt(fresh);
+        udp_.setBindFilter(fresh, u.isIpv6, u.v6Only, ip, u.localIp6);
         return SocketError.ok;
     }
 
@@ -2182,6 +2191,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 return SocketError.full;
             u.endpointSlot = ep;
             u.localPort = udp_.localPortAt(ep);
+            udp_.setBindFilter(ep, true, u.v6Only, u.localIp, u.localIp6);
         }
         u.peerIp = [0, 0, 0, 0];
         u.peerIp6 = ip6;
