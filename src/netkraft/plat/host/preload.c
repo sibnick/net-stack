@@ -28,14 +28,17 @@
  * the glibc path and returns the kernel result. It never widens a
  * specific IPv6 bind to the wildcard inside NetKraft.
  *
- * IPv6 connect rule (ticket 695148a872): NETKRAFT_CONNECT_TARGETS
- * accepts IPv6 CIDRs, for example 2001:db8::/32, beside IPv4 ones.
- * An AF_INET6 connect promotes when the address is IPv4-mapped: the
- * shim dials the embedded IPv4 through the connect op, exactly like
- * an AF_INET connect. The FFM ABI connect op carries a numeric IPv4
- * today, so a true IPv6 destination has no dial path: even when it
- * matches the policy, the shim passes the connect to glibc and
- * never promotes the fd, until a future ABI op can dial IPv6.
+ * IPv6 connect rule (tickets 695148a872 and ee381e295a):
+ * NETKRAFT_CONNECT_TARGETS accepts IPv6 CIDRs, for example
+ * 2001:db8::/32, beside IPv4 ones. An AF_INET6 connect promotes when
+ * the address is IPv4-mapped: the shim dials the embedded IPv4
+ * through the connect op, exactly like an AF_INET connect. A true
+ * IPv6 destination dials through the v8 connect6 slot when the
+ * policy matches it and the published table carries the slot. The
+ * slot reports the same EINPROGRESS, POLLOUT, and SO_ERROR contract
+ * as the v4 connect op. Without the slot, or when the runtime runs
+ * without an IPv6 stack, the shim passes that connect to glibc and
+ * never promotes the fd.
  *
  * Fork safety (tickets ef83ee7b32 and 7b3d5d4676): the shim installs
  * pthread_atfork prepare, parent, and child handlers. The prepare
@@ -172,7 +175,9 @@ struct nk_fd_info {
 	uint8_t is_ipv6;
 	uint8_t rd_shutdown;
 	uint8_t conn_state; /* connect(2) state: NK_CONNECT_* */
-	uint8_t reserved[1];
+	uint8_t peer_is_v6; /* peer_ip6 holds a true IPv6 peer address */
+	uint8_t local_is_v6; /* local_ip6 holds a true IPv6 local address */
+	uint8_t reserved;
 	int nk_fd;
 	/* local_ip_be and peer_ip_be store IPv4 in FFM ABI numeric form:
 	 * MSB = first octet. Convert with htonl() before writing a sockaddr. */
@@ -180,6 +185,10 @@ struct nk_fd_info {
 	uint16_t local_port;
 	uint16_t peer_port;
 	uint32_t peer_ip_be;
+	/* peer_ip6 and local_ip6 store true IPv6 addresses in wire order:
+	 * byte 0 first, ready for a sockaddr_in6 (ticket ee381e295a). */
+	uint8_t peer_ip6[16];
+	uint8_t local_ip6[16];
 	int so_error;
 	int so_reuseaddr;
 	int so_reuseport;
@@ -1532,8 +1541,9 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 
 	/* Resolve the destination. AF_INET is the ABI's native shape. An
 	 * IPv4-mapped AF_INET6 destination carries that same numeric IPv4
-	 * and takes the identical dial path. A true IPv6 destination has
-	 * no ABI dial op yet: it never promotes (header, ticket 695148a872). */
+	 * and takes the identical dial path. A true IPv6 destination
+	 * dials through the v8 connect6 slot when the policy matches it
+	 * and the table carries the slot (header, ticket ee381e295a). */
 	uint32_t dst_be;
 	uint16_t dst_port;
 	int v6_true = 0;
@@ -1582,11 +1592,13 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		return -1;
 	}
 
-	if (v6_true)
-		return real_connect(fd, addr, addrlen);
-
 	/* Policy: only destinations inside NETKRAFT_CONNECT_TARGETS reach
-	 * NetKraft. Everything else passes to glibc, like AF_UNIX does. */
+	 * NetKraft. Everything else passes to glibc, like AF_UNIX does.
+	 * A true IPv6 dial needs the v8 connect6 slot: a table without
+	 * it, or a runtime without the v6 stack, keeps the kernel path
+	 * for that family (ticket ee381e295a). */
+	if (v6_true && (g_abi == NULL || g_abi->connect6 == NULL))
+		return real_connect(fd, addr, addrlen);
 	if (!is_nk && (!in_policy || g_abi == NULL
 	              || g_abi->connect == NULL))
 		return real_connect(fd, addr, addrlen);
@@ -1594,8 +1606,12 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	g_in_preload = 1;
 	pthread_mutex_lock(&g_nk_mu);
 	if (g_fds[fd].is_nk) {
-		if (g_fds[fd].peer_port != 0 && (g_fds[fd].peer_ip_be != dst_be
-		                                 || g_fds[fd].peer_port != dst_port)) {
+		if (g_fds[fd].peer_port != 0
+		    && (g_fds[fd].peer_is_v6 != (uint8_t)v6_true
+		        || (v6_true
+		            ? memcmp(g_fds[fd].peer_ip6, v6_dst.s6_addr, 16) != 0
+		            : g_fds[fd].peer_ip_be != dst_be)
+		        || g_fds[fd].peer_port != dst_port)) {
 			/* Linux refuses a second connect() on a connected or
 			 * in-progress socket, even to a new endpoint. */
 			pthread_mutex_unlock(&g_nk_mu);
@@ -1614,7 +1630,8 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		}
 		int inflight = g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT;
 		if (!g_fds[fd].is_listener && !inflight && g_fds[fd].nk_fd >= 0
-		    && g_abi != NULL && g_abi->connect != NULL) {
+		    && g_abi != NULL
+		    && (v6_true ? g_abi->connect6 != NULL : g_abi->connect != NULL)) {
 			/* bind() on a target port promotes the fd before it has a
 			 * peer (ticket d54f7295cf). A client that binds first dials
 			 * on that promoted fd, so the handshake starts here. A
@@ -1623,12 +1640,21 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 			 * latched errno first, so the fresh dial reports its own
 			 * outcome instead of the consumed one. */
 			__atomic_store_n(&g_fds[fd].so_error, 0, __ATOMIC_RELEASE);
-			int rc = g_abi->connect(g_fds[fd].nk_fd, dst_be, (int)dst_port);
+			int rc = v6_true
+			         ? g_abi->connect6(g_fds[fd].nk_fd, v6_dst.s6_addr,
+			                           (int)dst_port)
+			         : g_abi->connect(g_fds[fd].nk_fd, dst_be, (int)dst_port);
 			if (rc != 0 && rc != -115) {
 				pthread_mutex_unlock(&g_nk_mu);
 				g_in_preload = 0;
 				errno = -rc;
 				return -1;
+			}
+			if (v6_true) {
+				memcpy(g_fds[fd].peer_ip6, v6_dst.s6_addr, 16);
+				g_fds[fd].peer_is_v6 = 1;
+			} else {
+				g_fds[fd].peer_is_v6 = 0;
 			}
 			return connect_started_locked(fd, g_fds[fd].nk_fd, 0, dst_be,
 			                              dst_port, rc);
@@ -1666,13 +1692,30 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 			return -1;
 		}
 	}
-	int rc = g_abi->connect(nk_fd, dst_be, (int)dst_port);
+	int rc = v6_true
+	       ? g_abi->connect6(nk_fd, v6_dst.s6_addr, (int)dst_port)
+	       : g_abi->connect(nk_fd, dst_be, (int)dst_port);
 	if (rc != 0 && rc != -115) { /* -EINPROGRESS is the normal answer */
+		if (v6_true && rc == -22) {
+			/* The slot lacks the IPv6 family: this runtime has
+			 * no v6 stack. Hand the dial to the kernel rather
+			 * than fail an app the v4 policy never restricted. */
+			g_abi->close(nk_fd);
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			return real_connect(fd, addr, addrlen);
+		}
 		g_abi->close(nk_fd);
 		pthread_mutex_unlock(&g_nk_mu);
 		g_in_preload = 0;
 		errno = -rc;
 		return -1;
+	}
+	if (v6_true) {
+		memcpy(g_fds[fd].peer_ip6, v6_dst.s6_addr, 16);
+		g_fds[fd].peer_is_v6 = 1;
+	} else {
+		g_fds[fd].peer_is_v6 = 0;
 	}
 	return connect_started_locked(fd, nk_fd, 1, dst_be, dst_port, rc);
 }
@@ -2710,11 +2753,15 @@ static int fill_sockaddr(const struct nk_fd_info *info, int peer, struct sockadd
 	uint16_t port = peer ? info->peer_port : info->local_port;
 	uint32_t ip_net = htonl(ip_be);
 	if (info->is_ipv6 && *addrlen >= sizeof(struct sockaddr_in6)) {
+		const uint8_t *ip6 = peer ? info->peer_ip6 : info->local_ip6;
+		int true_v6 = peer ? info->peer_is_v6 : info->local_is_v6;
 		struct sockaddr_in6 sin6;
 		memset(&sin6, 0, sizeof(sin6));
 		sin6.sin6_family = AF_INET6;
 		sin6.sin6_port = htons(port);
-		if (ip_be != 0) {
+		if (true_v6)
+			memcpy(sin6.sin6_addr.s6_addr, ip6, 16);
+		else if (ip_be != 0) {
 			sin6.sin6_addr.s6_addr[10] = 0xFF;
 			sin6.sin6_addr.s6_addr[11] = 0xFF;
 			memcpy(&sin6.sin6_addr.s6_addr[12], &ip_net, 4);
@@ -2743,6 +2790,21 @@ int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen)
 	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
 		return real_getsockname(fd, addr, addrlen);
 	pthread_mutex_lock(&g_nk_mu);
+	if (g_fds[fd].is_ipv6 && g_abi != NULL && g_abi->local_addr6 != NULL) {
+		/* v8 slot 37 answers in family: the socket's v6 or
+		 * IPv4-mapped endpoint, so an AF_INET6 socket sees an
+		 * AF_INET6 name (ticket ee381e295a). On an ABI error,
+		 * fall back to the cached view below. */
+		uint8_t ip6[16];
+		int port = 0;
+		if (g_abi->local_addr6(g_fds[fd].nk_fd, ip6, &port) == 0) {
+			memcpy(g_fds[fd].local_ip6, ip6, 16);
+			g_fds[fd].local_is_v6 = 1;
+			g_fds[fd].local_port = (uint16_t)port;
+			pthread_mutex_unlock(&g_nk_mu);
+			return fill_sockaddr(&g_fds[fd], 0, addr, addrlen);
+		}
+	}
 	uint32_t ip_be = 0;
 	int port = 0;
 	int rc = (g_abi && g_abi->local_addr)

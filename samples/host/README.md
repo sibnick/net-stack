@@ -77,6 +77,19 @@ There the environment wins per key over the file, and the file wins
 over the built-in default. See `docs/config-file.md` for the full
 reference with types, ranges, defaults, and samples.
 
+## IPv6 connect targets
+
+The preload shim dials IPv6 destinations too. Set `ip6` (or
+`NETKRAFT_IP6`) and list IPv6 CIDRs in `connect_targets`, for
+example `fd00::/64`. An `AF_INET6` connect inside one of those
+prefixes runs inside NetKraft, with the same non-blocking contract
+as an IPv4 dial: `EINPROGRESS`, writable on completion, and the
+final outcome through `SO_ERROR`. The stack answers the socket
+names in family: `getpeername` and `getsockname` report `AF_INET6`.
+A destination outside the policy goes to the kernel. Without an
+`ip6` address the runtime has no IPv6 stack, and IPv6 dials stay on
+the kernel path.
+
 ## What it uses
 
 * `netkraft.plat.host.runtime.HostRuntime`: the device pump

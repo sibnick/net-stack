@@ -6,6 +6,7 @@
 module netkraft.ffm.abi;
 
 import netkraft.meta.config : SocketLimits;
+import netkraft.net.ipv6.route : isZeroIp6;
 import netkraft.posix.shard : SocketShardT;
 import netkraft.posix.socket : SocketError, SocketType;
 import netkraft.net.udp.endpoint : UdpPacket;
@@ -23,7 +24,8 @@ enum uint NK_FFM_VERSION_4 = 4u;
 enum uint NK_FFM_VERSION_5 = 5u;
 enum uint NK_FFM_VERSION_6 = 6u;
 enum uint NK_FFM_VERSION_7 = 7u;
-enum uint NK_FFM_VERSION = NK_FFM_VERSION_7;
+enum uint NK_FFM_VERSION_8 = 8u;
+enum uint NK_FFM_VERSION = NK_FFM_VERSION_8;
 
 /// Expected struct sizes in bytes on 64-bit targets.
 enum size_t NK_FFM_V1_SIZE = 16 + 16 * (void*).sizeof;
@@ -33,6 +35,7 @@ enum size_t NK_FFM_V4_SIZE = 16 + 24 * (void*).sizeof;
 enum size_t NK_FFM_V5_SIZE = 16 + 28 * (void*).sizeof;
 enum size_t NK_FFM_V6_SIZE = 16 + 29 * (void*).sizeof;
 enum size_t NK_FFM_V7_SIZE = 16 + 36 * (void*).sizeof;
+enum size_t NK_FFM_V8_SIZE = 16 + 38 * (void*).sizeof;
 
 /// nk_udp_meta.flags: datagram was longer than the receive buffer.
 enum ubyte NK_UDP_META_TRUNC = 1;
@@ -115,9 +118,16 @@ extern (C) struct FfmAbiTable
     extern (C) long function(int, ubyte*, size_t, FfmUdpMeta*) @nogc nothrow recvfromMeta;
     extern (C) int function(int, int, int, const(void)*, size_t) @nogc nothrow setSockopt;
     extern (C) int function(int) @nogc nothrow getMtu;
+    /// Dials a true IPv6 peer (v8 slot 36). The family is the slot
+    /// itself: ip6 carries the 16-byte wire-order address. The v4
+    /// connect slot above stays byte-exact for v1-v7 consumers.
+    extern (C) int function(int, const(ubyte)*, int) @nogc nothrow connect6;
+    /// Writes the socket's local endpoint in IPv6 form (v8 slot 37):
+    /// the 16-byte wire-order address and the host-order port.
+    extern (C) int function(int, ubyte*, int*) @nogc nothrow localAddr6;
 }
 
-static assert(FfmAbiTable.sizeof == NK_FFM_V7_SIZE,
+static assert(FfmAbiTable.sizeof == NK_FFM_V8_SIZE,
         "FfmAbiTable size must match struct netkraft_ffm_abi in ffm_abi.h");
 static assert(FfmAbiTable.socketUdp.offsetof == 16 + 29 * (void*).sizeof);
 static assert(FfmAbiTable.getMtu.offsetof == 16 + 35 * (void*).sizeof);
@@ -136,6 +146,8 @@ static assert(FfmAbiTable.soError.offsetof == 16 + 25 * (void*).sizeof);
 static assert(FfmAbiTable.localAddr.offsetof == 16 + 26 * (void*).sizeof);
 static assert(FfmAbiTable.setReuse.offsetof == 16 + 27 * (void*).sizeof);
 static assert(FfmAbiTable.pendingBytes.offsetof == 16 + 28 * (void*).sizeof);
+static assert(FfmAbiTable.connect6.offsetof == 16 + 36 * (void*).sizeof);
+static assert(FfmAbiTable.localAddr6.offsetof == 16 + 37 * (void*).sizeof);
 
 /// Maps a NetKraft SocketError to a negative Linux errno code.
 int mapFfmSocketError(SocketError err) pure
@@ -358,14 +370,13 @@ struct FfmShardOpsT(SocketLimits L)
     /// Creates a UDP socket. isV6 != 0 makes a dual-stack AF_INET6 socket.
     static int socketUdp(ref SocketShardT!L shard, int isV6)
     {
-        immutable int fd = isV6 != 0 ? shard.table.socketV6(SocketType.dgram)
-            : shard.table.socket(SocketType.dgram);
+        immutable int fd = isV6 != 0 ? shard.table.socketV6(
+                SocketType.dgram) : shard.table.socket(SocketType.dgram);
         return fd >= 0 ? fd : -24;
     }
 
     /// Binds a UDP socket. ip points to 16 bytes (IPv4 in bytes 0..3).
-    static int bindAddr(ref SocketShardT!L shard, int fd, const(ubyte)* ip,
-            int isV6, int port) @trusted
+    static int bindAddr(ref SocketShardT!L shard, int fd, const(ubyte)* ip, int isV6, int port) @trusted
     {
         if (ip is null || port < 0 || port > 65535)
             return -22;
@@ -395,8 +406,7 @@ struct FfmShardOpsT(SocketLimits L)
     /// Sends one datagram to the peer named in meta. Returns the byte count
     /// or a negative errno. tos, ttl, and flags must be 0 for now (-95).
     static long sendToMeta(Q)(ref SocketShardT!L shard, ref Q queue, int fd,
-            const(ubyte)* data, size_t len, const(FfmUdpMeta)* meta,
-            ulong nowMs, int flushNow) @trusted
+            const(ubyte)* data, size_t len, const(FfmUdpMeta)* meta, ulong nowMs, int flushNow) @trusted
     {
         if (meta is null || (data is null && len > 0) || len > cast(size_t) int.max)
             return -22;
@@ -538,6 +548,43 @@ struct FfmShardOpsT(SocketLimits L)
         return mapFfmSocketError(err);
     }
 
+    /// Starts a true IPv6 active open (v8 slot 36). The slot itself
+    /// carries the family: peerIp6 names the 16-byte wire-order peer
+    /// address. TCP only: the ABI exposes no UDP socket, and a UDP
+    /// descriptor reports -EINVAL. Semantics match the v4 connect
+    /// above: the in-progress handshake maps to -EINPROGRESS (-115),
+    /// the SYN goes out through queue, and completion or failure
+    /// arrive through ready(), soError(), and the shard pump, under
+    /// the same establishment budget.
+    static int connect6(Q)(ref SocketShardT!L shard, ref Q queue, int fd,
+            const(ubyte)* peerIp6, int port, ulong nowMs, int flushNow) @trusted
+    {
+        if (port < 0 || port > 65535)
+            return -22;
+        if (peerIp6 is null)
+            return -22;
+        if (shard.txHoldLen > 0)
+        {
+            queue.flushAllTx();
+            if (!shard.retryHeldTx(queue))
+                return -11;
+        }
+        ubyte[16] ip6;
+        ip6[] = peerIp6[0 .. 16][];
+        size_t txLen = 0;
+        immutable SocketError err = shard.table.connect6(fd, ip6,
+                cast(ushort) port, nowMs, shard.txBuf[], txLen);
+        if (txLen > 0)
+            shard.stageTxOrHold(queue, txLen);
+        if ((flushNow != 0 && queue.txPending() > 0) || queue.txPending() >= 16)
+            queue.flushAllTx();
+        if (err == SocketError.ok)
+            return 0;
+        if (err == SocketError.wouldBlock)
+            return -115; // -EINPROGRESS: connect_1 armed
+        return mapFfmSocketError(err);
+    }
+
     /// Returns the sticky per-fd connect or send error as a positive
     /// errno (v5), 0 when none. Reports ECONNREFUSED for a RST answer,
     /// ETIMEDOUT for an expired handshake, and ECONNRESET for a reset
@@ -571,6 +618,45 @@ struct FfmShardOpsT(SocketLimits L)
             return -22;
         if (ipBeOut !is null)
             *ipBeOut = ipv4ToBe(ip);
+        if (portOut !is null)
+            *portOut = cast(int) port;
+        return 0;
+    }
+
+    /// Writes the socket's local endpoint in IPv6 form (v8 slot 37):
+    /// the 16-byte wire-order address into ip6Out and the host-order
+    /// port into portOut. A v4 socket answers its IPv4-mapped address,
+    /// exactly like localOfV6. A dual-stack socket still bound to the
+    /// wildcard answers the stack's configured v6 address, the same
+    /// rule the segment builder applies to the wire source. A v4
+    /// socket still bound to the wildcard answers the stack's
+    /// configured v4 address in mapped form, the answer slot 26
+    /// reports for the same slot. Returns 0 on success and -EINVAL
+    /// for a non-socket fd.
+    static int localAddr6(ref SocketShardT!L shard, int fd, ubyte* ip6Out, int* portOut) @trusted
+    {
+        ubyte[16] ip6;
+        ushort port = 0;
+        if (!shard.table.localOfV6(fd, ip6, port))
+            return -22;
+        if (isZeroIp6(ip6))
+            ip6 = shard.stack6.config.localIp;
+        else if (ip6[10] == 0xFF && ip6[11] == 0xFF)
+        {
+            // Mapped wildcard: a v4 slot bound to INADDR_ANY. Answer
+            // the stack's v4 address in mapped form.
+            bool mappedZero = true;
+            foreach (i; 0 .. 10)
+                if (ip6[i] != 0)
+                    mappedZero = false;
+            foreach (i; 12 .. 16)
+                if (ip6[i] != 0)
+                    mappedZero = false;
+            if (mappedZero)
+                ip6[12 .. 16] = shard.stack.config.localIp[];
+        }
+        if (ip6Out !is null)
+            ip6Out[0 .. 16] = ip6[];
         if (portOut !is null)
             *portOut = cast(int) port;
         return 0;

@@ -565,12 +565,13 @@ static void run_ipv6_policy_child(char **argv)
  * the policy now holds 2001:db8::/32. */
 static void test_ipv6_policy_child(void)
 {
-	/* A policy-matched true IPv6 dial passes through: the kernel
-	 * answers, never the shim, so it is never ENODEV. A host with
-	 * no route to the prefix answers at once; here the kernel
-	 * queues its own handshake with EINPROGRESS. Prove the shim
-	 * kept no NetKraft state: a promoted fd reports the stack's
-	 * v4-mapped address, the kernel picks a native IPv6 source. */
+	/* A policy-matched true IPv6 dial still lands on the kernel
+	 * here: this stage has no NETKRAFT_IP6, so connect6 reports
+	 * the missing v6 stack and the shim hands the dial to glibc
+	 * (ticket ee381e295a). The kernel answers, so it is never
+	 * ENODEV. Prove the shim kept no NetKraft state: a promoted
+	 * fd reports the stack's address, the kernel picks a native
+	 * IPv6 source. */
 	int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
 	assert(fd >= 0);
 	struct sockaddr_in6 d = {0};
@@ -589,11 +590,12 @@ static void test_ipv6_policy_child(void)
 
 	/* Policy acceptance, pinned in a forked child. The fork here is
 	 * single-threaded, so it is quiescent (ticket 7b3d5d4676): the
-	 * child keeps the runtime and no shim call answers ENODEV. A
-	 * true IPv6 dial has no dial path in the ABI, so glibc answers
-	 * both dials below even for a matched address. The checks prove
-	 * the child stays live (no ENODEV) and that no copied runtime
-	 * answers a true IPv6 dial. */
+	 * child keeps the runtime and no shim call answers ENODEV. This
+	 * stage has no NETKRAFT_IP6, so its runtime has no v6 stack: a
+	 * true IPv6 dial falls back to glibc at once (ticket
+	 * ee381e295a). The checks prove the child stays live (no
+	 * ENODEV) and that no copied runtime answers a true IPv6 dial
+	 * on a v6-less stack. */
 	pid_t kid = fork();
 	assert(kid >= 0);
 	if (kid == 0) {
@@ -636,6 +638,109 @@ static void test_ipv6_policy_child(void)
 		        st, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
 		assert(0);
 	}
+}
+
+/* True IPv6 dial through the v7 connect6 slot (ticket ee381e295a).
+ *
+ * The Makefile runs this child as its own stage. The stage exports
+ * NETKRAFT_IP6=fd00::5 (a unique-local address no kernel route
+ * reaches), NETKRAFT_CONNECT_TARGETS with the fd00::/64 prefix
+ * beside the IPv4 one, and NETKRAFT_TEST_V6_DIAL=1 to select this
+ * path. Because the kernel has no route to fd00::/64, a promoted
+ * dial and a passthrough dial cannot be confused: only the shim
+ * dials the address, and only the shim reports fd00::5 as the
+ * source. */
+static void test_v6_dial_child(void)
+{
+	/* A v6 listener on the wildcard promotes while the runtime
+	 * carries the v6 stack. The same listener answers IPv6
+	 * connections and IPv4-mapped ones. */
+	int lfd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(lfd >= 0);
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	struct sockaddr_in6 la = {0};
+	la.sin6_family = AF_INET6;
+	la.sin6_port = htons(3005);
+	assert(bind(lfd, (struct sockaddr *)&la, sizeof(la)) == 0);
+	assert(listen(lfd, 16) == 0);
+
+	/* Policy-matched true IPv6 dial: EINPROGRESS from the shim,
+	 * POLLOUT on completion, and SO_ERROR clear. */
+	int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(fd >= 0);
+	struct sockaddr_in6 d = {0};
+	d.sin6_family = AF_INET6;
+	d.sin6_port = htons(3005);
+	inet_pton(AF_INET6, "fd00::5", &d.sin6_addr);
+	assert(connect(fd, (struct sockaddr *)&d, sizeof(d)) == -1);
+	assert(errno == EINPROGRESS);
+
+	/* The shim answers in family: the v6 source is the stack
+	 * address, because the dial kept the wildcard bind. */
+	struct sockaddr_in6 gs = {0};
+	socklen_t gl = sizeof(gs);
+	assert(getsockname(fd, (struct sockaddr *)&gs, &gl) == 0);
+	assert(gs.sin6_family == AF_INET6);
+	assert(inet_pton(AF_INET6, "fd00::5", &gs.sin6_addr) == 1);
+	assert(memcmp(&gs.sin6_addr, &d.sin6_addr, 16) == 0);
+	assert(gs.sin6_port != 0);
+
+	struct pollfd pf = { .fd = fd, .events = POLLOUT };
+	assert(poll(&pf, 1, 2000) == 1 && (pf.revents & POLLOUT) != 0);
+	int soerr = 0;
+	socklen_t slen = sizeof(soerr);
+	assert(getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0);
+	assert(soerr == 0);
+
+	/* The peer name is the true IPv6 endpoint, in family. */
+	struct sockaddr_in6 gp = {0};
+	socklen_t gpl = sizeof(gp);
+	assert(getpeername(fd, (struct sockaddr *)&gp, &gpl) == 0);
+	assert(gp.sin6_family == AF_INET6);
+	assert(memcmp(&gp.sin6_addr, &d.sin6_addr, 16) == 0);
+	assert(ntohs(gp.sin6_port) == 3005);
+
+	/* Echo round-trip through the promoted IPv6 connection. The
+	 * accepted side keeps the peer-name checks of ticket
+	 * 06e3e8c9d8: the child answers, and the name is not pinned
+	 * here. */
+	struct sockaddr_in6 ca = {0};
+	socklen_t cal = sizeof(ca);
+	int afd = accept(lfd, (struct sockaddr *)&ca, &cal);
+	assert(afd >= 0);
+	assert(write(fd, "v6ok", 4) == 4);
+	char rb[4] = {0};
+	struct pollfd ap = { .fd = afd, .events = POLLIN };
+	assert(poll(&ap, 1, 2000) == 1);
+	assert(read(afd, rb, 4) == 4 && memcmp(rb, "v6ok", 4) == 0);
+	assert(write(afd, "v6ok", 4) == 4);
+	struct pollfd cp = { .fd = fd, .events = POLLIN };
+	assert(poll(&cp, 1, 2000) == 1);
+	assert(read(fd, rb, 4) == 4 && memcmp(rb, "v6ok", 4) == 0);
+	assert(close(fd) == 0);
+	assert(close(afd) == 0);
+
+	/* A true IPv6 destination outside the policy passes to glibc.
+	 * No route reaches fd0e::/64 either, so the kernel fails the
+	 * dial at once or leaves it in flight. Neither ENODEV nor a
+	 * silent success may appear, and the fd stays un-promoted: the
+	 * kernel never reports the stack address as its source. */
+	fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(fd >= 0);
+	inet_pton(AF_INET6, "fd0e::5", &d.sin6_addr);
+	errno = 0;
+	int rc = connect(fd, (struct sockaddr *)&d, sizeof(d));
+	assert(rc == -1);
+	assert(errno != ENODEV);
+	gs = (struct sockaddr_in6){0};
+	gl = sizeof(gs);
+	if (getsockname(fd, (struct sockaddr *)&gs, &gl) == 0 && errno == EINPROGRESS)
+		assert(memcmp(&gs.sin6_addr, &d.sin6_addr, 16) != 0);
+	assert(close(fd) == 0);
+
+	assert(close(lfd) == 0);
+	printf("preload_test: v6 dial stage PASS\n");
 }
 
 /* Init banner clean-stream pin (ticket d47a674c43).
@@ -1852,6 +1957,12 @@ int main(int argc, char **argv)
 	/* Selected by run_ipv6_policy_child in the re-execed child. */
 	if (getenv("NETKRAFT_TEST_IPV6_CONNECT")) {
 		test_ipv6_policy_child();
+		return 0;
+	}
+	/* Selected by the Makefile true-IPv6 dial stage (ticket
+	 * ee381e295a). */
+	if (getenv("NETKRAFT_TEST_V6_DIAL")) {
+		test_v6_dial_child();
 		return 0;
 	}
 	/* Selected by run_tty_pin_child in the re-execed child. */

@@ -1,4 +1,4 @@
-/* Smoke test for build/libnetkraft.so C headers and FFM v6 registry ABI. */
+/* Smoke test for build/libnetkraft.so C headers and FFM v8 registry ABI. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stddef.h>
@@ -17,6 +17,32 @@ static void test_activate_hook(void)
 	g_hook_calls += 1;
 }
 
+/* Stubs for the v8 round-trip check: registration must carry the exact
+ * function pointers through, not just the size and version stamps. */
+static int test_connect6(int fd, const uint8_t *ip6, int port)
+{
+	(void)fd; (void)ip6; (void)port;
+	return -22;
+}
+
+static int test_local_addr6(int fd, uint8_t *ip6, int *port)
+{
+	(void)fd; (void)ip6; (void)port;
+	return -22;
+}
+
+static int64_t test_pending_bytes(int fd)
+{
+	(void)fd;
+	return 0;
+}
+
+static int test_socket_udp(int is_ipv6)
+{
+	(void)is_ipv6;
+	return 0;
+}
+
 int main(void)
 {
 	struct netkraft_ffm_abi ops = {0};
@@ -28,7 +54,9 @@ int main(void)
 	int addr_len;
 
 	/* Verify binary layout invariants across both C headers. */
-	assert(sizeof(struct netkraft_ffm_abi) == 304u);
+	assert(sizeof(struct netkraft_ffm_abi) == 320u);
+	assert(offsetof(struct netkraft_ffm_abi, connect6) == 304u);
+	assert(offsetof(struct netkraft_ffm_abi, local_addr6) == 312u);
 	assert(sizeof(struct netkraft_host_config) == 96u);
 	assert(sizeof(struct netkraft_shard_stats) == 80u);
 	assert(offsetof(struct netkraft_shard_stats, xdp_tx_invalid_descs) == 72u);
@@ -46,7 +74,7 @@ int main(void)
 	assert(netkraft_ffm_get_abi() == NULL);
 	assert(netkraft_ffm_is_active() == 0);
 
-	/* Register a v6 table and verify magic, version, and struct size stamps. */
+	/* Register an unstamped table: it negotiates as the newest version. */
 	netkraft_ffm_set_activate_hook(test_activate_hook);
 	assert(netkraft_ffm_register(&ops) == 0);
 	assert(netkraft_ffm_register(&ops) == -1);
@@ -54,8 +82,8 @@ int main(void)
 	abi = netkraft_ffm_get_abi();
 	assert(abi != NULL);
 	assert(abi->magic == NK_FFM_MAGIC);
-	assert(abi->version == NK_FFM_VERSION_7);
-	assert(abi->struct_size == 304u);
+	assert(abi->version == NK_FFM_VERSION_8);
+	assert(abi->struct_size == 320u);
 	assert(abi->activate != NULL);
 
 	/* Format and publish NETKRAFT_FFM_TABLE and verify roundtrip pointer match. */
@@ -90,6 +118,62 @@ int main(void)
 	netkraft_ffm_unregister();
 	assert(netkraft_ffm_get_abi() == NULL);
 
+	/* A v6 consumer keeps working: its explicit 248-byte stamp still
+	 * negotiates, and it does not see the later slots. */
+	struct netkraft_ffm_abi ops6 = {0};
+	ops6.version = NK_FFM_VERSION_6;
+	ops6.struct_size = 248u;
+	ops6.pending_bytes = test_pending_bytes;
+	assert(netkraft_ffm_register(&ops6) == 0);
+	abi = netkraft_ffm_get_abi();
+	assert(abi->version == NK_FFM_VERSION_6);
+	assert(abi->struct_size == 248u);
+	assert(abi->pending_bytes == test_pending_bytes); /* slot 28 is inside v6 */
+	assert(abi->socket_udp == NULL); /* slot 29 is outside the copied range */
+	assert(abi->connect6 == NULL); /* slot 36 is outside the copied range */
+	netkraft_ffm_unregister();
+	assert(netkraft_ffm_get_abi() == NULL);
+
+	/* A v7 consumer keeps working: its explicit 304-byte stamp still
+	 * negotiates, and it does not see the v8 connect6 slot. */
+	struct netkraft_ffm_abi ops7 = {0};
+	ops7.version = NK_FFM_VERSION_7;
+	ops7.struct_size = 304u;
+	ops7.pending_bytes = test_pending_bytes;
+	ops7.socket_udp = test_socket_udp;
+	assert(netkraft_ffm_register(&ops7) == 0);
+	abi = netkraft_ffm_get_abi();
+	assert(abi->version == NK_FFM_VERSION_7);
+	assert(abi->struct_size == 304u);
+	assert(abi->pending_bytes == test_pending_bytes); /* slot 28 is inside v7 */
+	assert(abi->socket_udp == test_socket_udp); /* slot 29 is inside v7 */
+	assert(abi->connect6 == NULL); /* slot 36 is outside the copied range */
+	netkraft_ffm_unregister();
+	assert(netkraft_ffm_get_abi() == NULL);
+
+	/* A v8 producer round-trips: registration carries the exact
+	 * connect6 and local_addr6 pointers through (ticket ee381e295a). */
+	struct netkraft_ffm_abi ops8 = {0};
+	ops8.version = NK_FFM_VERSION_8;
+	ops8.struct_size = 320u;
+	ops8.connect6 = test_connect6;
+	ops8.local_addr6 = test_local_addr6;
+	assert(netkraft_ffm_register(&ops8) == 0);
+	abi = netkraft_ffm_get_abi();
+	assert(abi->version == NK_FFM_VERSION_8);
+	assert(abi->struct_size == 320u);
+	assert(abi->connect6 == test_connect6);
+	assert(abi->local_addr6 == test_local_addr6);
+	netkraft_ffm_unregister();
+	assert(netkraft_ffm_get_abi() == NULL);
+
+	/* A version stamp that contradicts the size is rejected. */
+	struct netkraft_ffm_abi ops_bad = {0};
+	ops_bad.version = NK_FFM_VERSION_8;
+	ops_bad.struct_size = 248u;
+	assert(netkraft_ffm_register(&ops_bad) == -1);
+	assert(netkraft_ffm_get_abi() == NULL);
+
 	hcfg.queues = 2u;
 	hcfg.spin_us = 10u;
 	hcfg.ring_bytes = 262144u;
@@ -97,7 +181,8 @@ int main(void)
 	assert(setenv("NETKRAFT_STATS_PATH", stats_path, 1) == 0);
 	abi = netkraft_host_init(&hcfg);
 	assert(abi != NULL);
-	assert(abi->version == NK_FFM_VERSION_7);
+	assert(abi->version == NK_FFM_VERSION_8);
+	assert(abi->struct_size == 320u);
 	assert(abi->shard_count() == 2);
 	assert(abi->fd_stride() == 16448);
 
@@ -160,6 +245,24 @@ int main(void)
 	/* FFM v6 slot 28 smoke checks: argument and fd validation. */
 	assert(abi->pending_bytes(999999) == -22);
 	assert(abi->pending_bytes(lfd) == 0);
+
+	/* FFM v8 slots 36..37 smoke checks (ticket ee381e295a): argument
+	 * and fd validation. The loopback v6 dial lifecycle lives in
+	 * tests/netkraft/host_ffm_linux.d. This runtime has no v6 stack,
+	 * so its v4 slots reject a v6 dial with -EINVAL. */
+	uint8_t peer6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+	                      0, 0, 0, 0, 0, 0, 0, 1 };
+	uint8_t la6[16];
+	int la6_port = 0;
+	assert(abi->connect6(999999, peer6, 7) == -22);
+	assert(abi->connect6(lfd, NULL, 7) == -22);
+	assert(abi->connect6(lfd, peer6, -1) == -22);
+	assert(abi->connect6(lfd, peer6, 65536) == -22);
+	assert(abi->connect6(lfd, peer6, 7) == -22); /* v4 slot: no v6 dial */
+	assert(abi->local_addr6(999999, la6, &la6_port) == -22);
+	assert(abi->local_addr6(lfd, la6, &la6_port) == 0);
+	assert(la6_port == 3000); /* v4 socket answers its IPv4-mapped name */
+	assert(la6[10] == 0xFF && la6[11] == 0xFF);
 
 	assert(netkraft_host_shutdown() == 0);
 	assert(access(stats_path, F_OK) != 0);
@@ -233,6 +336,6 @@ int main(void)
 	unsetenv("NETKRAFT_CONFIG");
 
 	printf("shared_abi_test: PASS (abi=%s v%u %uB, 2-shard v2+v1 host runtime ok)\n",
-	       env_val, NK_FFM_VERSION_7, (unsigned)sizeof(struct netkraft_ffm_abi));
+	       env_val, abi->version, (unsigned)sizeof(struct netkraft_ffm_abi));
 	return 0;
 }

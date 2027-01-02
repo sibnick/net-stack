@@ -8,8 +8,9 @@ module netkraft.ffm.registry;
 import core.atomic : MemoryOrder, atomicLoad, atomicStore, cas;
 import netkraft.ffm.abi : FfmAbiTable, NK_FFM_MAGIC, NK_FFM_V1_SIZE,
     NK_FFM_V2_SIZE, NK_FFM_V3_SIZE, NK_FFM_V4_SIZE, NK_FFM_V5_SIZE,
-    NK_FFM_V6_SIZE, NK_FFM_V7_SIZE, NK_FFM_VERSION_1, NK_FFM_VERSION_2,
-    NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5, NK_FFM_VERSION_6, NK_FFM_VERSION_7;
+    NK_FFM_V6_SIZE, NK_FFM_V7_SIZE, NK_FFM_V8_SIZE, NK_FFM_VERSION_1,
+    NK_FFM_VERSION_2, NK_FFM_VERSION_3, NK_FFM_VERSION_4, NK_FFM_VERSION_5,
+    NK_FFM_VERSION_6, NK_FFM_VERSION_7, NK_FFM_VERSION_8;
 
 @safe @nogc nothrow:
 
@@ -93,10 +94,15 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
             copySize = NK_FFM_V6_SIZE;
             effVersion = NK_FFM_VERSION_6;
         }
-        else if (ops.version_ == 0 || ops.version_ == NK_FFM_VERSION_7)
+        else if (ops.version_ == NK_FFM_VERSION_7)
         {
             copySize = NK_FFM_V7_SIZE;
             effVersion = NK_FFM_VERSION_7;
+        }
+        else if (ops.version_ == 0 || ops.version_ == NK_FFM_VERSION_8)
+        {
+            copySize = NK_FFM_V8_SIZE;
+            effVersion = NK_FFM_VERSION_8;
         }
         else
         {
@@ -125,6 +131,8 @@ export extern (C) int netkraft_ffm_register(const(FfmAbiTable)* ops) @trusted @n
             effVersion = NK_FFM_VERSION_6;
         else if (ops.structSize == NK_FFM_V7_SIZE)
             effVersion = NK_FFM_VERSION_7;
+        else if (ops.structSize == NK_FFM_V8_SIZE)
+            effVersion = NK_FFM_VERSION_8;
         else
         {
             atomicStore!(MemoryOrder.rel)(g_nk_ffm_state, 0);
@@ -258,6 +266,16 @@ version (unittest)
         return -cast(long) fd;
     }
 
+    extern (C) private int testFakeConnect6(int fd, const(ubyte)* ip6, int port) @trusted @nogc nothrow
+    {
+        return -cast(int) fd;
+    }
+
+    extern (C) private int testFakeLocalAddr6(int fd, ubyte* ip6Out, int* portOut) @trusted @nogc nothrow
+    {
+        return -cast(int) fd;
+    }
+
     @("FFM registry: version validation, double register, activate hook, env publish")
     @trusted unittest
     {
@@ -321,8 +339,8 @@ version (unittest)
         FfmAbiTable v6;
         assert(netkraft_ffm_register(&v6) == 0);
         got = netkraft_ffm_get_abi();
-        assert(got.version_ == NK_FFM_VERSION_7);
-        assert(got.structSize == NK_FFM_V7_SIZE);
+        assert(got.version_ == NK_FFM_VERSION_8);
+        assert(got.structSize == NK_FFM_V8_SIZE);
 
         assert(netkraft_ffm_format_addr(smallBuf.ptr, 3) == -1);
         immutable int len = netkraft_ffm_format_addr(smallBuf.ptr, smallBuf.length);
@@ -379,6 +397,43 @@ version (unittest)
         assert(netkraft_ffm_get_abi().structSize == NK_FFM_V6_SIZE);
         assert(netkraft_ffm_get_abi().pendingBytes !is null);
         assert(netkraft_ffm_get_abi().socketUdp is null);
+
+        // A v7 table with an explicit 304-byte stamp keeps negotiating
+        // as v7. The registry zeroes the tail, so a v7 consumer never
+        // sees the v8 connect6 slot (ticket ee381e295a).
+        resetFfmRegistryForTest();
+        FfmAbiTable v7Pin;
+        v7Pin.version_ = NK_FFM_VERSION_7;
+        v7Pin.structSize = cast(uint) NK_FFM_V7_SIZE;
+        v7Pin.socketUdp = cast(typeof(v7Pin.socketUdp)) &testFakePending;
+        assert(netkraft_ffm_register(&v7Pin) == 0);
+        assert(netkraft_ffm_get_abi().version_ == NK_FFM_VERSION_7);
+        assert(netkraft_ffm_get_abi().structSize == NK_FFM_V7_SIZE);
+        assert(netkraft_ffm_get_abi().socketUdp !is null);
+        assert(netkraft_ffm_get_abi().connect6 is null);
+
+        // A v8 table round-trips: registration copies the full 320
+        // bytes, so both new slots survive (ticket ee381e295a).
+        resetFfmRegistryForTest();
+        FfmAbiTable v8Pin;
+        v8Pin.version_ = NK_FFM_VERSION_8;
+        v8Pin.structSize = cast(uint) NK_FFM_V8_SIZE;
+        v8Pin.connect6 = &testFakeConnect6;
+        v8Pin.localAddr6 = &testFakeLocalAddr6;
+        assert(netkraft_ffm_register(&v8Pin) == 0);
+        assert(netkraft_ffm_get_abi().version_ == NK_FFM_VERSION_8);
+        assert(netkraft_ffm_get_abi().structSize == NK_FFM_V8_SIZE);
+        assert(netkraft_ffm_get_abi().connect6 == &testFakeConnect6);
+        assert(netkraft_ffm_get_abi().localAddr6 == &testFakeLocalAddr6);
+
+        // A v8 version stamp with a v7 size contradicts itself and
+        // must be rejected.
+        resetFfmRegistryForTest();
+        FfmAbiTable v8Bad;
+        v8Bad.version_ = NK_FFM_VERSION_8;
+        v8Bad.structSize = cast(uint) NK_FFM_V7_SIZE;
+        assert(netkraft_ffm_register(&v8Bad) == -1);
+        assert(netkraft_ffm_get_abi() is null);
 
         // Caller-supplied activate overrides the default implementation.
         resetFfmRegistryForTest();

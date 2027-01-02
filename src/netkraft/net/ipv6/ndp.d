@@ -7,9 +7,10 @@ import netkraft.net.wire.addr : IpAddr;
 import netkraft.net.wire.checksum : icmpv6Checksum;
 import netkraft.net.wire.headers : ETH_HLEN, ETH_P_IPV6, EthHeader, writeEthHeader;
 import netkraft.net.wire.ipv6 : ICMPV6_NEIGHBOR_ADVERT, ICMPV6_NEIGHBOR_SOLICIT,
-    IPPROTO_ICMPV6, IPV6_HLEN, Ipv6Header, NDP_NA_FLAG_OVERRIDE, NDP_NA_FLAG_SOLICITED,
-    NDP_NEIGHBOR_MSG_LEN, NDP_OPT_SRC_LLADDR, NDP_OPT_TGT_LLADDR, NdpNeighborMsg,
-    writeIpv6Header, writeNdpNeighborMsg;
+    IPPROTO_ICMPV6, IPV6_HLEN, Ipv6Header, NDP_NA_FLAG_OVERRIDE,
+    NDP_NA_FLAG_SOLICITED,
+    NDP_NEIGHBOR_MSG_LEN, NDP_OPT_SRC_LLADDR, NDP_OPT_TGT_LLADDR,
+    NdpNeighborMsg, writeIpv6Header, writeNdpNeighborMsg;
 import netkraft.net.wire.slice : MutPacketSlice;
 
 @safe @nogc nothrow pure:
@@ -93,11 +94,8 @@ struct NdpTransition
 NdpTransition ndpStep(NdpState cur, NdpEvent ev)
 {
     immutable size_t idx = cast(size_t) cur * NDP_NUM_EVENTS + cast(size_t) ev;
-    return NdpTransition(
-        cast(NdpState) NDP_NEXT_STATE[idx],
-        cast(NdpAction) NDP_ACTION[idx],
-        NDP_DEFINED[idx]
-    );
+    return NdpTransition(cast(NdpState) NDP_NEXT_STATE[idx],
+            cast(NdpAction) NDP_ACTION[idx], NDP_DEFINED[idx]);
 }
 
 /// One Neighbor Cache entry.
@@ -132,6 +130,19 @@ struct NdpCache
     bool hasEntry(const ref ubyte[16] ip) const
     {
         return findSlot(ip) >= 0;
+    }
+
+    /// True when the cache can hand a usable MAC for ip to the
+    /// transmitter right now: the entry is reachable, stale, or
+    /// delay. Read-only: unlike resolveForTx it never moves a state
+    /// and never arms a timer. [Ticket ee381e295a]
+    bool hasUsableNeighbor(const ref ubyte[16] ip) const
+    {
+        ptrdiff_t idx = findSlot(ip);
+        if (idx < 0)
+            return false;
+        immutable NdpState st = entries[idx].state;
+        return st == NdpState.reachable || st == NdpState.stale || st == NdpState.delay;
     }
 
     /// Inserts or updates a static reachable entry (useful for tests and static peers).
@@ -202,8 +213,7 @@ struct NdpCache
 
     /// Applies an incoming Neighbor Advertisement per RFC 4861 §7.2.5.
     void onNeighborAdvert(const ref ubyte[16] targetIp, bool hasTllao,
-            const ref ubyte[6] tllaoMac, bool solicited, bool override_,
-            bool isRouter, ulong nowMs)
+            const ref ubyte[6] tllaoMac, bool solicited, bool override_, bool isRouter, ulong nowMs)
     {
         ptrdiff_t idx = findSlot(targetIp);
         if (idx < 0)
@@ -233,9 +243,10 @@ struct NdpCache
         }
 
         immutable auto tr = ndpStep(e.state, ev);
-        immutable bool shouldUpdateRouter = solicited
-            ? (tr.action == NdpAction.updateLlAndFlush || tr.action == NdpAction.armReachable || !hasTllao || sameLl || override_)
-            : (tr.action == NdpAction.updateLlAndFlush || tr.action == NdpAction.updateLlStale || override_ || sameLl);
+        immutable bool shouldUpdateRouter = solicited ? (tr.action == NdpAction.updateLlAndFlush
+                || tr.action == NdpAction.armReachable || !hasTllao || sameLl || override_) : (
+                tr.action == NdpAction.updateLlAndFlush
+                || tr.action == NdpAction.updateLlStale || override_ || sameLl);
         e.state = tr.nextState;
         if (shouldUpdateRouter)
             e.isRouter = isRouter;
@@ -344,8 +355,8 @@ struct NdpCache
             }
             if (e.state == NdpState.incomplete || e.state == NdpState.probe)
             {
-                immutable auto ev = e.probesLeft > 0
-                    ? NdpEvent.timerRetransMore : NdpEvent.timerRetransExhausted;
+                immutable auto ev = e.probesLeft > 0 ? NdpEvent.timerRetransMore
+                    : NdpEvent.timerRetransExhausted;
                 immutable auto tr = ndpStep(e.state, ev);
                 e.state = tr.nextState;
                 if (tr.action == NdpAction.dropEntry)
