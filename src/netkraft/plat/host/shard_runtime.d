@@ -2229,6 +2229,22 @@ export extern (C) const(NetkraftHostConfigPolicy)* netkraft_host_config_policy()
     return g_policyReady ? &g_policy : null;
 }
 
+/// Additive lifecycle export for the forked child (ticket 3db3c94128).
+/// A fork copies the runtime tables but no thread that services them.
+/// Call this in the child before any other host call. It drops every
+/// reference to the inherited runtime without touching that memory, so
+/// no shutdown can run against dead state. It clears the runtime
+/// singleton, the config-file state, and the FFM registry state, so
+/// netkraft_host_init_from_env() can build and register a fresh runtime
+/// in the child. The body does module stores only: no lock, no malloc,
+/// no syscall.
+export extern (C) void netkraft_host_forget_runtime() @trusted @nogc nothrow
+{
+    g_rt = HostShardState.init;
+    resetConfigFileState();
+    netkraft_ffm_unregister();
+}
+
 /// Reads NETKRAFT_* environment variables and the optional flat JSON
 /// file named by NETKRAFT_CONFIG, then calls netkraft_host_init().
 /// Per key, an environment value wins over a file value, and a file

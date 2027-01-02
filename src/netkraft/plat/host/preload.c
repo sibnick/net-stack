@@ -40,22 +40,25 @@
  * without an IPv6 stack, the shim passes that connect to glibc and
  * never promotes the fd.
  *
- * Fork safety (tickets ef83ee7b32 and 7b3d5d4676): the shim installs
- * pthread_atfork prepare, parent, and child handlers. The prepare
- * handler tries both shim mutexes. When both lock, no shim call is in
- * flight: the fork is quiescent. The child then keeps the runtime, the
- * fd tables, the epoll tables, and every inherited fd. It drives the
- * stack inline from its own syscalls, so a multi-process server such
- * as an nginx worker keeps the accelerated listener its master
- * promoted. When a trylock fails, the fork raced an in-flight shim
- * call. The child then marks the runtime dead, resets both shim
- * mutexes, and demotes every inherited fd so data-path calls pass to
- * glibc and the kernel backing fd. A call that truly needs the dead
- * runtime, for example a connect to a destination inside
- * NETKRAFT_CONNECT_TARGETS or a bind on a target port, fails at once
- * with ENODEV. ENODEV is the errno the shim already uses for an
- * unavailable runtime. Plain pass-through fds keep working in both
- * cases.
+ * Fork safety (tickets ef83ee7b32, 7b3d5d4676, and 3db3c94128): the
+ * shim installs pthread_atfork prepare, parent, and child handlers. The
+ * prepare handler tries both shim mutexes. When both lock, no shim call
+ * is in flight: the fork is quiescent. The child then keeps the runtime,
+ * the fd tables, the epoll tables, and every inherited fd. It drives the
+ * stack inline from its own syscalls, so a multi-process server such as
+ * an nginx worker keeps the accelerated listener its master promoted.
+ * When a trylock fails, the fork raced an in-flight call. The child
+ * then drops its reference to the inherited runtime, resets the shim
+ * locks, and demotes every inherited fd. Data-path calls on those fds
+ * pass to glibc and the kernel backing fd, which the child owns. The
+ * child runs no shutdown against the inherited runtime memory. It
+ * re-arms activation instead: the next shim call starts a fresh NetKraft
+ * runtime in the child, in the caller context, from NETKRAFT_BACKEND or
+ * NETKRAFT_CONFIG, and re-reads the resolved policy. The handlers stay
+ * malloc-free. A new socket the child opens then promotes exactly like
+ * a socket in the parent, so a renderer process forked from a busy
+ * browser regains acceleration instead of failing an in-policy call
+ * with ENODEV.
  *
  * Ancillary data rule (ticket 390d75d0bc): the shim carries stream
  * bytes only. It has no control-message channel. On a NetKraft fd,
@@ -322,7 +325,6 @@ static struct in6_addr g_udp_target6[NK_MAX_TARGETS];
 static uint32_t g_udp_target6_len[NK_MAX_TARGETS];
 static size_t g_udp_target6_count = 0;
 static const struct netkraft_ffm_abi *g_abi = NULL;
-static int g_runtime_dead = 0; /* 1 in a contended fork child: never call or restart */
 static int g_null_fd = -1;
 /* Shard view of the runtime, cached at init (ABI v2 slots 16..17). */
 static int g_nk_shards = 1;
@@ -656,7 +658,7 @@ static void resolve_syms(void)
 }
 
 static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_cfg_done = 0; /* set once by ensure_config_runtime */
+static int g_cfg_done = 0; /* set by ensure_config_runtime, cleared in a contended fork child */
 
 /* Late activation for the JSON config path (ticket 014f621ccc). The
  * runtime parses the file, so the shim starts it and reads the
@@ -713,8 +715,6 @@ static inline void ensure_init(void)
 
 static int ensure_runtime_locked(void)
 {
-	if (g_runtime_dead)
-		return -1;
 	if (g_abi != NULL)
 		return 0;
 	if (g_null_fd < 0)
@@ -735,14 +735,16 @@ static int ensure_runtime_locked(void)
 	return 0;
 }
 
-/* pthread_atfork handlers (tickets ef83ee7b32 and 7b3d5d4676). fork()
- * copies the shim tables but no NetKraft runtime thread. The prepare
- * handler runs in the forking thread before the copy. It tries both
- * mutexes without blocking, so it can never deadlock against a stuck
- * thread. Both free means no shim call is in flight: the fork is
- * quiescent and the child may keep the state. A failed trylock means
- * the fork raced an in-flight call. Handlers use no malloc and no ABI
- * call. */
+/* pthread_atfork handlers (tickets ef83ee7b32, 7b3d5d4676, and
+ * 3db3c94128). fork() copies the shim tables but no NetKraft runtime
+ * thread. The prepare handler runs in the forking thread before the
+ * copy. It tries both mutexes without blocking, so it can never
+ * deadlock against a stuck thread. Both free means no shim call is in
+ * flight: the fork is quiescent and the child may keep the state. A
+ * failed trylock means the fork raced an in-flight call. Handlers use
+ * no malloc. A contended child drops its runtime reference, demotes
+ * the inherited fds, and re-arms init: its next shim call builds a
+ * fresh runtime in the caller context, so a new socket still promotes. */
 static int g_fork_quiet = 0; /* 1 between handlers when both locks were taken */
 
 static void atfork_prepare(void)
@@ -784,12 +786,24 @@ static void atfork_child(void)
 		 * nginx worker on the listener its master promoted. */
 		return;
 	}
-	/* The runtime died with the parent's threads. Do not call it and
-	 * do not start a new one in the child. */
-	g_runtime_dead = 1;
+	/* The runtime died with the parent's threads. Do not touch the
+	 * inherited runtime memory: a shutdown would drive dead state and
+	 * could block on a lock a vanished thread held. Drop every
+	 * reference to it instead. That export only stores module globals:
+	 * no lock, no malloc, no syscall, so it stays safe here. */
+	netkraft_host_forget_runtime();
 	g_abi = NULL;
+	/* Re-arm activation. The config path re-runs ensure_config_runtime
+	 * on the child's first shim call and re-reads the resolved policy,
+	 * exactly like the parent did at init. The env path starts the
+	 * fresh runtime lazily through ensure_runtime_locked, in the
+	 * caller context, where locks and malloc are usable again. */
+	pthread_mutex_init(&g_cfg_mu, NULL);
+	g_cfg_done = 0;
 	/* Demote every inherited fd. Data-path calls then pass to glibc
-	 * and the kernel backing fd, which the child owns. */
+	 * and the kernel backing fd, which the child owns. An established
+	 * inherited connection cannot be resumed blind in the fresh
+	 * runtime, so it keeps the kernel path for its whole life. */
 	memset(g_is_nk, 0, sizeof(g_is_nk));
 	memset(g_is_udp, 0, sizeof(g_is_udp));
 	memset(g_is_cand_udp, 0, sizeof(g_is_cand_udp));
@@ -798,6 +812,7 @@ static void atfork_child(void)
 	memset(g_nk_rd_shutdown, 0, sizeof(g_nk_rd_shutdown));
 	memset(g_cand_eps, 0, sizeof(g_cand_eps));
 	g_cand_ep_count = 0;
+	memset(g_nk_replica_of, 0, sizeof(g_nk_replica_of));
 	g_max_nk_pfd = -1;
 	int max_fd = __atomic_load_n(&g_max_tracked_fd, __ATOMIC_RELAXED);
 	if (max_fd >= NK_MAX_FDS)
@@ -1847,10 +1862,6 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 			}
 			return real_bind(fd, addr, addrlen);
 		}
-		if (g_runtime_dead) {
-			errno = ENODEV;
-			return -1;
-		}
 		g_in_preload = 1;
 		pthread_mutex_lock(&g_nk_mu);
 		int rc = promote_udp_fd_locked(fd, ip16, is_v6, port, 1);
@@ -2166,10 +2177,6 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 			                    : udp_target_matches_ip(udp_dst_be);
 			if (!in_udp)
 				return real_connect(fd, addr, addrlen);
-			if (g_runtime_dead) {
-				errno = ENODEV;
-				return -1;
-			}
 			g_in_preload = 1;
 			pthread_mutex_lock(&g_nk_mu);
 			int prc = promote_udp_fd_locked(fd, NULL, 0, 0, 0);
@@ -2252,15 +2259,6 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 
 	int in_policy = v6_true ? target_matches_ip6(&v6_dst)
 	                   : target_matches_ip(dst_be);
-
-	/* A contended fork child lost the runtime. A dial inside the
-	 * connect policy has no path left. Fail at once with ENODEV, the
-	 * errno of an unavailable runtime, instead of driving dead state
-	 * or silently switching to glibc. */
-	if (g_runtime_dead && in_policy) {
-		errno = ENODEV;
-		return -1;
-	}
 
 	/* Policy: only destinations inside NETKRAFT_CONNECT_TARGETS reach
 	 * NetKraft. Everything else passes to glibc, like AF_UNIX does.
@@ -3117,8 +3115,6 @@ static int udp_try_promote_for_dest(int fd, const struct sockaddr *dst, socklen_
 	int match = is_v6 ? udp_target_matches_ip6(&a6) : udp_target_matches_ip(ip4_be);
 	if (!match)
 		return 0;
-	if (g_runtime_dead)
-		return -ENODEV;
 	g_in_preload = 1;
 	pthread_mutex_lock(&g_nk_mu);
 	int rc = 0;
