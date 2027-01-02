@@ -28,12 +28,17 @@ extern "C" {
 #define NK_FFM_V8_SIZE         320u
 
 /* nk_udp_meta.flags bits */
-#define NK_UDP_META_TRUNC      1u /* datagram was longer than the buffer */
+#define NK_UDP_META_TRUNC      1u /* out: datagram was longer than the buffer */
+#define NK_UDP_META_PEEK       2u /* in (recvfrom_meta): peek without popping */
+#define NK_UDP_META_BYPASS_PMTU 4u /* in (sendto_meta): IP_PMTUDISC_PROBE */
+#define NK_UDP_META_NOFLUSH    8u /* in (sendto_meta): stage without flushing */
 
 /* setsockopt identifiers accepted by set_sockopt (Linux values) */
 #define NK_SOL_SOCKET          1
 #define NK_SO_REUSEADDR        2
 #define NK_SO_REUSEPORT        15
+#define NK_IPPROTO_IPV6        41
+#define NK_IPV6_V6ONLY         26
 #define NK_FFM_ENV_VAR         "NETKRAFT_FFM_TABLE"
 
 #define NK_FFM_READY_READABLE  1
@@ -145,23 +150,24 @@ struct netkraft_ffm_abi {
 	int (*socket_udp)(int is_ipv6);
 	/* bind_addr: ip points to 16 bytes (IPv4 in bytes 0..3). */
 	int (*bind_addr)(int fd, const uint8_t *ip, int is_ipv6, int port);
-	/* connect_addr: sets the default peer. IPv6 peers report -97
-	 * (-EAFNOSUPPORT) until connected IPv6 UDP lands. */
+	/* connect_addr: sets the default peer (IPv4 or IPv6).
+	 * Zero ip and port 0 clears the peer (connect AF_UNSPEC). */
 	int (*connect_addr)(int fd, const uint8_t *ip, int is_ipv6, int port);
 	/* sendto_meta: the destination comes from meta (is_ipv6,
-	 * peer_ip, peer_port). The call returns the byte count. A
-	 * non-zero tos, ttl, or flags reports -95 (-EOPNOTSUPP) until
-	 * the IP send path carries them. A send that waits for ARP or
-	 * NDP reports -11 (-EAGAIN). */
+	 * peer_ip, peer_port). Passes tos, ttl, and
+	 * NK_UDP_META_BYPASS_PMTU / NK_UDP_META_NOFLUSH. Unknown flag
+	 * bits report -95 (-EOPNOTSUPP). A cold ARP or NDP send queues
+	 * the datagram and returns the byte count (or -11 when full). */
 	int64_t (*sendto_meta)(int fd, const uint8_t *data, size_t len,
 			       const struct nk_udp_meta *meta);
 	/* recvfrom_meta: returns the bytes copied. meta receives the peer,
-	 * the local address, tos, ttl, and orig_len. An empty queue
-	 * reports -11. */
+	 * the local address, tos, ttl, and orig_len. Pass NK_UDP_META_PEEK
+	 * in meta->flags to read without popping. An empty queue reports -11. */
 	int64_t (*recvfrom_meta)(int fd, uint8_t *buf, size_t len,
 				 struct nk_udp_meta *meta);
-	/* set_sockopt: NK_SOL_SOCKET/NK_SO_REUSEADDR (int value). Other
-	 * options report -92 (-ENOPROTOOPT). */
+	/* set_sockopt: NK_SOL_SOCKET/{NK_SO_REUSEADDR,NK_SO_REUSEPORT} and
+	 * NK_IPPROTO_IPV6/NK_IPV6_V6ONLY (int value). Other options report
+	 * -92 (-ENOPROTOOPT). */
 	int (*set_sockopt)(int fd, int level, int opt, const void *val, size_t len);
 	/* get_mtu: the IP MTU of the stack in bytes. */
 	int (*get_mtu)(int fd);

@@ -296,7 +296,9 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     assert(abi.bindAddr(srv, self.ptr, 0, 5300) == 0);
     assert(abi.bindAddr(999999, self.ptr, 0, 5301) == -22);
     assert(abi.bindAddr(cli, self.ptr, 0, 70000) == -22);
-    assert(abi.connectAddr(cli, self.ptr, 1, 5300) == -97);
+    assert(abi.connectAddr(cli, self.ptr, 1, 5300) == 0);
+    ubyte[16] zero16;
+    assert(abi.connectAddr(cli, zero16.ptr, 1, 0) == 0); // AF_UNSPEC disconnect
     assert(abi.getMtu(srv) == 1500);
     assert(abi.getMtu(999999) == -22);
     int reuse = 1;
@@ -310,14 +312,15 @@ private void sleepMs(uint ms) @trusted @nogc nothrow
     FfmUdpMeta rm;
     assert(abi.recvfromMeta(srv, rx.ptr, rx.length, &rm) == -11);
 
-    // tos/ttl on send are not supported yet.
+    // Unknown meta flags are rejected; tos/ttl are forwarded.
     static immutable ubyte[5] payload = [1, 2, 3, 4, 5];
     FfmUdpMeta sm;
     sm.peerIp[0 .. 4] = self[0 .. 4];
     sm.peerPort = 5300;
-    sm.tos = 8;
+    sm.flags = 0x80;
     assert(abi.sendtoMeta(cli, payload.ptr, payload.length, &sm) == -95);
-    sm.tos = 0;
+    sm.flags = 0;
+    sm.tos = 8;
 
     long sent = -1;
     foreach (nLoop; 0 .. 2000)

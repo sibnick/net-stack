@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netinet/udp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -30,6 +31,22 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+#ifndef IP_PMTUDISC_PROBE
+#define IP_PMTUDISC_PROBE 3
+#endif
+#ifndef IPV6_PMTUDISC_PROBE
+#define IPV6_PMTUDISC_PROBE 3
+#endif
 
 static volatile sig_atomic_t g_got_sig = 0;
 static void sig_handler(int sig)
@@ -1951,6 +1968,529 @@ static void test_json_bad_config(void)
 	printf("preload_test: json-bad-config stage PASS\n");
 }
 
+/* UDP / QUIC interposition stages [Ticket b8ae182400]. */
+static int udp_wait_readable(int fd, int timeout_ms)
+{
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	return poll(&p, 1, timeout_ms);
+}
+
+static void test_udp_loopback_child(void)
+{
+	/* Server bound to target port 5300 on 10.88.0.2. */
+	int srv = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(srv >= 0);
+	int one = 1;
+	assert(setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+	assert(setsockopt(srv, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) == 0);
+	assert(setsockopt(srv, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) == 0);
+	assert(setsockopt(srv, IPPROTO_IP, IP_RECVTOS, &one, sizeof(one)) == 0);
+	assert(setsockopt(srv, IPPROTO_IP, IP_RECVTTL, &one, sizeof(one)) == 0);
+
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(5300);
+	assert(inet_pton(AF_INET, "10.88.0.2", &sa.sin_addr) == 1);
+	assert(bind(srv, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+
+	/* Socket metadata checks. */
+	int opt = 0;
+	socklen_t olen = sizeof(opt);
+	assert(getsockopt(srv, SOL_SOCKET, SO_TYPE, &opt, &olen) == 0 && opt == SOCK_DGRAM);
+	olen = sizeof(opt);
+	assert(getsockopt(srv, SOL_SOCKET, SO_PROTOCOL, &opt, &olen) == 0 && opt == IPPROTO_UDP);
+	olen = sizeof(opt);
+	assert(getsockopt(srv, SOL_SOCKET, SO_ACCEPTCONN, &opt, &olen) == 0 && opt == 0);
+	olen = sizeof(opt);
+	assert(getsockopt(srv, IPPROTO_IP, IP_MTU, &opt, &olen) == 0 && opt == 1500);
+
+	/* UDP_GRO is unsupported; listen/accept/getpeername/shutdown errors. */
+	errno = 0;
+	assert(setsockopt(srv, SOL_UDP, UDP_GRO, &one, sizeof(one)) == -1 && errno == ENOPROTOOPT);
+	errno = 0;
+	assert(listen(srv, 1) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	assert(accept(srv, NULL, NULL) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	assert(accept4(srv, NULL, NULL, SOCK_NONBLOCK) == -1 && errno == EOPNOTSUPP);
+	struct sockaddr_in peer = {0};
+	socklen_t plen = sizeof(peer);
+	errno = 0;
+	assert(getpeername(srv, (struct sockaddr *)&peer, &plen) == -1 && errno == ENOTCONN);
+	errno = 0;
+	assert(shutdown(srv, SHUT_RDWR) == -1 && errno == ENOTCONN);
+
+	/* MSG_ERRQUEUE reports EAGAIN immediately. */
+	char tmp[16];
+	errno = 0;
+	assert(recv(srv, tmp, sizeof(tmp), MSG_ERRQUEUE) == -1 && errno == EAGAIN);
+
+	/* Empty FIONREAD reports 0. */
+	int avail = -1;
+	assert(ioctl(srv, FIONREAD, &avail) == 0 && avail == 0);
+
+	/* Client promoted lazily by outbound sendto to NETKRAFT_UDP_TARGETS. */
+	int cli = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(cli >= 0);
+	struct sockaddr_in bind0 = {0};
+	bind0.sin_family = AF_INET;
+	bind0.sin_addr.s_addr = htonl(INADDR_ANY);
+	bind0.sin_port = 0;
+	assert(bind(cli, (struct sockaddr *)&bind0, sizeof(bind0)) == 0);
+
+	/* Late epoll migration: register BEFORE promotion. */
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	assert(ep >= 0);
+	int pfd[2];
+	assert(pipe(pfd) == 0);
+	struct epoll_event ev = { .events = EPOLLIN, .data = { .fd = cli } };
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, cli, &ev) == 0);
+	ev.data.fd = pfd[0];
+	assert(epoll_ctl(ep, EPOLL_CTL_ADD, pfd[0], &ev) == 0);
+
+	/* Send triggers promotion + migration of cli into nk_ep_table. */
+	const char msg1[] = "hello-quic";
+	assert(sendto(cli, msg1, sizeof(msg1) - 1, 0,
+	              (struct sockaddr *)&sa, sizeof(sa)) == (ssize_t)(sizeof(msg1) - 1));
+
+	/* Server checks FIONREAD, MSG_PEEK, MSG_TRUNC, then recvfrom. */
+	assert(udp_wait_readable(srv, 1000) == 1);
+	assert(ioctl(srv, FIONREAD, &avail) == 0 && avail == (int)(sizeof(msg1) - 1));
+	char peek_buf[32];
+	struct sockaddr_in from = {0};
+	socklen_t flen = sizeof(from);
+	assert(recvfrom(srv, peek_buf, sizeof(peek_buf), MSG_PEEK,
+	                (struct sockaddr *)&from, &flen) == (ssize_t)(sizeof(msg1) - 1));
+	assert(memcmp(peek_buf, msg1, sizeof(msg1) - 1) == 0);
+	char trunc_buf[4];
+	assert(recv(srv, trunc_buf, sizeof(trunc_buf), MSG_PEEK | MSG_TRUNC)
+	       == (ssize_t)(sizeof(msg1) - 1));
+	assert(memcmp(trunc_buf, "hell", 4) == 0);
+	char rx[64];
+	flen = sizeof(from);
+	assert(recvfrom(srv, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen)
+	       == (ssize_t)(sizeof(msg1) - 1));
+	assert(memcmp(rx, msg1, sizeof(msg1) - 1) == 0);
+	assert(from.sin_port != 0);
+
+	/* Echo back to cli and verify late epoll migration wakes cli. */
+	assert(sendto(srv, rx, sizeof(msg1) - 1, 0,
+	              (struct sockaddr *)&from, flen) == (ssize_t)(sizeof(msg1) - 1));
+	struct epoll_event out_ev[2];
+	int ne = epoll_wait(ep, out_ev, 2, 1000);
+	assert(ne == 1 && out_ev[0].data.fd == cli && (out_ev[0].events & EPOLLIN));
+	assert(recv(cli, rx, sizeof(rx), 0) == (ssize_t)(sizeof(msg1) - 1));
+	assert(memcmp(rx, msg1, sizeof(msg1) - 1) == 0);
+
+	/* Mixed kernel pipe wake still works in the same epoll instance. */
+	char pb = 'P';
+	assert(write(pfd[1], &pb, 1) == 1);
+	ne = epoll_wait(ep, out_ev, 2, 1000);
+	assert(ne == 1 && out_ev[0].data.fd == pfd[0]);
+	assert(read(pfd[0], &pb, 1) == 1 && pb == 'P');
+
+	/* 0-byte datagram. */
+	assert(sendto(cli, "", 0, 0, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	assert(udp_wait_readable(srv, 1000) == 1);
+	flen = sizeof(from);
+	assert(recvfrom(srv, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen) == 0);
+
+	/* connect, getpeername, send/recv, AF_UNSPEC disconnect, reconnect. */
+	assert(connect(cli, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	plen = sizeof(peer);
+	assert(getpeername(cli, (struct sockaddr *)&peer, &plen) == 0);
+	assert(peer.sin_port == htons(5300));
+	assert(peer.sin_addr.s_addr == sa.sin_addr.s_addr);
+	assert(send(cli, "conn", 4, 0) == 4);
+	assert(udp_wait_readable(srv, 1000) == 1);
+	assert(recv(srv, rx, sizeof(rx), 0) == 4 && memcmp(rx, "conn", 4) == 0);
+	struct sockaddr unspec = { .sa_family = AF_UNSPEC };
+	assert(connect(cli, &unspec, sizeof(unspec)) == 0);
+	plen = sizeof(peer);
+	errno = 0;
+	assert(getpeername(cli, (struct sockaddr *)&peer, &plen) == -1 && errno == ENOTCONN);
+	assert(connect(cli, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+
+	/* Unsupported cmsg returns ENOTSUP. */
+	char cbad[CMSG_SPACE(sizeof(int))];
+	memset(cbad, 0, sizeof(cbad));
+	struct iovec iov_bad = { .iov_base = "x", .iov_len = 1 };
+	struct msghdr mh_bad = {0};
+	mh_bad.msg_iov = &iov_bad;
+	mh_bad.msg_iovlen = 1;
+	mh_bad.msg_control = cbad;
+	mh_bad.msg_controllen = sizeof(cbad);
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&mh_bad);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type = SCM_RIGHTS;
+	cm->cmsg_len = CMSG_LEN(sizeof(int));
+	errno = 0;
+	assert(sendmsg(cli, &mh_bad, 0) == -1 && errno == ENOTSUP);
+
+	/* Scatter-gather sendmsg with IP_TOS + IP_TTL and recvmsg cmsgs. */
+	int tos_val = 0x22;
+	int ttl_val = 42;
+	int probe = IP_PMTUDISC_PROBE;
+	assert(setsockopt(cli, IPPROTO_IP, IP_MTU_DISCOVER, &probe, sizeof(probe)) == 0);
+	char cbuf[CMSG_SPACE(sizeof(int)) * 2];
+	memset(cbuf, 0, sizeof(cbuf));
+	struct iovec siov[2] = {
+		{ .iov_base = "ab", .iov_len = 2 },
+		{ .iov_base = "cdef", .iov_len = 4 },
+	};
+	struct msghdr smh = {0};
+	smh.msg_iov = siov;
+	smh.msg_iovlen = 2;
+	smh.msg_control = cbuf;
+	smh.msg_controllen = sizeof(cbuf);
+	cm = CMSG_FIRSTHDR(&smh);
+	cm->cmsg_level = IPPROTO_IP;
+	cm->cmsg_type = IP_TOS;
+	cm->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(cm), &tos_val, sizeof(int));
+	cm = CMSG_NXTHDR(&smh, cm);
+	cm->cmsg_level = IPPROTO_IP;
+	cm->cmsg_type = IP_TTL;
+	cm->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(cm), &ttl_val, sizeof(int));
+	assert(sendmsg(cli, &smh, 0) == 6);
+
+	assert(udp_wait_readable(srv, 1000) == 1);
+	char r1[3], r2[10];
+	struct iovec riov[2] = {
+		{ .iov_base = r1, .iov_len = sizeof(r1) },
+		{ .iov_base = r2, .iov_len = sizeof(r2) },
+	};
+	char rctl[256];
+	memset(rctl, 0, sizeof(rctl));
+	struct msghdr rmh = {0};
+	rmh.msg_name = &from;
+	rmh.msg_namelen = sizeof(from);
+	rmh.msg_iov = riov;
+	rmh.msg_iovlen = 2;
+	rmh.msg_control = rctl;
+	rmh.msg_controllen = sizeof(rctl);
+	assert(recvmsg(srv, &rmh, 0) == 6);
+	assert(memcmp(r1, "abc", 3) == 0 && memcmp(r2, "def", 3) == 0);
+	assert((rmh.msg_flags & MSG_CTRUNC) == 0);
+	int saw_pi = 0, saw_tos = 0, saw_ttl = 0;
+	for (cm = CMSG_FIRSTHDR(&rmh); cm != NULL; cm = CMSG_NXTHDR(&rmh, cm)) {
+		if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO) {
+			const struct in_pktinfo *pi = (const struct in_pktinfo *)CMSG_DATA(cm);
+			assert(pi->ipi_addr.s_addr == sa.sin_addr.s_addr);
+			saw_pi = 1;
+		} else if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_TOS) {
+			uint8_t got_tos = *(const uint8_t *)CMSG_DATA(cm);
+			assert(got_tos == (uint8_t)tos_val);
+			saw_tos = 1;
+		} else if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_TTL) {
+			int got_ttl = 0;
+			memcpy(&got_ttl, CMSG_DATA(cm), sizeof(int));
+			assert(got_ttl == ttl_val);
+			saw_ttl = 1;
+		}
+	}
+	assert(saw_pi && saw_tos && saw_ttl);
+
+	/* Small msg_control triggers MSG_CTRUNC. */
+	assert(send(cli, "ct", 2, 0) == 2);
+	assert(udp_wait_readable(srv, 1000) == 1);
+	char tiny_ctl[4];
+	struct iovec tiov = { .iov_base = rx, .iov_len = sizeof(rx) };
+	struct msghdr tmh = {0};
+	tmh.msg_iov = &tiov;
+	tmh.msg_iovlen = 1;
+	tmh.msg_control = tiny_ctl;
+	tmh.msg_controllen = sizeof(tiny_ctl);
+	assert(recvmsg(srv, &tmh, 0) == 2);
+	assert((tmh.msg_flags & MSG_CTRUNC) != 0);
+
+	/* UDP_SEGMENT software GSO split: 3000 bytes / 1000 -> 3 datagrams. */
+	char gso_buf[3000];
+	memset(gso_buf, 'G', sizeof(gso_buf));
+	char gso_ctl[CMSG_SPACE(sizeof(uint16_t))];
+	memset(gso_ctl, 0, sizeof(gso_ctl));
+	struct iovec giov = { .iov_base = gso_buf, .iov_len = sizeof(gso_buf) };
+	struct msghdr gmh = {0};
+	gmh.msg_iov = &giov;
+	gmh.msg_iovlen = 1;
+	gmh.msg_control = gso_ctl;
+	gmh.msg_controllen = sizeof(gso_ctl);
+	cm = CMSG_FIRSTHDR(&gmh);
+	cm->cmsg_level = SOL_UDP;
+	cm->cmsg_type = UDP_SEGMENT;
+	cm->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+	uint16_t seg = 1000;
+	memcpy(CMSG_DATA(cm), &seg, sizeof(seg));
+	assert(sendmsg(cli, &gmh, 0) == 3000);
+
+	char grx[1500];
+	for (int k = 0; k < 3; k++) {
+		assert(udp_wait_readable(srv, 1000) == 1);
+		assert(recv(srv, grx, sizeof(grx), 0) == 1000);
+		assert(grx[0] == 'G' && grx[999] == 'G');
+	}
+
+	/* sendmmsg + recvmmsg with MSG_WAITFORONE. */
+	char mbuf[3][8] = { "mmsg-00", "mmsg-01", "mmsg-02" };
+	struct iovec miov[3] = {
+		{ .iov_base = mbuf[0], .iov_len = 7 },
+		{ .iov_base = mbuf[1], .iov_len = 7 },
+		{ .iov_base = mbuf[2], .iov_len = 7 },
+	};
+	struct mmsghdr txm[3] = {0};
+	for (int k = 0; k < 3; k++) {
+		txm[k].msg_hdr.msg_iov = &miov[k];
+		txm[k].msg_hdr.msg_iovlen = 1;
+	}
+	assert(sendmmsg(cli, txm, 3, 0) == 3);
+	for (int k = 0; k < 3; k++)
+		assert(txm[k].msg_len == 7);
+
+	assert(udp_wait_readable(srv, 1000) == 1);
+	char rbuf[3][16];
+	struct iovec rmiov[3];
+	struct mmsghdr rxm[3] = {0};
+	for (int k = 0; k < 3; k++) {
+		rmiov[k].iov_base = rbuf[k];
+		rmiov[k].iov_len = sizeof(rbuf[k]);
+		rxm[k].msg_hdr.msg_iov = &rmiov[k];
+		rxm[k].msg_hdr.msg_iovlen = 1;
+	}
+	struct timespec rto = { .tv_sec = 1, .tv_nsec = 0 };
+	int gotm = recvmmsg(srv, rxm, 3, MSG_WAITFORONE, &rto);
+	assert(gotm >= 1 && gotm <= 3);
+	int total_got = gotm;
+	while (total_got < 3) {
+		assert(udp_wait_readable(srv, 1000) == 1);
+		int more = recvmmsg(srv, rxm + total_got, (unsigned int)(3 - total_got),
+		                    MSG_DONTWAIT, NULL);
+		assert(more > 0);
+		total_got += more;
+	}
+	for (int k = 0; k < 3; k++)
+		assert(rxm[k].msg_len == 7 && memcmp(rbuf[k], mbuf[k], 7) == 0);
+
+	/* Ensure outbound UDP to non-target 127.0.0.1 stays on kernel. */
+	int ksrv = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	int kcli = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(ksrv >= 0 && kcli >= 0);
+	struct sockaddr_in lsa = {0};
+	lsa.sin_family = AF_INET;
+	lsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	lsa.sin_port = 0;
+	assert(bind(ksrv, (struct sockaddr *)&lsa, sizeof(lsa)) == 0);
+	socklen_t llen = sizeof(lsa);
+	assert(getsockname(ksrv, (struct sockaddr *)&lsa, &llen) == 0);
+	assert(sendto(kcli, "kern", 4, 0, (struct sockaddr *)&lsa, sizeof(lsa)) == 4);
+	assert(udp_wait_readable(ksrv, 1000) == 1);
+	assert(recv(ksrv, rx, sizeof(rx), 0) == 4 && memcmp(rx, "kern", 4) == 0);
+	assert(close(ksrv) == 0 && close(kcli) == 0);
+
+	assert(close(pfd[0]) == 0 && close(pfd[1]) == 0);
+	assert(close(ep) == 0);
+	assert(close(cli) == 0);
+	assert(close(srv) == 0);
+	printf("preload_test: PASS (mode=udp-loopback)\n");
+}
+
+static void test_udp_v6_child(void)
+{
+	int srv = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(srv >= 0);
+	int one = 1;
+	assert(setsockopt(srv, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) == 0);
+	assert(setsockopt(srv, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one)) == 0);
+	assert(setsockopt(srv, IPPROTO_IPV6, IPV6_RECVTCLASS, &one, sizeof(one)) == 0);
+	assert(setsockopt(srv, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &one, sizeof(one)) == 0);
+
+	struct sockaddr_in6 sa6 = {0};
+	sa6.sin6_family = AF_INET6;
+	sa6.sin6_port = htons(5300);
+	assert(inet_pton(AF_INET6, "fd00::5", &sa6.sin6_addr) == 1);
+	assert(bind(srv, (struct sockaddr *)&sa6, sizeof(sa6)) == 0);
+
+	int opt = 0;
+	socklen_t olen = sizeof(opt);
+	assert(getsockopt(srv, IPPROTO_IPV6, IPV6_V6ONLY, &opt, &olen) == 0 && opt == 1);
+	olen = sizeof(opt);
+	assert(getsockopt(srv, IPPROTO_IPV6, IPV6_MTU, &opt, &olen) == 0 && opt == 1500);
+
+	int cli = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(cli >= 0);
+	int tc_val = 0x1A;
+	int hl_val = 55;
+	char cbuf[CMSG_SPACE(sizeof(int)) * 2];
+	memset(cbuf, 0, sizeof(cbuf));
+	struct iovec siov = { .iov_base = "v6quic", .iov_len = 6 };
+	struct msghdr smh = {0};
+	smh.msg_name = &sa6;
+	smh.msg_namelen = sizeof(sa6);
+	smh.msg_iov = &siov;
+	smh.msg_iovlen = 1;
+	smh.msg_control = cbuf;
+	smh.msg_controllen = sizeof(cbuf);
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&smh);
+	cm->cmsg_level = IPPROTO_IPV6;
+	cm->cmsg_type = IPV6_TCLASS;
+	cm->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(cm), &tc_val, sizeof(int));
+	cm = CMSG_NXTHDR(&smh, cm);
+	cm->cmsg_level = IPPROTO_IPV6;
+	cm->cmsg_type = IPV6_HOPLIMIT;
+	cm->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(cm), &hl_val, sizeof(int));
+	assert(sendmsg(cli, &smh, 0) == 6);
+
+	assert(udp_wait_readable(srv, 1000) == 1);
+	char rx[64], rctl[256];
+	memset(rctl, 0, sizeof(rctl));
+	struct sockaddr_in6 from6 = {0};
+	struct iovec riov = { .iov_base = rx, .iov_len = sizeof(rx) };
+	struct msghdr rmh = {0};
+	rmh.msg_name = &from6;
+	rmh.msg_namelen = sizeof(from6);
+	rmh.msg_iov = &riov;
+	rmh.msg_iovlen = 1;
+	rmh.msg_control = rctl;
+	rmh.msg_controllen = sizeof(rctl);
+	assert(recvmsg(srv, &rmh, 0) == 6);
+	assert(memcmp(rx, "v6quic", 6) == 0);
+	assert(from6.sin6_family == AF_INET6);
+	assert((rmh.msg_flags & MSG_CTRUNC) == 0);
+	int saw_pi6 = 0, saw_tc = 0, saw_hl = 0;
+	for (cm = CMSG_FIRSTHDR(&rmh); cm != NULL; cm = CMSG_NXTHDR(&rmh, cm)) {
+		if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO) {
+			const struct in6_pktinfo *pi6 = (const struct in6_pktinfo *)CMSG_DATA(cm);
+			assert(memcmp(&pi6->ipi6_addr, &sa6.sin6_addr, 16) == 0);
+			saw_pi6 = 1;
+		} else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_TCLASS) {
+			int got = 0;
+			memcpy(&got, CMSG_DATA(cm), sizeof(int));
+			assert(got == tc_val);
+			saw_tc = 1;
+		} else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_HOPLIMIT) {
+			int got = 0;
+			memcpy(&got, CMSG_DATA(cm), sizeof(int));
+			assert(got == hl_val);
+			saw_hl = 1;
+		}
+	}
+	assert(saw_pi6 && saw_tc && saw_hl);
+
+	/* Echo back over native IPv6. */
+	assert(sendto(srv, rx, 6, 0, (struct sockaddr *)&from6, rmh.msg_namelen) == 6);
+	assert(udp_wait_readable(cli, 1000) == 1);
+	assert(recv(cli, rx, sizeof(rx), 0) == 6 && memcmp(rx, "v6quic", 6) == 0);
+
+	assert(close(cli) == 0);
+	assert(close(srv) == 0);
+	printf("preload_test: PASS (mode=udp-v6)\n");
+}
+
+static void test_udp_mq_child(void)
+{
+	int (*fn_shards)(void) = dlsym(RTLD_DEFAULT, "netkraft_preload_shard_count");
+	int (*fn_urep)(int, int) = dlsym(RTLD_DEFAULT, "netkraft_preload_udp_replica");
+	assert(fn_shards != NULL && fn_urep != NULL);
+
+	int srv = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(srv >= 0);
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(5300);
+	assert(inet_pton(AF_INET, "10.88.0.2", &sa.sin_addr) == 1);
+	assert(bind(srv, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+
+	int ns = fn_shards();
+	assert(ns == 4);
+	for (int i = 0; i < ns - 1; i++)
+		assert(fn_urep(srv, i) >= 0);
+	assert(fn_urep(srv, ns - 1) == -1);
+
+	int cli = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(cli >= 0);
+	assert(sendto(cli, "mq-udp", 6, 0, (struct sockaddr *)&sa, sizeof(sa)) == 6);
+	assert(udp_wait_readable(srv, 1000) == 1);
+	char rx[32];
+	struct sockaddr_in from = {0};
+	socklen_t flen = sizeof(from);
+	assert(recvfrom(srv, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen) == 6);
+	assert(memcmp(rx, "mq-udp", 6) == 0);
+	assert(sendto(srv, rx, 6, 0, (struct sockaddr *)&from, flen) == 6);
+	assert(udp_wait_readable(cli, 1000) == 1);
+	assert(recv(cli, rx, sizeof(rx), 0) == 6 && memcmp(rx, "mq-udp", 6) == 0);
+
+	assert(close(cli) == 0);
+	assert(close(srv) == 0);
+	printf("preload_test: PASS (mode=udp-mq shards=%d)\n", ns);
+}
+
+static void test_udp_raw_veth_child(void)
+{
+	/* IPv4 raw veth round-trip: NetKraft owns 10.88.0.2:5300, kernel owns 10.88.0.1. */
+	int srv = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(srv >= 0);
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(5300);
+	assert(inet_pton(AF_INET, "10.88.0.2", &sa.sin_addr) == 1);
+	assert(bind(srv, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+
+	int kcli = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(kcli >= 0);
+	struct sockaddr_in ksa = {0};
+	ksa.sin_family = AF_INET;
+	assert(inet_pton(AF_INET, "10.88.0.1", &ksa.sin_addr) == 1);
+	assert(bind(kcli, (struct sockaddr *)&ksa, sizeof(ksa)) == 0);
+
+	assert(sendto(kcli, "raw4-udp", 8, 0, (struct sockaddr *)&sa, sizeof(sa)) == 8);
+	assert(udp_wait_readable(srv, 2000) == 1);
+	char rx[64];
+	struct sockaddr_in from = {0};
+	socklen_t flen = sizeof(from);
+	assert(recvfrom(srv, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen) == 8);
+	assert(memcmp(rx, "raw4-udp", 8) == 0);
+	assert(from.sin_addr.s_addr == ksa.sin_addr.s_addr);
+	assert(sendto(srv, rx, 8, 0, (struct sockaddr *)&from, flen) == 8);
+	assert(udp_wait_readable(kcli, 2000) == 1);
+	assert(recv(kcli, rx, sizeof(rx), 0) == 8 && memcmp(rx, "raw4-udp", 8) == 0);
+
+	assert(close(kcli) == 0);
+	assert(close(srv) == 0);
+
+	/* IPv6 raw veth round-trip: NetKraft owns fd00:88::2:5300, kernel owns fd00:88::1. */
+	int srv6 = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(srv6 >= 0);
+	struct sockaddr_in6 sa6 = {0};
+	sa6.sin6_family = AF_INET6;
+	sa6.sin6_port = htons(5300);
+	assert(inet_pton(AF_INET6, "fd00:88::2", &sa6.sin6_addr) == 1);
+	assert(bind(srv6, (struct sockaddr *)&sa6, sizeof(sa6)) == 0);
+
+	int kcli6 = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(kcli6 >= 0);
+	struct sockaddr_in6 ksa6 = {0};
+	ksa6.sin6_family = AF_INET6;
+	assert(inet_pton(AF_INET6, "fd00:88::1", &ksa6.sin6_addr) == 1);
+	assert(bind(kcli6, (struct sockaddr *)&ksa6, sizeof(ksa6)) == 0);
+
+	assert(sendto(kcli6, "raw6-udp", 8, 0, (struct sockaddr *)&sa6, sizeof(sa6)) == 8);
+	assert(udp_wait_readable(srv6, 2000) == 1);
+	struct sockaddr_in6 from6 = {0};
+	socklen_t flen6 = sizeof(from6);
+	assert(recvfrom(srv6, rx, sizeof(rx), 0, (struct sockaddr *)&from6, &flen6) == 8);
+	assert(memcmp(rx, "raw6-udp", 8) == 0);
+	assert(memcmp(&from6.sin6_addr, &ksa6.sin6_addr, 16) == 0);
+	assert(sendto(srv6, rx, 8, 0, (struct sockaddr *)&from6, flen6) == 8);
+	assert(udp_wait_readable(kcli6, 2000) == 1);
+	assert(recv(kcli6, rx, sizeof(rx), 0) == 8 && memcmp(rx, "raw6-udp", 8) == 0);
+
+	assert(close(kcli6) == 0);
+	assert(close(srv6) == 0);
+	printf("preload_test: PASS (mode=udp-raw-veth4+6)\n");
+}
+
 int main(int argc, char **argv)
 {
 	(void)argc;
@@ -1978,6 +2518,22 @@ int main(int argc, char **argv)
 	}
 	if (getenv("NETKRAFT_TEST_JSON_BAD")) {
 		test_json_bad_config();
+		return 0;
+	}
+	if (getenv("NETKRAFT_TEST_UDP")) {
+		test_udp_loopback_child();
+		return 0;
+	}
+	if (getenv("NETKRAFT_TEST_UDP_V6")) {
+		test_udp_v6_child();
+		return 0;
+	}
+	if (getenv("NETKRAFT_TEST_UDP_MQ")) {
+		test_udp_mq_child();
+		return 0;
+	}
+	if (getenv("NETKRAFT_TEST_UDP_RAW")) {
+		test_udp_raw_veth_child();
 		return 0;
 	}
 	/* Pin the IPv6 connect policy in a re-execed child, before this
