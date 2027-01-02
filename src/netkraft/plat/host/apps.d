@@ -223,6 +223,52 @@ private:
         ubyte[4] ip;
         ushort port;
         size_t dataOff;
+        static immutable char[] tfoHead = "tfo_connect ";
+        if (cmd.length > tfoHead.length
+                && cast(const(char)[]) cmd[0 .. tfoHead.length] == tfoHead
+                && parseIpPortTail(cmd[tfoHead.length .. $], ip, port, dataOff))
+        {
+            dataOff += tfoHead.length;
+            int slot = freeConnSlot();
+            if (slot < 0)
+                return;
+            int fd = tbl.socket(SocketType.stream);
+            if (fd < 0)
+                return;
+            size_t i = dataOff;
+            if (i < cmd.length && cmd[i] == ' ')
+                i += 1;
+            size_t j = cmd.length;
+            while (j > i && (cmd[j - 1] == '\n' || cmd[j - 1] == '\r'))
+                j -= 1;
+            const(ubyte)[] earlyPayload = j > i ? cmd[i .. j] : null;
+            size_t written = 0;
+            size_t txLen = 0;
+            const SocketError e = tbl.connectFastOpen(fd, ip, port, earlyPayload, nowMs,
+                    tx[], written, txLen);
+            if (txLen > 0)
+                sink(tx[0 .. txLen], ctx);
+            if (e != SocketError.ok && e != SocketError.wouldBlock)
+            {
+                closeFd(fd, nowMs, sink, ctx);
+                return;
+            }
+            conns[slot].fd = fd;
+            conns[slot].needsSyn = txLen == 0 || !isIpv4Frame(tx[0 .. txLen]);
+            // Bytes already accepted into txRing by connectFastOpen must not be resent.
+            if (written < earlyPayload.length)
+            {
+                const(ubyte)[] rem = earlyPayload[written .. $];
+                conns[slot].dataLen = rem.length < conns[slot].data.length
+                    ? rem.length : conns[slot].data.length;
+                conns[slot].data[0 .. conns[slot].dataLen] = rem[0 .. conns[slot].dataLen];
+            }
+            else
+            {
+                conns[slot].dataLen = 0;
+            }
+            return;
+        }
         if (parseConnectCmd(cmd, ip, port, dataOff))
         {
             int slot = freeConnSlot();
@@ -507,7 +553,15 @@ private bool parseConnectCmd(const(ubyte)[] cmd, out ubyte[4] ip, out ushort por
     static immutable char[] head = "connect ";
     if (cmd.length < head.length || cast(const(char)[]) cmd[0 .. head.length] != head)
         return false;
-    size_t i = head.length;
+    if (!parseIpPortTail(cmd[head.length .. $], ip, port, dataOff))
+        return false;
+    dataOff += head.length;
+    return true;
+}
+
+private bool parseIpPortTail(const(ubyte)[] cmd, out ubyte[4] ip, out ushort port, out size_t dataOff) pure @nogc nothrow
+{
+    size_t i = 0;
     ubyte[4] octets;
     foreach (o; 0 .. 4)
     {

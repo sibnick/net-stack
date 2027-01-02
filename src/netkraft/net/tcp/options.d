@@ -67,16 +67,15 @@ struct RcvOptions
     bool sackIgnored; // present but malformed (RFC 2018 3)
 
     // RFC 7413 section 4.1.1 Fast Open option, recorded verbatim for
-    // the listener arm (ticket 2fea09befc). A cookie of 8 octets or
-    // less lands in tfoCookie. A longer cookie records only its
-    // length, so verification fails and the SYN completes as a plain
-    // handshake. tfoIgnored marks an option whose length is not on
-    // the RFC grid (odd, or below 2): the scan ignores the option.
+    // listener and client arms (tickets 2fea09befc, b11a904f5e).
+    // Even cookie lengths 4..16 are stored in full so clients can
+    // cache RFC 7413 cookies from external servers. tfoIgnored marks
+    // an option whose length is not on the RFC grid (odd, or below 2).
     bool hasTfo; // kind 34 with a legal length (2 to 18, even)
     bool tfoRequest; // Length 2: the peer asks for a cookie
     bool tfoCookieSet; // cookie octets present in the option
     ubyte tfoCookieLen; // cookie octet count on the wire, 1 to 16
-    ubyte[8] tfoCookie; // first 8 wire octets of the cookie
+    ubyte[16] tfoCookie; // wire octets of the cookie
     bool tfoIgnored; // kind 34 present with an invalid length
 
     /// True when the option bytes ended early on malformed data.
@@ -188,7 +187,7 @@ bool parseOptions(const(ubyte)[] opts, ref RcvOptions rcv) pure @nogc nothrow
                 {
                     rcv.tfoCookieSet = true;
                     rcv.tfoCookieLen = clen;
-                    if (clen <= 8)
+                    if (clen <= 16)
                         rcv.tfoCookie[0 .. clen] = o[2 .. len];
                 }
             }

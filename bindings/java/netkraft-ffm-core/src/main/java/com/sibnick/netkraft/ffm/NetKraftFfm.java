@@ -29,6 +29,7 @@ public final class NetKraftFfm {
     public static final int VERSION_6 = 6;
     public static final int VERSION_7 = 7;
     public static final int VERSION_8 = 8;
+    public static final int VERSION_9 = 9;
     public static final int HEADER_BYTES = 16;
     public static final int V1_FN_COUNT = 16;
     public static final int V2_FN_COUNT = 20;
@@ -40,6 +41,8 @@ public final class NetKraftFfm {
     public static final int V7_FN_COUNT = 36;
     /** v8 appends connect6 and localAddr6 in slots 36..37. */
     public static final int V8_FN_COUNT = 38;
+    /** v9 appends connect_fastopen in slot 38. */
+    public static final int V9_FN_COUNT = 39;
     public static final int V1_STRUCT_SIZE = HEADER_BYTES + V1_FN_COUNT * 8;
     public static final int V2_STRUCT_SIZE = HEADER_BYTES + V2_FN_COUNT * 8;
     public static final int V3_STRUCT_SIZE = HEADER_BYTES + V3_FN_COUNT * 8;
@@ -48,6 +51,7 @@ public final class NetKraftFfm {
     public static final int V6_STRUCT_SIZE = HEADER_BYTES + V6_FN_COUNT * 8;
     public static final int V7_STRUCT_SIZE = HEADER_BYTES + V7_FN_COUNT * 8;
     public static final int V8_STRUCT_SIZE = HEADER_BYTES + V8_FN_COUNT * 8;
+    public static final int V9_STRUCT_SIZE = HEADER_BYTES + V9_FN_COUNT * 8;
 
     /** struct nk_udp_meta size and field offsets (matching ffm_abi.h). */
     public static final int UDP_META_SIZE = 48;
@@ -206,6 +210,10 @@ public final class NetKraftFfm {
                 // 29..35 and the v8 slots 36..37 may be null on
                 // platforms without that support, so only the first
                 // V6_FN_COUNT slots are read and validated here.
+                fnCount = V6_FN_COUNT;
+            } else if (magic == MAGIC && version == VERSION_9 && size == V9_STRUCT_SIZE) {
+                // Slots 0..28 stay compatible with v6; v7..v9 slots are
+                // optional per platform.
                 fnCount = V6_FN_COUNT;
             } else {
                 throw new IllegalStateException("Invalid NetKraft FFM table header: magic=0x"

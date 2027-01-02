@@ -324,4 +324,112 @@ done
 echo "curl-sw suite: ${total} tests, ${pass_both} passed both," \
     "${base_fail} baseline-only failures${base_list:+ (baseline:${base_list})}," \
     "${delta} delta failures${delta_list:+ (delta:${delta_list})}"
-[ ${delta} -eq 0 ]
+[ ${delta} -eq 0 ] || exit 1
+
+# ---------------------------------------------------------------------
+# Live curl --tcp-fastopen client verification (ticket b11a904f5e).
+# Uses unmodified curl --tcp-fastopen on nktap1 against a TFO-armed
+# Python HTTP server on nktap0, capturing client wire frames via PCAP.
+# ---------------------------------------------------------------------
+tfo_port=8089
+tfo_pcap="${art}/curl_tfo_client.pcap"
+tfo_srv_log="${art}/curl_tfo_srv.log"
+rm -f "${tfo_pcap}" "${tfo_srv_log}"
+LD_PRELOAD="${preload}" \
+NETKRAFT_BACKEND=tap \
+NETKRAFT_DEV="${device}" \
+NETKRAFT_IP="${stack_ip}" \
+NETKRAFT_MASK=255.255.255.0 \
+NETKRAFT_GW="${peer_ip}" \
+NETKRAFT_MAC=02:00:00:00:00:02 \
+NETKRAFT_PORTS="${tfo_port}" \
+python3 - "${stack_ip}" "${tfo_port}" >"${tfo_srv_log}" 2>&1 <<'PY' &
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, port))
+s.listen(16)
+s.setsockopt(socket.IPPROTO_TCP, 23, 8)  # TCP_FASTOPEN
+for _ in range(2):
+    c, _ = s.accept()
+    data = c.recv(4096)
+    body = b"ok\n"
+    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n" + body)
+    c.close()
+s.close()
+PY
+tfo_spid=$!
+sleep 0.5
+LD_PRELOAD="${preload}" \
+NETKRAFT_BACKEND=tap \
+NETKRAFT_DEV="${client_device}" \
+NETKRAFT_IP="${client_ip}" \
+NETKRAFT_MASK=255.255.255.0 \
+NETKRAFT_GW="${peer_ip}" \
+NETKRAFT_MAC=02:00:00:00:00:03 \
+NETKRAFT_CONNECT_TARGETS="${stack_ip}" \
+NETKRAFT_PCAP="${tfo_pcap}" \
+"${curl_src}/src/curl" -sS --max-time 5 \
+    --tcp-fastopen --no-keepalive "http://${stack_ip}:${tfo_port}/tfo1" \
+    --next --tcp-fastopen --no-keepalive "http://${stack_ip}:${tfo_port}/tfo2" \
+    >/dev/null
+curl_tfo_rc=$?
+wait "${tfo_spid}" 2>/dev/null || true
+if [ ${curl_tfo_rc} -ne 0 ]; then
+    echo "FAIL curl-sw/tfo-client: curl exit=${curl_tfo_rc}"
+    cat "${tfo_srv_log}" >&2 || true
+    exit 1
+fi
+python3 - "${tfo_pcap}" "${tfo_port}" <<'PY'
+import struct, sys
+pcap, port = sys.argv[1], int(sys.argv[2])
+def tfo_opt(tcp):
+    doff = (tcp[12] >> 4) * 4
+    i = 20
+    while i + 2 <= doff and i + 2 <= len(tcp):
+        k = tcp[i]
+        if k == 0:
+            break
+        if k == 1:
+            i += 1
+            continue
+        ln = tcp[i + 1]
+        if ln < 2:
+            break
+        if k == 34:
+            return tcp[i + 2 : i + ln]
+        i += ln
+    return None
+data = open(pcap, "rb").read()
+off = 24
+syns = []
+synacks = []
+while off + 16 <= len(data):
+    _, _, incl, _ = struct.unpack_from("<IIII", data, off)
+    off += 16
+    f = data[off : off + incl]
+    off += incl
+    if len(f) < 54 or f[12:14] != b"\x08\x00" or f[23] != 6:
+        continue
+    ihl = (f[14] & 0x0F) * 4
+    tot = struct.unpack_from("!H", f, 16)[0]
+    tcp = f[14 + ihl : 14 + tot]
+    if len(tcp) < 20:
+        continue
+    sp, dp, _, _, doff_b, fl = struct.unpack_from("!HHIIBB", tcp, 0)
+    doff = (doff_b >> 4) * 4
+    payload = tcp[doff:]
+    opt = tfo_opt(tcp)
+    if dp == port and (fl & 0x12) == 0x02:
+        syns.append((opt, payload))
+    elif sp == port and (fl & 0x12) == 0x12:
+        synacks.append(opt)
+assert len(syns) >= 2, f"expected >=2 SYNs, got {syns}"
+assert len(synacks) >= 1 and synacks[0] is not None and len(synacks[0]) == 8, f"bad synacks: {synacks}"
+cookie = synacks[0]
+assert syns[0][0] == b"" and len(syns[0][1]) == 0, f"syn1 mismatch: {syns[0]}"
+assert syns[1][0] == cookie and b"GET /tfo2" in syns[1][1], f"syn2 mismatch: {syns[1]} want cookie={cookie!r}"
+print("PASS curl-sw/tfo-client: conn1 cookie request + grant, conn2 cookie + early GET /tfo2")
+PY
+[ $? -eq 0 ]

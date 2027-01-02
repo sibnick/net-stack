@@ -143,6 +143,12 @@
 #ifndef IPV6_PMTUDISC_WANT
 #define IPV6_PMTUDISC_WANT 1
 #endif
+#ifndef TCP_FASTOPEN_CONNECT
+#define TCP_FASTOPEN_CONNECT 30
+#endif
+#ifndef MSG_FASTOPEN
+#define MSG_FASTOPEN 0x20000000
+#endif
 
 /* connect(2) state of one tracked fd. The shim tracks it so a repeat
  * connect() reports the errno Linux reports for that state
@@ -248,6 +254,9 @@ struct nk_fd_info {
 	int so_reuseport;
 	int tcp_nodelay;
 	int tcp_fastopen; /* setsockopt(TCP_FASTOPEN) backlog, ticket 2fea09befc */
+	int tcp_fastopen_connect; /* setsockopt(TCP_FASTOPEN_CONNECT), ticket b11a904f5e */
+	uint8_t tfo_deferred; /* connect() deferred until first send/recv */
+	uint8_t tfo_early_sent; /* active TFO SYN with early data already sent */
 	int so_keepalive;
 	int so_rcvbuf;
 	int so_sndbuf;
@@ -974,9 +983,18 @@ static int nk_ready_any_locked(int fd)
  * adds POLLERR so POLLOUT waiters wake and read SO_ERROR. */
 static int nk_poll_ready(int fd)
 {
+	if (g_fds[fd].tfo_deferred) {
+		int ev = POLLOUT | POLLWRNORM;
+		if (__atomic_load_n(&g_fds[fd].so_error, __ATOMIC_ACQUIRE) != 0)
+			ev |= POLLERR | POLLHUP;
+		return ev;
+	}
 	int r = nk_ready_any_locked(fd);
 	if (g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT && r == 0)
 		return 0;
+	if (g_fds[fd].tfo_early_sent && g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT
+	    && r != 0 && !(r & NK_FFM_READY_ERROR))
+		g_fds[fd].conn_state = NK_CONNECT_DONE;
 	int ev = nk_ready_to_poll(r);
 	if (__atomic_load_n(&g_fds[fd].so_error, __ATOMIC_ACQUIRE) != 0)
 		ev |= POLLERR | POLLHUP;
@@ -986,9 +1004,18 @@ static int nk_poll_ready(int fd)
 /* Epoll view of nk_poll_ready. Same connect() state rules. */
 static uint32_t nk_epoll_ready(int fd)
 {
+	if (g_fds[fd].tfo_deferred) {
+		uint32_t ev = EPOLLOUT;
+		if (__atomic_load_n(&g_fds[fd].so_error, __ATOMIC_ACQUIRE) != 0)
+			ev |= EPOLLERR | EPOLLHUP;
+		return ev;
+	}
 	int r = nk_ready_any_locked(fd);
 	if (g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT && r == 0)
 		return 0;
+	if (g_fds[fd].tfo_early_sent && g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT
+	    && r != 0 && !(r & NK_FFM_READY_ERROR))
+		g_fds[fd].conn_state = NK_CONNECT_DONE;
 	uint32_t ev = nk_ready_to_epoll(r);
 	if (__atomic_load_n(&g_fds[fd].so_error, __ATOMIC_ACQUIRE) != 0)
 		ev |= EPOLLERR | EPOLLHUP;
@@ -2058,6 +2085,63 @@ int listen(int fd, int backlog)
  * Caller holds g_nk_mu. first=1 marks the original connect() call, so a
  * still-running handshake reports EINPROGRESS; later calls report
  * EALREADY, matching Linux. Returns 0, or -1 with errno set. */
+static int connect_finish_locked(int fd, int blocking, int first);
+
+/* Flushes a deferred TCP_FASTOPEN_CONNECT dial using g_abi->connect_fastopen.
+ * Caller holds g_nk_mu and g_in_preload == 1.
+ * Returns:
+ *   0: handled, *out_n holds the byte count to return.
+ *   1: handshake completed synchronously for a blocking socket; caller sends normally.
+ *  -1: error with errno set. */
+static int tfo_flush_deferred_locked(int fd, const void *buf, size_t len,
+                                     int nonblock, ssize_t *out_n)
+{
+	*out_n = 0;
+	if (!g_abi || !g_abi->connect_fastopen) {
+		errno = ENOTSUP;
+		return -1;
+	}
+	uint8_t ip_wire[16];
+	memset(ip_wire, 0, sizeof(ip_wire));
+	int is_v6 = g_fds[fd].peer_is_v6 ? 1 : 0;
+	if (is_v6) {
+		memcpy(ip_wire, g_fds[fd].peer_ip6, 16);
+	} else {
+		uint32_t net = htonl(g_fds[fd].peer_ip_be);
+		memcpy(ip_wire, &net, 4);
+	}
+	g_fds[fd].tfo_deferred = 0;
+	int64_t r = g_abi->connect_fastopen(g_fds[fd].nk_fd, ip_wire, is_v6,
+	                                    (int)g_fds[fd].peer_port,
+	                                    (const uint8_t *)buf, len);
+	if (r >= 0) {
+		g_fds[fd].conn_state = NK_CONNECT_IN_FLIGHT;
+		g_fds[fd].tfo_early_sent = 1;
+		pump_nk_locked();
+		*out_n = (ssize_t)r;
+		return 0;
+	}
+	if (r == -115) {
+		g_fds[fd].conn_state = NK_CONNECT_IN_FLIGHT;
+		pump_nk_locked();
+		if (len == 0) {
+			*out_n = 0;
+			return 0;
+		}
+		if (nonblock) {
+			errno = EINPROGRESS;
+			return -1;
+		}
+		if (connect_finish_locked(fd, 1, 0) != 0)
+			return -1;
+		return 1;
+	}
+	ep_latch_so_error_force(fd, (int)(-r));
+	g_fds[fd].conn_state = NK_CONNECT_NONE;
+	errno = (int)(-r);
+	return -1;
+}
+
 static int connect_finish_locked(int fd, int blocking, int first)
 {
 	for (;;) {
@@ -2293,17 +2377,95 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 
 	/* Policy: only destinations inside NETKRAFT_CONNECT_TARGETS reach
 	 * NetKraft. Everything else passes to glibc, like AF_UNIX does.
-	 * A true IPv6 dial needs the v8 connect6 slot: a table without
-	 * it, or a runtime without the v6 stack, keeps the kernel path
-	 * for that family (ticket ee381e295a). */
-	if (v6_true && (g_abi == NULL || g_abi->connect6 == NULL))
-		return real_connect(fd, addr, addrlen);
-	if (!is_nk && (!in_policy || g_abi == NULL
-	              || g_abi->connect == NULL))
+	 * Initialize the runtime lazily under g_nk_mu before checking ABI
+	 * slots so client-only processes (no prior listen() or NETKRAFT_CONFIG)
+	 * promote outbound TCP connections instead of falling through. */
+	if (!is_nk && !in_policy)
 		return real_connect(fd, addr, addrlen);
 
 	g_in_preload = 1;
 	pthread_mutex_lock(&g_nk_mu);
+	if (!g_fds[fd].is_nk && ensure_runtime_locked() != 0) {
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		errno = ENODEV;
+		return -1;
+	}
+	if (v6_true && (g_abi == NULL || g_abi->connect6 == NULL)) {
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		return real_connect(fd, addr, addrlen);
+	}
+	if (!g_fds[fd].is_nk && (g_abi == NULL || g_abi->connect == NULL)) {
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		return real_connect(fd, addr, addrlen);
+	}
+
+	/* TCP_FASTOPEN_CONNECT (ticket b11a904f5e): defer the SYN until the
+	 * first send() so early data can ride the SYN when a cookie is cached. */
+	if (g_fds[fd].tcp_fastopen_connect && !g_fds[fd].is_listener
+	    && g_abi != NULL && g_abi->connect_fastopen != NULL
+	    && (!g_fds[fd].is_nk
+	        || (g_fds[fd].conn_state == NK_CONNECT_NONE && !g_fds[fd].tfo_deferred))) {
+		if (!g_fds[fd].is_nk) {
+			int nk_fd = g_abi->socket_tcp();
+			if (nk_fd < 0) {
+				pthread_mutex_unlock(&g_nk_mu);
+				g_in_preload = 0;
+				errno = -nk_fd;
+				return -1;
+			}
+			if (g_fds[fd].local_port != 0) {
+				if (g_fds[fd].so_reuseaddr && g_abi->set_reuse != NULL)
+					g_abi->set_reuse(nk_fd, 1);
+				int brc = g_abi->bind(nk_fd, g_fds[fd].local_ip_be,
+				                      (int)g_fds[fd].local_port);
+				if (brc != 0) {
+					g_abi->close(nk_fd);
+					pthread_mutex_unlock(&g_nk_mu);
+					g_in_preload = 0;
+					errno = -brc;
+					return -1;
+				}
+			}
+			if (g_abi->set_sockopt != NULL) {
+				int one = 1;
+				(void)g_abi->set_sockopt(nk_fd, IPPROTO_TCP,
+				                         TCP_FASTOPEN_CONNECT, &one, sizeof(one));
+			}
+			g_fds[fd].is_nk = 1;
+			g_fds[fd].nk_fd = nk_fd;
+			if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS) {
+				g_nk_to_pfd[nk_fd] = fd + 1;
+				g_nk_refcnt[nk_fd] = 1;
+				__atomic_store_n(&g_nk_rd_shutdown[nk_fd], 0, __ATOMIC_RELEASE);
+			}
+			if (fd > g_max_nk_pfd)
+				g_max_nk_pfd = fd;
+			__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
+			note_tracked_fd(fd);
+			ep_migrate_promoted_fd_locked(fd);
+		}
+		g_fds[fd].peer_port = dst_port;
+		if (v6_true) {
+			memcpy(g_fds[fd].peer_ip6, v6_dst.s6_addr, 16);
+			g_fds[fd].peer_is_v6 = 1;
+			g_fds[fd].peer_ip_be = 0;
+		} else {
+			g_fds[fd].peer_ip_be = dst_be;
+			g_fds[fd].peer_is_v6 = 0;
+		}
+		g_fds[fd].tfo_deferred = 1;
+		g_fds[fd].tfo_early_sent = 0;
+		g_fds[fd].conn_state = NK_CONNECT_NONE;
+		__atomic_store_n(&g_fds[fd].so_error, 0, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		return 0;
+	}
+
 	if (g_fds[fd].is_nk) {
 		if (g_fds[fd].peer_port != 0
 		    && (g_fds[fd].peer_is_v6 != (uint8_t)v6_true
@@ -2876,6 +3038,10 @@ int shutdown(int fd, int how)
 		g_in_preload = 0;
 		return 0;
 	}
+	if (g_fds[fd].tfo_deferred) {
+		ssize_t tmp = 0;
+		(void)tfo_flush_deferred_locked(fd, NULL, 0, 1, &tmp);
+	}
 	int nk_fd = g_fds[fd].nk_fd;
 	if (how == SHUT_RD || how == SHUT_RDWR) {
 		__atomic_store_n(&g_fds[fd].rd_shutdown, 1, __ATOMIC_RELEASE);
@@ -2942,6 +3108,16 @@ static ssize_t do_recv(int fd, void *buf, size_t len, int flags)
 	if (rd_shut) {
 		pthread_mutex_unlock(&g_nk_mu);
 		return 0;
+	}
+	if (g_fds[fd].tfo_deferred) {
+		g_in_preload = 1;
+		ssize_t tmp = 0;
+		int frc = tfo_flush_deferred_locked(fd, NULL, 0, nonblock, &tmp);
+		g_in_preload = 0;
+		if (frc < 0) {
+			pthread_mutex_unlock(&g_nk_mu);
+			return -1;
+		}
 	}
 	pthread_mutex_unlock(&g_nk_mu);
 
@@ -3032,7 +3208,20 @@ static ssize_t do_send(int fd, const void *buf, size_t len, int flags)
 	}
 	int nonblock = g_fds[fd].is_nonblock || (flags & MSG_DONTWAIT);
 	int flush_now = (nonblock && (__atomic_load_n(&g_fds[fd].epoll_refs, __ATOMIC_ACQUIRE) > 0)) ? 0 : 1;
-	pthread_mutex_unlock(&g_nk_mu);
+	if (g_fds[fd].tfo_deferred) {
+		g_in_preload = 1;
+		ssize_t out_n = 0;
+		int frc = tfo_flush_deferred_locked(fd, buf, len, nonblock, &out_n);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		if (frc == 0)
+			return out_n;
+		if (frc < 0)
+			return -1;
+		/* frc == 1: blocking handshake finished; fall through to normal send. */
+	} else {
+		pthread_mutex_unlock(&g_nk_mu);
+	}
 	g_in_preload = 1;
 	for (;;) {
 		pthread_mutex_lock(&g_nk_mu);
@@ -3041,6 +3230,11 @@ static ssize_t do_send(int fd, const void *buf, size_t len, int flags)
 			g_in_preload = 0;
 			errno = EBADF;
 			return -1;
+		}
+		if (g_fds[fd].tfo_early_sent && g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT) {
+			int r = g_abi->ready(g_fds[fd].nk_fd);
+			if (r != 0 && !(r & NK_FFM_READY_ERROR))
+				g_fds[fd].conn_state = NK_CONNECT_DONE;
 		}
 		int64_t n = g_abi->send(g_fds[fd].nk_fd, (const uint8_t *)buf, len, flush_now);
 		if (n == -EAGAIN) {
@@ -3843,13 +4037,207 @@ ssize_t write(int fd, const void *buf, size_t count)
 	return do_send(fd, buf, count, 0);
 }
 
+static ssize_t tfo_msg_fastopen_connect(int fd, const void *buf, size_t len, int flags,
+                                        const struct sockaddr *dst, socklen_t dstlen)
+{
+	if (fd < 0 || fd >= NK_MAX_FDS) {
+		errno = EBADF;
+		return -1;
+	}
+	int nonblock = (flags & MSG_DONTWAIT) != 0;
+	pthread_mutex_lock(&g_nk_mu);
+	if (g_fds[fd].is_udp) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	if (g_fds[fd].is_listener) {
+		pthread_mutex_unlock(&g_nk_mu);
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	if (g_fds[fd].is_nonblock)
+		nonblock = 1;
+	if (g_fds[fd].is_nk && g_fds[fd].conn_state == NK_CONNECT_DONE) {
+		pthread_mutex_unlock(&g_nk_mu);
+		return do_send(fd, buf, len, flags & ~MSG_FASTOPEN);
+	}
+	if (g_fds[fd].is_nk && g_fds[fd].tfo_deferred) {
+		g_in_preload = 1;
+		ssize_t out_n = 0;
+		int frc = tfo_flush_deferred_locked(fd, buf, len, nonblock, &out_n);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		if (frc == 0)
+			return out_n;
+		if (frc < 0)
+			return -1;
+		return do_send(fd, buf, len, flags & ~MSG_FASTOPEN);
+	}
+	if (g_fds[fd].is_nk && g_fds[fd].conn_state == NK_CONNECT_IN_FLIGHT) {
+		pthread_mutex_unlock(&g_nk_mu);
+		return do_send(fd, buf, len, flags & ~MSG_FASTOPEN);
+	}
+	int was_cand = g_fds[fd].is_candidate;
+	int was_nk = g_fds[fd].is_nk;
+	pthread_mutex_unlock(&g_nk_mu);
+
+	if (!was_cand && !was_nk)
+		return real_sendto(fd, buf, len, flags, dst, dstlen);
+	if (!dst || dstlen == 0) {
+		errno = ENOTCONN;
+		return -1;
+	}
+	uint8_t ip_wire[16];
+	memset(ip_wire, 0, sizeof(ip_wire));
+	uint32_t dst_be = 0;
+	uint16_t dst_port = 0;
+	int is_v6 = 0;
+	if (dst->sa_family == AF_INET && dstlen >= sizeof(struct sockaddr_in)) {
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)dst;
+		dst_be = ntohl(sin->sin_addr.s_addr);
+		dst_port = ntohs(sin->sin_port);
+		memcpy(ip_wire, &sin->sin_addr.s_addr, 4);
+	} else if (dst->sa_family == AF_INET6 && dstlen >= sizeof(struct sockaddr_in6)) {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)dst;
+		dst_port = ntohs(sin6->sin6_port);
+		if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+			uint32_t v4_net;
+			memcpy(&v4_net, sin6->sin6_addr.s6_addr + 12, 4);
+			dst_be = ntohl(v4_net);
+			memcpy(ip_wire, &v4_net, 4);
+		} else {
+			is_v6 = 1;
+			memcpy(ip_wire, sin6->sin6_addr.s6_addr, 16);
+		}
+	} else {
+		return real_sendto(fd, buf, len, flags, dst, dstlen);
+	}
+	struct in6_addr a6;
+	memcpy(a6.s6_addr, ip_wire, 16);
+	int in_policy = is_v6 ? target_matches_ip6(&a6) : target_matches_ip(dst_be);
+	if (!was_nk && (!in_policy || g_abi == NULL || g_abi->connect_fastopen == NULL))
+		return real_sendto(fd, buf, len, flags, dst, dstlen);
+
+	g_in_preload = 1;
+	pthread_mutex_lock(&g_nk_mu);
+	if (!g_fds[fd].is_nk) {
+		if (ensure_runtime_locked() != 0 || g_abi->connect_fastopen == NULL) {
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = g_abi == NULL ? ENODEV : ENOTSUP;
+			return -1;
+		}
+		int nk_fd = g_abi->socket_tcp();
+		if (nk_fd < 0) {
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = -nk_fd;
+			return -1;
+		}
+		if (g_fds[fd].local_port != 0) {
+			if (g_fds[fd].so_reuseaddr && g_abi->set_reuse != NULL)
+				g_abi->set_reuse(nk_fd, 1);
+			int brc = g_abi->bind(nk_fd, g_fds[fd].local_ip_be,
+			                      (int)g_fds[fd].local_port);
+			if (brc != 0) {
+				g_abi->close(nk_fd);
+				pthread_mutex_unlock(&g_nk_mu);
+				g_in_preload = 0;
+				errno = -brc;
+				return -1;
+			}
+		}
+		g_fds[fd].is_nk = 1;
+		g_fds[fd].nk_fd = nk_fd;
+		if (nk_fd >= 0 && nk_fd < NK_MAX_NK_FDS) {
+			g_nk_to_pfd[nk_fd] = fd + 1;
+			g_nk_refcnt[nk_fd] = 1;
+			__atomic_store_n(&g_nk_rd_shutdown[nk_fd], 0, __ATOMIC_RELEASE);
+		}
+		if (fd > g_max_nk_pfd)
+			g_max_nk_pfd = fd;
+		__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
+		note_tracked_fd(fd);
+		ep_migrate_promoted_fd_locked(fd);
+	}
+	g_fds[fd].peer_port = dst_port;
+	if (is_v6) {
+		memcpy(g_fds[fd].peer_ip6, ip_wire, 16);
+		g_fds[fd].peer_is_v6 = 1;
+		g_fds[fd].peer_ip_be = 0;
+	} else {
+		g_fds[fd].peer_ip_be = dst_be;
+		g_fds[fd].peer_is_v6 = 0;
+	}
+	__atomic_store_n(&g_fds[fd].so_error, 0, __ATOMIC_RELEASE);
+	int64_t r = g_abi->connect_fastopen(g_fds[fd].nk_fd, ip_wire, is_v6,
+	                                    (int)dst_port, (const uint8_t *)buf, len);
+	if (r >= 0) {
+		g_fds[fd].conn_state = NK_CONNECT_IN_FLIGHT;
+		g_fds[fd].tfo_early_sent = 1;
+		pump_nk_locked();
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		return (ssize_t)r;
+	}
+	if (r == -115) {
+		g_fds[fd].conn_state = NK_CONNECT_IN_FLIGHT;
+		pump_nk_locked();
+		if (nonblock) {
+			pthread_mutex_unlock(&g_nk_mu);
+			g_in_preload = 0;
+			errno = EINPROGRESS;
+			return -1;
+		}
+		int fin = connect_finish_locked(fd, 1, 0);
+		pthread_mutex_unlock(&g_nk_mu);
+		g_in_preload = 0;
+		if (fin != 0)
+			return -1;
+		return do_send(fd, buf, len, flags & ~MSG_FASTOPEN);
+	}
+	ep_latch_so_error_force(fd, (int)(-r));
+	g_fds[fd].conn_state = NK_CONNECT_NONE;
+	pthread_mutex_unlock(&g_nk_mu);
+	g_in_preload = 0;
+	errno = (int)(-r);
+	return -1;
+}
+
 ssize_t send(int fd, const void *buf, size_t len, int flags)
 {
 	ensure_init();
-	if (g_in_preload || !g_enabled || !is_nk_fd(fd))
+	if (g_in_preload || !g_enabled)
 		return real_send(fd, buf, len, flags);
-	if (is_nk_udp_fd(fd))
+	if (!is_nk_fd(fd)) {
+		if (flags & MSG_FASTOPEN) {
+			if (is_cand_udp_fd(fd)) {
+				errno = EOPNOTSUPP;
+				return -1;
+			}
+			return real_send(fd, buf, len, flags);
+		}
+		return real_send(fd, buf, len, flags);
+	}
+	if (is_nk_udp_fd(fd)) {
+		if (flags & MSG_FASTOPEN) {
+			errno = EOPNOTSUPP;
+			return -1;
+		}
 		return udp_send_buf(fd, buf, len, flags, NULL, 0, NULL, 0, 0);
+	}
+	if (flags & MSG_FASTOPEN) {
+		pthread_mutex_lock(&g_nk_mu);
+		int has_conn = g_fds[fd].tfo_deferred || g_fds[fd].conn_state != NK_CONNECT_NONE;
+		pthread_mutex_unlock(&g_nk_mu);
+		if (!has_conn) {
+			errno = ENOTCONN;
+			return -1;
+		}
+		flags &= ~MSG_FASTOPEN;
+	}
 	return do_send(fd, buf, len, flags);
 }
 
@@ -3858,6 +4246,13 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sock
 	ensure_init();
 	if (g_in_preload || !g_enabled)
 		return real_sendto(fd, buf, len, flags, dst, dstlen);
+	if ((flags & MSG_FASTOPEN) != 0) {
+		if (is_nk_udp_fd(fd) || is_cand_udp_fd(fd)) {
+			errno = EOPNOTSUPP;
+			return -1;
+		}
+		return tfo_msg_fastopen_connect(fd, buf, len, flags, dst, dstlen);
+	}
 	if (!is_nk_fd(fd)) {
 		if (is_cand_udp_fd(fd)) {
 			int pr = udp_try_promote_for_dest(fd, dst, dstlen);
@@ -4021,6 +4416,48 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 	if (g_in_preload || !g_enabled)
 		return real_sendmsg(fd, msg, flags);
 	if (!is_nk_fd(fd)) {
+		if (flags & MSG_FASTOPEN) {
+			if (is_cand_udp_fd(fd)) {
+				errno = EOPNOTSUPP;
+				return -1;
+			}
+			if (fd >= 0 && fd < NK_MAX_FDS && g_fds[fd].is_candidate && !g_fds[fd].is_udp) {
+				if (!msg || (msg->msg_iovlen > 0 && !msg->msg_iov)) {
+					errno = EFAULT;
+					return -1;
+				}
+				if (msg->msg_control != NULL && msg->msg_controllen > 0) {
+					struct cmsghdr *cm = CMSG_FIRSTHDR(msg);
+					if (cm != NULL && cm->cmsg_len >= CMSG_LEN(0)) {
+						errno = ENOTSUP;
+						return -1;
+					}
+				}
+				size_t total_len = 0;
+				for (size_t i = 0; i < msg->msg_iovlen; i++)
+					total_len += msg->msg_iov[i].iov_len;
+				uint8_t stack_buf[4096] = {0};
+				uint8_t *gbuf = (total_len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(total_len);
+				if (!gbuf) {
+					errno = ENOMEM;
+					return -1;
+				}
+				size_t off = 0;
+				for (size_t i = 0; i < msg->msg_iovlen; i++) {
+					if (msg->msg_iov[i].iov_len > 0) {
+						memcpy(gbuf + off, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len);
+						off += msg->msg_iov[i].iov_len;
+					}
+				}
+				ssize_t rn = tfo_msg_fastopen_connect(
+					fd, gbuf, total_len, flags,
+					(const struct sockaddr *)msg->msg_name, msg->msg_namelen);
+				if (gbuf != stack_buf)
+					free(gbuf);
+				return rn;
+			}
+			return real_sendmsg(fd, msg, flags);
+		}
 		if (is_cand_udp_fd(fd) && msg && msg->msg_name && msg->msg_namelen > 0) {
 			int pr = udp_try_promote_for_dest(fd, (const struct sockaddr *)msg->msg_name,
 			                                  msg->msg_namelen);
@@ -4033,8 +4470,13 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 		}
 		return real_sendmsg(fd, msg, flags);
 	}
-	if (is_nk_udp_fd(fd))
+	if (is_nk_udp_fd(fd)) {
+		if (flags & MSG_FASTOPEN) {
+			errno = EOPNOTSUPP;
+			return -1;
+		}
 		return udp_sendmsg_impl(fd, msg, flags, 0);
+	}
 	if (!msg) {
 		errno = EFAULT;
 		return -1;
@@ -4053,6 +4495,30 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 			errno = ENOTSUP;
 			return -1;
 		}
+	}
+	if (flags & MSG_FASTOPEN) {
+		size_t total_len = 0;
+		for (size_t i = 0; i < msg->msg_iovlen; i++)
+			total_len += msg->msg_iov[i].iov_len;
+		uint8_t stack_buf[4096] = {0};
+		uint8_t *gbuf = (total_len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(total_len);
+		if (!gbuf) {
+			errno = ENOMEM;
+			return -1;
+		}
+		size_t off = 0;
+		for (size_t i = 0; i < msg->msg_iovlen; i++) {
+			if (msg->msg_iov[i].iov_len > 0) {
+				memcpy(gbuf + off, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len);
+				off += msg->msg_iov[i].iov_len;
+			}
+		}
+		ssize_t rn = tfo_msg_fastopen_connect(
+			fd, gbuf, total_len, flags,
+			(const struct sockaddr *)msg->msg_name, msg->msg_namelen);
+		if (gbuf != stack_buf)
+			free(gbuf);
+		return rn;
 	}
 	ssize_t total = 0;
 	for (size_t i = 0; i < msg->msg_iovlen; i++) {
@@ -4276,6 +4742,24 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 					}
 				}
 			}
+			else if (optname == TCP_FASTOPEN_CONNECT) {
+				if (g_fds[fd].is_listener) {
+					pthread_mutex_unlock(&g_nk_mu);
+					errno = EOPNOTSUPP;
+					return -1;
+				}
+				g_fds[fd].tcp_fastopen_connect = val ? 1 : 0;
+				if (g_fds[fd].is_nk && g_abi != NULL && g_abi->set_sockopt != NULL) {
+					int on = val ? 1 : 0;
+					int rc = g_abi->set_sockopt(g_fds[fd].nk_fd, IPPROTO_TCP,
+					            TCP_FASTOPEN_CONNECT, &on, sizeof(on));
+					if (rc != 0) {
+						pthread_mutex_unlock(&g_nk_mu);
+						errno = rc < 0 ? -rc : EINVAL;
+						return -1;
+					}
+				}
+			}
 			else if (g_fds[fd].is_nk) refused = 1;
 		} else if (level == IPPROTO_IPV6 && g_fds[fd].is_nk) {
 			refused = 1;
@@ -4437,6 +4921,9 @@ int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen)
 	} else if (level == IPPROTO_TCP && optname == TCP_FASTOPEN) {
 		/* The backlog cached at setsockopt time (ticket 2fea09befc). */
 		out = g_fds[fd].tcp_fastopen;
+		handled = 1;
+	} else if (level == IPPROTO_TCP && optname == TCP_FASTOPEN_CONNECT) {
+		out = g_fds[fd].tcp_fastopen_connect;
 		handled = 1;
 	}
 	if (!handled) {

@@ -25,7 +25,8 @@ enum uint NK_FFM_VERSION_5 = 5u;
 enum uint NK_FFM_VERSION_6 = 6u;
 enum uint NK_FFM_VERSION_7 = 7u;
 enum uint NK_FFM_VERSION_8 = 8u;
-enum uint NK_FFM_VERSION = NK_FFM_VERSION_8;
+enum uint NK_FFM_VERSION_9 = 9u;
+enum uint NK_FFM_VERSION = NK_FFM_VERSION_9;
 
 /// Expected struct sizes in bytes on 64-bit targets.
 enum size_t NK_FFM_V1_SIZE = 16 + 16 * (void*).sizeof;
@@ -36,6 +37,7 @@ enum size_t NK_FFM_V5_SIZE = 16 + 28 * (void*).sizeof;
 enum size_t NK_FFM_V6_SIZE = 16 + 29 * (void*).sizeof;
 enum size_t NK_FFM_V7_SIZE = 16 + 36 * (void*).sizeof;
 enum size_t NK_FFM_V8_SIZE = 16 + 38 * (void*).sizeof;
+enum size_t NK_FFM_V9_SIZE = 16 + 39 * (void*).sizeof;
 
 /// nk_udp_meta.flags bits matching ffm_abi.h.
 enum ubyte NK_UDP_META_TRUNC = 1;
@@ -52,6 +54,7 @@ enum int NK_IPV6_V6ONLY = 26;
 
 enum int NK_IPPROTO_TCP = 6; // set_sockopt level (ticket 2fea09befc)
 enum int NK_TCP_FASTOPEN = 23; // Linux TCP_FASTOPEN, int backlog
+enum int NK_TCP_FASTOPEN_CONNECT = 30; // Linux TCP_FASTOPEN_CONNECT, int flag
 
 /// Binary-compatible D mirror of `struct nk_udp_meta` in ffm_abi.h (48 bytes).
 extern (C) struct FfmUdpMeta
@@ -133,9 +136,11 @@ extern (C) struct FfmAbiTable
     /// Writes the socket's local endpoint in IPv6 form (v8 slot 37):
     /// the 16-byte wire-order address and the host-order port.
     extern (C) int function(int, ubyte*, int*) @nogc nothrow localAddr6;
+    /// Active open with TCP Fast Open (v9 slot 38, ticket b11a904f5e).
+    extern (C) long function(int, const(ubyte)*, int, int, const(ubyte)*, size_t) @nogc nothrow connectFastOpen;
 }
 
-static assert(FfmAbiTable.sizeof == NK_FFM_V8_SIZE,
+static assert(FfmAbiTable.sizeof == NK_FFM_V9_SIZE,
         "FfmAbiTable size must match struct netkraft_ffm_abi in ffm_abi.h");
 static assert(FfmAbiTable.socketUdp.offsetof == 16 + 29 * (void*).sizeof);
 static assert(FfmAbiTable.getMtu.offsetof == 16 + 35 * (void*).sizeof);
@@ -156,6 +161,7 @@ static assert(FfmAbiTable.setReuse.offsetof == 16 + 27 * (void*).sizeof);
 static assert(FfmAbiTable.pendingBytes.offsetof == 16 + 28 * (void*).sizeof);
 static assert(FfmAbiTable.connect6.offsetof == 16 + 36 * (void*).sizeof);
 static assert(FfmAbiTable.localAddr6.offsetof == 16 + 37 * (void*).sizeof);
+static assert(FfmAbiTable.connectFastOpen.offsetof == 16 + 38 * (void*).sizeof);
 
 /// Maps a NetKraft SocketError to a negative Linux errno code.
 int mapFfmSocketError(SocketError err) pure
@@ -549,6 +555,12 @@ struct FfmShardOpsT(SocketLimits L)
                 return -22;
             return mapFfmSocketError(shard.table.setFastOpen(fd, *cast(const(int)*) val));
         }
+        if (level == NK_IPPROTO_TCP && opt == NK_TCP_FASTOPEN_CONNECT)
+        {
+            if (val is null || len < int.sizeof)
+                return -22;
+            return mapFfmSocketError(shard.table.setFastOpenConnect(fd, *cast(const(int)*) val != 0));
+        }
         return -92; // -ENOPROTOOPT
 
     }
@@ -628,6 +640,50 @@ struct FfmShardOpsT(SocketLimits L)
             return 0;
         if (err == SocketError.wouldBlock)
             return -115; // -EINPROGRESS: connect_1 armed
+        return mapFfmSocketError(err);
+    }
+
+    /// Starts an active TCP Fast Open connection (v9 slot 38, ticket b11a904f5e).
+    static long connectFastOpen(Q)(ref SocketShardT!L shard, ref Q queue, int fd,
+            const(ubyte)* ipPtr, int isV6, int port, const(ubyte)* dataPtr,
+            size_t dataLen, ulong nowMs, int flushNow) @trusted
+    {
+        if (ipPtr is null || port < 0 || port > 65535)
+            return -22;
+        if (dataLen > 0 && dataPtr is null)
+            return -14; // -EFAULT
+        if (shard.txHoldLen > 0)
+        {
+            queue.flushAllTx();
+            if (!shard.retryHeldTx(queue))
+                return -11;
+        }
+        const(ubyte)[] payload = (dataLen > 0 && dataPtr !is null) ? dataPtr[0 .. dataLen] : null;
+        size_t written = 0;
+        size_t txLen = 0;
+        SocketError err;
+        if (isV6 != 0)
+        {
+            ubyte[16] ip6;
+            ip6[] = ipPtr[0 .. 16][];
+            err = shard.table.connectFastOpen6(fd, ip6, cast(ushort) port,
+                    payload, nowMs, shard.txBuf[], written, txLen);
+        }
+        else
+        {
+            ubyte[4] ip4;
+            ip4[] = ipPtr[0 .. 4][];
+            err = shard.table.connectFastOpen(fd, ip4, cast(ushort) port,
+                    payload, nowMs, shard.txBuf[], written, txLen);
+        }
+        if (txLen > 0)
+            shard.stageTxOrHold(queue, txLen);
+        if ((flushNow != 0 && queue.txPending() > 0) || queue.txPending() >= 16)
+            queue.flushAllTx();
+        if (err == SocketError.ok)
+            return cast(long) written;
+        if (err == SocketError.wouldBlock)
+            return -115; // -EINPROGRESS
         return mapFfmSocketError(err);
     }
 

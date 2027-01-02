@@ -51,8 +51,8 @@ public final class NetKraftUdpIntegrationTest {
 
     private static void testDirectFfmUdp() throws Exception {
         require(NetKraftFfm.isAvailable(), "NetKraftFfm must be available");
-        require(NetKraftFfm.abiVersion() == NetKraftFfm.VERSION_8,
-                "Expected ABI v8, got v" + NetKraftFfm.abiVersion());
+        require(NetKraftFfm.abiVersion() == NetKraftFfm.VERSION_9,
+                "Expected ABI v9, got v" + NetKraftFfm.abiVersion());
         require(NetKraftFfm.hasUdp(), "FFM UDP slots must be bound");
 
         InetAddress self4 = localIpv4();

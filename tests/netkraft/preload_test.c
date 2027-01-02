@@ -2848,6 +2848,124 @@ static void test_udp_raw_veth_child(void)
  * Selected by the Makefile stage on a veth pair. */
 #define NK_TFO_PORT 3007
 
+static void test_tfo_client_child(void)
+{
+#ifndef TCP_FASTOPEN
+#define TCP_FASTOPEN 23
+#endif
+#ifndef TCP_FASTOPEN_CONNECT
+#define TCP_FASTOPEN_CONNECT 30
+#endif
+#ifndef MSG_FASTOPEN
+#define MSG_FASTOPEN 0x20000000
+#endif
+	int srv = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(srv >= 0);
+	int one = 1, backlog = 8;
+	assert(setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(3200);
+	assert(inet_pton(AF_INET, "10.88.0.2", &sa.sin_addr) == 1);
+	assert(bind(srv, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	assert(listen(srv, 8) == 0);
+	assert(setsockopt(srv, IPPROTO_TCP, TCP_FASTOPEN, &backlog, sizeof(backlog)) == 0);
+	int got_opt = 0;
+	socklen_t optlen = sizeof(got_opt);
+	assert(getsockopt(srv, IPPROTO_TCP, TCP_FASTOPEN, &got_opt, &optlen) == 0 && got_opt == 8);
+
+	/* TCP_FASTOPEN_CONNECT is rejected on listeners. */
+	errno = 0;
+	assert(setsockopt(srv, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &one, sizeof(one)) == -1);
+	assert(errno == EOPNOTSUPP);
+
+	/* 1. TCP_FASTOPEN_CONNECT two-connection earn + early-data round-trip. */
+	int c1 = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(c1 >= 0);
+	assert(setsockopt(c1, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &one, sizeof(one)) == 0);
+	got_opt = 0;
+	optlen = sizeof(got_opt);
+	assert(getsockopt(c1, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &got_opt, &optlen) == 0 && got_opt == 1);
+	assert(connect(c1, (struct sockaddr *)&sa, sizeof(sa)) == 0); /* deferred */
+
+	struct sockaddr_in peer = {0};
+	socklen_t plen = sizeof(peer);
+	assert(getpeername(c1, (struct sockaddr *)&peer, &plen) == 0 && ntohs(peer.sin_port) == 3200);
+	struct pollfd pfd = { .fd = c1, .events = POLLOUT };
+	assert(poll(&pfd, 1, 100) == 1 && (pfd.revents & POLLOUT));
+
+	/* First send triggers empty kind-34 SYN; returns -1/EINPROGRESS on cold cache. */
+	ssize_t sn = send(c1, "earn1", 5, 0);
+	assert(sn == -1 && errno == EINPROGRESS);
+
+	int a1 = -1;
+	for (int i = 0; i < 200 && a1 < 0; i++) {
+		struct pollfd lp = { .fd = srv, .events = POLLIN };
+		if (poll(&lp, 1, 10) > 0)
+			a1 = accept(srv, NULL, NULL);
+	}
+	assert(a1 >= 0);
+	int so_err = 1;
+	socklen_t selen = sizeof(so_err);
+	assert(poll(&pfd, 1, 500) == 1 && (pfd.revents & POLLOUT));
+	assert(getsockopt(c1, SOL_SOCKET, SO_ERROR, &so_err, &selen) == 0 && so_err == 0);
+	assert(send(c1, "earn1", 5, 0) == 5);
+	char buf[32];
+	assert(udp_wait_readable(a1, 500) == 1);
+	assert(recv(a1, buf, sizeof(buf), 0) == 5 && memcmp(buf, "earn1", 5) == 0);
+	assert(close(c1) == 0);
+	assert(close(a1) == 0);
+
+	/* 2. MSG_FASTOPEN via sendto (cache hit -> early data delivered immediately). */
+	int c2 = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(c2 >= 0);
+	assert(sendto(c2, "early-tfo", 9, MSG_FASTOPEN, (struct sockaddr *)&sa, sizeof(sa)) == 9);
+	int a2 = -1;
+	for (int i = 0; i < 200 && a2 < 0; i++) {
+		struct pollfd lp = { .fd = srv, .events = POLLIN };
+		if (poll(&lp, 1, 10) > 0)
+			a2 = accept(srv, NULL, NULL);
+	}
+	assert(a2 >= 0);
+	assert(udp_wait_readable(a2, 500) == 1);
+	assert(recv(a2, buf, sizeof(buf), 0) == 9 && memcmp(buf, "early-tfo", 9) == 0);
+	assert(close(c2) == 0);
+	assert(close(a2) == 0);
+
+	/* 3. MSG_FASTOPEN via sendmsg with scatter iov. */
+	int c3 = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(c3 >= 0);
+	struct iovec iov[2] = { { .iov_base = "msg-", .iov_len = 4 }, { .iov_base = "tfo", .iov_len = 3 } };
+	struct msghdr mh = {0};
+	mh.msg_name = &sa;
+	mh.msg_namelen = sizeof(sa);
+	mh.msg_iov = iov;
+	mh.msg_iovlen = 2;
+	assert(sendmsg(c3, &mh, MSG_FASTOPEN) == 7);
+	int a3 = -1;
+	for (int i = 0; i < 200 && a3 < 0; i++) {
+		struct pollfd lp = { .fd = srv, .events = POLLIN };
+		if (poll(&lp, 1, 10) > 0)
+			a3 = accept(srv, NULL, NULL);
+	}
+	assert(a3 >= 0);
+	assert(udp_wait_readable(a3, 500) == 1);
+	assert(recv(a3, buf, sizeof(buf), 0) == 7 && memcmp(buf, "msg-tfo", 7) == 0);
+	assert(close(c3) == 0);
+	assert(close(a3) == 0);
+
+	/* 4. UDP MSG_FASTOPEN is refused with EOPNOTSUPP. */
+	int u = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(u >= 0);
+	errno = 0;
+	assert(sendto(u, "x", 1, MSG_FASTOPEN, (struct sockaddr *)&sa, sizeof(sa)) == -1);
+	assert(errno == EOPNOTSUPP);
+	assert(close(u) == 0);
+
+	assert(close(srv) == 0);
+	printf("preload_test: ticket b11a904f5e: TFO client stage PASS\n");
+}
+
 static void test_tcp_fastopen_stage(void)
 {
 	const char *lip = getenv("NETKRAFT_TEST_LOCAL_IP");
@@ -2971,6 +3089,10 @@ int main(int argc, char **argv)
 	 * 2fea09befc). */
 	if (getenv("NETKRAFT_TEST_TFO")) {
 		test_tcp_fastopen_stage();
+		return 0;
+	}
+	if (getenv("NETKRAFT_TEST_TFO_CLIENT")) {
+		test_tfo_client_child();
 		return 0;
 	}
 	/* Selected by run_tty_pin_child in the re-execed child. */

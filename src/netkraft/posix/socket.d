@@ -515,6 +515,15 @@ struct SocketTableT(SocketLimits L = TestLimits)
         bool tfoGrantCookie; // child: answer the SYN,ACK with a cookie
         ubyte[8] tfoGrantValue; // cookie value the grant emits
         bool tfoEarly; // child born from a valid cookie: SYN,ACK unacked
+        // TCP Fast Open client state (ticket b11a904f5e, RFC 7413).
+        bool tfoConnectEnabled; // setsockopt(TCP_FASTOPEN_CONNECT)
+        bool tfoClientActive; // active SYN carries kind-34 option
+        bool tfoClientRequest; // active SYN asks for a cookie (empty kind-34)
+        ubyte[16] tfoClientCookie; // cached cookie sent on active SYN
+        ubyte tfoClientCookieLen; // valid octets in tfoClientCookie (0 or 4..16 even)
+        size_t tfoSynDataLen; // early-data bytes carried by the active SYN
+        bool tfoSynNeverSent; // SYN held by ARP/NDP or sinkBusy; retry TFO before fallback
+        bool tfoFallbackDone; // one-shot plain SYN fallback already ran for this dial
         ulong sinceMs; // connect start, for connectTimeout
         RexmtTimer tt_rexmt; // RTO timer (tcpcb field 1, tcb.d)
         UnitTimer tt_persist; // zero-window persist timer (tcb.d record)
@@ -720,9 +729,153 @@ struct SocketTableT(SocketLimits L = TestLimits)
         ulong cookieRejected; // invalid or expired cookies; plain path taken
         ulong earlyDataBytes; // early-data octets copied into child rings
         ulong earlyDataDropped; // SYNs whose early data fell to budget
+        // Client-side counters (ticket b11a904f5e).
+        ulong clientRequestsSent; // empty kind-34 cookie requests emitted on SYN
+        ulong clientCookiesStored; // cookies saved from SYN,ACK options
+        ulong clientEarlySent; // active SYNs sent with cached cookie and early data
+        ulong clientEarlyBytes; // early-data octets transmitted on active SYNs
+        ulong clientFallbacks; // one-shot RTO fallbacks to a plain SYN
+        ulong clientCookieForgotten; // cached cookies evicted on error or reject
     }
 
     TfoStats tfoStats;
+
+    /// Client-side per-destination TFO cookie cache (ticket b11a904f5e).
+    /// Fixed-capacity, zero-allocation, dual-stack, keyed by (isIpv6, peerIp)
+    /// per RFC 7413 section 4.1.2.
+    enum size_t TFO_CLIENT_CACHE_CAP = 64;
+    enum ulong TFO_CLIENT_COOKIE_TTL_MS = 3_600_000UL;
+
+    struct TfoCookieCacheEntry
+    {
+        bool used;
+        bool isIpv6;
+        ubyte[16] peerIp; // IPv4 sits in [0..3] with [4..15] zeroed
+        ubyte cookieLen; // even length in 4..16
+        ubyte[16] cookie;
+        ulong storedAtMs;
+        ulong lastUsedMs;
+    }
+
+    private TfoCookieCacheEntry[TFO_CLIENT_CACHE_CAP] tfoCache;
+    private ulong tfoCookieTtlMs = TFO_CLIENT_COOKIE_TTL_MS;
+
+    /// Overrides the client cookie cache TTL in milliseconds (0 uses default).
+    void setTfoCookieTtlMs(ulong ttlMs) pure
+    {
+        tfoCookieTtlMs = ttlMs == 0 ? TFO_CLIENT_COOKIE_TTL_MS : ttlMs;
+    }
+
+    /// Seeds the initial ephemeral TCP port cursor inside
+    /// [POSIX_TCP_EPHEMERAL_FIRST, POSIX_TCP_EPHEMERAL_LAST] so consecutive
+    /// short-lived host processes do not collide on port 49152 against peer
+    /// TIME_WAIT entries. [Ticket b11a904f5e]
+    void setEphemeralSeed(uint seed) pure
+    {
+        enum uint RANGE = POSIX_TCP_EPHEMERAL_LAST - POSIX_TCP_EPHEMERAL_FIRST + 1;
+        nextEphemeral = cast(ushort)(POSIX_TCP_EPHEMERAL_FIRST + (seed % RANGE));
+    }
+
+    /// Clears all cached client TFO cookies.
+    void tfoCacheClear() pure
+    {
+        tfoCache = tfoCache.init;
+    }
+
+    private static ubyte[16] tfoKeyBytes(bool isIpv6, const ref ubyte[4] ip4,
+            const ref ubyte[16] ip6) pure
+    {
+        ubyte[16] k;
+        if (isIpv6)
+            k = ip6;
+        else
+            k[0 .. 4] = ip4[];
+        return k;
+    }
+
+    /// Looks up a fresh cached cookie for (isIpv6, ip4/ip6). Returns false
+    /// when missing or expired (and evicts expired entries).
+    bool tfoCacheLookup(bool isIpv6, const ref ubyte[4] ip4, const ref ubyte[16] ip6,
+            ulong nowMs, out ubyte[16] cookieOut, out ubyte cookieLenOut) pure
+    {
+        cookieOut = cookieOut.init;
+        cookieLenOut = 0;
+        immutable ubyte[16] key = tfoKeyBytes(isIpv6, ip4, ip6);
+        foreach (ref e; tfoCache)
+        {
+            if (!e.used || e.isIpv6 != isIpv6 || e.peerIp != key)
+                continue;
+            immutable ulong ttlMs = tfoCookieTtlMs == 0 ? TFO_CLIENT_COOKIE_TTL_MS : tfoCookieTtlMs;
+            if (nowMs < e.storedAtMs || nowMs - e.storedAtMs >= ttlMs)
+            {
+                e = TfoCookieCacheEntry.init;
+                return false;
+            }
+            e.lastUsedMs = nowMs;
+            cookieOut = e.cookie;
+            cookieLenOut = e.cookieLen;
+            return true;
+        }
+        return false;
+    }
+
+    /// Stores a valid RFC 7413 cookie (even length 4..16) with LRU eviction.
+    bool tfoCacheStore(bool isIpv6, const ref ubyte[4] ip4, const ref ubyte[16] ip6,
+            const(ubyte)[] cookie, ulong nowMs) pure
+    {
+        if (cookie.length < 4 || cookie.length > 16 || (cookie.length & 1) != 0)
+            return false;
+        immutable ubyte[16] key = tfoKeyBytes(isIpv6, ip4, ip6);
+        size_t victim = 0;
+        ulong oldest = ulong.max;
+        foreach (i, ref e; tfoCache)
+        {
+            if (e.used && e.isIpv6 == isIpv6 && e.peerIp == key)
+            {
+                e.cookie = e.cookie.init;
+                e.cookie[0 .. cookie.length] = cookie[];
+                e.cookieLen = cast(ubyte) cookie.length;
+                e.storedAtMs = nowMs;
+                e.lastUsedMs = nowMs;
+                return true;
+            }
+            if (!e.used)
+            {
+                victim = i;
+                oldest = 0;
+            }
+            else if (oldest > 0 && e.lastUsedMs < oldest)
+            {
+                oldest = e.lastUsedMs;
+                victim = i;
+            }
+        }
+        TfoCookieCacheEntry* dst = &tfoCache[victim];
+        *dst = TfoCookieCacheEntry.init;
+        dst.used = true;
+        dst.isIpv6 = isIpv6;
+        dst.peerIp = key;
+        dst.cookie[0 .. cookie.length] = cookie[];
+        dst.cookieLen = cast(ubyte) cookie.length;
+        dst.storedAtMs = nowMs;
+        dst.lastUsedMs = nowMs;
+        return true;
+    }
+
+    /// Removes any cached cookie for (isIpv6, ip4/ip6). Returns true if removed.
+    bool tfoCacheForget(bool isIpv6, const ref ubyte[4] ip4, const ref ubyte[16] ip6) pure
+    {
+        immutable ubyte[16] key = tfoKeyBytes(isIpv6, ip4, ip6);
+        foreach (ref e; tfoCache)
+        {
+            if (e.used && e.isIpv6 == isIpv6 && e.peerIp == key)
+            {
+                e = TfoCookieCacheEntry.init;
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// Early-data budget: TFO_EARLY_BUDGET_BYTES total per
     /// TFO_EARLY_WINDOW_MS window in one table instance. A SYN whose
@@ -1761,6 +1914,305 @@ struct SocketTableT(SocketLimits L = TestLimits)
         return tslots[idx].tfoBacklog;
     }
 
+    /// setsockopt(TCP_FASTOPEN_CONNECT=30). Arms client-side Fast Open on
+    /// an unconnected TCP descriptor. [Ticket b11a904f5e]
+    SocketError setFastOpenConnect(int fd, bool on)
+    {
+        int idx;
+        if (!resolveTcp(fd, idx))
+            return SocketError.invalid;
+        TcpSlot* s = &tslots[idx];
+        if (s.state != TcpState.CLOSED || s.hasPeer)
+            return SocketError.invalid;
+        s.tfoConnectEnabled = on;
+        return SocketError.ok;
+    }
+
+    /// getsockopt(TCP_FASTOPEN_CONNECT): 1 when armed, 0 when off, -1 if invalid.
+    int fastOpenConnect(int fd)
+    {
+        int idx;
+        if (!resolveTcp(fd, idx))
+            return -1;
+        return tslots[idx].tfoConnectEnabled ? 1 : 0;
+    }
+
+    /// Starts an active TCP Fast Open connection (IPv4). On cache hit with
+    /// payload bytes, emits SYN with kind-34 cookie plus early data (capped
+    /// at MSS minus option bytes), sets sndNxt past the early data, and
+    /// returns SocketError.ok with written set to queued bytes. On cache miss
+    /// or empty payload, emits SYN with an empty kind-34 cookie request and
+    /// returns SocketError.wouldBlock (-EINPROGRESS). [Ticket b11a904f5e]
+    SocketError connectFastOpen(int fd, const ref ubyte[4] ip, ushort port,
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t written, out size_t txLen)
+    {
+        written = 0;
+        txLen = 0;
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid;
+        markEvent(FD_TCP_BASE + tidx);
+        TcpSlot* s = &tslots[tidx];
+        if (s.state == TcpState.CLOSED && s.hasPeer && !s.finSent
+                && !s.rstPending && !s.peerIsIpv6 && s.peerIp == ip && s.peerPort == port)
+            resetSpentDial(tidx);
+        else if (s.state != TcpState.CLOSED || s.hasPeer)
+            return SocketError.invalid;
+        if (s.localPort == 0)
+        {
+            ushort p = shardCount_ <= 1 ? pickTcpPort() : pickSteeredTcpPort(s.localIp, ip, port);
+            if (p == 0)
+                return SocketError.full;
+            s.localPort = p;
+            addPortRef(p);
+        }
+        if (!acquireRings(*s))
+            return SocketError.full;
+
+        ubyte[16] zero6;
+        ubyte[16] cached;
+        ubyte cachedLen = 0;
+        immutable bool cacheHit = tfoCacheLookup(false, ip, zero6, nowMs, cached, cachedLen);
+
+        s.peerIp = ip;
+        s.peerIp6 = zero6;
+        s.peerIsIpv6 = false;
+        s.peerPort = port;
+        s.hasPeer = true;
+        ubyte[4] issSrcIp = s.localIp;
+        if (isWildcardIp(issSrcIp) && stack_ !is null)
+            issSrcIp = stack_.config.localIp;
+        s.iss = keyedIss(connKey(issSrcIp, s.localPort, ip, port), nowMs);
+        s.sndUna = SeqLocal(s.iss);
+        s.rcvNxt = SeqForeign(0);
+        s.sndWnd = 0;
+        s.rcvScale = desiredRcvScale();
+        s.sndScale = 0;
+        s.wscaleEnabled = false;
+        s.sinceMs = nowMs;
+        s.state = TcpState.SYN_SENT;
+        s.tfoClientActive = true;
+        s.tfoFallbackDone = false;
+        s.tfoSynNeverSent = false;
+
+        size_t n;
+        SegSend r;
+        if (cacheHit && data.length > 0)
+        {
+            immutable size_t tfoOptBytes = (((2 + cachedLen) + 3) / 4) * 4;
+            immutable size_t optBytes = (s.rcvScale > 0 ? 8 : 4) + tfoOptBytes;
+            immutable size_t maxEarly = POSIX_TCP_MSS > optBytes ? POSIX_TCP_MSS - optBytes : 0;
+            immutable size_t ringCap = s.txRing.length;
+            size_t queueTake = data.length < ringCap ? data.length : ringCap;
+            size_t synTake = queueTake < maxEarly ? queueTake : maxEarly;
+            if (queueTake > 0)
+                ringPush(s.txRing, s.txHead, s.txCount, data[0 .. queueTake]);
+            s.txSent = synTake;
+            s.sndNxt = SeqLocal(s.iss + 1 + cast(uint) synTake);
+            s.tfoClientRequest = false;
+            s.tfoClientCookie = cached;
+            s.tfoClientCookieLen = cachedLen;
+            s.tfoSynDataLen = synTake;
+            r = sendSlotSegment(*s, TCP_SYN, s.iss, 0, true, data[0 .. synTake],
+                    nowMs, txFrameBuf, n);
+            txLen = n;
+            if (r == SegSend.failed)
+            {
+                s.state = TcpState.CLOSED;
+                s.hasPeer = false;
+                s.tfoClientActive = false;
+                s.tfoClientCookieLen = 0;
+                s.tfoSynDataLen = 0;
+                s.txHead = 0;
+                s.txCount = 0;
+                s.txSent = 0;
+                releaseRings(*s);
+                return SocketError.invalid;
+            }
+            s.tfoSynNeverSent = (r == SegSend.arpPending || r == SegSend.sinkBusy);
+            tfoStats.clientEarlySent += 1;
+            tfoStats.clientEarlyBytes += synTake;
+            written = queueTake;
+        }
+        else
+        {
+            s.sndNxt = SeqLocal(s.iss + 1);
+            s.tfoClientRequest = true;
+            s.tfoClientCookie = s.tfoClientCookie.init;
+            s.tfoClientCookieLen = 0;
+            s.tfoSynDataLen = 0;
+            r = sendSlotSegment(*s, TCP_SYN, s.iss, 0, true, null, nowMs, txFrameBuf, n);
+            txLen = n;
+            if (r == SegSend.failed)
+            {
+                s.state = TcpState.CLOSED;
+                s.hasPeer = false;
+                s.tfoClientActive = false;
+                s.tfoClientRequest = false;
+                releaseRings(*s);
+                return SocketError.invalid;
+            }
+            s.tfoSynNeverSent = (r == SegSend.arpPending || r == SegSend.sinkBusy);
+            tfoStats.clientRequestsSent += 1;
+            written = 0;
+        }
+
+        tcpConnMap.insert(connKey(s.localIp, s.localPort, s.peerIp, s.peerPort), tidx);
+        armShimRexmt(s.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
+        noteDeadline(s.tt_rexmt.deadline);
+        if (r == SegSend.sinkBusy)
+        {
+            s.synBusyRetry = true;
+            armTxBusyRetry(*s, nowMs);
+        }
+        s.tt_conn_est.arm(nowMs + connEstMs);
+        noteDeadline(s.tt_conn_est.deadline);
+        syncTimerBit(tidx);
+        return (cacheHit && data.length > 0) ? SocketError.ok : SocketError.wouldBlock;
+    }
+
+    /// Starts an active IPv6 TCP Fast Open connection. [Ticket b11a904f5e]
+    SocketError connectFastOpen6(int fd, const ref ubyte[16] peerIp6, ushort port,
+            const(ubyte)[] data, ulong nowMs, ubyte[] txFrameBuf,
+            out size_t written, out size_t txLen)
+    {
+        written = 0;
+        txLen = 0;
+        if (isZeroIp6(peerIp6))
+            return SocketError.invalid;
+        int tidx;
+        if (!resolveTcp(fd, tidx))
+            return SocketError.invalid;
+        markEvent(FD_TCP_BASE + tidx);
+        TcpSlot* s = &tslots[tidx];
+        if (!s.isIpv6 || stack6_ is null)
+            return SocketError.invalid;
+        if (s.state == TcpState.CLOSED && s.hasPeer && !s.finSent
+                && !s.rstPending && s.peerIsIpv6 && s.peerIp6 == peerIp6 && s.peerPort == port)
+            resetSpentDial(tidx);
+        else if (s.state != TcpState.CLOSED || s.hasPeer)
+            return SocketError.invalid;
+        if (s.localPort == 0)
+        {
+            ushort p = pickTcpPort();
+            if (p == 0)
+                return SocketError.full;
+            s.localPort = p;
+            addPortRef(p);
+        }
+        if (!acquireRings(*s))
+            return SocketError.full;
+
+        ubyte[4] zero4;
+        ubyte[16] cached;
+        ubyte cachedLen = 0;
+        immutable bool cacheHit = tfoCacheLookup(true, zero4, peerIp6, nowMs, cached, cachedLen);
+
+        s.peerIp6 = peerIp6;
+        s.peerIsIpv6 = true;
+        s.peerPort = port;
+        s.hasPeer = true;
+        ubyte[4] fakePeer;
+        fakePeer[] = peerIp6[12 .. 16];
+        if (stack_ !is null && (fakePeer == stack_.config.localIp || isWildcardIp(fakePeer)))
+            fakePeer = [192, 0, 2, 1];
+        s.peerIp = fakePeer;
+        ubyte[16] issSrcIp6 = s.localIp6;
+        if (isZeroIp6(issSrcIp6))
+            issSrcIp6 = stack6_.config.localIp;
+        s.iss = keyedIss(connKey6(issSrcIp6, s.localPort, peerIp6, port), nowMs);
+        s.sndUna = SeqLocal(s.iss);
+        s.rcvNxt = SeqForeign(0);
+        s.sndWnd = 0;
+        s.rcvScale = desiredRcvScale();
+        s.sndScale = 0;
+        s.wscaleEnabled = false;
+        s.sinceMs = nowMs;
+        s.state = TcpState.SYN_SENT;
+        s.tfoClientActive = true;
+        s.tfoFallbackDone = false;
+        s.tfoSynNeverSent = false;
+
+        size_t n;
+        SegSend r;
+        if (cacheHit && data.length > 0)
+        {
+            immutable size_t tfoOptBytes = (((2 + cachedLen) + 3) / 4) * 4;
+            immutable size_t optBytes = (s.rcvScale > 0 ? 8 : 4) + tfoOptBytes;
+            immutable size_t maxEarly = POSIX_TCP6_MSS > optBytes ? POSIX_TCP6_MSS - optBytes : 0;
+            immutable size_t ringCap = s.txRing.length;
+            size_t queueTake = data.length < ringCap ? data.length : ringCap;
+            size_t synTake = queueTake < maxEarly ? queueTake : maxEarly;
+            if (queueTake > 0)
+                ringPush(s.txRing, s.txHead, s.txCount, data[0 .. queueTake]);
+            s.txSent = synTake;
+            s.sndNxt = SeqLocal(s.iss + 1 + cast(uint) synTake);
+            s.tfoClientRequest = false;
+            s.tfoClientCookie = cached;
+            s.tfoClientCookieLen = cachedLen;
+            s.tfoSynDataLen = synTake;
+            r = sendSlotSegment(*s, TCP_SYN, s.iss, 0, true, data[0 .. synTake],
+                    nowMs, txFrameBuf, n);
+            txLen = n;
+            if (r == SegSend.failed)
+            {
+                s.state = TcpState.CLOSED;
+                s.hasPeer = false;
+                s.peerIsIpv6 = false;
+                s.tfoClientActive = false;
+                s.tfoClientCookieLen = 0;
+                s.tfoSynDataLen = 0;
+                s.txHead = 0;
+                s.txCount = 0;
+                s.txSent = 0;
+                releaseRings(*s);
+                return SocketError.invalid;
+            }
+            s.tfoSynNeverSent = (r == SegSend.arpPending || r == SegSend.sinkBusy);
+            tfoStats.clientEarlySent += 1;
+            tfoStats.clientEarlyBytes += synTake;
+            written = queueTake;
+        }
+        else
+        {
+            s.sndNxt = SeqLocal(s.iss + 1);
+            s.tfoClientRequest = true;
+            s.tfoClientCookie = s.tfoClientCookie.init;
+            s.tfoClientCookieLen = 0;
+            s.tfoSynDataLen = 0;
+            r = sendSlotSegment(*s, TCP_SYN, s.iss, 0, true, null, nowMs, txFrameBuf, n);
+            txLen = n;
+            if (r == SegSend.failed)
+            {
+                s.state = TcpState.CLOSED;
+                s.hasPeer = false;
+                s.peerIsIpv6 = false;
+                s.tfoClientActive = false;
+                s.tfoClientRequest = false;
+                releaseRings(*s);
+                return SocketError.invalid;
+            }
+            s.tfoSynNeverSent = (r == SegSend.arpPending || r == SegSend.sinkBusy);
+            tfoStats.clientRequestsSent += 1;
+            written = 0;
+        }
+
+        s.ndpAwaitResolve = (r == SegSend.arpPending);
+        tcpConnMap.insert(connKey6(s.localIp6, s.localPort, s.peerIp6, s.peerPort), tidx);
+        armShimRexmt(s.tt_rexmt, RexmtMode.RexmtSyn, 0, nowMs);
+        noteDeadline(s.tt_rexmt.deadline);
+        if (r == SegSend.sinkBusy)
+        {
+            s.synBusyRetry = true;
+            armTxBusyRetry(*s, nowMs);
+        }
+        s.tt_conn_est.arm(nowMs + connEstMs);
+        noteDeadline(s.tt_conn_est.deadline);
+        syncTimerBit(tidx);
+        return (cacheHit && data.length > 0) ? SocketError.ok : SocketError.wouldBlock;
+    }
+
     /// connect(2). UDP records the default peer and binds a local
     /// port. TCP sends one SYN and stays non-blocking: wouldBlock
     /// means the handshake is in progress (EINPROGRESS), and writable
@@ -1984,6 +2436,23 @@ struct SocketTableT(SocketLimits L = TestLimits)
         if (s.state != TcpState.SYN_SENT)
             return SocketError.invalid;
         size_t n;
+        if (s.tfoClientActive && s.tfoSynNeverSent)
+        {
+            const(ubyte)[] early = null;
+            ubyte[POSIX_TCP_MSS] earlyBuf;
+            if (s.tfoSynDataLen > 0 && s.txRing.length > 0 && s.tfoSynDataLen <= earlyBuf.length)
+            {
+                ringPeek(s.txRing, s.txHead & (s.txRing.length - 1), s.tfoSynDataLen,
+                        earlyBuf[0 .. s.tfoSynDataLen]);
+                early = earlyBuf[0 .. s.tfoSynDataLen];
+            }
+            immutable SegSend sr = sendSlotSegment(*s, TCP_SYN, s.iss, 0, true, early,
+                    nowMs, txFrameBuf, n);
+            if (sr == SegSend.sent)
+                s.tfoSynNeverSent = false;
+            txLen = n;
+            return SocketError.wouldBlock;
+        }
         sendSlotSegment(*s, TCP_SYN, s.sndNxt.raw - 1, 0, true, null, nowMs, txFrameBuf, n);
         txLen = n;
         return SocketError.wouldBlock;
@@ -3721,6 +4190,13 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.txCount = 0;
         s.txSent = 0;
         s.ndpAwaitResolve = false;
+        s.tfoClientActive = false;
+        s.tfoClientRequest = false;
+        s.tfoClientCookie = s.tfoClientCookie.init;
+        s.tfoClientCookieLen = 0;
+        s.tfoSynDataLen = 0;
+        s.tfoSynNeverSent = false;
+        s.tfoFallbackDone = false;
         clearSlotTimers(tidx);
     }
 
@@ -4133,11 +4609,24 @@ struct SocketTableT(SocketLimits L = TestLimits)
         immutable bool isSyn = (flags & TCP_SYN) != 0;
         immutable ushort wnd = advertisedWindow(s, isSyn);
         immutable ubyte optWscale = (withOpts && isSyn) ? s.rcvScale : 0;
-        // A child holding a Fast Open cookie grant emits kind 34 in its
-        // SYN,ACK (ticket 2fea09befc, RFC 7413 4.2.1). Only the
-        // handshake SYN,ACK carries it. Data segments never do.
-        const(ubyte)[] tfoCookie = (withOpts && isSyn && (flags & TCP_ACK) != 0 && s.tfoGrantCookie) ? s
-            .tfoGrantValue[] : null;
+        // A Fast Open SYN carries either a cookie request or a cached
+        // cookie on the client side, or a cookie grant on the server
+        // SYN,ACK (tickets 2fea09befc, b11a904f5e).
+        bool tfoReq = false;
+        const(ubyte)[] tfoCookie = null;
+        if (withOpts && isSyn)
+        {
+            if ((flags & TCP_ACK) != 0 && s.tfoGrantCookie)
+                tfoCookie = s.tfoGrantValue[];
+            else if ((flags & TCP_ACK) == 0 && s.tfoClientActive)
+            {
+                if (s.tfoClientRequest)
+                    tfoReq = true;
+                else if (s.tfoClientCookieLen >= 4 && s.tfoClientCookieLen <= 16
+                        && (s.tfoClientCookieLen & 1) == 0)
+                    tfoCookie = s.tfoClientCookie[0 .. s.tfoClientCookieLen];
+            }
+        }
         SegSend res;
         if (s.peerIsIpv6)
         {
@@ -4151,7 +4640,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 srcIp6 = stack6_.config.localIp;
             res = buildTcpSegmentV6(srcIp6, s.peerIp6, s.localPort, s.peerPort,
                     seq, ack, flags, wnd, withOpts, data, nowMs, txFrameBuf,
-                    frameLen, optWscale, tfoCookie);
+                    frameLen, optWscale, tfoCookie, tfoReq);
         }
         else
         {
@@ -4160,7 +4649,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 srcIp = stack_.config.localIp;
             res = buildTcpSegment(srcIp, s.peerIp, s.localPort, s.peerPort,
                     seq, ack, flags, wnd, withOpts, data, gsoSize, nowMs, txFrameBuf,
-                    frameLen, &tslots[slotIndexOf(s)], optWscale, tfoCookie); // the cache lives in the table slot
+                    frameLen, &tslots[slotIndexOf(s)], optWscale, tfoCookie, tfoReq); // the cache lives in the table slot
         }
         // Ticket c2c1669fc1: commit-after-accept. With a shard sink
         // installed the table owns frame delivery: hand the built
@@ -4222,24 +4711,22 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ushort sp, ushort dp, uint seq, uint ack, ubyte flags, ushort wnd,
             bool withOpts, const(ubyte)[] data, ushort gsoSize, ulong nowMs, ubyte[] txFrameBuf,
             out size_t frameLen, TcpSlot* macCache = null, ubyte optWscale = 0,
-            const(ubyte)[] tfoCookie = null)
+            const(ubyte)[] tfoCookie = null, bool tfoRequest = false)
     {
         frameLen = 0;
         immutable size_t dataCap = gsoSize != 0 ? POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS
             : POSIX_TCP_MSS;
         if (data.length > dataCap)
             return SegSend.failed;
-        immutable bool withTfo = tfoCookie.length == 8;
-        // The kind 34 grant adds NOP + option (10 octets) + NOP: 12
-        // octets, keeping the header on the 32-bit grid (ticket
-        // 2fea09befc).
-        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) + (withTfo ? 12 : 0) : 0;
+        immutable bool withTfoCookie = tfoCookie.length >= 4 && tfoCookie.length <= 16
+            && (tfoCookie.length & 1) == 0;
+        immutable bool withTfoReq = !withTfoCookie && tfoRequest;
+        immutable size_t tfoOptBytes = withTfoCookie ? (((2 + tfoCookie.length) + 3) / 4) * 4
+            : (withTfoReq ? 4 : 0);
+        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) + tfoOptBytes : 0;
         immutable size_t hlen = TCP_HLEN_MIN + optBytes;
-        // Sized for a full GSO frame; the plain path only uses the
-        // head of it. [Ticket 81e97e63fb] The 20-octet option room
-        // covers MSS + window scale + the kind 34 grant (ticket
-        // 2fea09befc).
-        ubyte[TCP_HLEN_MIN + 20 + POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS] seg;
+        // 28 octets covers MSS(4) + WS(4) + padded 16-octet kind-34 cookie(20).
+        ubyte[TCP_HLEN_MIN + 28 + POSIX_TCP_MSS * POSIX_TCP_GSO_MAX_SEGS] seg;
 
         TcpHeader th;
         th.srcPort(sp);
@@ -4271,14 +4758,33 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 seg[len + 3] = optWscale > 14 ? 14 : optWscale;
                 len += 4;
             }
-            if (withTfo)
+            if (withTfoReq)
             {
-                seg[len + 0] = 1; // NOP align before kind 34
-                seg[len + 1] = 34; // RFC 7413 4.1.1 Fast Open cookie
-                seg[len + 2] = 10; // Length: 2 + 8 cookie octets
-                seg[len + 3 .. len + 11] = tfoCookie[];
-                seg[len + 11] = 1; // NOP pad to the 32-bit boundary
-                len += 12;
+                seg[len + 0] = 1; // NOP pad
+                seg[len + 1] = 1; // NOP pad
+                seg[len + 2] = 34; // RFC 7413 4.1.1 cookie request
+                seg[len + 3] = 2; // Length: 2 (empty)
+                len += 4;
+            }
+            else if (withTfoCookie)
+            {
+                immutable size_t optLen = 2 + tfoCookie.length;
+                immutable size_t padTotal = ((optLen + 3) / 4) * 4;
+                if (padTotal - optLen == 2)
+                {
+                    seg[len + 0] = 1; // NOP align before kind 34
+                    seg[len + 1] = 34;
+                    seg[len + 2] = cast(ubyte) optLen;
+                    seg[len + 3 .. len + 3 + tfoCookie.length] = tfoCookie[];
+                    seg[len + 3 + tfoCookie.length] = 1; // NOP pad to 32-bit boundary
+                }
+                else
+                {
+                    seg[len + 0] = 34;
+                    seg[len + 1] = cast(ubyte) optLen;
+                    seg[len + 2 .. len + 2 + tfoCookie.length] = tfoCookie[];
+                }
+                len += padTotal;
             }
         }
         seg[len .. len + data.length] = data[];
@@ -4360,15 +4866,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
             const ref ubyte[16] dstIp6, ushort sp, ushort dp, uint seq, uint ack,
             ubyte flags, ushort wnd, bool withOpts, const(ubyte)[] data, ulong nowMs,
             ubyte[] txFrameBuf, out size_t frameLen, ubyte optWscale = 0,
-            const(ubyte)[] tfoCookie = null)
+            const(ubyte)[] tfoCookie = null, bool tfoRequest = false)
     {
         frameLen = 0;
         if (stack6_ is null || data.length > POSIX_TCP6_MSS)
             return SegSend.failed;
-        immutable bool withTfo = tfoCookie.length == 8;
-        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) + (withTfo ? 12 : 0) : 0;
+        immutable bool withTfoCookie = tfoCookie.length >= 4 && tfoCookie.length <= 16
+            && (tfoCookie.length & 1) == 0;
+        immutable bool withTfoReq = !withTfoCookie && tfoRequest;
+        immutable size_t tfoOptBytes = withTfoCookie ? (((2 + tfoCookie.length) + 3) / 4) * 4
+            : (withTfoReq ? 4 : 0);
+        immutable size_t optBytes = withOpts ? (optWscale > 0 ? 8 : 4) + tfoOptBytes : 0;
         immutable size_t hlen = TCP_HLEN_MIN + optBytes;
-        ubyte[TCP_HLEN_MIN + 20 + POSIX_TCP6_MSS] seg;
+        ubyte[TCP_HLEN_MIN + 28 + POSIX_TCP6_MSS] seg;
 
         TcpHeader th;
         th.srcPort(sp);
@@ -4400,14 +4910,33 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 seg[len + 3] = optWscale > 14 ? 14 : optWscale;
                 len += 4;
             }
-            if (withTfo)
+            if (withTfoReq)
             {
-                seg[len + 0] = 1; // NOP align before kind 34
-                seg[len + 1] = 34; // RFC 7413 4.1.1 Fast Open cookie
-                seg[len + 2] = 10; // Length: 2 + 8 cookie octets
-                seg[len + 3 .. len + 11] = tfoCookie[];
-                seg[len + 11] = 1; // NOP pad to the 32-bit boundary
-                len += 12;
+                seg[len + 0] = 1; // NOP pad
+                seg[len + 1] = 1; // NOP pad
+                seg[len + 2] = 34; // RFC 7413 4.1.1 cookie request
+                seg[len + 3] = 2; // Length: 2 (empty)
+                len += 4;
+            }
+            else if (withTfoCookie)
+            {
+                immutable size_t optLen = 2 + tfoCookie.length;
+                immutable size_t padTotal = ((optLen + 3) / 4) * 4;
+                if (padTotal - optLen == 2)
+                {
+                    seg[len + 0] = 1; // NOP align before kind 34
+                    seg[len + 1] = 34;
+                    seg[len + 2] = cast(ubyte) optLen;
+                    seg[len + 3 .. len + 3 + tfoCookie.length] = tfoCookie[];
+                    seg[len + 3 + tfoCookie.length] = 1; // NOP pad to 32-bit boundary
+                }
+                else
+                {
+                    seg[len + 0] = 34;
+                    seg[len + 1] = cast(ubyte) optLen;
+                    seg[len + 2 .. len + 2 + tfoCookie.length] = tfoCookie[];
+                }
+                len += padTotal;
             }
         }
         seg[len .. len + data.length] = data[];
@@ -4854,6 +5383,16 @@ struct SocketTableT(SocketLimits L = TestLimits)
         s.rstTimeoutClose = false;
         s.rstRetries = 0;
         s.listenerChildCloseRst = false;
+        if (s.state == TcpState.SYN_SENT && s.tfoClientActive && s.tfoClientCookieLen > 0)
+        {
+            tfoCacheForget(s.peerIsIpv6, s.peerIp, s.peerIp6);
+            tfoStats.clientCookieForgotten += 1;
+        }
+        s.tfoClientActive = false;
+        s.tfoClientRequest = false;
+        s.tfoClientCookieLen = 0;
+        s.tfoSynDataLen = 0;
+        s.tfoSynNeverSent = false;
         s.state = TcpState.CLOSED;
         s.softError = SocketError.timeout;
         s.rxCount = 0;
@@ -4989,6 +5528,63 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 noteDeadline(s.tt_rexmt.deadline);
                 syncTimerBit(idx);
                 return 1;
+            }
+            if (s.state == TcpState.SYN_SENT && s.tfoClientActive)
+            {
+                if (s.tfoSynNeverSent)
+                {
+                    // Cold ARP/NDP or sinkBusy prevented the TFO SYN from leaving:
+                    // emit the TFO SYN now without falling back yet.
+                    const(ubyte)[] early = null;
+                    ubyte[POSIX_TCP_MSS] earlyBuf;
+                    if (s.tfoSynDataLen > 0 && s.txRing.length > 0 && s.tfoSynDataLen <= earlyBuf.length)
+                    {
+                        ringPeek(s.txRing, s.txHead & (s.txRing.length - 1), s.tfoSynDataLen,
+                                earlyBuf[0 .. s.tfoSynDataLen]);
+                        early = earlyBuf[0 .. s.tfoSynDataLen];
+                    }
+                    immutable SegSend tfoSynRes = sendSlotSegment(*s, TCP_SYN, s.iss, 0, true,
+                            early, nowMs, txFrameBuf, flen);
+                    if (tfoSynRes == SegSend.sent)
+                        s.tfoSynNeverSent = false;
+                    if (tfoSynRes == SegSend.sinkBusy)
+                    {
+                        txLen = 0;
+                        if (sinkBusyTimedOut(*s, nowMs))
+                        {
+                            dropTimedOut(idx);
+                            return 1;
+                        }
+                        s.tt_rexmt.arm(RexmtMode.RexmtSyn, s.tt_rexmt.shift,
+                                nowMs + POSIX_TX_BUSY_RETRY_MS);
+                        noteDeadline(s.tt_rexmt.deadline);
+                        syncTimerBit(idx);
+                        return 1;
+                    }
+                    txLen = flen;
+                    startRexmtTimer(s.tt_rexmt, ri, RexmtMode.RexmtSyn,
+                            cast(ubyte)(s.tt_rexmt.shift + 1), nowMs);
+                    noteDeadline(s.tt_rexmt.deadline);
+                    syncTimerBit(idx);
+                    return 1;
+                }
+                // One-shot RTO fallback: forget any cached cookie and downgrade
+                // to a plain SYN. Queued early bytes stay in txRing for flush
+                // after the handshake completes. [Ticket b11a904f5e]
+                if (s.tfoClientCookieLen > 0)
+                {
+                    tfoCacheForget(s.peerIsIpv6, s.peerIp, s.peerIp6);
+                    tfoStats.clientCookieForgotten += 1;
+                }
+                s.tfoClientActive = false;
+                s.tfoClientRequest = false;
+                s.tfoClientCookie = s.tfoClientCookie.init;
+                s.tfoClientCookieLen = 0;
+                s.tfoSynDataLen = 0;
+                s.tfoFallbackDone = true;
+                s.txSent = 0;
+                s.sndNxt = SeqLocal(s.iss + 1);
+                tfoStats.clientFallbacks += 1;
             }
             ModelSockState q = makeModelSockState(*s, nowMs, false);
             ModelTimerOutcome outcome;
@@ -6099,6 +6695,19 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 }
                 s.softError = s.state == TcpState.SYN_SENT
                     ? SocketError.connRefused : SocketError.connReset;
+                if (s.state == TcpState.SYN_SENT && s.tfoClientActive)
+                {
+                    if (s.tfoClientCookieLen > 0)
+                    {
+                        tfoCacheForget(s.peerIsIpv6, s.peerIp, s.peerIp6);
+                        tfoStats.clientCookieForgotten += 1;
+                    }
+                    s.tfoClientActive = false;
+                    s.tfoClientRequest = false;
+                    s.tfoClientCookieLen = 0;
+                    s.tfoSynDataLen = 0;
+                    s.tfoSynNeverSent = false;
+                }
                 detachWireConn(idx);
                 s.state = TcpState.CLOSED;
                 s.rxHead = 0;
@@ -6603,6 +7212,10 @@ struct SocketTableT(SocketLimits L = TestLimits)
             ReassemblyBuf* rb = tcp_.reassemblyFor(cast(uint) idx);
             if (rb !is null)
                 rb.reset(s.rcvNxt);
+            immutable bool wasTfoClient = s.tfoClientActive;
+            immutable size_t hadSynData = s.tfoSynDataLen;
+            immutable bool hadCookie = s.tfoClientCookieLen > 0;
+            uint ackedEarly = 0;
             if (fres.ackAdvanced)
             {
                 if (s.rcvScale > 0 && ro.hasWs)
@@ -6616,12 +7229,53 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 s.sndWl1 = fs.cb.snd_wl1.raw;
                 s.sndWl2 = fs.cb.snd_wl2.raw;
                 s.sndWlValid = true;
+                immutable uint priorUna = s.sndUna.raw;
                 advanceAck(*s, th.ackNum(), nowMs);
+                immutable uint delta = s.sndUna.raw - priorUna;
+                if (delta > 1)
+                    ackedEarly = delta - 1;
             }
             s.state = fres.nextState;
             // deliver_in_2 clears tt_conn_est for both ESTABLISHED and
             // the simultaneous-open SYN_RECEIVED transition.
             s.tt_conn_est.clear();
+            if (wasTfoClient && fres.nextState == TcpState.ESTABLISHED && fres.ackAdvanced)
+            {
+                if (ro.tfoCookieSet && ro.tfoCookieLen >= 4 && ro.tfoCookieLen <= 16
+                        && (ro.tfoCookieLen & 1) == 0)
+                {
+                    if (tfoCacheStore(s.peerIsIpv6, s.peerIp, s.peerIp6,
+                            ro.tfoCookie[0 .. ro.tfoCookieLen], nowMs))
+                        tfoStats.clientCookiesStored += 1;
+                }
+                else if (hadCookie && ackedEarly == 0)
+                {
+                    tfoCacheForget(s.peerIsIpv6, s.peerIp, s.peerIp6);
+                    tfoStats.clientCookieForgotten += 1;
+                }
+                if (hadSynData > 0 && ackedEarly < hadSynData)
+                {
+                    s.sndNxt = s.sndUna;
+                    s.txSent = 0;
+                    markTxPending(idx);
+                }
+                s.tfoClientActive = false;
+                s.tfoClientRequest = false;
+                s.tfoClientCookie = s.tfoClientCookie.init;
+                s.tfoClientCookieLen = 0;
+                s.tfoSynDataLen = 0;
+                s.tfoSynNeverSent = false;
+                if (data.length > 0 && !s.rxShutdown && rb !is null)
+                {
+                    immutable size_t free = s.rxRing.length > s.rxCount
+                        ? s.rxRing.length - s.rxCount : 0;
+                    RxRingSink sink;
+                    sink.slot = &tslots[idx];
+                    rb.insert(s.rcvNxt, data, cast(uint) free, &sink.put);
+                    s.rcvNxt = rb.rcvNxt;
+                }
+                markEvent(FD_TCP_BASE + idx);
+            }
             syncTimerBit(idx);
             size_t flen = 0;
             if (fres.hasSegmentOut)
@@ -6632,7 +7286,9 @@ struct SocketTableT(SocketLimits L = TestLimits)
                 // crossing SYN in SYN-SENT asks for the pinned option
                 // here (ticket e8728d0db0).
                 immutable bool withOpts = fsegOut.hasMss || (fsegOut.flags & TCP_SYN) != 0;
-                sendSlotSegment(*s, fsegOut.flags, fsegOut.seq, fsegOut.ack,
+                immutable uint ackVal = (wasTfoClient && data.length > 0)
+                    ? s.rcvNxt.raw : fsegOut.ack;
+                sendSlotSegment(*s, fsegOut.flags, fsegOut.seq, ackVal,
                         withOpts, null, nowMs, txFrameBuf, flen);
             }
             return flen;
@@ -8804,4 +9460,205 @@ version (Unikraft)
     ushort srcPort;
     assert(tblB.recvFromV6(fdB, rxBuf[], nread, src6, srcPort) == SocketError.ok);
     assert(nread == 4 && rxBuf[0 .. 4] == ping[] && src6 == c6a.localIp);
+}
+
+@("TFO Stage B: cookie cache TTL/LRU/forget, dual-stack 2-conn early data, reject, RTO fallback, cold ARP")
+@trusted unittest
+{
+    import netkraft.net.ipv4.dispatch : Ipv4Config;
+    import netkraft.net.ipv6.dispatch : Ipv6Config;
+    import netkraft.net.wire.headers : ETH_HLEN, IPV4_HLEN_MIN, TCP_HLEN_MIN, TcpHeader, parseTcpHeader;
+    import netkraft.net.wire.slice : PacketSlice;
+
+    ubyte[1518] closeBuf;
+    void closeFd(ref SocketTable t, int fd, ulong ms)
+    {
+        size_t clen;
+        t.close(fd, ms, closeBuf[], clen);
+    }
+
+    // 1. Cookie cache store, lookup, TTL expiry, forget, and LRU eviction.
+    SocketTable ct;
+    ct.setTfoCookieTtlMs(100);
+    ubyte[4] ip4a = [10, 0, 0, 1];
+    ubyte[16] zero6;
+    ubyte[8] c8 = [1, 2, 3, 4, 5, 6, 7, 8];
+    ubyte[16] outC;
+    ubyte outLen;
+    assert(!ct.tfoCacheLookup(false, ip4a, zero6, 10, outC, outLen));
+    assert(!ct.tfoCacheStore(false, ip4a, zero6, c8[0 .. 3], 10)); // odd length rejected
+    assert(ct.tfoCacheStore(false, ip4a, zero6, c8[], 10));
+    assert(ct.tfoCacheLookup(false, ip4a, zero6, 50, outC, outLen));
+    assert(outLen == 8 && outC[0 .. 8] == c8[]);
+    assert(!ct.tfoCacheLookup(false, ip4a, zero6, 120, outC, outLen)); // TTL expired
+    assert(ct.tfoCacheStore(false, ip4a, zero6, c8[], 200));
+    assert(ct.tfoCacheForget(false, ip4a, zero6));
+    assert(!ct.tfoCacheLookup(false, ip4a, zero6, 201, outC, outLen));
+
+    // LRU eviction fills all TFO_CLIENT_CACHE_CAP slots and evicts the oldest.
+    ct.setTfoCookieTtlMs(10_000);
+    foreach (i; 0 .. SocketTable.TFO_CLIENT_CACHE_CAP)
+    {
+        ubyte[4] peer = [10, 1, cast(ubyte)(i / 256), cast(ubyte)(i % 256)];
+        assert(ct.tfoCacheStore(false, peer, zero6, c8[], 1000 + i));
+    }
+    ubyte[4] oldestPeer = [10, 1, 0, 0];
+    ubyte[4] secondPeer = [10, 1, 0, 1];
+    assert(ct.tfoCacheLookup(false, oldestPeer, zero6, 2000, outC, outLen)); // touch 0
+    ubyte[4] newPeer = [10, 2, 0, 1];
+    assert(ct.tfoCacheStore(false, newPeer, zero6, c8[], 2001));
+    assert(ct.tfoCacheLookup(false, oldestPeer, zero6, 2002, outC, outLen));
+    assert(!ct.tfoCacheLookup(false, secondPeer, zero6, 2002, outC, outLen)); // evicted
+
+    // 2. Dual-stack 2-connection TFO round-trip (IPv4 + IPv6).
+    Ipv4Config c4a, c4b;
+    c4a.localIp = [10, 88, 0, 1];
+    c4a.netmask = [255, 255, 255, 0];
+    c4a.localMac = [0x02, 0, 0, 0, 0, 0x01];
+    c4b.localIp = [10, 88, 0, 2];
+    c4b.netmask = [255, 255, 255, 0];
+    c4b.localMac = [0x02, 0, 0, 0, 0, 0x02];
+    Ipv6Config c6a, c6b;
+    c6a.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    c6a.localMac = c4a.localMac;
+    c6b.localIp = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    c6b.localMac = c4b.localMac;
+
+    Ipv4Stack s4a, s4b;
+    Ipv6Stack s6a, s6b;
+    assert(s4a.init(c4a) && s4b.init(c4b));
+    assert(s6a.init(c6a) && s6b.init(c6b));
+    s4a.arp.update(c4b.localIp, c4b.localMac, 0);
+    s4b.arp.update(c4a.localIp, c4a.localMac, 0);
+    s6a.ndp.insertStatic(c6b.localIp, c6b.localMac, 0);
+    s6b.ndp.insertStatic(c6a.localIp, c6a.localMac, 0);
+
+    UdpEndpoint ua, ub;
+    TcpEndpoint ta, tb;
+    SocketTable cli, srv;
+    assert(cli.link(&s4a, &ua, &ta) && cli.linkV6(&s6a));
+    assert(srv.link(&s4b, &ub, &tb) && srv.linkV6(&s6b));
+
+    int l4 = srv.socket(SocketType.stream);
+    assert(l4 >= 0 && srv.bind(l4, c4b.localIp, 8080) == SocketError.ok
+            && srv.listen(l4, 8) == SocketError.ok
+            && srv.setFastOpen(l4, 4) == SocketError.ok);
+    int l6 = srv.socketV6(SocketType.stream);
+    assert(l6 >= 0 && srv.bindV6(l6, c6b.localIp, 8081) == SocketError.ok
+            && srv.listen(l6, 8) == SocketError.ok
+            && srv.setFastOpen(l6, 4) == SocketError.ok);
+
+    ubyte[1518] f1, f2, rx;
+    size_t txLen, wr, rn;
+    immutable ubyte[9] req = ['G', 'E', 'T', ' ', '/', ' ', 't', 'f', 'o'];
+
+    // IPv4 conn 1: cookie miss -> request option.
+    int fd1 = cli.socket(SocketType.stream);
+    assert(cli.setFastOpenConnect(fd1, true) == SocketError.ok && cli.fastOpenConnect(fd1) == 1);
+    assert(cli.connectFastOpen(fd1, c4b.localIp, 8080, req[], 100, f1[], wr, txLen)
+            == SocketError.wouldBlock && wr == 0 && txLen > 0);
+    assert(cli.tfoStats.clientRequestsSent == 1);
+    size_t slen = srv.ingest(f1[0 .. txLen], 101, f2[]);
+    assert(slen > 0);
+    assert(cli.ingest(f2[0 .. slen], 102, f1[]) > 0);
+    assert(cli.tfoStats.clientCookiesStored == 1);
+    int ch1;
+    ubyte[4] pip4;
+    ushort pport;
+    assert(srv.accept(l4, ch1, pip4, pport) == SocketError.ok);
+    closeFd(cli, fd1, 103);
+    closeFd(srv, ch1, 103);
+
+    // IPv4 conn 2: cache hit -> SYN carries cookie + early data.
+    int fd2 = cli.socket(SocketType.stream);
+    assert(cli.connectFastOpen(fd2, c4b.localIp, 8080, req[], 200, f1[], wr, txLen)
+            == SocketError.ok && wr == req.length && txLen > 0);
+    assert(cli.tfoStats.clientEarlySent == 1 && cli.tfoStats.clientEarlyBytes == req.length);
+    slen = srv.ingest(f1[0 .. txLen], 201, f2[]);
+    assert(slen > 0);
+    int ch2;
+    assert(srv.accept(l4, ch2, pip4, pport) == SocketError.ok);
+    assert(srv.recv(ch2, rx[], rn) == SocketError.ok && rn == req.length && rx[0 .. rn] == req[]);
+    cli.ingest(f2[0 .. slen], 202, f1[]);
+    closeFd(cli, fd2, 203);
+    closeFd(srv, ch2, 203);
+
+    // IPv6 conn 1 + conn 2: cookie earn and early data over native IPv6.
+    int v1 = cli.socketV6(SocketType.stream);
+    assert(cli.connectFastOpen6(v1, c6b.localIp, 8081, req[], 300, f1[], wr, txLen)
+            == SocketError.wouldBlock && wr == 0 && txLen > 0);
+    slen = srv.ingest(f1[0 .. txLen], 301, f2[]);
+    assert(slen > 0 && cli.ingest(f2[0 .. slen], 302, f1[]) > 0);
+    assert(cli.tfoStats.clientCookiesStored == 2);
+    int chv1;
+    assert(srv.accept(l6, chv1, pip4, pport) == SocketError.ok);
+    closeFd(cli, v1, 303);
+    closeFd(srv, chv1, 303);
+
+    int v2 = cli.socketV6(SocketType.stream);
+    assert(cli.connectFastOpen6(v2, c6b.localIp, 8081, req[], 400, f1[], wr, txLen)
+            == SocketError.ok && wr == req.length && txLen > 0);
+    slen = srv.ingest(f1[0 .. txLen], 401, f2[]);
+    assert(slen > 0);
+    int chv2;
+    assert(srv.accept(l6, chv2, pip4, pport) == SocketError.ok);
+    assert(srv.recv(chv2, rx[], rn) == SocketError.ok && rn == req.length && rx[0 .. rn] == req[]);
+    closeFd(cli, v2, 403);
+    closeFd(srv, chv2, 403);
+
+    // 3. Server cookie rejection: early data unacked -> retransmit + cookie forget.
+    ubyte[8] badCookie = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4];
+    assert(cli.tfoCacheStore(false, c4b.localIp, zero6, badCookie[], 500));
+    int fd3 = cli.socket(SocketType.stream);
+    assert(cli.connectFastOpen(fd3, c4b.localIp, 8080, req[], 501, f1[], wr, txLen)
+            == SocketError.ok && wr == req.length);
+    slen = srv.ingest(f1[0 .. txLen], 502, f2[]);
+    assert(slen > 0);
+    size_t ackLen = cli.ingest(f2[0 .. slen], 503, f1[]);
+    assert(ackLen > 0);
+    assert(!cli.tfoCacheLookup(false, c4b.localIp, zero6, 504, outC, outLen));
+    size_t fl;
+    assert(cli.flushOnePendingTx(505, f1[], fl) && fl > 0);
+    closeFd(cli, fd3, 506);
+
+    // 4. One-shot RTO fallback drops cached cookie and sends plain SYN.
+    assert(cli.tfoCacheStore(false, c4b.localIp, zero6, c8[], 600));
+    int fd4 = cli.socket(SocketType.stream);
+    assert(cli.connectFastOpen(fd4, c4b.localIp, 8080, req[], 601, f1[], wr, txLen)
+            == SocketError.ok && wr == req.length);
+    immutable ulong fbBefore = cli.tfoStats.clientFallbacks;
+    size_t ttx = 0;
+    foreach (_; 0 .. 16)
+    {
+        if (cli.tickTimers(4000, f1[], ttx) == 0)
+            break;
+        if (cli.tfoStats.clientFallbacks > fbBefore)
+            break;
+    }
+    assert(ttx > 0);
+    assert(cli.tfoStats.clientFallbacks == fbBefore + 1);
+    assert(!cli.tfoCacheLookup(false, c4b.localIp, zero6, 4001, outC, outLen));
+    // Verify retransmitted SYN carries no kind-34 option and no payload.
+    auto tps = PacketSlice(f1[ETH_HLEN + IPV4_HLEN_MIN .. ttx]);
+    TcpHeader rth;
+    assert(parseTcpHeader(tps, rth));
+    RcvOptions rro;
+    parseOptions(f1[ETH_HLEN + IPV4_HLEN_MIN + TCP_HLEN_MIN .. ETH_HLEN + IPV4_HLEN_MIN + rth.headerLength()], rro);
+    assert(!rro.hasTfo && ttx == ETH_HLEN + IPV4_HLEN_MIN + rth.headerLength());
+    closeFd(cli, fd4, 4002);
+
+    // 5. Cold ARP holds TFO SYN (tfoSynNeverSent) without falling back.
+    Ipv4Stack s4Cold;
+    assert(s4Cold.init(c4a));
+    SocketTable coldCli;
+    assert(coldCli.link(&s4Cold, &ua, &ta));
+    assert(coldCli.tfoCacheStore(false, c4b.localIp, zero6, c8[], 700));
+    int fd5 = coldCli.socket(SocketType.stream);
+    assert(coldCli.connectFastOpen(fd5, c4b.localIp, 8080, req[], 701, f1[], wr, txLen)
+            == SocketError.ok && wr == req.length);
+    s4Cold.arp.update(c4b.localIp, c4b.localMac, 702);
+    assert(coldCli.connectPoll(fd5, 703, f1[], txLen) == SocketError.wouldBlock && txLen > 0);
+    assert(coldCli.tfoStats.clientFallbacks == 0);
+    assert(coldCli.tfoCacheLookup(false, c4b.localIp, zero6, 704, outC, outLen));
+    closeFd(coldCli, fd5, 705);
 }
