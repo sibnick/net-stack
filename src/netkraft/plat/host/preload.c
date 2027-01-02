@@ -105,6 +105,7 @@
 
 #include "netkraft/ffm/ffm_abi.h"
 #include "netkraft/plat/host/host_abi.h"
+#include "netkraft/plat/host/preload_sud.h"
 
 #define NK_MAX_FDS     65536
 #define NK_MAX_NK_FDS  65536
@@ -339,8 +340,11 @@ static int g_nk_replica_of[NK_MAX_NK_FDS];
 
 static struct nk_fd_info g_fds[NK_MAX_FDS];
 static uint8_t g_is_nk[NK_MAX_FDS];
+static uint8_t g_is_cand[NK_MAX_FDS];
 static uint8_t g_is_udp[NK_MAX_FDS];
 static uint8_t g_is_cand_udp[NK_MAX_FDS];
+static uint8_t g_ep_has_nk[NK_MAX_FDS];
+static int g_cleaned_up = 0;
 static int g_nk_to_pfd[NK_MAX_NK_FDS];
 static int g_nk_refcnt[NK_MAX_NK_FDS];
 static uint8_t g_nk_rd_shutdown[NK_MAX_NK_FDS];
@@ -348,6 +352,12 @@ static int g_max_nk_pfd = -1;
 static int g_max_tracked_fd = -1;
 static struct nk_ep_table g_epolls[NK_MAX_EPOLLS];
 static int g_max_ep_idx = -1;
+
+static inline void set_ep_has_nk(int epfd, int nk_fds)
+{
+	if (epfd >= 0 && epfd < NK_MAX_FDS)
+		__atomic_store_n(&g_ep_has_nk[epfd], nk_fds > 0 ? 1 : 0, __ATOMIC_RELEASE);
+}
 
 static inline void note_tracked_fd(int fd)
 {
@@ -779,6 +789,7 @@ static void atfork_child(void)
 	pthread_mutex_init(&g_nk_mu, NULL);
 	pthread_mutex_init(&g_ep_mu, NULL);
 	g_in_preload = 0;
+	__atomic_store_n(&g_cleaned_up, 0, __ATOMIC_RELEASE);
 	if (quiet) {
 		/* Quiescent fork: keep g_abi, the fd tables, and the epoll
 		 * tables. The runtime memory is intact in this copy. The
@@ -806,8 +817,10 @@ static void atfork_child(void)
 	 * inherited connection cannot be resumed blind in the fresh
 	 * runtime, so it keeps the kernel path for its whole life. */
 	memset(g_is_nk, 0, sizeof(g_is_nk));
+	memset(g_is_cand, 0, sizeof(g_is_cand));
 	memset(g_is_udp, 0, sizeof(g_is_udp));
 	memset(g_is_cand_udp, 0, sizeof(g_is_cand_udp));
+	memset(g_ep_has_nk, 0, sizeof(g_ep_has_nk));
 	memset(g_nk_to_pfd, 0, sizeof(g_nk_to_pfd));
 	memset(g_nk_refcnt, 0, sizeof(g_nk_refcnt));
 	memset(g_nk_rd_shutdown, 0, sizeof(g_nk_rd_shutdown));
@@ -836,6 +849,8 @@ static void atfork_child(void)
 __attribute__((destructor))
 static void preload_cleanup(void)
 {
+	if (__atomic_exchange_n(&g_cleaned_up, 1, __ATOMIC_ACQ_REL) != 0)
+		return;
 	g_in_preload = 1;
 	pthread_mutex_lock(&g_nk_mu);
 	if (g_abi != NULL) {
@@ -847,8 +862,10 @@ static void preload_cleanup(void)
 		g_null_fd = -1;
 	}
 	memset(g_is_nk, 0, sizeof(g_is_nk));
+	memset(g_is_cand, 0, sizeof(g_is_cand));
 	memset(g_is_udp, 0, sizeof(g_is_udp));
 	memset(g_is_cand_udp, 0, sizeof(g_is_cand_udp));
+	memset(g_ep_has_nk, 0, sizeof(g_ep_has_nk));
 	memset(g_nk_to_pfd, 0, sizeof(g_nk_to_pfd));
 	memset(g_nk_refcnt, 0, sizeof(g_nk_refcnt));
 	memset(g_nk_rd_shutdown, 0, sizeof(g_nk_rd_shutdown));
@@ -1254,6 +1271,7 @@ static void ep_remove_fd_all(int fd)
 				t->entries[slot].used = 0;
 				if (t->nk_fds > 0)
 					t->nk_fds--;
+				set_ep_has_nk(t->epfd, t->nk_fds);
 			}
 			while (t->max_slot >= 0 && !t->entries[t->max_slot].used)
 				t->max_slot--;
@@ -1290,6 +1308,7 @@ static void ep_drop_epfd(int epfd)
 			g_epolls[i].ready_tail = 0;
 			g_epolls[i].ready_count = 0;
 			g_epolls[i].used = 0;
+			set_ep_has_nk(epfd, 0);
 			g_epolls[i].epfd = -1;
 			g_epolls[i].kernel_fds = 0;
 			g_epolls[i].nk_fds = 0;
@@ -1386,6 +1405,7 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		if (free_slot > t->max_slot)
 			t->max_slot = free_slot;
 		t->nk_fds++;
+		set_ep_has_nk(t->epfd, t->nk_fds);
 		__atomic_fetch_add(&g_fds[fd].epoll_refs, 1, __ATOMIC_RELEASE);
 		if (g_abi && is_nk_fd(fd)) {
 			uint32_t cur = nk_epoll_ready(fd);
@@ -1432,6 +1452,7 @@ static int ep_ctl_nk(int epfd, int op, int fd, struct epoll_event *ev)
 		t->entries[match].used = 0;
 		if (t->nk_fds > 0)
 			t->nk_fds--;
+		set_ep_has_nk(t->epfd, t->nk_fds);
 		if (__atomic_load_n(&g_fds[fd].epoll_refs, __ATOMIC_RELAXED) > 0)
 			__atomic_fetch_sub(&g_fds[fd].epoll_refs, 1, __ATOMIC_RELEASE);
 		while (t->max_slot >= 0 && !t->entries[t->max_slot].used)
@@ -1580,6 +1601,7 @@ static void ep_migrate_promoted_fd_locked(int fd)
 			if (free_slot > t->max_slot)
 				t->max_slot = free_slot;
 			t->nk_fds++;
+			set_ep_has_nk(t->epfd, t->nk_fds);
 			__atomic_fetch_add(&g_fds[fd].epoll_refs, 1, __ATOMIC_RELEASE);
 			if (g_abi && is_nk_fd(fd)) {
 				uint32_t cur = nk_epoll_ready(fd);
@@ -1756,6 +1778,7 @@ static int promote_udp_fd_locked(int fd, const uint8_t *bind_ip16, int bind_is_v
 		g_max_nk_pfd = fd;
 	__atomic_store_n(&g_is_udp[fd], 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
 	note_tracked_fd(fd);
 	if (do_bind)
@@ -1787,6 +1810,7 @@ int socket(int domain, int type, int protocol)
 		g_fds[fd].nk_fd = -1;
 		__atomic_store_n(&g_is_udp[fd], is_udp ? 1 : 0, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_is_cand_udp[fd], is_udp ? 1 : 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_is_cand[fd], 1, __ATOMIC_RELEASE);
 		__atomic_store_n(&g_is_nk[fd], 0, __ATOMIC_RELEASE);
 		note_tracked_fd(fd);
 		pthread_mutex_unlock(&g_nk_mu);
@@ -1854,6 +1878,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 				/* Explicit non-target UDP port: demote to kernel. */
 				pthread_mutex_lock(&g_nk_mu);
 				g_fds[fd].is_candidate = 0;
+				__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 				__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
 				__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
 				pthread_mutex_unlock(&g_nk_mu);
@@ -1871,6 +1896,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 		if (rc == -EAFNOSUPPORT) {
 			pthread_mutex_lock(&g_nk_mu);
 			g_fds[fd].is_candidate = 0;
+			__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
 			pthread_mutex_unlock(&g_nk_mu);
@@ -1916,6 +1942,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 			 * kernel result instead of widening the bind. */
 			pthread_mutex_lock(&g_nk_mu);
 			g_fds[fd].is_candidate = 0;
+			__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 			pthread_mutex_unlock(&g_nk_mu);
 			return real_bind(fd, addr, addrlen);
 		}
@@ -1926,6 +1953,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	if (!port_is_target(port)) {
 		pthread_mutex_lock(&g_nk_mu);
 		g_fds[fd].is_candidate = 0;
+		__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 		pthread_mutex_unlock(&g_nk_mu);
 		return real_bind(fd, addr, addrlen);
 	}
@@ -1966,6 +1994,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 	}
 	if (fd > g_max_nk_pfd)
 		g_max_nk_pfd = fd;
+	__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
 	note_tracked_fd(fd);
 	pthread_mutex_unlock(&g_nk_mu);
@@ -2111,6 +2140,7 @@ static int connect_started_locked(int fd, int nk_fd, int fresh_nk,
 	}
 	if (fd > g_max_nk_pfd)
 		g_max_nk_pfd = fd;
+	__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_nk[fd], 1, __ATOMIC_RELEASE);
 	note_tracked_fd(fd);
 	pump_nk_locked();
@@ -2552,6 +2582,7 @@ static void nk_close_fd_slot(int fd)
 	uint8_t old_rep_cnt = g_fds[fd].replica_count;
 	memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
 	__atomic_store_n(&g_is_nk[fd], 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
 	if (old_nk >= 0 && old_nk < NK_MAX_NK_FDS) {
@@ -2600,6 +2631,7 @@ static void nk_register_dup(int oldfd, int newfd)
 			nk_close_fd_slot(newfd);
 		else {
 			memset(&g_fds[newfd], 0, sizeof(g_fds[newfd]));
+			__atomic_store_n(&g_is_cand[newfd], 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_is_udp[newfd], 0, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_is_cand_udp[newfd], 0, __ATOMIC_RELEASE);
 		}
@@ -2635,6 +2667,7 @@ static void nk_register_dup(int oldfd, int newfd)
 		g_max_nk_pfd = newfd;
 	__atomic_store_n(&g_is_udp[newfd], g_fds[newfd].is_udp, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_cand_udp[newfd], 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_is_cand[newfd], 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_is_nk[newfd], 1, __ATOMIC_RELEASE);
 	note_tracked_fd(newfd);
 	pthread_mutex_unlock(&g_nk_mu);
@@ -2718,6 +2751,7 @@ int close(int fd)
 			pthread_mutex_lock(&g_nk_mu);
 			if (!g_fds[fd].is_nk) {
 				memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
+				__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 				__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
 				__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
 			}
@@ -2800,6 +2834,7 @@ int close_range(unsigned int first, unsigned int last, int flags)
 				pthread_mutex_lock(&g_nk_mu);
 				if (!g_fds[fd].is_nk) {
 					memset(&g_fds[fd], 0, sizeof(g_fds[fd]));
+					__atomic_store_n(&g_is_cand[fd], 0, __ATOMIC_RELEASE);
 					__atomic_store_n(&g_is_udp[fd], 0, __ATOMIC_RELEASE);
 					__atomic_store_n(&g_is_cand_udp[fd], 0, __ATOMIC_RELEASE);
 				}
@@ -5295,5 +5330,29 @@ void netkraft_preload_config_diag(int *enabled, int *port_count, int *target_cou
 		*target_count = (int) g_target_count;
 	if (spin_us)
 		*spin_us = g_spin_us;
+}
+
+/* SUD lifecycle and lock-free fast-table exports [Ticket ed3f9b85f5]. */
+int netkraft_preload_ensure_init(void)
+{
+	ensure_init();
+	return g_enabled;
+}
+
+void netkraft_preload_shutdown(void)
+{
+	preload_cleanup();
+}
+
+void netkraft_preload_get_fast_tables(struct nk_preload_fast_tables *out)
+{
+	if (!out)
+		return;
+	out->enabled = &g_enabled;
+	out->is_nk = g_is_nk;
+	out->is_cand = g_is_cand;
+	out->ep_has_nk = g_ep_has_nk;
+	out->max_tracked_fd = &g_max_tracked_fd;
+	out->max_fds = NK_MAX_FDS;
 }
 
