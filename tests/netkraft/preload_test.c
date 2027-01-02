@@ -1225,9 +1225,10 @@ static void test_sockopt_transparency(int lfd)
  * quiescent: the child keeps the runtime and drives it inline from
  * its own syscalls. The child pins the live-child contract: an
  * in-policy dial answers in the child, an inherited promoted fd
- * stays accelerated, and plain fds keep working. The contended
- * case, where the child marks the runtime dead, keeps the ENODEV
- * contract and is stress-pinned separately (ticket 7b3d5d4676).
+ * stays accelerated, and plain fds keep working. The contended case,
+ * where the child drops the runtime reference, demotes the inherited
+ * fds, and re-registers on its next call, is stress-pinned separately
+ * (tickets 7b3d5d4676 and 3db3c94128).
  *
  * In the child an alarm(2) makes any hang a loud failure: the default
  * SIGALRM action kills the child, the parent sees a signal death, and
@@ -1698,16 +1699,36 @@ static void test_fork_quiescent_accept(int lfd)
 	}
 }
 
-/* Contended fork stress pin (ticket 7b3d5d4676).
+/* Contended fork stress pin (tickets 7b3d5d4676 and 3db3c94128).
  *
- * A worker hammers data-path shim calls, so most forks race a held
- * mutex and take the dead-child contract; a fork that lands between
- * calls takes the live-child contract. Both are correct here, so this
- * pin checks safety only, not an errno. Every child makes one shim
- * call and exits. Each child carries its own alarm, the parent reaps
- * each child within a timeout, and no child may die by signal: that
- * would mean a fork left the child blocked on a mutex a parent thread
- * held. */
+ * A browser-like churn profile: four workers hammer data-path shim
+ * calls on live policy pairs and one churner promotes and closes
+ * sockets on a policy port. A fork therefore races a held mutex most
+ * of the time, like a Chrome zygote that forks renderers while the
+ * parent serves traffic.
+ *
+ * Every child reports by exit code. It reads netkraft_preload_nk_fd
+ * (lfd) to learn its class: an inherited promoted listener survives
+ * only in a quiescent child. A quiet child keeps today's contract and
+ * exits at once: it shares the parent's device wire, so opening new
+ * dials there would race the parent's stack. A contended child opens
+ * a NEW socket and must promote it on its fresh private runtime:
+ * bind on a policy port, listen, self-dial, and echo a
+ * byte both ways (ticket 3db3c94128, the hard assertion). Codes:
+ * 0 = contended child, re-registered and echoed. 3 = quiescent child,
+ * kept live; it checks the inherited promotion and exits at once.
+ * Failures: 21 socket, 22 bind with ENODEV,
+ * 23 bind with another errno, 24 bound but not promoted, 25 listen,
+ * 26 connect answers a hard error, 40 dial poll timeout, 41 SO_ERROR
+ * read fails, 100+errno the dial itself failed, 27 accept, 28 echo.
+ * The parent counts the classes, fails on any failure code, and pins
+ * that at least one contended child re-registered. A hang is loud:
+ * each child carries an alarm. */
+#define NK_STRESS_ROUNDS 50
+#define NK_STRESS_HAMMERS 4
+#define NK_STRESS_CHILD_PORT 3001
+#define NK_STRESS_CHURN_PORT 3005
+
 static atomic_int g_race_stop = 0;
 
 static void *race_hammer_worker(void *arg)
@@ -1721,7 +1742,320 @@ static void *race_hammer_worker(void *arg)
 	return NULL;
 }
 
-static void test_fork_contended_stress(int lfd)
+/* Churn: promote fresh sockets on a policy port and drop them, the
+ * way a browser opens and closes connections constantly. */
+static void *race_churn_worker(void *arg)
+{
+	(void)arg;
+	while (!atomic_load_explicit(&g_race_stop, memory_order_acquire)) {
+		int fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0)
+			break;
+		struct sockaddr_in sa = {0};
+		sa.sin_family = AF_INET;
+		sa.sin_addr.s_addr = htonl(INADDR_ANY);
+		sa.sin_port = htons(NK_STRESS_CHURN_PORT);
+		(void)bind(fd, (struct sockaddr *)&sa, sizeof(sa));
+		close(fd);
+		usleep(200);
+	}
+	return NULL;
+}
+
+/* One contended-fork child: classify, then prove a NEW socket
+ * promotes and carries bytes. Runs in both the env-path stress and
+ * the config-path child. */
+
+static int g_child_demoted = -1;
+
+/* Mirror of the runtime stats ABI (src/netkraft/plat/host/shard_runtime.d).
+ * preload_test.c keeps its zero NetKraft-header rule, so the layout is
+ * hand-copied. The runtime pins the sizes in its own unittests. */
+struct dbg_shard {
+	uint64_t rx, tx, mis, timer, wake;
+	uint32_t act_tcp, act_udp, tw, rxpend, txpend, freef,
+	    zc, csum, inval, rxfull;
+};
+struct dbg_stats {
+	uint64_t magic; uint32_t ver, ssz;
+	uint64_t seq, pid, up; uint32_t be, sh, rb, mtu, cc, fl;
+	struct dbg_shard shards[16];
+};
+
+/* Dump the child runtime's own counters, then exit with the pin code.
+ * The counters say which leg stalled: rx=0 means the fresh device
+ * never drained, txpend>0 means TX held, and a stalled act_tcp with
+ * flowing frames means the handshake did not close. */
+static void child_fail(const char *leg, int code, int err)
+{
+	struct dbg_stats ds;
+	int (*gs)(void *) = dlsym(RTLD_DEFAULT, "netkraft_host_get_stats");
+	if (gs != NULL && gs(&ds) == 0)
+		fprintf(stderr,
+		        "preload_test: ticket 3db3c94128: contended child stall at %s errno=%d code=%d demoted=%d up=%llu rx=%llu tx=%llu timer=%llu wake=%llu act_tcp=%u rxpend=%u txpend=%u\n",
+		        leg, err, code, g_child_demoted, (unsigned long long)ds.up,
+		        (unsigned long long)ds.shards[0].rx,
+		        (unsigned long long)ds.shards[0].tx,
+		        (unsigned long long)ds.shards[0].timer,
+		        (unsigned long long)ds.shards[0].wake,
+		        ds.shards[0].act_tcp, ds.shards[0].rxpend,
+		        ds.shards[0].txpend);
+	else
+		fprintf(stderr,
+		        "preload_test: ticket 3db3c94128: contended child stall at %s errno=%d code=%d (no stats)\n",
+		        leg, err, code);
+	_exit(code);
+}
+
+static void contended_child_body(int lfd, const char *lipstr, uint16_t cport)
+{
+	signal(SIGALRM, SIG_DFL);
+	signal(SIGPIPE, SIG_IGN);
+	alarm(10);
+	int (*sym_nk_fd)(int) = dlsym(RTLD_DEFAULT, "netkraft_preload_nk_fd");
+	if (sym_nk_fd == NULL)
+		_exit(29);
+	int demoted = sym_nk_fd(lfd) < 0;
+	g_child_demoted = demoted;
+	if (!demoted) {
+		/* Quiescent fork: the child keeps the inherited runtime, and
+		 * that runtime shares the parent's device wire. Under this
+		 * stress the parent keeps serving traffic, so a new dial in
+		 * a quiet child would race the parent's stack on the same
+		 * wire, which is outside the quiet contract of ticket
+		 * 7b3d5d4676. The check here is that the fork kept the
+		 * inherited promotion: a demoted child reports -1 above. */
+		alarm(0);
+		_exit(3);
+	}
+	/* Contended fork: the fresh runtime owns a private device wire.
+	 * A new socket must promote on it and carry bytes. */
+	int nfd = socket(AF_INET, SOCK_STREAM, 0);
+	if (nfd < 0)
+		child_fail("socket", 21, errno);
+	int yes = 1;
+	(void)setsockopt(nfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa.sin_port = htons(cport);
+	errno = 0;
+	if (bind(nfd, (struct sockaddr *)&sa, sizeof(sa)) != 0)
+		child_fail("bind", errno == ENODEV ? 22 : 23, errno);
+	if (sym_nk_fd(nfd) < 0)
+		child_fail("promote", 24, 0); /* bound but no fresh runtime answered */
+	if (listen(nfd, 8) != 0)
+		child_fail("listen", 25, errno);
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	if (cfd < 0)
+		child_fail("socket2", 21, errno);
+	struct sockaddr_in dst = {0};
+	dst.sin_family = AF_INET;
+	dst.sin_port = htons(cport);
+	inet_pton(AF_INET, lipstr, &dst.sin_addr);
+	if (connect(cfd, (struct sockaddr *)&dst, sizeof(dst)) != 0
+	    && errno != EINPROGRESS)
+		child_fail("connect", 26, errno);
+	struct pollfd wp = { .fd = cfd, .events = POLLOUT };
+	if (poll(&wp, 1, 2000) != 1 || !(wp.revents & POLLOUT)) {
+		int se = 0;
+		socklen_t sel2 = sizeof(se);
+		(void)getsockopt(cfd, SOL_SOCKET, SO_ERROR, &se, &sel2);
+		child_fail("dial-poll", se == 0 ? 40 : 100 + se, wp.revents);
+	}
+	int soerr = 0;
+	socklen_t sl = sizeof(soerr);
+	if (getsockopt(cfd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0)
+		child_fail("so-error-read", 41, errno);
+	if (soerr != 0)
+		child_fail("dial", 100 + soerr, soerr);
+	int afd = -1;
+	for (int i = 0; i < 500 && afd < 0; i++) {
+		afd = accept(nfd, NULL, NULL);
+		if (afd < 0)
+			usleep(2000);
+	}
+	if (afd < 0)
+		child_fail("accept", 27, errno);
+	/* Echo one byte each way. Every attempt is one shim call, so each
+	 * retry also pumps the fresh runtime. A fresh non-blocking conn
+	 * may answer the first send with EAGAIN, like the kernel does, so
+	 * retry. Never retransmit: each byte goes exactly once. */
+	int sent_r = 0, rerr = 0;
+	char rb = 0;
+	for (int i = 0; i < 1000 && rb != 'R'; i++) {
+		if (!sent_r && send(cfd, "R", 1, MSG_DONTWAIT) > 0)
+			sent_r = 1;
+		if (!sent_r)
+			rerr = errno;
+		(void)recv(afd, &rb, 1, MSG_DONTWAIT);
+		if (rb != 'R')
+			usleep(2000);
+	}
+	if (rb != 'R')
+		child_fail(sent_r ? "echo-in" : "echo-send", 28, rerr);
+	int sent_p = 0, perr = 0;
+	char pb = 0;
+	for (int i = 0; i < 1000 && pb != 'P'; i++) {
+		if (!sent_p && send(afd, "P", 1, MSG_DONTWAIT) > 0)
+			sent_p = 1;
+		if (!sent_p)
+			perr = errno;
+		(void)recv(cfd, &pb, 1, MSG_DONTWAIT);
+		if (pb != 'P')
+			usleep(2000);
+	}
+	if (pb != 'P')
+		child_fail(sent_p ? "echo-out" : "echo-send2", 28, perr);
+	(void)close(cfd);
+	(void)close(afd);
+	(void)close(nfd);
+	alarm(0);
+	_exit(demoted ? 0 : 3);
+}
+
+/* Reap one stress child with a bounded wait: no child may block on a
+ * mutex a parent thread held at fork time. Returns the exit code, or
+ * -1 for a timeout or signal death, which fails the pin loudly. */
+static int reap_stress_child(pid_t kid)
+{
+	int st = 0;
+	int rc = 0;
+	for (int i = 0; i < 300 && rc != kid; i++) {
+		rc = waitpid(kid, &st, WNOHANG);
+		if (rc != kid)
+			usleep(10000);
+	}
+	if (rc != kid) {
+		kill(kid, SIGKILL);
+		assert(waitpid(kid, &st, 0) == kid);
+		fprintf(stderr,
+		        "preload_test: ticket 3db3c94128: contended child hung\n");
+		return -1;
+	}
+	if (!WIFEXITED(st)) {
+		fprintf(stderr,
+		        "preload_test: ticket 3db3c94128: contended child died by signal=%d\n",
+		        WTERMSIG(st));
+		return -1;
+	}
+	return WEXITSTATUS(st);
+}
+
+/* Config-path twin of the contended pin (ticket 3db3c94128). The JSON
+ * config lands runtime init on ensure_config_runtime, so a demoted
+ * child must re-run that late hook to get policy and a fresh runtime.
+ * The parent writes a flat JSON file, re-execs this binary on it, and
+ * waits for the child to drive the pin below. The child must promote
+ * at activation and after a contended fork. A failed child exits loud
+ * through the parent assert. */
+static void run_rereg_config_child(char **argv)
+{
+	char path[] = "/tmp/nk-fork-rereg-XXXXXX";
+	int fd = mkstemp(path);
+	assert(fd >= 0);
+	const char *json = "{\"backend\": \"loopback\", \"ports\": [3010, 3011],"
+	                   " \"connect_targets\": [\"10.88.0.0/24\"], \"spin_us\": 42}";
+	assert(write(fd, json, strlen(json)) == (ssize_t)strlen(json));
+	assert(close(fd) == 0);
+
+	pid_t kid = fork();
+	assert(kid >= 0);
+	if (kid == 0) {
+		if (setenv("NETKRAFT_CONFIG", path, 1) != 0
+		    || setenv("NETKRAFT_TEST_REREG_CONFIG", "1", 1) != 0
+		    || unsetenv("NETKRAFT_BACKEND") != 0
+		    || unsetenv("NETKRAFT_PORTS") != 0
+		    || unsetenv("NETKRAFT_CONNECT_TARGETS") != 0
+		    || unsetenv("NETKRAFT_QUEUES") != 0
+		    || unsetenv("NETKRAFT_IP6") != 0
+		    || unsetenv("NETKRAFT_CONNECT_TIMEOUT_MS") != 0)
+			_exit(126);
+		execv("/proc/self/exe", argv);
+		_exit(127); /* exec failed: loud failure for the parent */
+	}
+	int st = 0;
+	assert(waitpid(kid, &st, 0) == kid);
+	unlink(path);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		fprintf(stderr,
+		        "preload_test: ticket 3db3c94128: config-path rereg child failed: status=%d exited=%d code=%d signal=%d\n",
+		        st, WIFEXITED(st),
+		        WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+		        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+		assert(0);
+	}
+}
+
+/* Runs inside the re-execed child. NETKRAFT_CONFIG alone must activate
+ * the shim: bind on a file port promotes, a self-dial echoes, then the
+ * child contends its own forks. Every grandchild must re-register like
+ * a stress child in the env path: re-read the file policy, start a
+ * fresh runtime, and promote a new socket on file port 3011. */
+static void test_rereg_config_child(void)
+{
+	int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	assert(lfd >= 0);
+	int yes = 1;
+	assert(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0);
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa.sin_port = htons(3010);
+	assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	int (*sym_nk_fd)(int) = dlsym(RTLD_DEFAULT, "netkraft_preload_nk_fd");
+	assert(sym_nk_fd != NULL);
+	assert(sym_nk_fd(lfd) >= 0); /* file policy promoted this bind */
+	assert(listen(lfd, 8) == 0);
+
+	/* Own the pair by hand: open_policy_pair hardcodes port 3000, and
+	 * this child's listener lives on file port 3010. */
+	int cfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(cfd >= 0);
+	assert(dial(cfd, "10.88.0.2", 3010) == 0);
+	int afd = -1;
+	for (int i = 0; i < 100 && afd < 0; i++) {
+		afd = accept(lfd, NULL, NULL);
+		if (afd < 0)
+			usleep(2000);
+	}
+	assert(afd >= 0);
+	pthread_t th;
+	atomic_store_explicit(&g_race_stop, 0, memory_order_release);
+	assert(pthread_create(&th, NULL, race_hammer_worker,
+	                      (void *)(intptr_t)cfd) == 0);
+	usleep(30000); /* let the hammer saturate the shim locks */
+
+	int demoted_ok = 0;
+	int quiet_ok = 0;
+	for (int round = 0; round < 10; round++) {
+		pid_t kid = fork();
+		assert(kid >= 0);
+		if (kid == 0)
+			contended_child_body(lfd, "10.88.0.2", 3011);
+		int code = reap_stress_child(kid);
+		if (code == 0)
+			demoted_ok++;
+		else if (code == 3)
+			quiet_ok++;
+		else {
+			fprintf(stderr,
+			        "preload_test: ticket 3db3c94128: config-path grandchild failed at round %d: code=%d\n",
+			        round, code);
+			assert(0);
+		}
+	}
+	atomic_store_explicit(&g_race_stop, 1, memory_order_release);
+	assert(pthread_join(th, NULL) == 0);
+	assert(demoted_ok >= 1);
+	assert(close(cfd) == 0);
+	assert(close(afd) == 0);
+	assert(close(lfd) == 0);
+	printf("preload_test: ticket 3db3c94128: config-path rereg child PASS (demoted_ok=%d quiet_ok=%d)\n",
+	       demoted_ok, quiet_ok);
+}
+
+static void test_fork_contended_stress(int lfd, char **argv)
 {
 	if (!getenv("NETKRAFT_BACKEND") || !getenv("NETKRAFT_CONNECT_TARGETS"))
 		return;
@@ -1732,54 +2066,63 @@ static void test_fork_contended_stress(int lfd)
 	char lipstr[64];
 	assert(inet_ntop(AF_INET, &lip.sin_addr, lipstr, sizeof(lipstr)) != NULL);
 
-	int cfd = -1, afd = -1;
-	open_policy_pair(lfd, lipstr, &cfd, &afd);
+	/* Parent runtime state at stress start, for reading a child stall
+	 * dump against. A stall whose counters match the parent view means
+	 * the child drove the inherited runtime, not a fresh one. */
+	struct dbg_stats pds;
+	int (*pgs)(void *) = dlsym(RTLD_DEFAULT, "netkraft_host_get_stats");
+	if (pgs != NULL && pgs(&pds) == 0)
+		fprintf(stderr,
+		        "preload_test: ticket 3db3c94128: parent runtime at stress start: up=%llu act_tcp=%u\n",
+		        (unsigned long long)pds.up, pds.shards[0].act_tcp);
 
-	pthread_t th;
+	int hcfd[NK_STRESS_HAMMERS], hadfd[NK_STRESS_HAMMERS];
+	for (int i = 0; i < NK_STRESS_HAMMERS; i++)
+		open_policy_pair(lfd, lipstr, &hcfd[i], &hadfd[i]);
+
+	pthread_t th[NK_STRESS_HAMMERS + 1];
 	atomic_store_explicit(&g_race_stop, 0, memory_order_release);
-	assert(pthread_create(&th, NULL, race_hammer_worker,
-	                      (void *)(intptr_t)cfd) == 0);
-	for (int round = 0; round < 50; round++) {
+	for (int i = 0; i < NK_STRESS_HAMMERS; i++)
+		assert(pthread_create(&th[i], NULL, race_hammer_worker,
+		                      (void *)(intptr_t)hcfd[i]) == 0);
+	assert(pthread_create(&th[NK_STRESS_HAMMERS], NULL, race_churn_worker,
+	                      NULL) == 0);
+
+	int demoted_ok = 0;
+	int quiet_ok = 0;
+	for (int round = 0; round < NK_STRESS_ROUNDS; round++) {
 		pid_t kid = fork();
 		assert(kid >= 0);
-		if (kid == 0) {
-			signal(SIGALRM, SIG_DFL);
-			alarm(5);
-			char b = 0;
-			ssize_t rr = read(lfd, &b, 1);
-			(void)rr;
-			alarm(0);
-			_exit(0);
-		}
-		int st = 0;
-		int rc = 0;
-		for (int i = 0; i < 300 && rc != kid; i++) {
-			rc = waitpid(kid, &st, WNOHANG);
-			if (rc != kid)
-				usleep(10000);
-		}
-		if (rc != kid) {
-			kill(kid, SIGKILL);
-			assert(waitpid(kid, &st, 0) == kid);
+		if (kid == 0)
+			contended_child_body(lfd, lipstr, NK_STRESS_CHILD_PORT);
+		int code = reap_stress_child(kid);
+		if (code == 0)
+			demoted_ok++;
+		else if (code == 3)
+			quiet_ok++;
+		else {
 			fprintf(stderr,
-			        "preload_test: ticket 7b3d5d4676: contended child hung at round %d\n",
-			        round);
-			assert(0);
-		}
-		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-			fprintf(stderr,
-			        "preload_test: ticket 7b3d5d4676: contended child misbehaved: round=%d status=%d exited=%d code=%d signal=%d\n",
-			        round, st, WIFEXITED(st),
-			        WIFEXITED(st) ? WEXITSTATUS(st) : -1,
-			        WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+			        "preload_test: ticket 3db3c94128: contended child failed at round %d: code=%d\n",
+			        round, code);
 			assert(0);
 		}
 	}
-	atomic_store_explicit(&g_race_stop, 1, memory_order_release);
-	assert(pthread_join(th, NULL) == 0);
+	fprintf(stderr,
+	        "preload_test: ticket 3db3c94128: contended fork stress: demoted_ok=%d quiet_ok=%d rounds=%d\n",
+	        demoted_ok, quiet_ok, NK_STRESS_ROUNDS);
+	/* Measurement + hard assertion: the churn profile must actually
+	 * contend, and at least one contended child must have promoted a
+	 * new socket and echoed on it. Before ticket 3db3c94128 every
+	 * demoted child here answered bind() with ENODEV and hit code 22. */
+	assert(demoted_ok >= 1);
 
-	assert(close(cfd) == 0);
-	assert(close(afd) == 0);
+	atomic_store_explicit(&g_race_stop, 1, memory_order_release);
+	for (int i = 0; i <= NK_STRESS_HAMMERS; i++)
+		assert(pthread_join(th[i], NULL) == 0);
+	for (int i = 0; i < NK_STRESS_HAMMERS; i++) {
+		assert(close(hcfd[i]) == 0);
+		assert(close(hadfd[i]) == 0);
+	}
 	/* Drain the backlog so later checks see no pending connection. */
 	for (;;) {
 		int x = accept(lfd, NULL, NULL);
@@ -1787,6 +2130,10 @@ static void test_fork_contended_stress(int lfd)
 			break;
 		close(x);
 	}
+
+	/* Same pin on the JSON config path: re-exec a child that starts
+	 * only from NETKRAFT_CONFIG, then contend and fork under it. */
+	run_rereg_config_child(argv);
 }
 
 /* Multi-queue pin (ticket 81b723273a). Runs only when the harness sets
@@ -1959,6 +2306,12 @@ int main(int argc, char **argv)
 		test_ipv6_policy_child();
 		return 0;
 	}
+	/* Selected by run_rereg_config_child in the re-execed child
+	 * (ticket 3db3c94128). */
+	if (getenv("NETKRAFT_TEST_REREG_CONFIG")) {
+		test_rereg_config_child();
+		return 0;
+	}
 	/* Selected by the Makefile true-IPv6 dial stage (ticket
 	 * ee381e295a). */
 	if (getenv("NETKRAFT_TEST_V6_DIAL")) {
@@ -2063,9 +2416,10 @@ int main(int argc, char **argv)
 	 * listener, like an nginx worker (ticket 7b3d5d4676). */
 	test_fork_quiescent_accept(lfd);
 
-	/* Contended fork stress: no child may block or die by signal
-	 * (ticket 7b3d5d4676). */
-	test_fork_contended_stress(lfd);
+	/* Contended fork stress: every child reports by exit code, and a
+	 * contended child must re-register and promote a new socket
+	 * (tickets 7b3d5d4676 and 3db3c94128). */
+	test_fork_contended_stress(lfd, argv);
 
 	/* Register both the kernel pipe and TCP listener in one epoll instance. */
 	int ep = epoll_create1(EPOLL_CLOEXEC);

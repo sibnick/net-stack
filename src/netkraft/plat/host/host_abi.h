@@ -112,6 +112,18 @@ struct netkraft_host_config_policy {
 
 const struct netkraft_host_config_policy *netkraft_host_config_policy(void);
 
+/* Drops the inherited runtime reference in the child of a forked process
+ * (ticket 3db3c94128). A fork copies the runtime tables but no thread
+ * that services them, so no shutdown may run against the copy. Call
+ * this in the child before any other host call. It clears the runtime
+ * singleton, the config-file state, and the FFM registry state without
+ * touching the inherited memory, so netkraft_host_init_from_env() can
+ * build and register a fresh runtime in the child. The export performs
+ * module stores only: no lock, no malloc, no syscall. Added for ticket
+ * 3db3c94128. This host lifecycle export is additive: it does not
+ * change struct netkraft_ffm_abi or any FFM slot. */
+void netkraft_host_forget_runtime(void);
+
 /* Runtime telemetry ABI (seqlock-guarded shared-memory compatible). */
 #define NK_HOST_STATS_MAGIC      0x4E4B535441543031ULL /* "NKSTAT01" */
 #define NK_HOST_STATS_VERSION    1u
