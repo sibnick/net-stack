@@ -49,6 +49,10 @@ SHARED_TARGET := $(BUILD_DIR)/libnetkraft.so
 SHARED_TEST_BIN := $(BUILD_DIR)/netkraft_shared_test
 PRELOAD_SRC := src/netkraft/plat/host/preload.c
 PRELOAD_TARGET := $(BUILD_DIR)/libnetkraft_preload.so
+SUD_LIB_TARGET := $(BUILD_DIR)/libnetkraft_sud.so
+NETKRAFT_RUN_BIN := $(BUILD_DIR)/netkraft-run
+SUD_STATIC_EXEC := $(BUILD_DIR)/netkraft_sud_static_exec
+SUD_STATIC_PIE := $(BUILD_DIR)/netkraft_sud_static_pie
 PRELOAD_TEST_BIN := $(BUILD_DIR)/netkraft_preload_test
 PRELOAD_MQ_ECHO_BIN := $(BUILD_DIR)/netkraft_preload_mq_echo
 AF_XDP_VETH_BIN := $(BUILD_DIR)/netkraft_af_xdp_veth
@@ -105,7 +109,7 @@ IPV6_LEM_SRCS := $(wildcard spec/ipv6/*.lem)
 AST_SPECS   := spec/ast/protocol_ir.json spec/ast/synthesis_ir.json spec/ast/synth_data.d
 IPV6_AST_SPECS := spec/ast/ipv6_ir.json spec/ast/ipv6_synth_data.d
 
-.PHONY: all shared preload test-preload test-preload-tsan test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test-raw-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite test-curl-suite test-http3-e2e host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release pgo-train pgo-build pgo-store clean
+.PHONY: all shared preload netkraft-run test-sud test-preload test-preload-tsan test-shared test-host-ffm host-xdp test-xdp-veth xdp-bpf test-xdp-steer test-netlink-netns test-raw-veth test test-hygiene test-meta test-spec test-reference test-packetref test-netsem-replay test-packet-replay test-rfc-vectors test-ipv6 test-sharding test-sharding-tsan test-tsan test-asan test-flat-equiv test-offload test-ddos-flood test-security-spec conformance conformance-external test-lem test-qemu-host lem-parser spec-ast unikraft test-unikraft test-qemu test-qemu-smp test-qemu-ddos test-qemu-ipv6 test-tapnet tapnet-bin test-packetdrill test-tcpreq test-scapy test-scapy-v6 test-packetdrill-v6 test-fuzz test-fuzz-asan test-qemu-tap test-nginx-suite test-curl-suite test-http3-e2e host test-host test-tfb-ena bench-checkedint e2e-fast e2e-full e2e-release pgo-train pgo-build pgo-store clean
 
 all: $(LIB_TARGET)
 
@@ -554,12 +558,46 @@ test-preload: $(PRELOAD_TARGET) tests/netkraft/preload_test.c
 		echo "SKIP test-preload UDP raw veth stage (unshare -Urn unavailable)"; \
 	fi
 
-test-preload-tsan: $(SHARED_TARGET) $(PRELOAD_SRC) tests/netkraft/preload_test.c tests/netkraft/preload_tsan.supp src/netkraft/plat/host/host_abi.h src/netkraft/ffm/ffm_abi.h
+test-preload-tsan: $(SHARED_TARGET) $(PRELOAD_SRC) tests/netkraft/preload_test.c tests/netkraft/preload_tsan.supp src/netkraft/plat/host/host_abi.h src/netkraft/ffm/ffm_abi.h src/netkraft/plat/host/preload_sud.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=c17 -O1 -g -fPIC -shared -fsanitize=thread -Wall -Wextra -Werror -Isrc $(PRELOAD_SRC) -L$(BUILD_DIR) -lnetkraft -Wl,-rpath,'$$ORIGIN' -ldl -lpthread -o $(BUILD_DIR)/libnetkraft_preload_tsan.so
 	$(CC) -std=c17 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -pthread tests/netkraft/preload_test.c -o $(BUILD_DIR)/netkraft_preload_test_tsan
 	TSAN_OPTIONS="halt_on_error=1 suppressions=tests/netkraft/preload_tsan.supp" setarch $$(uname -m) -R env LD_PRELOAD=$(abspath $(BUILD_DIR)/libnetkraft_preload_tsan.so) NETKRAFT_BACKEND=loopback NETKRAFT_PORTS=3000,3001 $(BUILD_DIR)/netkraft_preload_test_tsan
 	TSAN_OPTIONS="halt_on_error=1 suppressions=tests/netkraft/preload_tsan.supp" setarch $$(uname -m) -R env LD_PRELOAD=$(abspath $(BUILD_DIR)/libnetkraft_preload_tsan.so) NETKRAFT_BACKEND=loopback NETKRAFT_UDP_PORTS=5300 NETKRAFT_UDP_TARGETS=10.88.0.0/24 NETKRAFT_TEST_UDP=1 $(BUILD_DIR)/netkraft_preload_test_tsan
+
+# Bare Linux SYSCALL_USER_DISPATCH launcher for Go ELFs [Ticket ed3f9b85f5].
+$(BUILD_DIR)/sud_asm.o: src/netkraft/plat/host/sud_asm.S
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -c $< -o $@
+
+$(BUILD_DIR)/sud_trap.o: src/netkraft/plat/host/sud_trap.c src/netkraft/plat/host/sud_internal.h src/netkraft/plat/host/preload_sud.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O2 -fPIC -fno-stack-protector -Wall -Wextra -Werror -Isrc -c $< -o $@
+
+$(BUILD_DIR)/sud_worker.o: src/netkraft/plat/host/sud_worker.c src/netkraft/plat/host/sud_internal.h src/netkraft/plat/host/preload_sud.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O2 -fPIC -Wall -Wextra -Werror -Isrc -c $< -o $@
+
+$(SUD_LIB_TARGET): $(PRELOAD_TARGET) $(BUILD_DIR)/sud_asm.o $(BUILD_DIR)/sud_trap.o $(BUILD_DIR)/sud_worker.o
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -shared -Wl,-z,now -Wl,-soname,libnetkraft_sud.so $(BUILD_DIR)/sud_asm.o $(BUILD_DIR)/sud_trap.o $(BUILD_DIR)/sud_worker.o -L$(BUILD_DIR) -lnetkraft_preload -lnetkraft -Wl,-rpath,'$$ORIGIN' -ldl -lpthread -o $@
+
+$(NETKRAFT_RUN_BIN): $(SUD_LIB_TARGET) src/netkraft/plat/host/netkraft_run.c src/netkraft/plat/host/sud_internal.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O2 -fPIE -pie -Wall -Wextra -Werror -Isrc src/netkraft/plat/host/netkraft_run.c -L$(BUILD_DIR) -lnetkraft_sud -lnetkraft_preload -lnetkraft -Wl,-rpath,'$$ORIGIN' -ldl -lpthread -o $@
+
+netkraft-run: $(NETKRAFT_RUN_BIN)
+
+$(SUD_STATIC_EXEC): tests/netkraft/sud_static_test.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O2 -static -no-pie -Wall -Wextra -Werror $< -o $@
+
+$(SUD_STATIC_PIE): tests/netkraft/sud_static_test.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c17 -O2 -static-pie -Wall -Wextra -Werror $< -o $@
+
+test-sud: $(NETKRAFT_RUN_BIN) $(SUD_STATIC_EXEC) $(SUD_STATIC_PIE) tests/netkraft/sud_e2e.sh
+	bash tests/netkraft/sud_e2e.sh
 
 # Hermetic Linux netns + veth AF_XDP integration test (ticket a4707b49e4).
 $(AF_XDP_VETH_BIN): $(SRCS) tests/netkraft/af_xdp_veth.d
