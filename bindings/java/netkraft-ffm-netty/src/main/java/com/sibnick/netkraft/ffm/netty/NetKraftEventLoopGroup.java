@@ -65,6 +65,11 @@ public final class NetKraftEventLoopGroup extends MultiThreadIoEventLoopGroup {
             if (s >= 0 && s < shardLoops.length) {
                 return shardLoops[s].register(channel);
             }
+        } else if (channel instanceof NetKraftDatagramChannel dch) {
+            int s = dch.shardId();
+            if (s >= 0 && s < shardLoops.length) {
+                return shardLoops[s].register(channel);
+            }
         } else if (channel instanceof NetKraftServerChannel && shardLoops.length > 0) {
             return shardLoops[0].register(channel);
         }
@@ -76,6 +81,11 @@ public final class NetKraftEventLoopGroup extends MultiThreadIoEventLoopGroup {
         Channel channel = promise.channel();
         if (channel instanceof NetKraftSocketChannel ch) {
             int s = ch.shardId();
+            if (s >= 0 && s < shardLoops.length) {
+                return shardLoops[s].register(promise);
+            }
+        } else if (channel instanceof NetKraftDatagramChannel dch) {
+            int s = dch.shardId();
             if (s >= 0 && s < shardLoops.length) {
                 return shardLoops[s].register(promise);
             }

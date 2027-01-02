@@ -36,7 +36,7 @@ public final class NetKraftFfm {
     public static final int V4_FN_COUNT = 24;
     public static final int V5_FN_COUNT = 28;
     public static final int V6_FN_COUNT = 29;
-    /** v7 appends UDP slots 29..35. The Java binding does not call them yet. */
+    /** v7 appends UDP slots 29..35. */
     public static final int V7_FN_COUNT = 36;
     /** v8 appends connect6 and localAddr6 in slots 36..37. */
     public static final int V8_FN_COUNT = 38;
@@ -48,6 +48,31 @@ public final class NetKraftFfm {
     public static final int V6_STRUCT_SIZE = HEADER_BYTES + V6_FN_COUNT * 8;
     public static final int V7_STRUCT_SIZE = HEADER_BYTES + V7_FN_COUNT * 8;
     public static final int V8_STRUCT_SIZE = HEADER_BYTES + V8_FN_COUNT * 8;
+
+    /** struct nk_udp_meta size and field offsets (matching ffm_abi.h). */
+    public static final int UDP_META_SIZE = 48;
+    public static final long UDP_META_OFF_IS_IPV6 = 0L;
+    public static final long UDP_META_OFF_TOS = 1L;
+    public static final long UDP_META_OFF_TTL = 2L;
+    public static final long UDP_META_OFF_FLAGS = 3L;
+    public static final long UDP_META_OFF_PEER_PORT = 4L;
+    public static final long UDP_META_OFF_LOCAL_PORT = 6L;
+    public static final long UDP_META_OFF_PEER_IP = 8L;
+    public static final long UDP_META_OFF_LOCAL_IP = 24L;
+    public static final long UDP_META_OFF_ORIG_LEN = 40L;
+
+    /** nk_udp_meta.flags bits (matching ffm_abi.h). */
+    public static final int UDP_META_TRUNC = 1;
+    public static final int UDP_META_PEEK = 2;
+    public static final int UDP_META_BYPASS_PMTU = 4;
+    public static final int UDP_META_NOFLUSH = 8;
+
+    /** set_sockopt level and option identifiers (Linux values, matching ffm_abi.h). */
+    public static final int SOL_SOCKET = 1;
+    public static final int SO_REUSEADDR = 2;
+    public static final int SO_REUSEPORT = 15;
+    public static final int IPPROTO_IPV6 = 41;
+    public static final int IPV6_V6ONLY = 26;
 
     public static final int EAGAIN = -11;
     public static final int READY_READABLE = 1;
@@ -85,6 +110,13 @@ public final class NetKraftFfm {
     private static final MethodHandle LOCAL_ADDR;
     private static final MethodHandle SET_REUSE;
     private static final MethodHandle PENDING_BYTES;
+    private static final MethodHandle SOCKET_UDP;
+    private static final MethodHandle BIND_ADDR;
+    private static final MethodHandle CONNECT_ADDR;
+    private static final MethodHandle SENDTO_META;
+    private static final MethodHandle RECVFROM_META;
+    private static final MethodHandle SET_SOCKOPT;
+    private static final MethodHandle GET_MTU;
     private static final MethodHandle CONNECT6;
     private static final MethodHandle LOCAL_ADDR6;
 
@@ -126,10 +158,15 @@ public final class NetKraftFfm {
         MethodHandle flushTxShard = null, shutdownWr = null;
         MethodHandle connect = null, soError = null, localAddr = null, setReuse = null;
         MethodHandle pendingBytes = null;
+        MethodHandle socketUdp = null, bindAddr = null, connectAddr = null;
+        MethodHandle sendtoMeta = null, recvfromMeta = null, setSockopt = null, getMtu = null;
         MethodHandle connect6 = null, localAddr6 = null;
 
         try {
             String env = System.getenv("NETKRAFT_FFM_TABLE");
+            if (env == null || env.isBlank()) {
+                env = System.getProperty("netkraft.ffm.table");
+            }
             if (env == null || env.isBlank()) {
                 throw new IllegalStateException("NETKRAFT_FFM_TABLE is not set");
             }
@@ -255,6 +292,49 @@ public final class NetKraftFfm {
                 pendingBytes = bindCritical(linker, fns[28],
                         FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
             }
+            if (version >= VERSION_7) {
+                long socketUdpAddr = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, HEADER_BYTES + 29L * 8L);
+                long bindAddrAddr = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, HEADER_BYTES + 30L * 8L);
+                long connectAddrAddr = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, HEADER_BYTES + 31L * 8L);
+                long sendtoMetaAddr = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, HEADER_BYTES + 32L * 8L);
+                long recvfromMetaAddr = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, HEADER_BYTES + 33L * 8L);
+                long setSockoptAddr = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, HEADER_BYTES + 34L * 8L);
+                long getMtuAddr = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, HEADER_BYTES + 35L * 8L);
+                if (socketUdpAddr != 0L) {
+                    socketUdp = bindNormal(linker, socketUdpAddr,
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                }
+                if (bindAddrAddr != 0L) {
+                    bindAddr = bindNormal(linker, bindAddrAddr,
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                }
+                if (connectAddrAddr != 0L) {
+                    connectAddr = bindNormal(linker, connectAddrAddr,
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                }
+                if (sendtoMetaAddr != 0L) {
+                    sendtoMeta = bindNormal(linker, sendtoMetaAddr,
+                            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+                }
+                if (recvfromMetaAddr != 0L) {
+                    recvfromMeta = bindCritical(linker, recvfromMetaAddr,
+                            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+                }
+                if (setSockoptAddr != 0L) {
+                    setSockopt = bindNormal(linker, setSockoptAddr,
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+                }
+                if (getMtuAddr != 0L) {
+                    getMtu = bindCritical(linker, getMtuAddr,
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+                }
+            }
             if (version >= VERSION_8) {
                 // Slots 36..37 are outside the validated prefix: read
                 // them by offset and bind only when present.
@@ -308,6 +388,13 @@ public final class NetKraftFfm {
         LOCAL_ADDR = localAddr;
         SET_REUSE = setReuse;
         PENDING_BYTES = pendingBytes;
+        SOCKET_UDP = socketUdp;
+        BIND_ADDR = bindAddr;
+        CONNECT_ADDR = connectAddr;
+        SENDTO_META = sendtoMeta;
+        RECVFROM_META = recvfromMeta;
+        SET_SOCKOPT = setSockopt;
+        GET_MTU = getMtu;
         CONNECT6 = connect6;
         LOCAL_ADDR6 = localAddr6;
     }
@@ -406,8 +493,57 @@ public final class NetKraftFfm {
     public static boolean hasShutdownWr() { return SHUTDOWN_WR != null; }
 
     public static boolean hasConnect() { return CONNECT != null; }
+    public static boolean hasUdp() {
+        return SOCKET_UDP != null && BIND_ADDR != null && CONNECT_ADDR != null
+                && SENDTO_META != null && RECVFROM_META != null
+                && SET_SOCKOPT != null && GET_MTU != null;
+    }
     public static boolean hasConnect6() { return CONNECT6 != null; }
     public static boolean hasLocalAddr6() { return LOCAL_ADDR6 != null; }
+
+    public static int socketUdp(int isIpv6) {
+        if (SOCKET_UDP == null) return -38;
+        try { return (int) SOCKET_UDP.invokeExact(isIpv6); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static int bindAddr(int fd, long ipAddr, int isIpv6, int port) {
+        if (BIND_ADDR == null) return -38;
+        try { return (int) BIND_ADDR.invokeExact(fd, ipAddr, isIpv6, port); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static int connectAddr(int fd, long ipAddr, int isIpv6, int port) {
+        if (CONNECT_ADDR == null) return -38;
+        try { return (int) CONNECT_ADDR.invokeExact(fd, ipAddr, isIpv6, port); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static long sendtoMeta(int fd, long bufAddr, long len, long metaAddr) {
+        if (len < 0L) throw new IllegalArgumentException("Negative sendtoMeta length: " + len);
+        if (SENDTO_META == null) return -38;
+        try { return (long) SENDTO_META.invokeExact(fd, bufAddr, len, metaAddr); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static long recvfromMeta(int fd, long bufAddr, long len, long metaAddr) {
+        if (len < 0L) throw new IllegalArgumentException("Negative recvfromMeta length: " + len);
+        if (RECVFROM_META == null) return -38;
+        try { return (long) RECVFROM_META.invokeExact(fd, bufAddr, len, metaAddr); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static int setSockopt(int fd, int level, int opt, long valAddr, long len) {
+        if (SET_SOCKOPT == null) return -38;
+        try { return (int) SET_SOCKOPT.invokeExact(fd, level, opt, valAddr, len); }
+        catch (Throwable t) { throw propagate(t); }
+    }
+
+    public static int getMtu(int fd) {
+        if (GET_MTU == null) return -38;
+        try { return (int) GET_MTU.invokeExact(fd); }
+        catch (Throwable t) { throw propagate(t); }
+    }
 
     /**
      * Dials a true IPv6 peer (v8). {@code ip6Addr} points at 16 bytes

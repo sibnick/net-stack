@@ -11,13 +11,15 @@ directly via `Linker.Option.critical(true)` and bypass POSIX sockets and epoll.
 - Modules:
   - `com.sibnick.netkraft:netkraft-ffm-core` — Zero-dependency `NetKraftFfm`
     binding for ABI v1 (144 bytes, 16 function slots, single shard) through
-    ABI v4 (208 bytes, 24 function slots, shard-aware with `waitShard`,
-    `wakeupShard`, `flushTxShard`, and `shutdownWr`).
+    ABI v8 (320 bytes, 38 function slots). Includes UDP slots 29..35 (`socketUdp`,
+    `bindAddr`, `connectAddr`, `sendtoMeta`, `recvfromMeta`, `setSockopt`, `getMtu`),
+    `nk_udp_meta` offsets, and IPv6 `connect6` / `localAddr6` slots 36..37.
   - `com.sibnick.netkraft:netkraft-ffm-netty` — Netty 4.2 `IoHandler` transport
     (`NetKraftIoHandler`, `NetKraftEventLoopGroup`, `NetKraftServerChannel`,
-    `NetKraftSocketChannel`).
+    `NetKraftSocketChannel`, `NetKraftDatagramChannel`,
+    `NetKraftDatagramChannelConfig`).
   - `com.sibnick.netkraft:netkraft-ffm-vertx` — Vert.x 5 transport adapter and
-    `NetKraftVertxLauncher`.
+    `NetKraftVertxLauncher` with NetKraft-backed TCP and UDP sockets.
 
 ## Build
 
@@ -26,6 +28,13 @@ Build all modules and the combined `build/libs/netkraft-ffm-all-*.jar`:
 ```bash
 cd bindings/java
 ./gradlew build bundleJar
+```
+
+Run the FFM, Netty, and Vert.x UDP integration test against `build/libnetkraft.so`:
+
+```bash
+cd bindings/java
+./gradlew testUdp
 ```
 
 Publish to the local Maven repository (`~/.m2/repository`):

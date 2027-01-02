@@ -3131,6 +3131,26 @@ struct SocketTableT(SocketLimits L = TestLimits)
     /// hwCsumValid reports a frame the device hardware-validated; the
     /// IPv4 header and TCP pseudo-header verifies then become redundant
     /// (ticket f68a61f8b4). Without it the software verifies stay.
+    private void markUdpEndpointEvent(int epSlot)
+    {
+        if (epSlot < 0)
+            return;
+        if (epSlot < MAX_UDP_SOCKETS && uslots[epSlot].used
+                && uslots[epSlot].endpointSlot == epSlot)
+        {
+            markEvent(FD_UDP_BASE + epSlot);
+            return;
+        }
+        foreach (i; 0 .. MAX_UDP_SOCKETS)
+        {
+            if (uslots[i].used && uslots[i].endpointSlot == epSlot)
+            {
+                markEvent(FD_UDP_BASE + cast(int) i);
+                return;
+            }
+        }
+    }
+
     size_t ingest(const(ubyte)[] rxFrame, ulong nowMs, ubyte[] txFrameBuf,
             const bool hwCsumValid = false)
     {
@@ -3152,7 +3172,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
             {
                 auto r6 = udp_.receiveV6(*stack6_, d6, rxFrame, nowMs, txFrameBuf);
                 if (r6.socketIndex >= 0)
-                    markEvent(FD_UDP_BASE + r6.socketIndex);
+                    markUdpEndpointEvent(r6.socketIndex);
                 return r6.icmpTx ? r6.txLen : 0;
             }
             if (d6.event == Ipv6RxEvent.deliverTcp)
@@ -3202,7 +3222,7 @@ struct SocketTableT(SocketLimits L = TestLimits)
         {
             auto r = udp_.receive(*stack_, rxFrame, dres, nowMs, txFrameBuf);
             if (r.socketIndex >= 0)
-                markEvent(FD_UDP_BASE + r.socketIndex); // the queue may have grown
+                markUdpEndpointEvent(r.socketIndex); // the queue may have grown
             return (r.icmpTx || r.quicRetryTx) ? r.txLen : 0;
         }
         if (dres.event == Ipv4RxEvent.deliverTcp)

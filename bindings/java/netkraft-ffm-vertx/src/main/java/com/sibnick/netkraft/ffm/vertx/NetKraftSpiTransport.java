@@ -1,6 +1,8 @@
 package com.sibnick.netkraft.ffm.vertx;
 
 import com.sibnick.netkraft.ffm.NetKraftFfm;
+import com.sibnick.netkraft.ffm.netty.NetKraftDatagramChannel;
+import com.sibnick.netkraft.ffm.netty.NetKraftDatagramChannelConfig;
 import com.sibnick.netkraft.ffm.netty.NetKraftEventLoopGroup;
 import com.sibnick.netkraft.ffm.netty.NetKraftIoHandler;
 import com.sibnick.netkraft.ffm.netty.NetKraftServerChannel;
@@ -13,7 +15,9 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.ServerChannel;
 import io.netty.channel.socket.DatagramChannel;
+import io.netty.channel.socket.DatagramChannelConfig;
 import io.netty.channel.socket.InternetProtocolFamily;
+import io.vertx.core.datagram.DatagramSocketOptions;
 import io.vertx.core.impl.transports.NioTransport;
 import io.vertx.core.net.TcpConfig;
 import io.vertx.core.net.TcpOption;
@@ -60,12 +64,31 @@ public final class NetKraftSpiTransport implements Transport {
 
     @Override
     public DatagramChannel datagramChannel(InternetProtocolFamily family) {
-        return NioTransport.INSTANCE.datagramChannel(family);
+        return new NetKraftDatagramChannel(family);
     }
 
     @Override
     public ChannelFactory<? extends DatagramChannel> datagramChannelFactory() {
-        return NioTransport.INSTANCE.datagramChannelFactory();
+        return NetKraftDatagramChannel::new;
+    }
+
+    @Override
+    public void configure(DatagramChannel channel, DatagramSocketOptions options) {
+        DatagramChannelConfig config = channel.config();
+        config.setReuseAddress(options.isReuseAddress());
+        if (config instanceof NetKraftDatagramChannelConfig nkConfig) {
+            nkConfig.setReusePort(options.isReusePort());
+        }
+        if (options.getSendBufferSize() != -1) {
+            config.setSendBufferSize(options.getSendBufferSize());
+        }
+        if (options.getReceiveBufferSize() != -1) {
+            config.setReceiveBufferSize(options.getReceiveBufferSize());
+        }
+        if (options.getTrafficClass() != -1) {
+            config.setTrafficClass(options.getTrafficClass());
+        }
+        config.setBroadcast(options.isBroadcast());
     }
 
     @Override

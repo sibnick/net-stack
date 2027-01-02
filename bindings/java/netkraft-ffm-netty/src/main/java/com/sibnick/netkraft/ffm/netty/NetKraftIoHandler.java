@@ -30,6 +30,9 @@ public final class NetKraftIoHandler implements IoHandler {
     private final MemorySegment eventsSeg;
     private final MemorySegment peerIpSeg;
     private final MemorySegment peerPortSeg;
+    private final MemorySegment udpMetaSeg;
+    private final MemorySegment addrScratchSeg;
+    private final MemorySegment optIntSeg;
     private final MemorySegment heapScratchSeg;
 
     private final NetKraftIoHandle[] byFd;
@@ -58,6 +61,9 @@ public final class NetKraftIoHandler implements IoHandler {
         this.eventsSeg = arena.allocate((long) MAX_EVENTS * 8L, 8L);
         this.peerIpSeg = arena.allocate(ValueLayout.JAVA_INT);
         this.peerPortSeg = arena.allocate(ValueLayout.JAVA_INT);
+        this.udpMetaSeg = arena.allocate(NetKraftFfm.UDP_META_SIZE, 8L);
+        this.addrScratchSeg = arena.allocate(16L, 8L);
+        this.optIntSeg = arena.allocate(ValueLayout.JAVA_INT);
         this.heapScratchSeg = arena.allocate(HEAP_SCRATCH_BYTES, 8L);
     }
 
@@ -90,6 +96,12 @@ public final class NetKraftIoHandler implements IoHandler {
     long peerPortAddr() { return liveAddr(peerPortSeg); }
     MemorySegment peerIpSeg() { return peerIpSeg; }
     MemorySegment peerPortSeg() { return peerPortSeg; }
+    MemorySegment udpMetaSeg() { return udpMetaSeg; }
+    long udpMetaAddr() { return liveAddr(udpMetaSeg); }
+    MemorySegment addrScratchSeg() { return addrScratchSeg; }
+    long addrScratchAddr() { return liveAddr(addrScratchSeg); }
+    MemorySegment optIntSeg() { return optIntSeg; }
+    long optIntAddr() { return liveAddr(optIntSeg); }
     MemorySegment heapScratchSeg() { return heapScratchSeg; }
     long heapScratchAddr() { return liveAddr(heapScratchSeg); }
     int heapScratchSize() { return HEAP_SCRATCH_BYTES; }
